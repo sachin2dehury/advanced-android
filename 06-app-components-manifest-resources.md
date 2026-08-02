@@ -2223,11 +2223,11 @@ The price is paid in exactly the places that surprise people. Integer IDs are as
 ### 4 · 🏗️ How it works internally
 **The table.** AAPT2 compiles each `res/` file to a flat intermediate, then *links* them into `resources.arsc`: one chunk per package containing, per resource type, a type-spec (which configurations exist for each entry) and one type chunk per configuration holding the actual values — plus a global string pool. A resource ID is packed as `0xPPTTEEEE`:
 
-| Field | Bits | Meaning |
+| Field | Width | Meaning |
 |---|---|---|
-| `PP` | package | `0x01` = the framework (`android.R`), `0x7f` = your app, `0x00`-ranged values for shared libraries |
-| `TT` | type index | 1-based index of `string`/`drawable`/`layout`/… **in this build** |
-| `EEEE` | entry index | index of the entry within that type **in this build** |
+| `PP` | 8 bits | Package: `0x01` = the framework (`android.R`), `0x7f` = your app, other values for shared/overlay packages |
+| `TT` | 8 bits | Type index: 1-based index of `string`/`drawable`/`layout`/… **in this build** |
+| `EEEE` | 16 bits | Entry index within that type **in this build** |
 
 Both indices are assigned at link time. Add one string and every later entry's ID shifts. **Resource IDs are therefore build-local and must never be persisted** to disk, a database, a server or an analytics event.
 
@@ -2623,7 +2623,7 @@ Before API 34, a context-registered receiver was implicitly exported, so any app
 - 🔴 Use `<plurals>` + `getQuantityString`, positional format args (`%1$s`), and an explicit `Locale` in every formatter.
 - 🔴 Use `start`/`end` with `android:supportsRtl="true"` and `android:autoMirrored` on directional drawables.
 - 🔴 Review the merged manifest and `manifest-merger-<variant>-report.txt` for every release variant.
-- 🟠 Keep `Application.onCreate()` to crash reporting plus a process-name guard; defer the rest past the first frame.
+- 🟠 Keep `Application.onCreate()` to a `getProcessName()` guard plus crash reporting in *every* process; defer everything else past the first frame.
 - 🟠 Prefer intent flags at the call site (`CLEAR_TOP or SINGLE_TOP`) over a manifest `launchMode`, which applies to every start forever.
 - 🟠 Factor deep-link routing into a `handleIntent()` called from both `onCreate` and `onNewIntent`, and call `setIntent()` in `onNewIntent`.
 - 🟠 Ship verified HTTPS App Links with the **Play App Signing** fingerprint; keep custom schemes off anything a third party can trigger.
@@ -2631,7 +2631,6 @@ Before API 34, a context-registered receiver was implicitly exported, so any app
 - 🟠 Return `START_NOT_STICKY` unless redelivery is genuinely required, and stop with `stopSelf(startId)`.
 - 🟠 Keep `onReceive` under ~10 ms; hand off to `WorkManager`, or `goAsync()` and always `finish()` the `PendingResult`.
 - 🟠 Add `android:process` only for crash containment, a reclaimable memory peak, or `isolatedProcess` — never for background reliability.
-- 🟠 Guard `Application.onCreate()` with a `getProcessName()` check in any multi-process app, and install crash reporting in *every* process.
 - 🟠 Mark optional hardware `<uses-feature android:required="false">` so Play does not delist device classes.
 - 🟠 Enable `isPseudoLocalesEnabled` in debug and test `en-XA` / `ar-XB` before translations exist.
 - 🟠 Turn Lint's `QueryPermissionsNeeded`, `MissingTranslation`, `StringFormatMatches` and `RtlHardcoded` into build errors.

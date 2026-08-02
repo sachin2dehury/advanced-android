@@ -973,7 +973,8 @@ class BookmarksScreenEspressoTest {
 // Preferred: inject a fake repository through Hilt so the data is already there.
 // The test then needs no synchronisation at all, because nothing is pending.
 @HiltAndroidTest
-class BookmarksScreenTest {
+@RunWith(AndroidJUnit4::class)
+class BookmarksScreenNoSleepTest {
     @get:Rule(order = 0) val hiltRule = HiltAndroidRule(this)
 
     @BindValue @JvmField
@@ -1090,6 +1091,7 @@ Two design decisions carry most of the value:
 
 ### 5 · Example
 ```kotlin
+@RunWith(AndroidJUnit4::class)
 class BookmarksScreenComposeTest {
 
     @get:Rule val composeRule = createComposeRule()
@@ -1257,6 +1259,7 @@ object FakeNetworkModule {
 ```kotlin
 // 3. A test that also needs its own repository fake to drive state.
 @HiltAndroidTest
+@RunWith(AndroidJUnit4::class)
 class BookmarksScreenHiltTest {
 
     // order = 0 → outermost. The component must exist before MainActivity launches.
@@ -1265,13 +1268,13 @@ class BookmarksScreenHiltTest {
 
     @BindValue @JvmField
     val bookmarksRepository: BookmarksRepository = FakeBookmarksRepository(
-        initial = listOf(Bookmark("r8", "R8 analyzer")),
+        initial = listOf(Bookmark("hilt", "Injected by @BindValue")),
     )
 
     @Before fun setUp() = hiltRule.inject()
 
     @Test fun screenRendersRepositoryContentThroughTheRealViewModel() {
-        composeRule.onNodeWithText("R8 analyzer").assertIsDisplayed()
+        composeRule.onNodeWithText("Injected by @BindValue").assertIsDisplayed()
     }
 }
 ```
@@ -1847,6 +1850,7 @@ class OfflineFirstBookmarksRepositoryTest {
 
 **Test 5 — Compose UI: every state renders and the actions are wired**
 ```kotlin
+@RunWith(AndroidJUnit4::class)
 class BookmarksScreenTest {
     @get:Rule val composeRule = createComposeRule()
 
@@ -1911,7 +1915,7 @@ class BookmarksScreenTest {
 - A test report where the DAO test is the slowest JVM test is normal; if the `ViewModel` test is slowest, something is running on a real dispatcher.
 
 ### 11 · 📚 References
-- <https://developer.android.com/training/testing/fundamentals/what-to-test>
+- <https://github.com/cashapp/turbine>
 - <https://github.com/android/nowinandroid>
 - [09 · Architecture & Modularization](09-architecture-and-modularization.md)
 
@@ -2561,9 +2565,9 @@ for i in $(seq 1 20); do ./gradlew :domain:testDebugUnitTest --rerun-tasks --qui
 - Test Lab videos and logcat identify emulator-level causes (ANRs, low memory kills) that no local run reproduces.
 
 ### 11 · 📚 References
-- <https://developer.android.com/training/testing/fundamentals>
-- <https://developer.android.com/studio/test/advanced-test-setup>
-- <https://developer.android.com/studio/test/gradle-managed-devices>
+- <https://developer.android.com/kotlin/coroutines/test>
+- <https://kotlinlang.org/api/kotlinx.coroutines/kotlinx-coroutines-test/>
+- <https://github.com/square/okhttp/tree/master/mockwebserver>
 
 ---
 
@@ -2816,7 +2820,6 @@ The mechanism behind #1 and #2 is **coupling to the call graph**. A `verify(...)
 ### 11 · 📚 References
 - <https://developer.android.com/training/testing/fundamentals>
 - <https://developer.android.com/training/testing/fundamentals/test-doubles>
-- <https://developer.android.com/training/testing/fundamentals/what-to-test>
 - <https://github.com/android/nowinandroid>
 
 ---
@@ -2827,19 +2830,19 @@ Testing libraries are unusually pattern-dense, because a test framework's job is
 
 | Testing machinery | Pattern | Honesty | Participants | How components are linked |
 |---|---|---|---|---|
-| JUnit 4 `TestRule` / `Statement` | Decorator | ✅ | `Statement` = the component; a rule's `apply()` returns a wrapping `Statement` | Each rule wraps the next, so `order` literally sets nesting depth. `MainDispatcherRule` and `HiltAndroidRule` decorate the test body with setup/teardown. |
-| JUnit `Runner` (`AndroidJUnit4`, `RobolectricTestRunner`) | Template Method + Strategy | ✅ | Runner defines the run algorithm; `@RunWith` selects the implementation | The framework calls a fixed lifecycle; the runner decides *where* it executes (JVM sandbox vs device). |
-| Espresso `ViewAction` / `ViewAssertion` | Command | ✅ | `perform(click())` = command object; `ViewInteraction` = invoker | Actions are reified objects passed to an invoker that schedules them on the main looper — which is what makes them queueable and synchronisable. |
-| Espresso `Matcher<View>` | Specification / Composite | ✅ | Leaf matchers (`withId`) composed by `allOf`, `not` | Composable predicates form a tree evaluated against the view hierarchy. |
-| `IdlingResource` | Observer | 🟡 | Resource = subject; Espresso registers a `ResourceCallback` | Espresso subscribes and blocks until the resource announces idleness. Observer-ish, but with a single framework-owned observer. |
-| Robolectric shadow (`@Implements`/`@Implementation`) | Proxy / Interception | 🟡 | Real android.jar class + shadow class + sandbox classloader | Not a GoF Proxy: bodies are *replaced* by bytecode instrumentation at class-load time, not delegated to at runtime. |
-| `ActivityScenario` | Facade + State | ✅ / 🟡 | Scenario hides `Instrumentation`, monitors, and lifecycle plumbing | `moveToState(RESUMED)` drives a state machine; `use {}` guarantees teardown. |
-| `MockResponse.Builder` / `Retrofit.Builder` | Builder | ✅ | Builder accumulates fields, `build()` produces an immutable value | Immutability is what makes a `MockResponse` safe to reuse across enqueues. |
-| MockWebServer `Dispatcher` | Strategy | ✅ | `QueueDispatcher` (default) vs a custom `Dispatcher` | Swap FIFO queueing for request-routed responses without touching the server. |
-| Compose semantics tree | Composite | ✅ | `SemanticsNode` parents and children | Finders traverse the composite; `useUnmergedTree` chooses which tree shape to walk. |
-| Hilt test components (`HiltTestApplication`, `@TestInstallIn`) | Abstract Factory | 🟡 | Generated component = factory of a whole object family | Replacing a module swaps an entire family of bindings at once — factory-shaped, but code-generated rather than hand-written. |
+| JUnit 4 `TestRule` / `Statement` | [Decorator](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#decorator) | ✅ | `Statement` = the component; a rule's `apply()` returns a wrapping `Statement` | Each rule wraps the next, so `order` literally sets nesting depth. `MainDispatcherRule` and `HiltAndroidRule` decorate the test body with setup/teardown. |
+| JUnit `Runner` (`AndroidJUnit4`, `RobolectricTestRunner`) | [Template Method](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#template-method) + [Strategy](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#strategy) | ✅ | Runner defines the run algorithm; `@RunWith` selects the implementation | The framework calls a fixed lifecycle; the runner decides *where* it executes (JVM sandbox vs device). |
+| Espresso `ViewAction` / `ViewAssertion` | [Command](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#command) | ✅ | `perform(click())` = command object; `ViewInteraction` = invoker | Actions are reified objects passed to an invoker that schedules them on the main looper — which is what makes them queueable and synchronisable. |
+| Espresso `Matcher<View>` | Specification / [Composite](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#composite) | ✅ | Leaf matchers (`withId`) composed by `allOf`, `not` | Composable predicates form a tree evaluated against the view hierarchy. |
+| `IdlingResource` | [Observer](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#observer) | 🟡 | Resource = subject; Espresso registers a `ResourceCallback` | Espresso subscribes and blocks until the resource announces idleness. Observer-ish, but with a single framework-owned observer. |
+| Robolectric shadow (`@Implements`/`@Implementation`) | [Proxy](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#proxy) / Interception | 🟡 | Real android.jar class + shadow class + sandbox classloader | Not a GoF Proxy: bodies are *replaced* by bytecode instrumentation at class-load time, not delegated to at runtime. |
+| `ActivityScenario` | [Facade](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#facade) + [State](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#state) | ✅ / 🟡 | Scenario hides `Instrumentation`, monitors, and lifecycle plumbing | `moveToState(RESUMED)` drives a state machine; `use {}` guarantees teardown. |
+| `MockResponse.Builder` / `Retrofit.Builder` | [Builder](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md#builder) | ✅ | Builder accumulates fields, `build()` produces an immutable value | Immutability is what makes a `MockResponse` safe to reuse across enqueues. |
+| MockWebServer `Dispatcher` | [Strategy](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#strategy) | ✅ | `QueueDispatcher` (default) vs a custom `Dispatcher` | Swap FIFO queueing for request-routed responses without touching the server. |
+| Compose semantics tree | [Composite](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#composite) | ✅ | `SemanticsNode` parents and children | Finders traverse the composite; `useUnmergedTree` chooses which tree shape to walk. |
+| Hilt test components (`HiltTestApplication`, `@TestInstallIn`) | [Abstract Factory](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md#abstract-factory) | 🟡 | Generated component = factory of a whole object family | Replacing a module swaps an entire family of bindings at once — factory-shaped, but code-generated rather than hand-written. |
 | Fake repository / `FakeApi` | Test Double | **not GoF** | Real implementation of the production interface, backed by memory | A design technique from xUnit literature, not the Gang of Four catalogue. Distinct from Proxy: it has no real subject to delegate to. |
-| Mockito/MockK proxy objects | Dynamic Proxy | ✅ | Generated subclass + invocation interceptor | Calls are intercepted and matched against stubbing records — which is exactly why `final`/`object` types need a bytecode agent. |
+| Mockito/MockK proxy objects | Dynamic [Proxy](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#proxy) | ✅ | Generated subclass + invocation interceptor | Calls are intercepted and matched against stubbing records — which is exactly why `final`/`object` types need a bytecode agent. |
 | `runTest` / `TestCoroutineScheduler` | Virtual Clock (Strategy over time) | 🟡 | Scheduler owns virtual time; `TestDispatcher` is the strategy for *when* to run | Advancing the clock replaces waiting — the same substitution idea as an injected `Clock`. |
 | Golden image | Golden Master / Characterization Test | 🟡 | Approved artifact + comparator | An approval-testing technique; the comparator (strict vs threshold) is a pluggable strategy. |
 | `TestListenableWorkerBuilder`, `TestPager`, `TestNavHostController` | Test-specific subclass / Humble Object | ✅ | Framework object with the environment factored out | Each isolates the untestable part (scheduler, paging source driver, navigator) so the logic becomes plain. |

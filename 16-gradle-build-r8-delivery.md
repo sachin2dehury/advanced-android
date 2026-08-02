@@ -451,6 +451,44 @@ buildCache {
 
 **Relocatability.** With `@PathSensitive(PathSensitivity.RELATIVE)`, a file at `/home/runner/work/app/core/schemas/1.json` and `D:\dev\app\core\schemas\1.json` fingerprint identically. With `ABSOLUTE` (or a `@Input` holding a path string) they never match, so a remote cache can never serve a differently-located agent.
 
+**What is actually stored.** A cache entry is a tar of the task's declared output files and directories, plus **origin metadata**: the Gradle version, the build invocation id, the original execution time and the host that produced it. That metadata is what lets a build scan tell you *which* build produced the entry you just reused, and it is why a cache hit reports the original task's duration as the time you saved.
+
+**Input normalisation — the fix people never find.** Before hashing, Gradle *normalises* a file collection according to its annotations, and you can extend that normalisation globally. This is the correct fix for the very common case where an irrelevant file sits on a runtime classpath and changes on every build:
+
+```kotlin
+// build.gradle.kts — Project.normalization, in the CONSUMING project.
+// Share it from a convention plugin if every module produces the offending file.
+normalization {
+    runtimeClasspath {
+        // A jar entry rewritten on every CI build (build number, timestamp, agent name)
+        // would otherwise change the runtime classpath fingerprint of every consumer.
+        ignore("build-info.properties")
+        metaInf {
+            ignoreAttribute("Implementation-Version")
+            ignoreProperty("app.version")
+        }
+    }
+}
+```
+
+Related per-property normalisers worth knowing: `@Classpath` (every `@Classpath` input is treated as a runtime classpath, and zip entries are normalised so functionally identical jars match despite timestamp/order differences), `@CompileClasspath` (hashes only the **ABI** of each class — the reason a method-body change does not invalidate downstream compilation), `@IgnoreEmptyDirectories`, and `@NormalizeLineEndings` for text inputs that differ only by CRLF/LF.
+
+**Two rules that silently disable caching entirely:**
+
+1. **`@CacheableTask` is not inherited.** If you subclass a cacheable task type, the subclass must carry the annotation itself. A subclass that quietly stopped being cached is a classic "we enabled the cache and nothing changed" cause.
+2. **Overlapping outputs disable caching for the tasks involved.** If two tasks write into the same directory, Gradle cannot attribute files to a producer, logs that it does not know how a file was created, and refuses to cache. Give every task its own output directory under `layout.buildDirectory`.
+
+**What is deliberately never cached, and why it is correct:**
+
+| Not cached | Reason |
+|---|---|
+| `Copy`, `Sync` and similar file-moving tasks | Packing outputs into an entry and unpacking them is not cheaper than the copy itself. Caching would add work, not remove it |
+| Tasks with **no declared outputs** | There is nothing to store or restore, so the task can be neither `UP-TO-DATE` nor `FROM-CACHE`. An "always runs" task almost always has a missing `@OutputFile`/`@OutputDirectory` |
+| Tasks whose real effect is outside their outputs | Publish, upload, `adb install`, notification tasks. A cache hit would *skip the effect*. Split "produce the artifact" (cacheable) from "do the thing" (not) |
+| Anything Gradle's validation flagged as having an undeclared or ambiguous output | Caching an entry Gradle cannot attribute correctly is worse than not caching |
+
+**Enablement precedence,** highest first: the command line (`--build-cache` / `--no-build-cache`) overrides `org.gradle.caching` in `gradle.properties`, which overrides the default (off). Per-task, `outputs.cacheIf { }` / `doNotCacheIf(reason) { }` refine it further, and a task must still be `@CacheableTask` for any of it to matter.
+
 **Real cache-miss causes and their fixes.** Each of these is a task bug, not a Gradle bug:
 
 | Cause | What you see | Mechanism | Fix |
@@ -465,6 +503,10 @@ buildCache {
 | **Over-broad inputs** | A README edit re-runs codegen | `flagSpecs.from(projectDir)` | Narrow the `ConfigurableFileCollection` to the exact directory/pattern |
 | **Missing `@CacheableTask`** | Task is deterministic but never `FROM-CACHE` | Gradle will not store outputs it was not told are cacheable | Add the annotation after auditing determinism |
 | **Side-effecting task** | A cache hit *skips the side effect* | Upload/publish tasks have effects outside their declared outputs | Keep them non-cacheable; split "produce artifact" (cacheable) from "upload it" (not) |
+| **Volatile jar entry on the classpath** | Every consumer of a module misses after any CI build | A `build-info.properties` or `MANIFEST.MF` attribute rewritten per build changes the runtime-classpath fingerprint | `normalization { runtimeClasspath { ignore("build-info.properties") ; metaInf { ignoreAttribute(...) } } }` in the consumer |
+| **`@CacheableTask` missing on a subclass** | Base type is cached, yours never is | The annotation is not inherited | Annotate the subclass |
+| **Overlapping outputs** | "Gradle does not know how file … was created"; caching silently off | Two tasks write into the same directory | Give each task its own directory under `layout.buildDirectory` |
+| **Line-ending differences** | Windows agents miss what Linux agents stored | CRLF vs LF changes the content hash of text inputs | `@NormalizeLineEndings` on the input property |
 
 **Diagnosis workflow — in this order:**
 
