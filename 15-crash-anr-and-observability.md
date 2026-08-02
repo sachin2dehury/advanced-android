@@ -116,9 +116,16 @@ class ChainingCrashHandler(
                 // Do not format or log another stack while the process may be out of memory.
             }
         }
-        // Hand back to whoever was installed before us. If nobody was, halt hard:
-        // halt() skips shutdown hooks, which we do not trust after an uncaught throw.
-        previous?.uncaughtException(thread, error) ?: Runtime.getRuntime().halt(10)
+        // Delegate first. If the delegate is absent, throws, or unexpectedly returns,
+        // halt() is the last resort and deliberately skips untrusted shutdown hooks.
+        try {
+            if (previous != null && previous !== this) {
+                previous.uncaughtException(thread, error)
+            }
+        } catch (_: Throwable) {
+            // The VM ignores exceptions thrown by uncaught-exception handlers.
+        }
+        Runtime.getRuntime().halt(10)
     }
 
     companion object {
@@ -232,7 +239,7 @@ These are AOSP/Pixel defaults used for diagnosis, not compatibility contracts; O
 ### 5 · Example
 ```kotlin
 // 🔴 Broken — a "quick" foreground broadcast that is not quick.
-class PushReceiver : BroadcastReceiver() {
+class BlockingPushReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         // onReceive runs on the MAIN thread. The 10 s clock is already running.
         val payload = intent.getStringExtra("payload")
@@ -242,7 +249,7 @@ class PushReceiver : BroadcastReceiver() {
 }
 
 // 🟢 Fixed — acknowledge immediately, do the work under a scheduler that owns the deadline.
-class PushReceiver : BroadcastReceiver() {
+class EnqueuingPushReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val payload = intent.getStringExtra("payload") ?: return
         // Enqueue only a small identifier/payload and return promptly.
@@ -261,7 +268,7 @@ class PushReceiver : BroadcastReceiver() {
 
 // If you genuinely must finish before the process can be killed, use goAsync() — but it
 // inherits the SAME broadcast timeout. It buys you a background thread, not more time.
-class PushReceiver : BroadcastReceiver() {
+class AsyncPushReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val result = goAsync()
         ioScope.launch {
@@ -397,9 +404,14 @@ Two independent bugs compound: a main-thread query would have been merely janky,
 
 ```kotlin
 // 🔴 Bug 1 — viewModelScope defaults to Dispatchers.Main.immediate.
-class HomeViewModel(private val repo: UserRepository) : ViewModel() {
+class BlockingHomeViewModel(
+    private val repo: BlockingUserRepository,
+    private val badge: MutableStateFlow<Int>,
+) : ViewModel() {
     init {
-        viewModelScope.launch { _badge.value = repo.countUsers() }   // Room on main
+        viewModelScope.launch {
+            badge.value = repo.countUsersBlocking()                  // Room on main
+        }
     }
 }
 
@@ -409,21 +421,40 @@ class UserRepository(private val dao: UserDao) {
     suspend fun countUsers(): Int = dao.countUsers()   // @Query + suspend -> off-main by Room
 }
 
-// 🟢 Fix 2 — keep network completely outside the database transaction.
-override suspend fun doWork(): Result {
-    while (true) {
-        val rows = dao.getUnsynced(limit = 50)
-        if (rows.isEmpty()) break
-
-        for (row in rows) {
-            api.sync(row)                                   // no DB connection is held
-            db.withTransaction {
-                dao.markSynced(row.id)                       // short, local commit
-            }
-        }
-        if (rows.size < 50) break
+class HomeViewModel(
+    private val repo: UserRepository,
+    private val badge: MutableStateFlow<Int>,
+) : ViewModel() {
+    init {
+        viewModelScope.launch { badge.value = repo.countUsers() }
     }
-    return Result.success()
+}
+
+// 🟢 Fix 2 — keep network completely outside the database transaction.
+@HiltWorker
+class SyncWorker @AssistedInject constructor(
+    @Assisted appContext: Context,
+    @Assisted params: WorkerParameters,
+    private val dao: SyncDao,
+    private val api: SyncApi,
+    private val db: AppDatabase,
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        while (true) {
+            val rows = dao.getUnsynced(limit = 50)
+            if (rows.isEmpty()) break
+
+            for (row in rows) {
+                api.sync(row)                               // no DB connection is held
+                db.withTransaction {
+                    dao.markSynced(row.id)                   // short, local commit
+                }
+            }
+            if (rows.size < 50) break
+        }
+        return Result.success()
+    }
 }
 ```
 
@@ -506,7 +537,7 @@ val exits: List<ApplicationExitInfo> = am.getHistoricalProcessExitReasons(null, 
 | `REASON_LOW_MEMORY` | Killed by LMKD under memory pressure | Correlate with `getPss()`/`getRss()` on the record |
 | `REASON_SIGNALED` | Killed by an OS signal (`getStatus()` carries the signal number) | The signal alone does not identify who sent it; do not infer force-stop or swipe-away from `SIGKILL` |
 | `REASON_EXCESSIVE_RESOURCE_USAGE` | System-enforced resource cap | Rare, and always worth a bug |
-| `REASON_USER_REQUESTED` / `REASON_USER_STOPPED` | Task-switcher swipe / user stop | **Normal.** Never count as a crash |
+| `REASON_USER_REQUESTED` / `REASON_USER_STOPPED` | Force-stop or Recents swipe / the Android user profile being stopped | **Normal.** Never count as a crash |
 | `REASON_FREEZER` | Process killed after an invalid interaction while frozen (for example, a synchronous Binder transaction) | System-enforced kill; do not count it as a JVM/native crash |
 | `REASON_PACKAGE_UPDATED` / `REASON_PACKAGE_STATE_CHANGE` | Update or component state change | Explains "crash spikes" at release time that are not crashes |
 | `REASON_DEPENDENCY_DIED` | A process this one depended on died | Usually a bound service or provider host |
@@ -534,27 +565,42 @@ data class ExitEvent(
     val stateSummary: String?,
     val traceFormat: ExitTraceFormat?,
     val traceBytes: ByteArray?,
+    val traceTruncated: Boolean,
+)
+
+data class ExitBatch(
+    val events: List<ExitEvent>,
+    val throughTimestampMs: Long?,
 )
 
 class ExitReporter(private val context: Context, private val prefs: DataStore<Preferences>) {
 
     private val lastSeen = longPreferencesKey("last_exit_timestamp")
 
-    /** Call once during app start, off the main thread. Returns only unseen exits. */
-    suspend fun collectNewExits(): List<ExitEvent> = withContext(Dispatchers.IO) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return@withContext emptyList()
+    /** Read at startup. Advance the cursor only after [events] are durably queued. */
+    suspend fun readNewExits(): ExitBatch = withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return@withContext ExitBatch(emptyList(), null)
+        }
         val watermark = prefs.data.first()[lastSeen] ?: 0L
         val am = context.getSystemService(ActivityManager::class.java)
 
         val events = am.getHistoricalProcessExitReasons(null, 0, 0)
-            .filter { it.timestamp > watermark }           // idempotent across restarts
+            .filter { it.timestamp > watermark }
             .sortedBy { it.timestamp }
             .map(::toEvent)
 
-        events.maxOfOrNull { it.timestampMs }?.let { newest ->
-            prefs.edit { it[lastSeen] = newest }
+        ExitBatch(events, events.maxOfOrNull { it.timestampMs })
+    }
+
+    /** Call only after the batch has reached a durable local upload queue. */
+    suspend fun markPersisted(batch: ExitBatch) {
+        val newest = batch.throughTimestampMs ?: return
+        prefs.edit { values ->
+            if (newest > (values[lastSeen] ?: 0L)) {
+                values[lastSeen] = newest
+            }
         }
-        events
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -565,6 +611,9 @@ class ExitReporter(private val context: Context, private val prefs: DataStore<Pr
                 info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE ->
                 ExitTraceFormat.NATIVE_TOMBSTONE_PROTO
             else -> null
+        }
+        val trace = if (traceFormat == null) null else {
+            info.traceInputStream?.use { readAtMost(it, 64 * 1024) }
         }
         return ExitEvent(
             timestampMs = info.timestamp,
@@ -577,9 +626,8 @@ class ExitReporter(private val context: Context, private val prefs: DataStore<Pr
             description = info.description,
             stateSummary = info.processStateSummary?.let { String(it, Charsets.UTF_8) },
             traceFormat = traceFormat,
-            traceBytes = if (traceFormat == null) null else {
-                info.traceInputStream?.use { readAtMost(it, 64 * 1024) }
-            },
+            traceBytes = trace?.bytes,
+            traceTruncated = trace?.truncated == true,
         )
     }
 
@@ -596,7 +644,9 @@ class ExitReporter(private val context: Context, private val prefs: DataStore<Pr
         else -> "other_${info.reason}"
     }
 
-    private fun readAtMost(input: InputStream, maxBytes: Int): ByteArray {
+    private data class BoundedBytes(val bytes: ByteArray, val truncated: Boolean)
+
+    private fun readAtMost(input: InputStream, maxBytes: Int): BoundedBytes {
         require(maxBytes > 0)
         val bytes = ByteArray(maxBytes)
         var offset = 0
@@ -611,7 +661,11 @@ class ExitReporter(private val context: Context, private val prefs: DataStore<Pr
                 offset += read
             }
         }
-        return if (offset == bytes.size) bytes else bytes.copyOf(offset)
+        val truncated = offset == bytes.size && input.read() >= 0
+        return BoundedBytes(
+            bytes = if (offset == bytes.size) bytes else bytes.copyOf(offset),
+            truncated = truncated,
+        )
     }
 }
 
@@ -631,10 +685,12 @@ fun onScreenEntered(context: Context, screen: String, sessionId: String) {
 }
 ```
 
+Persist `ExitBatch.events` to a local queue before calling `markPersisted`; advancing the watermark first creates a loss window if the process dies between collection and enqueue. `traceTruncated` is also part of the contract: a truncated ANR text prefix can still help, but a truncated native protobuf must not be handed to a protobuf parser as if it were complete.
+
 ### 6 · ⚠️ Caveats & gotchas
 - **`setProcessStateSummary` is capped at 128 bytes** and throws `IllegalArgumentException` above it. Store an id you can join server-side, not the data itself.
 - **`getTraceInputStream()` returns different formats per reason.** Text for `REASON_ANR`; on API 31+, a **protobuf** tombstone for `REASON_CRASH_NATIVE` — parsing it needs the AOSP `tombstone.proto`, not a text reader.
-- **History is small and shared across your processes.** Read early at startup and persist a watermark, or you will miss records.
+- **History is small and shared across your processes.** Read early, durably queue the batch, and only then advance its watermark.
 - **The API is a `List` of records, not a stream.** Calling it on the main thread does a Binder round-trip that can take tens of ms with large records.
 - **`REASON_SIGNALED` with `SIGKILL` is ambiguous.** Use the other fields as evidence, but do not promote importance or description heuristics into a definitive source attribution.
 - **Do not upload trace bytes without redaction review.** ANR traces contain every thread name and class name in the process, including feature-flag and account-manager internals.
@@ -1069,8 +1125,9 @@ fun serialize(user: User): ByteArray =
     buildPayload(user.profileImageUrl?.toUri() ?: Uri.EMPTY)
 ```
 ```proguard
-# Finding 2 — why only release crashed. UserSerializer is constructed reflectively by a
-# Gson TypeAdapter; R8 renamed it and the reflective lookup silently took a different path.
+# Finding 2 — why only release crashed. This app's legacy adapter registry loads
+# UserSerializer by class-name string; Gson itself does not discover adapters this way.
+# R8 renamed the class, so that registry silently fell back to Gson's default path.
 -keep class com.example.app.data.UserSerializer { <init>(...); }
 -keepclassmembers class com.example.app.data.model.** {
     @com.google.gson.annotations.SerializedName <fields>;
@@ -1277,7 +1334,7 @@ Play Console → **Quality → Android vitals**, then **Crashes and ANRs**, **Ex
 ### 1 · In one line
 A crash reporter is a consent-aware, disk-first failure recorder plus a reliable next-start uploader — and every genuinely hard part (surviving a damaged process, correlating sessions, grouping, symbolication, ANR attribution) is a correctness problem, not plumbing.
 
-> 🏗️ This is a reference design, not a drop-in library. App-specific contracts such as `CrashApi`, redaction, consent persistence, and Hilt bindings are shown as explicit interfaces. The JVM exposes no public allocation-free stack iterator: non-OOM capture is bounded **best effort**, and the OOM path deliberately omits frames.
+> 🏗️ This is a reference design, not a drop-in library. App-specific contracts such as `CrashApi`, redaction, consent persistence, and Hilt bindings are shown as explicit interfaces. The JVM exposes no public allocation-free stack iterator: non-OOM capture is bounded **best effort**, and the OOM path deliberately omits the message and frames.
 
 ### 2 · The problem it solves
 You would build this for exactly four reasons: an on-prem/air-gapped or regulated environment where no vendor SDK may receive data; a consent regime no vendor SDK models; an existing internal incident pipeline you must feed; or — most commonly and most legitimately — to understand what Crashlytics is doing so you can debug it when it lies to you.
@@ -1346,7 +1403,8 @@ class SlotPool(dir: File, count: Int = 1) : Closeable {
     init {
         require(count > 0)
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Cannot create $dir")
-        dir.listFiles { file -> file.extension == "tmp" }?.forEach { it.delete() }
+        // Do not delete *.tmp here: another live app process may have one pre-opened.
+        // Normal-start maintenance may remove abandoned temp files under a retention policy.
         val created = ArrayList<CrashSlot>(count)
         try {
             repeat(count) {
@@ -1401,7 +1459,7 @@ out.write(bytes)
 3. It also cuts JSON mid-token, producing an unparseable document — you traded a truncated report for no report.
 4. And `String.take(n)` (used for the fields) counts **UTF-16 code units**, not bytes, so a Cyrillic or emoji-heavy message is 2–4× the byte budget you thought you set.
 
-The fix is to bound the *inputs* and emit one complete, valid document. The encoder below writes **pure ASCII** — every non-ASCII character is escaped as `\uXXXX` — so one character equals one byte, the byte budget is exact, and splitting a UTF-8 sequence becomes structurally impossible.
+The fix is to bound the *inputs* and emit one complete, valid document. The encoder below writes **pure ASCII** — every non-ASCII UTF-16 code unit is escaped as `\uXXXX` — so every emitted code unit occupies one byte, the byte budget is exact, and splitting a UTF-8 sequence becomes structurally impossible.
 
 ```kotlin
 /** Fixed-capacity ASCII JSON writer, allocated at reporter installation. */
@@ -1414,7 +1472,8 @@ class AsciiJsonSink(maxBytes: Int) {
         private set
 
     init {
-        require(maxBytes >= 1_024)
+        // The minimum fallback has capped fields whose worst-case \\uXXXX expansion is ~3 KB.
+        require(maxBytes >= 4 * 1024)
     }
 
     fun reset() {
@@ -1501,7 +1560,18 @@ class CrashEncoder(maxBytes: Int = 48 * 1024) {
         javaHeapSizeBytes: Long,
         javaHeapMaxBytes: Long,
     ) {
-        val stack = if (error is OutOfMemoryError) {
+        val outOfMemory = error is OutOfMemoryError
+        val type = error.javaClass.name
+        val message = if (outOfMemory) {
+            null
+        } else {
+            try {
+                error.message
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        val stack = if (outOfMemory) {
             NO_FRAMES
         } else {
             try {
@@ -1514,13 +1584,14 @@ class CrashEncoder(maxBytes: Int = 48 * 1024) {
         var breadcrumbLimit = minOf(breadcrumbs.countAt(breadcrumbSequence), 128)
         var keyLimit = minOf(keys.size(), 64)
         var frameLimit = minOf(stack.size, MAX_FRAMES)
-        var messageChars = if (error is OutOfMemoryError) 0 else 300
+        var messageChars = if (outOfMemory) 0 else 300
 
         while (true) {
             sink.reset()
             encode(
                 thread = thread,
-                error = error,
+                type = type,
+                message = message,
                 stack = stack,
                 statics = statics,
                 sessionId = sessionId,
@@ -1546,7 +1617,7 @@ class CrashEncoder(maxBytes: Int = 48 * 1024) {
                 messageChars > 80 -> messageChars = 80
                 frameLimit > 16 -> frameLimit = 16
                 else -> {
-                    encodeMinimum(error, statics, sessionId, timestampMs)
+                    encodeMinimum(type, statics, sessionId, timestampMs)
                     return
                 }
             }
@@ -1557,7 +1628,8 @@ class CrashEncoder(maxBytes: Int = 48 * 1024) {
 
     private fun encode(
         thread: Thread,
-        error: Throwable,
+        type: String,
+        message: String?,
         stack: Array<StackTraceElement>,
         statics: StaticContext,
         sessionId: String,
@@ -1581,8 +1653,10 @@ class CrashEncoder(maxBytes: Int = 48 * 1024) {
         sink.key("thread"); sink.string(thread.name, 160); sink.raw(',')
 
         sink.key("exception"); sink.raw('{')
-        sink.key("type"); sink.string(error.javaClass.name, 200); sink.raw(',')
-        sink.key("message"); sink.string(error.message, messageChars); sink.raw(',')
+        sink.key("type"); sink.string(type, 200); sink.raw(',')
+        sink.key("message")
+        sink.string(if (messageChars == 0) null else message, messageChars)
+        sink.raw(',')
         sink.key("frames"); sink.raw('[')
         for (i in 0 until frameLimit) {
             if (i > 0) sink.raw(',')
@@ -1635,7 +1709,7 @@ class CrashEncoder(maxBytes: Int = 48 * 1024) {
     }
 
     private fun encodeMinimum(
-        error: Throwable,
+        type: String,
         statics: StaticContext,
         sessionId: String,
         timestampMs: Long,
@@ -1646,7 +1720,7 @@ class CrashEncoder(maxBytes: Int = 48 * 1024) {
         sink.key("timestamp_ms"); sink.number(timestampMs); sink.raw(',')
         sink.key("session_id"); sink.string(sessionId, 128); sink.raw(',')
         sink.key("process"); sink.string(statics.processName, 160); sink.raw(',')
-        sink.key("type"); sink.string(error.javaClass.name, 200)
+        sink.key("type"); sink.string(type, 200)
         sink.raw('}')
         check(!sink.overflowed)
     }
@@ -1658,7 +1732,7 @@ class CrashEncoder(maxBytes: Int = 48 * 1024) {
 }
 ```
 
-Two deliberate choices in `encode`: capture **only the crashing thread** (`Thread.getAllStackTraces()` suspends every thread and allocates per thread), and omit frames entirely for `OutOfMemoryError`. For other failures, `Throwable.stackTrace` still materialises the complete array before the encoder caps what it writes; Android exposes no public bounded iterator. This is why the design is best effort, not allocation-free.
+Two deliberate choices in `encode`: capture **only the crashing thread** (`Thread.getAllStackTraces()` suspends every thread and allocates per thread), and avoid both `message` and `stackTrace` access for `OutOfMemoryError`. For other failures, `Throwable.stackTrace` still materialises the complete array before the encoder caps what it writes; Android exposes no public bounded iterator. This is why the design is best effort, not allocation-free.
 
 #### 4.3 The handler itself
 
@@ -1711,7 +1785,14 @@ class MiniCrashReporter private constructor(
                 // Do not format or log a secondary stack in an OOM/stack-overflow path.
             }
         }
-        previous?.uncaughtException(thread, error) ?: Runtime.getRuntime().halt(10)
+        try {
+            if (previous != null && previous !== this) {
+                previous.uncaughtException(thread, error)
+            }
+        } catch (_: Throwable) {
+            // Never let a broken delegate leave a damaged process running.
+        }
+        Runtime.getRuntime().halt(10)
     }
 
     companion object {
@@ -1806,17 +1887,17 @@ fun interface TextRedactor {
 }
 
 class BreadcrumbRing(
-    val capacity: Int,
+    capacity: Int,
     private val redactor: TextRedactor,
 ) {
-    private val times = LongArray(capacity)
-    private val levels = arrayOfNulls<String>(capacity)
-    private val messages = arrayOfNulls<String>(capacity)
-    private val slotSequences = AtomicLongArray(capacity)
+    val capacity = capacity.also { require(it > 0) }
+    private val times = LongArray(this.capacity)
+    private val levels = arrayOfNulls<String>(this.capacity)
+    private val messages = arrayOfNulls<String>(this.capacity)
+    private val slotSequences = AtomicLongArray(this.capacity)
     private val published = AtomicLong(0)
 
     init {
-        require(capacity > 0)
         for (i in 0 until capacity) slotSequences.set(i, Long.MIN_VALUE)
     }
 
@@ -1824,7 +1905,7 @@ class BreadcrumbRing(
     @Synchronized
     fun record(level: String, message: String) {
         val sequence = published.get()
-        val i = Math.floorMod(sequence, capacity.toLong()).toInt()
+        val i = (sequence % capacity.toLong()).toInt() // sequence is monotonic and non-negative
         slotSequences.set(i, Long.MIN_VALUE)
         times[i] = System.currentTimeMillis()
         levels[i] = redactor.redact(level).take(16)
@@ -1839,21 +1920,21 @@ class BreadcrumbRing(
         minOf(sequence.coerceAtLeast(0L), capacity.toLong()).toInt()
 
     fun timeAt(sequence: Long): Long {
-        val i = Math.floorMod(sequence, capacity.toLong()).toInt()
+        val i = (sequence % capacity.toLong()).toInt()
         if (slotSequences.get(i) != sequence) return 0L
         val value = times[i]
         return if (slotSequences.get(i) == sequence) value else 0L
     }
 
     fun levelAt(sequence: Long): String? {
-        val i = Math.floorMod(sequence, capacity.toLong()).toInt()
+        val i = (sequence % capacity.toLong()).toInt()
         if (slotSequences.get(i) != sequence) return null
         val value = levels[i]
         return if (slotSequences.get(i) == sequence) value else null
     }
 
     fun messageAt(sequence: Long): String? {
-        val i = Math.floorMod(sequence, capacity.toLong()).toInt()
+        val i = (sequence % capacity.toLong()).toInt()
         if (slotSequences.get(i) != sequence) return null
         val value = messages[i]
         return if (slotSequences.get(i) == sequence) value else null
@@ -1864,13 +1945,10 @@ class CustomKeys(
     maxKeys: Int,
     private val redactor: TextRedactor,
 ) {
-    private val names = arrayOfNulls<String>(maxKeys)
-    private val values = arrayOfNulls<String>(maxKeys)
+    private val capacity = maxKeys.also { require(it > 0) }
+    private val names = AtomicReferenceArray<String?>(capacity)
+    private val values = AtomicReferenceArray<String?>(capacity)
     private val publishedSize = AtomicInteger(0)
-
-    init {
-        require(maxKeys > 0)
-    }
 
     @Synchronized
     fun put(name: String, value: String) {
@@ -1878,20 +1956,20 @@ class CustomKeys(
         val safeValue = redactor.redact(value).take(240)
         val count = publishedSize.get()
         for (i in 0 until count) {
-            if (names[i] == safeName) {
-                values[i] = safeValue
+            if (names.get(i) == safeName) {
+                values.set(i, safeValue)
                 return
             }
         }
-        if (count == names.size) return
-        names[count] = safeName
-        values[count] = safeValue
+        if (count == capacity) return
+        names.set(count, safeName)
+        values.set(count, safeValue)
         publishedSize.set(count + 1)
     }
 
     fun size(): Int = publishedSize.get()
-    fun nameAt(index: Int): String? = names[index]
-    fun valueAt(index: Int): String? = values[index]
+    fun nameAt(index: Int): String? = names.get(index)
+    fun valueAt(index: Int): String? = values.get(index)
 }
 ```
 
@@ -1996,7 +2074,7 @@ AGP generates `APPLICATION_ID`, `BUILD_TYPE`, `DEBUG`, `VERSION_CODE`, and `VERS
 val buildId: String = providers
     .fileContents(layout.projectDirectory.file("build-id.txt"))
     .asText.orNull?.trim()
-    ?: "local-${System.currentTimeMillis()}"      // CI writes the file; local builds are unique
+    ?: "local"                                    // CI writes the file; local builds stay cacheable
 require(buildId.matches(Regex("[A-Za-z0-9._-]{1,128}"))) {
     "build-id.txt must contain 1..128 safe ASCII characters"
 }
@@ -2021,18 +2099,23 @@ at startup:
     // descriptor exhaustion, and more failure modes from the crash path.
     as each thread that must be covered starts:
         sigaltstack(thread_alt_stack)        // alternate signal stacks are per-thread
-    for sig in {SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE, SIGTRAP}:
+    for sig in {SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS}:
         sigaction(sig, handler, SA_ONSTACK|SA_SIGINFO, save previous)
+    handling = 0                             // volatile sig_atomic_t
 
 handler(sig, info, ucontext):
+    if handling != 0: _exit(128 + sig)
+    handling = 1
     save errno
     best-effort write loop for a fixed-size BINARY header; handle EINTR/short writes
+    restore saved disposition for sig
+    unblock sig with pthread_sigmask
     restore errno
-    restore saved disposition and re-deliver sig to the crashing thread
+    raise(sig)                               // targets the calling/crashing thread
     _exit(128 + sig)                        // fallback only if re-delivery returns
 ```
 
-`write`, `open`, `sigaction`, `raise`/signal delivery, and `_exit` are async-signal-safe; `malloc`, C++ allocation, locks, JNI, and stdio are not. Preserving the previous action, signal mask, crashing thread, and Android's `debuggerd` path is subtle. Use a maintained NDK crash SDK rather than assuming every vendor uses the same Crashpad/Breakpad or helper-process implementation.
+`write`, `open`, `sigaction`, `pthread_sigmask`, `raise`, and `_exit` are on POSIX's async-signal-safe list; `malloc`, C++ allocation, locks, JNI, and stdio are not. The fatal signal is normally blocked while its handler runs, so restoring the prior disposition and immediately calling `raise()` **without unblocking it** only queues the signal; an `_exit()` fallback would then suppress the prior handler and Android's `debuggerd` path. Preserving the previous action, signal mask, and crashing thread is subtle. Use a maintained NDK crash SDK rather than assuming every vendor uses the same Crashpad/Breakpad or helper-process implementation.
 
 ### 5 · Example
 
@@ -2068,9 +2151,15 @@ interface CrashApi {
     suspend fun upload(records: List<PendingCrash>): CrashUploadResponse
 }
 
+interface CrashUploadConsent {
+    /** Reads the persisted decision; unlike the crash-path gate, this may suspend. */
+    suspend fun mayUpload(): Boolean
+}
+
 interface CrashQueue {
     fun pending(limit: Int, maxBytes: Long): List<PendingCrash>
     fun delete(ids: Set<String>)
+    fun deleteAll()
     fun hasPending(): Boolean
     fun quarantine(ids: List<String>)
 }
@@ -2082,9 +2171,15 @@ class CrashUploadWorker @AssistedInject constructor(
     @Assisted params: WorkerParameters,
     private val api: CrashApi,
     private val queue: CrashQueue,
+    private val consent: CrashUploadConsent,
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        if (!consent.mayUpload()) {
+            queue.deleteAll() // revocation means pending personal data must not remain on disk
+            return@withContext Result.success()
+        }
+
         val batch = queue.pending(limit = 20, maxBytes = 512 * 1024L)
         if (batch.isEmpty()) return@withContext Result.success()
 
@@ -2127,7 +2222,7 @@ class ObservabilityApp : Application(), Configuration.Provider {
             .build()
 }
 ```
-`CrashApi` and `CrashQueue` need concrete Hilt bindings installed in `SingletonComponent`; `@HiltWorker` dependencies may only come from that component (or be unscoped). The queue implementation owns file parsing, retention, quarantine caps, and deletion. `withContext(Dispatchers.IO)` keeps its blocking file operations off `CoroutineWorker`'s default dispatcher.
+`CrashApi`, `CrashQueue`, and `CrashUploadConsent` need concrete Hilt bindings installed in `SingletonComponent`; `@HiltWorker` dependencies may only come from that component (or be unscoped). Initialise the crash-path `CrashCollectionGate` from the same persisted decision before installing the handler. Revocation must update that gate and delete pending files; the worker rechecks persisted consent so a previously scheduled upload cannot race past revocation. `withContext(Dispatchers.IO)` keeps blocking queue work off `CoroutineWorker`'s default dispatcher.
 
 ```xml
 <!-- AndroidManifest.xml — a custom Configuration requires removing the default initializer. -->
@@ -2164,12 +2259,12 @@ The commonly published watchdog *claims* rate limiting and implements none: it p
 
 ```kotlin
 /** Sliding window over the last [maxEvents] acquisitions. */
-class RateLimiter(private val maxEvents: Int, private val windowMs: Long) {
-    private val stamps = LongArray(maxEvents)
+class RateLimiter(maxEvents: Int, private val windowMs: Long) {
+    private val capacity = maxEvents.also { require(it > 0) }
+    private val stamps = LongArray(capacity)
     private var index = 0
 
     init {
-        require(maxEvents > 0)
         require(windowMs > 0)
     }
 
@@ -2178,7 +2273,7 @@ class RateLimiter(private val maxEvents: Int, private val windowMs: Long) {
         val oldest = stamps[index]
         if (oldest != 0L && now - oldest < windowMs) return false
         stamps[index] = now
-        index = (index + 1) % maxEvents
+        index = (index + 1) % capacity
         return true
     }
 }
@@ -2208,6 +2303,7 @@ class MainThreadWatchdog(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(true)
+    private val started = AtomicBoolean(false)
     private val postedSequence = AtomicLong(0)
     private val acknowledgedSequence = AtomicLong(0)
     private val thread = Thread(::loop, "mini-anr-watchdog").apply {
@@ -2221,7 +2317,11 @@ class MainThreadWatchdog(
         require(maxFrames > 0)
     }
 
-    fun start() = thread.start()
+    fun start() {
+        check(started.compareAndSet(false, true)) { "Watchdog already started" }
+        thread.start()
+    }
+
     override fun close() { running.set(false); thread.interrupt() }
 
     private fun loop() {
@@ -2237,7 +2337,7 @@ class MainThreadWatchdog(
             }
             // 2. Foreground-service importance is not visible UI. ProcessLifecycleOwner's
             //    STARTED state tracks at least one visible Activity, including multi-window.
-            if (!isUiVisible()) {
+            if (!uiIsVisible()) {
                 misses = 0
                 awaitingSequence = 0L
                 sleep()
@@ -2249,10 +2349,14 @@ class MainThreadWatchdog(
             ) {
                 val sequence = postedSequence.incrementAndGet()
                 awaitingSequence = sequence
-                val posted = mainHandler.post {
-                    if (sequence > acknowledgedSequence.get()) {
-                        acknowledgedSequence.set(sequence)
+                val posted = try {
+                    mainHandler.post {
+                        if (sequence > acknowledgedSequence.get()) {
+                            acknowledgedSequence.set(sequence)
+                        }
                     }
+                } catch (_: Throwable) {
+                    false
                 }
                 if (!posted) {
                     running.set(false)
@@ -2267,20 +2371,7 @@ class MainThreadWatchdog(
                 // 3. Confirmation: one missed probe is a GC pause or a scheduling hiccup.
                 if (misses >= missesBeforeReport) {
                     if (limiter.tryAcquire()) {
-                        val main = Looper.getMainLooper().thread
-                        // Thread.stackTrace materialises the full array. We cap only the
-                        // retained report because no public API accepts a frame limit.
-                        val fullStack = main.stackTrace
-                        val reportedStack = if (fullStack.size <= maxFrames) {
-                            fullStack
-                        } else {
-                            fullStack.copyOfRange(0, maxFrames)
-                        }
-                        onSuspectedAnr(
-                            System.currentTimeMillis(),
-                            main.name,
-                            reportedStack,
-                        )
+                        captureAndReport()
                     }
                     misses = 0
                 }
@@ -2288,6 +2379,30 @@ class MainThreadWatchdog(
                 misses = 0
                 awaitingSequence = 0L
             }
+        }
+    }
+
+    private fun uiIsVisible(): Boolean =
+        try { isUiVisible() } catch (_: Throwable) { false }
+
+    private fun captureAndReport() {
+        try {
+            val main = Looper.getMainLooper().thread
+            // Thread.stackTrace materialises the full array. We cap only the retained
+            // report because no public API accepts a frame limit.
+            val fullStack = main.stackTrace
+            val reportedStack = if (fullStack.size <= maxFrames) {
+                fullStack
+            } else {
+                fullStack.copyOfRange(0, maxFrames)
+            }
+            onSuspectedAnr(
+                System.currentTimeMillis(),
+                main.name,
+                reportedStack,
+            )
+        } catch (_: Throwable) {
+            // A diagnostic watchdog must never become the reason the app crashes.
         }
     }
 
@@ -2299,7 +2414,7 @@ class MainThreadWatchdog(
 }
 ```
 
-Register `UiVisibility` with `ProcessLifecycleOwner.get().lifecycle` on the main thread, then pass `visibility::isVisible`. Sequence numbers prevent stale queued callbacks from decrementing a reset counter below zero, and only one unacknowledged probe is queued at a time. Even with these guards, a watchdog report is a **suspicion**, not an ANR. Only `ApplicationExitInfo.REASON_ANR` confirms one.
+Register `UiVisibility` with `ProcessLifecycleOwner.get().lifecycle` on the main thread, then pass `visibility::isVisible`. Sequence numbers prevent stale queued callbacks from corrupting probe state, and only one unacknowledged probe is queued at a time. The visibility callback, stack capture, and report callback are contained so diagnostic code cannot become a fatal exception. Even with these guards, a watchdog report is a **suspicion**, not an ANR. Only `ApplicationExitInfo.REASON_ANR` confirms one.
 
 #### 5.3 Fingerprinting — a versioned policy whose code matches its prose
 
@@ -2630,7 +2745,7 @@ The SDK samples aggressively because uploading a trace per screen per session fr
 
 | Trace | What it measures |
 |---|---|
-| `_app_start` | From completion of `FirebasePerfProvider.onCreate()` to the first Activity's `onResume()`; no trace for a process cold-started only by a service or receiver |
+| `_app_start` | From completion of `FirebasePerfProviderContentProvider.onCreate()` to the first Activity's `onResume()`; no trace for a process cold-started only by a service or receiver |
 | `_app_in_foreground` / `_app_in_background` | Session-level foreground/background durations |
 | Screen traces | Per-Activity frame statistics: slow frames (> 16 ms) and frozen frames (> 700 ms) |
 | Network requests | Response time, payload sizes, and response codes for `OkHttp` and `HttpURLConnection` calls, captured by the instrumentation plugin |
@@ -2716,7 +2831,7 @@ fun recordUpload(url: String, bytes: Long, block: () -> Int) {
 - **Sampling means small-N traces are noise.** A custom trace on a screen 0.1 % of users reach will not produce a usable distribution.
 - **Console processing is not guaranteed to be immediate.** Use local SDK logs to validate capture; use the console for aggregated field data.
 - **The plugin instruments *your* code paths, not the OS.** A slow frame caused by another app's background work still lands on your screen trace.
-- **`_app_start` does not begin at process fork.** It starts after `FirebasePerfProvider.onCreate()` completes, so earlier provider work is outside this metric. Use Macrobenchmark/Perfetto for end-to-end startup.
+- **`_app_start` does not begin at process fork.** It starts after `FirebasePerfProviderContentProvider.onCreate()` completes, so earlier provider work is outside this metric. Use Macrobenchmark/Perfetto for end-to-end startup.
 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
@@ -2953,10 +3068,10 @@ Rollout percentage cannot be *decreased* on Play, and users who took the new ver
 | Report volume collapses | Crashlytics upload logs + release config | SDK init broken, consent gate stuck, handler chain broken | Verify with a forced test crash on a release-configured build |
 | LMK-kill rate rises | `ApplicationExitInfo` `REASON_LOW_MEMORY` + PSS | Leak or new cache | Heap dump; compare PSS across versions |
 
-**Release-health gating.** A workable staged sequence, with each stage held long enough to accumulate signal:
+**Release-health gating.** An illustrative staged sequence, with each stage held until its precomputed sample requirement is met:
 
 ```
-1 % → 5 % → 20 % → 50 % → 100 %,  minimum 24 h per stage
+1 % → 5 % → 20 % → 50 % → 100 %
 ```
 
 | Halt criterion | Threshold |
@@ -2968,7 +3083,7 @@ Rollout percentage cannot be *decreased* on Play, and users who took the new ver
 | Per-device-model crash or ANR rate | > **8 %** on any model with meaningful volume |
 | Non-crash guard (checkout/sign-in success) | Any drop outside the pre-agreed noise band |
 
-Below roughly 5,000 sampled daily active users per stage, none of these rates are significant — the correct action is to wait, not to promote.
+There is no universal "5,000 DAU" significance floor. Compute the required sample from the baseline rate, minimum detectable regression, desired power, and sequential-testing policy; until that release-specific floor is reached, hold rather than promote.
 
 ### 5 · Example
 ```kotlin
@@ -2978,6 +3093,7 @@ Below roughly 5,000 sampled daily active users per stage, none of these rates ar
  */
 data class StageMetrics(
     val sampledDau: Int,
+    val minimumSampledDau: Int,   // computed before release from baseline/effect size/power
     val crashRate: Double,          // user-perceived, per DAU
     val anrRate: Double,            // user-perceived (input dispatch), per DAU
     val baselineCrashRate: Double,  // the currently stable release
@@ -2993,7 +3109,7 @@ sealed interface RolloutAction {
 }
 
 fun evaluate(m: StageMetrics): RolloutAction = when {
-    m.sampledDau < 5_000 -> RolloutAction.Hold                      // not enough signal yet
+    m.sampledDau < m.minimumSampledDau -> RolloutAction.Hold
     m.crashRate > 0.0109 -> RolloutAction.Halt("crash rate ${pct(m.crashRate)} > Play 1.09%")
     m.anrRate > 0.0047 -> RolloutAction.Halt("ANR rate ${pct(m.anrRate)} > Play 0.47%")
     m.worstModelCrashRate > 0.08 -> RolloutAction.Halt("per-model crash rate > 8%")
@@ -3007,7 +3123,7 @@ fun evaluate(m: StageMetrics): RolloutAction = when {
 private fun pct(v: Double) = "%.3f%%".format(v * 100)
 ```
 
-The business guard on the last branch is the one teams forget: a release can be *more* stable and still be a disaster, because the crash you removed was the one that reset a broken cart.
+The business guard on the last branch is the one teams forget: a release can be *more* stable and still be a disaster, because the crash you removed was the one that reset a broken cart. The 20 % comparison is a policy threshold, not a significance test; production automation should also require the chosen confidence/credible interval to cross the regression boundary.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **Vitals lags 1–2 days.** Your rollout tripwire must be SDK-side; Vitals is the verdict, not the alarm.
@@ -3066,7 +3182,7 @@ Play Console → **Release → Production** shows the rollout percentage, the pe
 | OkHttp `Interceptor` (Chucker, auth, logging) | [Chain of Responsibility](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#chain-of-responsibility) ✅ | An interceptor may short-circuit by returning a `Response` or forward via `chain.proceed(request)`. Canonical, including the ability to stop the chain | Handler = each `Interceptor`; Context = `Interceptor.Chain`; request/response = the message; terminal handler = `CallServerInterceptor` |
 | `Analytics` / `CrashApi` wrapper over vendor SDKs | [Facade](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#facade) ✅ | Presents a small domain-shaped API over a larger third-party subsystem, and is the single place consent and naming are enforced | Facade = `Analytics`; Subsystem = `FirebaseAnalytics` + consent SDK; Clients = ViewModels and use cases, which never see the vendor type |
 | `StrictMode.ThreadPolicy.Builder` / `VmPolicy.Builder` | [Builder](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md#builder) ✅ | Stepwise configuration of an immutable policy with many optional detectors and penalties | Builder = the nested `Builder`; Product = the immutable `ThreadPolicy`/`VmPolicy`; Director = your `Application` |
-| `CrashUploadWorker` + `BackoffPolicy` | [Command](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#command) 🟡 + [Strategy](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#strategy) ✅ | The enqueued `WorkRequest` is a serialised, persisted, deferred invocation — Command-like, though it carries no undo and the receiver is resolved at execution time. `BackoffPolicy` is a canonical Strategy | Command = the persisted `WorkRequest`; Invoker = WorkManager's scheduler; Receiver = `CrashApi`; Strategy = `BackoffPolicy.EXPONENTIAL`; Factory = `HiltWorkerFactory` (which is why the reflective default cannot build it) |
+| `CrashUploadWorker` / `WorkRequest` | [Command](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#command) 🟡 | The persisted `WorkRequest` is a deferred invocation, but it has no undo and WorkManager resolves the receiver at execution time. `BackoffPolicy` is merely a configuration enum, not a Strategy object | Command-like value = the persisted `WorkRequest`; Invoker = WorkManager's scheduler; Receiver = `CrashUploadWorker`/`CrashApi`; Factory = `HiltWorkerFactory` |
 | Crashlytics custom keys + breadcrumb ring | [Memento](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#memento) 🟡 | Captures bounded external state to be restored *for interpretation* later — but it is never restored *into* the originator, which is what makes it approximate | Originator = app state; Memento = the key/breadcrumb snapshot in the session file; Caretaker = the crash SDK |
 | `BreadcrumbRing` | **not** a GoF pattern | A fixed-capacity circular buffer. Calling it Producer-Consumer overstates it — there is no queue, no blocking, and no consumer until a crash | — |
 | `CrashFingerprinter` | **not** a GoF pattern | A versioned pure function. It is a *policy* with a version number, not a Strategy: nothing selects between implementations at runtime | — |
@@ -3097,7 +3213,7 @@ flowchart TD
 ## 🎤 Senior-level questions
 
 **Q: Why must a crash handler chain instead of swallowing — what concretely breaks?**
-**A:** Four things, in order of how badly they bite. `ActivityManagerService` is never told, so no DropBox entry is written and `ApplicationExitInfo` records `REASON_EXIT_SELF` or `REASON_SIGNALED` instead of `REASON_CRASH`. Every handler installed before yours is silently disabled — including the crash SDK you are paying for. The process is not terminated, so it lingers holding window tokens, wake locks, and its foreground-service slot with a dead thread. And the state that caused the exception is still there, so the next failure happens somewhere unrelated and is undiagnosable. The correct shape is: bounded synchronous capture, then `previous?.uncaughtException(...) ?: Runtime.getRuntime().halt(10)`.
+**A:** Four things, in order of how badly they bite. `ActivityManagerService` is never told through the crash path, so no crash DropBox entry is written and a later `ApplicationExitInfo` record is not guaranteed to say `REASON_CRASH`. Every handler installed before yours is silently disabled — including the crash SDK you are paying for. Android's terminal handler does not kill the process, so a main-thread failure can leave it holding windows, wake locks, and service state; a background-thread failure can leave corrupted state running. The next failure then occurs somewhere unrelated. The correct shape is bounded synchronous capture, delegation to the previous handler, and `Runtime.halt(10)` if that handler is absent, throws, or unexpectedly returns.
 
 **Q: Why did Android make ANR detection a system responsibility with per-operation timeouts, rather than a single global "app is slow" watchdog?**
 **A:** Because the cost of a false positive differs per operation. Input has a user physically waiting, so 5 s is right. A background sync broadcast has nobody watching, and killing a legitimate 30 s sync would be worse than waiting — hence 60 s. A single global timeout would have to be the maximum of all of them, making it useless for input, or the minimum, making it destructive for background work. The per-operation design also puts the deadline where the *system's* exposure is: each timeout bounds how long `system_server` waits on your process for that specific contract. Android 14 then made broadcast deadlines a *range* rather than a constant, because a CPU-starved low-end device was generating ANRs that told developers nothing actionable.
@@ -3130,7 +3246,7 @@ flowchart TD
 **A:** WorkManager recreates workers by reflection after process death, from a class name persisted in its database. Its default factory only knows the `(Context, WorkerParameters)` constructor, so any extra parameter makes instantiation fail and the work is marked `FAILED`. Fix one: `@HiltWorker` with `@AssistedInject` on the constructor and `@Assisted` on the two known parameters, then a `HiltWorkerFactory` supplied through `Configuration.Provider` — and you must remove `WorkManagerInitializer` from `androidx.startup` in the manifest, or the default configuration wins. Fix two: implement `WorkerFactory.createWorker` yourself and pass it to the same `Configuration.Builder`.
 
 **Q: Why should analytics go through a typed facade, given the extra indirection?**
-**A:** Three reasons that are not stylistic. GA4 allows **500 distinct event names** for the lifetime of the project and they cannot be deleted or renamed, so the taxonomy needs a single reviewable location before it is spent. Consent has to be enforced at exactly one point, and scattered `logEvent` calls guarantee one of them is missed. And a sealed event hierarchy makes tests assert on a typed list instead of mocking a final SDK class. The vendor-swap argument people usually lead with is the weakest of the four — it is real, but it is not what pays for the wrapper.
+**A:** Four reasons that are not stylistic. GA4 app streams support **500 distinctly named events per app user**; that is not a permanent project-wide slot pool, but an ungoverned taxonomy still fragments reports and can exhaust the cap for heavy users. Historical events cannot be retroactively renamed, so names need one reviewable location. Consent must be enforced at one boundary and at the SDK, and a sealed hierarchy lets tests assert on typed values instead of mocking a final SDK class. Vendor replacement is the fourth and weakest benefit.
 
 **Q: What does Play's "8 %" figure actually mean, and why does the distinction matter operationally?**
 **A:** It is the **per-phone-model** bad-behaviour threshold, for both crashes and ANRs. The overall thresholds are **1.09 %** of daily active users for user-perceived crashes and **0.47 %** for user-perceived ANRs. It matters because an app can sit comfortably under both overall thresholds while being catastrophic on one OEM device, and Play penalises discoverability *on those models* and can show a warning on the store listing. Averaging across models is exactly how that regression stays invisible — the per-model view is the first place to look when a metric moves without a code change.

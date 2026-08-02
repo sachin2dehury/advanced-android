@@ -22,7 +22,7 @@ Disk[Room/DataStore/files] -->|config + process + cold start: yes| NewUI
 | Term | Precise definition | Senior-level trap |
 |---|---|---|
 | **Lifecycle `State`** | A durable position in the ordered set `DESTROYED < INITIALIZED < CREATED < STARTED < RESUMED`, held by a `LifecycleRegistry`. `isAtLeast(x)` is `compareTo(x) >= 0`. | `DESTROYED` sorts *below* `INITIALIZED`, which is exactly why `isAtLeast(CREATED)` is false after destruction. |
-| **Lifecycle `Event`** | A transition signal (`ON_CREATE`, `ON_START`, …) emitted while moving between states. `Event.upFrom(state)` / `downFrom(state)` map the two models onto each other. | An observer registered late is caught up by *replaying* upward events, so it never "misses" `ON_CREATE`. |
+| **Lifecycle `Event`** | A transition signal (`ON_CREATE`, `ON_START`, …) emitted while moving between states. `Event.upFrom(state)` / `downFrom(state)` map the two models onto each other. | While the owner is not destroyed, a late observer is caught up by replaying upward events; adding one after `DESTROYED` produces no replay. |
 | **Configuration change** | The system replaces the `Configuration` object for a component; by default the Activity instance is destroyed and recreated so resource qualifiers are re-resolved. | Rotation is one of ~15 triggers. Font scale, locale, dark mode and window resize are the ones that break "rotation-tested" code. |
 | **Retained non-configuration instance** | An arbitrary object handed from the dying Activity instance to its replacement through `ActivityThread`, *inside the same process*. | It is a plain object handoff, not serialization. Nothing about it survives the process. |
 | **Process death** | `SIGKILL` from LMKD or the system. The heap — including every `ViewModel`, singleton and DI graph — is gone. The task's saved `Bundle` lives in `system_server` and outlives it. | Swiping the app from Recents is *not* process death: it also deletes the saved `Bundle`. |
@@ -350,7 +350,7 @@ The design is a deliberate **forcing function**. Because recreation happens cons
 - Two payloads cross that gap, and they are completely different mechanisms:
   1. **`NonConfigurationInstances`** — a plain object reference stored on the `ActivityClientRecord` in *your process*. The platform wrapper carries the Activity's retained value; AndroidX's retained wrapper includes the `ViewModelStore`, through which modern `FragmentManager` non-config state is retained. No serialization or Binder boundary is involved.
   2. **The `Bundle`** from `onSaveInstanceState`, parcelled over Binder into `system_server`. Serialized, size-limited, survives the process.
-- `androidx.activity.ComponentActivity` makes `onRetainNonConfigurationInstance()` **final** — it packs the `ViewModelStore` into its own `NonConfigurationInstances` and delegates to the app-overridable `onRetainCustomNonConfigurationInstance()` 🔵. **`ViewModel` is a thin, safe API over exactly this mechanism**; it is not a separate platform feature.
+- `androidx.activity.ComponentActivity` makes `onRetainNonConfigurationInstance()` **final** — it packs the `ViewModelStore` into its own `NonConfigurationInstances` and delegates to the app-overridable `onRetainCustomNonConfigurationInstance()` 🔵. Activity-scoped ViewModels are a safe API over this handoff; custom `ViewModelStoreOwner`s are responsible for their own retention.
 - `isChangingConfigurations()` reads a flag set by `ActivityThread` before the relaunch. It is how `ComponentActivity` decides whether `onDestroy` should clear the `ViewModelStore` or hand it over.
 - With `android:configChanges` matching, no relaunch happens: you get `onConfigurationChanged(newConfig)` with the **whole** new `Configuration` (not a delta), and `onSaveInstanceState` is not called for that change. Already-inflated Views keep their old resource values until you re-resolve them yourself. Compose is much better positioned here because `LocalConfiguration` is a composition local — recomposition re-reads everything derived from it.
 - **API 36 / Android 16 behaviour change.** For apps targeting SDK 36, on displays whose smallest width is **≥ 600 dp**, orientation, resizability and aspect-ratio restrictions are ignored by default. A temporary compatibility opt-out can be declared under `<activity>` or `<application>` as `<property android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY" android:value="true" />`. The documentation explicitly warns that this property does **not** lock display orientation or prevent rotation. For apps targeting API 37, the opt-out is unavailable.
@@ -396,7 +396,7 @@ For production adaptive layouts prefer the window-size-class / `currentWindowAda
 - **With `configChanges`, `onSaveInstanceState` is not called for that change** — so a team that "fixed rotation" this way often has *zero* saved-state coverage, and process death loses everything.
 - **`android:screenOrientation="portrait"` is not reliable at `sw ≥ 600dp` on targetSdk 36.** It is ignored by default; the temporary compatibility property above still does not guarantee a hard orientation lock. Layout math, aspect-ratio assumptions and camera preview rotation must adapt.
 - **Font scale reaches 200 %** and, since API 34, scales non-linearly — large `sp` text grows proportionally less than small text. Fixed-height rows clip.
-- **`AppCompatDelegate.setDefaultNightMode()` recreates activities** at the moment you call it, including the one running the call.
+- **`AppCompatDelegate.setDefaultNightMode()` can recreate started activities** when the effective mode changes, unless the relevant configuration is handled in place.
 - **The `Application` object is not recreated** — only Activities. State parked in a custom `Application` survives rotation and hides bugs that process death will expose.
 - **View state restore requires stable `android:id`s.** A view without an id, or with an id that changed between layouts, silently loses its saved state.
 
@@ -556,7 +556,7 @@ fun OrderDetailRoute() {
 ### 6 · ⚠️ Caveats & gotchas
 - **`onCleared()` runs with `viewModelScope` already cancelled.** Any `viewModelScope.launch { saveDraft() }` there is dropped without error. Persist on state change, not on teardown.
 - **`onCleared()` is not a persistence hook at all** — it never runs on process death, and it never runs during a configuration change.
-- **Activity-scoped ViewModels never clear until the Activity finishes.** `by activityViewModels()` used "so two fragments can share" silently accumulates every screen's state for the whole session.
+- **Activity-scoped ViewModels normally clear only when the Activity finishes.** Using `by activityViewModels()` for unrelated screens can retain shared state for the whole Activity lifetime.
 - **In a plain `setContent { }`, `LocalViewModelStoreOwner` is the Activity.** Two Compose screens calling `viewModel<SearchViewModel>()` get the *same* instance unless you scope per navigation entry.
 - **Same class twice in one owner collides.** A master/detail screen with two `EditorViewModel`s needs explicit keys.
 - **`viewModelScope` is `Main.immediate`.** `viewModelScope.launch { heavyParse() }` runs on the main thread; you still need `withContext(Dispatchers.Default)`.
@@ -573,7 +573,7 @@ fun OrderDetailRoute() {
 | "It is called ViewModel because it implements MVVM" | It is a lifetime-scoped state holder. It works identically in MVI, MVP-with-presenter-as-VM, or no pattern at all; it requires neither data binding nor two-way binding. |
 | "AndroidViewModel is fine because `Application` cannot leak" | Correct about the leak, wrong about the design: it couples the class to the Android framework and forces Robolectric/instrumentation for tests that would otherwise be plain JUnit. |
 | "ViewModel must expose `LiveData`" | It has no opinion. `StateFlow` is the current default; `LiveData` is supported for interop. |
-| "Sharing a ViewModel between screens is what `activityViewModels()` is for" | It is what a **navigation-graph-scoped** or explicitly shared owner is for. Activity scope means "until the user leaves the app". |
+| "Sharing a ViewModel between screens is what `activityViewModels()` is for" | Prefer a **navigation-graph-scoped** or explicitly shared owner. Activity scope lasts until that Activity finishes, not merely until a screen is popped or the app is backgrounded. |
 
 ### 8 · ✅❌ Pros & cons
 | Aspect | ✅ Pro | ❌ Cost |
@@ -798,7 +798,7 @@ In 2017 the standard "observable value" for Android was a hand-rolled listener l
 - **Versioning instead of replay flags.** Each observer wrapper stores `mLastVersion`, starting at `START_VERSION = -1`. `considerNotify` returns early when `wrapper.lastVersion >= liveData.version`. This is what makes "a new observer gets the current value exactly once" and "an existing observer is not re-notified after a rotation" both fall out of one rule.
 - **Active/inactive as a lifecycle hook.** `onActive()`/`onInactive()` fire when the active-observer count crosses 0↔1, giving a place to start and stop the producer. `SharingStarted.WhileSubscribed` is the direct descendant of this idea.
 - **`postValue` conflates on purpose.** It is designed for "latest state wins" UI, and it makes that trade-off cheap: one allocation-free flag and one main-thread `Runnable` regardless of how many background writes arrive.
-- **Why it is now legacy for Kotlin.** `LiveData` predates coroutines being the standard. It has no operators to speak of, no backpressure vocabulary, no `suspend` integration, is Android-only (unusable in KMP or a pure-JVM domain layer), and its nullability is a Java platform type. `StateFlow` supplies all of that; `collectAsStateWithLifecycle`/`repeatOnLifecycle` supply the lifecycle gate that was `LiveData`'s only real advantage. It is **not formally deprecated** — the docs simply recommend Flow for Kotlin code.
+- **Why it is now legacy for Kotlin.** `LiveData` predates coroutines being the standard. It has few operators, no backpressure vocabulary, no `suspend` integration, is Android-only (unusable in KMP or a pure-JVM domain layer), and uses `null` for both "no value yet" and a legitimate nullable value. Flow supplies the richer stream model; `collectAsStateWithLifecycle`/`repeatOnLifecycle` supply the lifecycle gate that was `LiveData`'s main advantage. It is **not formally deprecated** — the docs recommend Flow for Kotlin code.
 
 ### 4 · 🏗️ How it works internally
 - Fields: `mData`, `mVersion` (from `START_VERSION = -1`), `mActiveCount`, `mObservers: SafeIterableMap<Observer<? super T>, ObserverWrapper>`, `mPendingData`, and the re-entrancy guards `mDispatchingValue` / `mDispatchInvalidated`.
@@ -870,7 +870,7 @@ class FlowUploadViewModel : ViewModel() {
 - **`SingleLiveEvent` is a community workaround, not an API.** It notifies exactly one observer per value, so it silently breaks with two observers — which is exactly what a multi-pane or tablet layout introduces.
 - **`distinctUntilChanged` compares with `equals`.** Mutating an object in place and re-setting the same reference is dropped as "unchanged".
 - **`map`/`switchMap` run on the main thread**, so a non-trivial transformation there is jank.
-- **Java platform types.** `LiveData<T>.getValue()` is `T!` in Kotlin; `MutableLiveData<String>()` starts with a *null* value that the type system claims is non-null.
+- **No-value versus null is ambiguous.** `LiveData<T>.value` is nullable in Kotlin even when `T` is non-null, because a newly constructed `MutableLiveData<String>()` has no value until one is set.
 - **`observe` from a Fragment must use `viewLifecycleOwner`.** Using `this` re-registers on every `onCreateView`, so a back-and-forth navigation accumulates observers and the UI updates N times.
 
 ### 7 · 🧠 Misconceptions
@@ -891,7 +891,7 @@ class FlowUploadViewModel : ViewModel() {
 | Versioned delivery | Late observers get the current value exactly once; no replay configuration | Re-delivery after recreation makes it structurally wrong for one-off events |
 | `postValue` | Callable from any thread; a synchronized pending-slot update schedules at most one main-thread post per burst | Silent value loss — wrong for progress, animation and audit streams |
 | `MediatorLiveData` | Real combinator with correct lazy subscription | Verbose next to `combine`; no `flatMapLatest`, `debounce`, `retry`, or backpressure vocabulary |
-| Java/XML interop | Works with data binding and Java call sites with no adapters | Android-only: unusable in KMP or a pure-JVM domain layer; platform-typed nullability in Kotlin |
+| Java/XML interop | Works with data binding and Java call sites with no adapters | Android-only: unusable in KMP or a pure-JVM domain layer; `null` also represents "not initialized" |
 | Migration cost | `asFlow()` / `asLiveData()` allow incremental migration | Each bridge adds an observer/channel hop and a second lifetime to reason about |
 
 ### 9 · 🎯 When to use / avoid
@@ -1296,6 +1296,8 @@ Android's task model has exactly one back stack per task, and the system cannot 
 
 fun buildOrderNotification(context: Context, orderId: String): Notification {
     val target = Intent(context, OrderDetailActivity::class.java)
+        // Data participates in PendingIntent identity; extras do not.
+        .setData(Uri.parse("example://orders/${Uri.encode(orderId)}"))
         .putExtra(EXTRA_ORDER_ID, orderId)
 
     val contentIntent = TaskStackBuilder.create(context)
@@ -1347,7 +1349,7 @@ class MainActivity : ComponentActivity() {
 - **`FLAG_IMMUTABLE` or `FLAG_MUTABLE` is required at API 31+**; omitting both throws.
 - 🔴 **Authorise before rendering.** A deep link is an untrusted, externally-craftable input. Any app can send the Intent if the component is exported. Check auth and entitlement while building the stack.
 - **`onNewIntent` does not update `getIntent()`** unless you call `setIntent(intent)`. The classic symptom is "the first deep link works, later ones open the previous screen".
-- **`singleTask`/`singleInstance` discard the synthetic stack.** The existing task is reused and `onNewIntent` fires instead of `onCreate`; `TaskStackBuilder`'s parents are never created.
+- **`singleTask`/`singleInstance` can defeat the intended synthetic stack.** Reusing or clearing an existing task may route the target through `onNewIntent` instead of constructing the parent chain you expected.
 - **Cold vs warm produce different stacks** for the same URI. Test both: launch from a killed state, and launch while the task already exists.
 - **Nav2 double-handling.** `NavHost` already consumes the deep link from the host's Intent; calling `handleDeepLink(intent)` again navigates twice.
 - **`addNextIntentWithParentStack` needs `parentActivityName` at every level.** One missing declaration silently truncates the chain.
@@ -1645,7 +1647,7 @@ fun AvatarPicker(onPicked: (Uri) -> Unit) {
 - **Custom `parseResult` must handle `intent == null`** — that is what a cancelled result looks like.
 - **`StartActivityForResult` with an unresolvable implicit Intent throws `ActivityNotFoundException` at `launch()`**, not in the callback.
 - **A launcher is a UI-owned registry handle, not a ViewModel dependency.** Activity/Fragment launchers are lifecycle-bound and Compose launchers are composition-managed; expose an event and let the UI launch.
-- **`unregister()` exists but is rarely correct**; launching an unregistered launcher throws.
+- **Manual `unregister()` is rarely correct.** Launching an unregistered Activity/Fragment launcher throws; Compose's managed launcher does not permit callers to unregister it.
 - **Fragment results are delivered once and cleared.** A result set before the listener exists is buffered for exactly one delivery under that request key.
 
 ### 7 · 🧠 Misconceptions
@@ -1653,7 +1655,7 @@ fun AvatarPicker(onPicked: (Uri) -> Unit) {
 |---|---|
 | "`onActivityResult` was replaced because it was ugly" | It was replaced because request-code routing was global, untyped and centrally coupled, with no scoped callback/state reconstruction model. Aesthetics were the least of it. |
 | "An Activity/Fragment launcher can be created lazily when the button is clicked" | The lifecycle-bound registry overload enforces registration before `STARTED` and throws. |
-| "The result callback runs on a background thread" | Main thread, and only while the owner is at least `STARTED`. |
+| "The result callback runs on a background thread" | Main thread. Lifecycle-bound Activity/Fragment callbacks attach at `STARTED`; a Compose launcher remains registered while its composable is in the composition. |
 | "Permissions need `onRequestPermissionsResult`" | That is the same legacy path. `RequestPermission`/`RequestMultiplePermissions` provide typed callbacks through the same recreation-aware registry. |
 | "Activity Result works from a ViewModel" | It requires a `LifecycleOwner` and an `ActivityResultRegistry`. The ViewModel emits an event; the UI owns the launcher. |
 | "A `null` result means an error" | For most contracts `null`/`false` is the *cancelled* case and is expected. |

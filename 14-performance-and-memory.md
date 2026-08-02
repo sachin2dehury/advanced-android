@@ -44,7 +44,7 @@ Before field metrics existed, "is the app fast?" was answered by a developer wit
 Google needed a quality signal that (a) could not be gamed by lab conditions, (b) worked across a fragmented device population, and (c) could be attached to Play ranking. That forced a two-tier threshold model: a **global bad-behaviour threshold per daily active user**, which catches app-wide defects, plus a **per-phone-model threshold**, which catches defects that only appear on one OEM's device — a bug affecting 100% of users on a 0.5% market-share device would never move a global rate.
 
 ### 4 · 🏗️ How it works internally
-Vitals aggregates anonymous, opt-in telemetry from Play-certified devices, buckets it by app version and phone model, and applies thresholds over a rolling window (28 days for most metrics).
+Vitals aggregates opt-in telemetry from Play-certified devices, buckets it by app version and phone model, and applies metric-specific denominators and evaluation windows.
 
 | Vitals metric | Threshold | Denominator |
 |---|---|---|
@@ -188,7 +188,7 @@ Android vitals flags cold starts ≥ 5 s, warm ≥ 2 s, hot ≥ 1.5 s, using TTI
 **Step 1 — baseline.** `-W` blocks until the launch completes and prints timings:
 
 ```bash
-adb shell am start -W com.example.delivery/.LauncherActivity
+adb shell am start -S -W com.example.delivery/.LauncherActivity
 ```
 ```
 Status: ok
@@ -203,7 +203,7 @@ WaitTime: 2406
 
 | Provider | Duration | What it was doing |
 |---|---|---|
-| `AnalyticsSdkProvider.onCreate` | 620 ms | opens a Room database, blocks on remote config |
+| `AnalyticsSdkProvider.onCreate` | 620 ms | opens a Room database, reads cached remote config |
 | `LoggingProvider.onCreate` | 190 ms | synchronous `SharedPreferences` read |
 | `ImageLoaderProvider.onCreate` | 95 ms | decodes a config bitmap from `assets/` |
 
@@ -219,7 +219,7 @@ WaitTime: 2406
 class EagerDeliveryApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        Analytics.initBlocking(this)      // opens a Room DB, fetches remote config
+        Analytics.initBlocking(this)      // opens a Room DB, reads cached config
         ImageLoader.warmDiskCache(this)   // walks the cache directory
         FeatureFlags.loadFromDisk(this)   // synchronous SharedPreferences read
     }
@@ -265,7 +265,7 @@ class AnalyticsInitializer : Initializer<Analytics> {
 ```
 
 ```kotlin
-// 🔴 The splash anti-pattern. This blocks the app's first draw until data arrives,
+// 🔴 The splash-as-loading-screen anti-pattern. This blocks the first app draw,
 // increasing TTID while the user keeps looking at the system splash. Use the
 // condition only for a short, bounded readiness handoff, never as a loading screen.
 class LauncherActivity : ComponentActivity() {
@@ -661,7 +661,7 @@ adb pull /data/misc/perfetto-traces/feed.pftrace
 | **`dalvik`/ART slices** | GC pauses, class loading, JIT compilation |
 | Your **custom slices** | the app-level meaning of everything above |
 
-**Custom instrumentation.** `androidx.tracing` gives inline helpers that survive R8 and work back to API 14 (the platform `Trace` class is API 18+). Synchronous sections must not span a coroutine suspension, because begin/end must execute on the same thread:
+**Custom instrumentation.** `androidx.tracing` is callable down to its API 14 minimum and safely no-ops before platform tracing support (API 18). Synchronous sections must not span a coroutine suspension, because begin/end must execute on the same thread:
 
 ```kotlin
 // Safe for non-suspending work.
@@ -675,11 +675,11 @@ private val nextTraceCookie = AtomicInteger()
 // among overlapping sections with the same name.
 suspend fun <T> traceSuspend(name: String, block: suspend () -> T): T {
     val cookie = nextTraceCookie.incrementAndGet()
-    Trace.beginAsyncSection(name, cookie)
+    androidx.tracing.Trace.beginAsyncSection(name, cookie)
     return try {
         block()
     } finally {
-        Trace.endAsyncSection(name, cookie)
+        androidx.tracing.Trace.endAsyncSection(name, cookie)
     }
 }
 ```
@@ -727,7 +727,7 @@ fun prefetchImages(scope: CoroutineScope, urls: List<String>) {
 ### 6 · ⚠️ Caveats & gotchas
 - Traces are large. A 20 s system trace with `sched` can be hundreds of MB; size the buffer or the start of your trace is overwritten.
 - `Trace.beginSection` must be matched by `endSection` **on the same thread**; use `trace { }` only for non-suspending work. Use async sections with a unique cookie and `try`/`finally` across suspension.
-- On API 31+, app trace sections are available in all apps when tracing is active. On older releases, debuggable/profileable state (or an intentional `forceEnableAppTracing()` call) controls availability.
+- On API 31+, app trace sections are enabled by default when tracing is active unless the manifest explicitly opts out of profileability. On older releases, debuggable/profileable state (or an intentional `forceEnableAppTracing()` call) controls availability.
 - Instrumented method tracing can make a 2 ms method report as 20 ms. Never compare instrumented numbers across builds.
 - Use physical hardware for performance conclusions; emulator scheduling and frequency tracks describe a virtual environment, not a phone's CPU or thermal behaviour.
 
@@ -935,8 +935,8 @@ Since API 34, apps are **not sent** `RUNNING_MODERATE`, `RUNNING_LOW`, `RUNNING_
 
 ```
 ** MEMINFO in pid 12874 [com.example.delivery] **
-                   Pss  Private  Private     Swap     Rss    Heap    Heap    Heap
-                 Total    Dirty    Clean    Dirty   Total    Size   Alloc    Free
+                   Pss  Private  Private  SwapPss     Rss    Heap    Heap    Heap
+                 Total    Dirty    Clean            Total    Size   Alloc    Free
   Native Heap    52104    52012        0     1288   58932   65536   49872   15664
   Dalvik Heap    31880    31724        0      420   34112   49152   28904   20248
   Dalvik Other    9120     8996        0        0   10884
@@ -948,8 +948,9 @@ Since API 34, apps are **not sent** `RUNNING_MODERATE`, `RUNNING_LOW`, `RUNNING_
 
 - **PSS** (Proportional Set Size) — private pages plus a *share* of each shared page. The system's fairest single number for "what this process costs".
 - **RSS** — every resident page, shared ones counted in full. Always ≥ PSS; over-attributes framework pages.
-- **USS** — all private resident pages (clean and dirty). This is the resident memory freed when the process dies.
+- **USS** — all private resident pages (clean and dirty). `dumpsys meminfo` does not label it directly; Private Dirty + Private Clean is the useful resident approximation.
 - **Private Dirty** — modified private pages. They are highly actionable, but can still be compressed/swapped to zRAM; they are not identical to USS. In the dump above, `Graphics` at 214 MB dwarfs both heaps, pointing to bitmaps, textures, surfaces, or other graphics buffers rather than necessarily a Java-heap problem.
+- **SwapPss** — the process's proportional share of swapped pages, commonly backed by compressed zRAM.
 
 ### 5 · Example
 ```kotlin
@@ -1584,7 +1585,7 @@ After **5 seconds** and a garbage-collection request, LeakCanary checks the queu
 
 | Label | Meaning |
 |---|---|
-| `Leaking: YES` | proven past its lifetime (`Activity#mDestroyed == true`, view detached, …) |
+| `Leaking: YES` | an inspector has lifecycle evidence (`Activity#mDestroyed == true`, destroyed fragment view, …) |
 | `Leaking: NO` | expected to be alive (e.g. `Application`) |
 | `Leaking: UNKNOWN` | LeakCanary cannot decide |
 | `~~~` under a reference | a reference LeakCanary marks as suspect; the set of suspect references contributes to the leak signature |
@@ -1680,6 +1681,7 @@ class CheckoutFlowTest {
 - Library leaks are reported separately and are usually not yours to fix, but they still consume memory. Read them; do not chase them.
 - LeakCanary detects **Java-heap** leaks only. Native, graphics and file-descriptor leaks are invisible to it.
 - A leak reproduced only under Espresso may be an Espresso artefact. Confirm manually.
+- `expectWeaklyReachable()` is the stable 2.14 replacement for deprecated `watch()`. LeakCanary 3.x prereleases reshape extension APIs, so follow the migration guide for the version you adopt.
 - 🔴 Never `implementation` — only `debugImplementation`. Shipping it is a privacy and performance liability.
 
 ### 7 · 🧠 Misconceptions
@@ -1794,7 +1796,7 @@ class HeapDumpTripwire(context: Context) {
 ### 6 · ⚠️ Caveats & gotchas
 - The dump reflects the heap *at that instant*; unreachable-but-uncollected objects appear. Force a GC in the profiler first, or you will chase garbage that was about to be freed.
 - HPROF files are large (tens to hundreds of MB) and slow to parse. Studio can run out of heap on a big dump — raise the IDE's `Xmx` before blaming the file.
-- `am dumpheap` requires a debuggable app or a userdebug/eng build.
+- On a production user build, `am dumpheap` requires the target app to be debuggable; `profileable` alone is insufficient. userdebug/eng builds are the privileged exception.
 - Bitmap pixels use native memory on current Android. Studio can attribute native size to some Java wrapper types such as `Bitmap`, but a Java HPROF is not a complete native/graphics accounting source; cross-check `dumpsys meminfo`.
 - Retained sizes do not add up: two objects can jointly dominate a subgraph that neither dominates alone.
 - Comparing dumps across app versions is meaningless once class shapes change.
@@ -2029,22 +2031,25 @@ android {
 # What is actually big — not what you think is big.
 apkanalyzer apk file-size      app-release.apk
 apkanalyzer apk download-size  app-release.apk
-apkanalyzer dex packages --defined-only app-release.apk | sort -k3 -nr | head -20
+apkanalyzer dex packages --defined-only app-release.apk | sort -k5,5nr | head -20
 unzip -l app-release.apk | sort -k1,1nr | head -20
 
-# The number that maps to conversion: per-device download from the bundle.
+# Estimate one connected device's delivered set from the bundle.
+bundletool get-device-spec --output=device.json
 bundletool build-apks --bundle=app-release.aab --output=app.apks
 bundletool get-size total --apks=app.apks \
+  --device-spec=device.json \
   --dimensions=SDK,ABI,SCREEN_DENSITY,LANGUAGE
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
 - With AGP 9.3's `optimization` DSL, keep rules must use the `src/<variant>/keepRules/*.keep` source set; do not assume a legacy `proguardFiles(...)` entry is being consumed by that DSL.
 - Broad keep rules (`-keep class com.example.** { *; }`) can disable most of R8's benefit for whole packages. Scope them to the reflective entry points only.
-- Reflection, JNI-called methods and serialization models need keep rules, or you get release-only `ClassNotFoundException` / `NoSuchMethodError`. See chapter 16.
+- Reflectively reached code, JNI entry points, and serializers without generated rules need appropriate explicit keep rules, or release-only lookup failures can result. See chapter 16.
 - Resource shrinking is conservative with `Resources.getIdentifier()`; dynamic resource lookup defeats it.
-- A very complex `VectorDrawable` costs frame time on every draw. Rasterise complex art to WebP.
+- A complex `VectorDrawable` can increase parse/tessellation/render cost; profile it and rasterise when the measured CPU/GPU trade is worse.
 - Adding a heavy dependency for one utility function is the most common size regression; check the transitive DEX cost before adding it.
+- The “64K” single-DEX ceiling is **65,536 method references**, not 64,000 methods. Multidex partitions references; it does not make dependency size free.
 
 ### 7 · 🧠 Misconceptions
 - *"APK size is what users download."* Users download a Play-generated split set. Measure with `bundletool get-size total`.
@@ -2066,7 +2071,7 @@ bundletool get-size total --apks=app.apks \
 | Use | Avoid / use instead |
 |---|---|
 | AAB for every Play release | Universal APK only for sideload/enterprise distribution |
-| R8 full mode with narrow keep rules | Avoid `-dontoptimize`/`-dontshrink` — they disable the whole point |
+| R8 optimisation with narrow keep rules | Avoid `-dontoptimize`/`-dontshrink` — they disable the whole point |
 | WebP for photographic and complex art | Use vectors instead for flat icons |
 | On-demand feature modules for rarely used flows | Avoid modularising for size before measuring the win |
 | APK Analyzer diff between two builds in CI | Avoid tracking raw APK bytes as the KPI — track download size |
@@ -2175,7 +2180,7 @@ class StartupRegressionGate {
 ### 9 · 🎯 When to use / avoid
 | Use | Avoid / use instead |
 |---|---|
-| Any performance work larger than a one-line fix | A trivially obvious fix (`commit()` → `apply()`) needs no ceremony |
+| Any change justified by a performance claim | Pure correctness cleanup with no performance claim needs no benchmark ceremony |
 | Before committing to a costly architectural change | Avoid re-architecting on a hunch — measure the current cost first |
 | Nightly full benchmark suite + per-PR gate on 1–2 metrics | Avoid gating every PR on a 40-minute suite |
 | Vitals confirmation after each staged rollout | Avoid declaring victory from a local device |
