@@ -952,7 +952,7 @@ Two capabilities fall out of the choice rather than being bolted on: `Scene`s ca
 ### 4 · 🏗️ How it works internally
 - **Keys.** A key is any type, but `rememberNavBackStack` requires it to implement the marker interface `NavKey` and carry `@Serializable`, because it persists the stack through `rememberSerializable`. `rememberNavBackStack(Home)` returns a `NavBackStack<NavKey>`; for a sealed app-specific key hierarchy you write your own `rememberSerializable(serializer = serializer()) { NavBackStack(*elements) }`.
 - **Entry provider.** A function `(key) -> NavEntry<T>`. Either a `when` over your key types, or the `entryProvider { entry<Home> { … } }` DSL, which also supplies a default "unknown key" error branch. `NavEntry` holds the key, an optional `metadata: Map<String, Any>` read by containers, and the composable content.
-- **`NavDisplay`** observes the `SnapshotStateList`, so a mutation recomposes it. Parameters: `backStack`, `entryProvider`, optional `onBack`, `entryDecorators`, and `sceneStrategies`.
+- **`NavDisplay`** observes the `SnapshotStateList`, so a mutation recomposes it. The commonly used back-stack overload takes `backStack` and `entryProvider`; key optional parameters include `onBack`, `entryDecorators`, and `sceneStrategies`, alongside transition and scene-decoration hooks.
 - **Entry decorators** wrap each entry's content to attach per-entry infrastructure. `rememberSaveableStateHolderNavEntryDecorator()` gives each entry its own saveable-state holder; `rememberViewModelStoreNavEntryDecorator()` (from `androidx.lifecycle:lifecycle-viewmodel-navigation3`) gives each entry a `ViewModelStoreOwner`. A ViewModel is created only when `viewModel()` first requests it, and its store is **cleared after the entry is removed and leaves composition**. Order matters — the saveable-state decorator is listed first.
 - **Scenes.** A `Scene<T>` exposes `key`, `entries: List<NavEntry<T>>`, `previousEntries: List<NavEntry<T>>`, `content`, and `metadata`. A `SceneStrategy.calculateScene(entries)` either claims the entries and returns a `Scene`, or returns `null` to let the next strategy try; `NavDisplay` falls back to `SinglePaneSceneStrategy`. `previousEntries` is what lets predictive back animate toward the correct prior layout, even when that layout is a different `Scene` class. Custom `Scene`s must implement `equals`/`hashCode` over `key`/`entries`/`previousEntries` and **exclude callbacks** such as `onBack`, or every recomposition looks like a scene change.
 - **Deep links** 🧪 are being built out in the 1.2 alpha line: `DeepLinkRequest`, `DeepLinkMatcher`, `DeepLinkMatcher.withBackStack()` (which creates a `BackStackMatcher`), and `DeepLinkSerializer` are all present in 1.2.0-alpha07. On the 1.1 stable line you parse the incoming `Intent` yourself and seed the list.
@@ -971,7 +971,7 @@ fun OrdersApp() {
     NavDisplay(
         backStack = backStack,
         // You own the invariant: never let the list become empty. NavDisplay
-        // rejects an empty entries list with IllegalArgumentException.
+        // rejects an empty back stack with IllegalArgumentException.
         onBack = { if (backStack.size > 1) backStack.removeLastOrNull() },
         entryDecorators = listOf(
             rememberSaveableStateHolderNavEntryDecorator(),
@@ -1003,7 +1003,7 @@ fun Iterable<NavKey>.hasOpenOrder(id: String): Boolean =
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
-- 🔴 **An empty back stack throws.** The current `NavDisplay` implementation requires a non-empty entries list and throws `IllegalArgumentException("NavDisplay entries cannot be empty")`. Guard centrally in `onBack`, and treat root pop as an explicit app decision.
+- 🔴 **An empty back stack throws.** The public back-stack overload requires a non-empty list and throws `IllegalArgumentException("NavDisplay backstack cannot be empty")`. Its navigation handler is disabled when the current scene has no previous entries, so system Back can fall through at the root; still guard every direct stack mutation and make programmatic root-pop policy explicit.
 - **Duplicate content keys collide.** `NavEntry` defaults `contentKey` to `key.toString()`, and decorators use it for saveable state, composition identity and ViewModel stores. Give repeat destinations a distinguishing field or supply a unique stable content-key factory.
 - **`@Serializable` is checked at runtime, not compile time.** A `NavKey` without the annotation compiles and then fails when `rememberNavBackStack` looks up a serializer.
 - **Forgetting the ViewModel decorator is silent.** `viewModel()` resolves through `LocalViewModelStoreOwner`, which without the decorator is the Activity — so the ViewModel is shared by every visit and never cleared.

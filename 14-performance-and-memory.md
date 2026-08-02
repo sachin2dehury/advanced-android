@@ -71,8 +71,7 @@ The five perceived qualities map onto five distinct engineering pipelines, and *
 
 ### 5 · Example
 ```kotlin
-// One session id ties field signals together, so the slow-startup cohort can be
-// joined with the frames those same users actually saw.
+// One session id ties the app's fully-drawn signal to later frame reports.
 object PerfSession {
     val id: String = UUID.randomUUID().toString()
 }
@@ -82,10 +81,10 @@ class PerfReporter(
     private val sink: (String, Map<String, Any>) -> Unit,
 ) {
 
-    /** TTFD: reported once, only when the screen is genuinely usable. */
-    fun onContentUsable(activity: ComponentActivity, sinceProcessStartMs: Long) {
+    /** Let the platform compute TTFD from the launch request; emit only correlation data. */
+    fun onContentUsable(activity: ComponentActivity) {
         activity.reportFullyDrawn()
-        sink("ttfd", mapOf("session" to PerfSession.id, "ms" to sinceProcessStartMs))
+        sink("fully_drawn", mapOf("session" to PerfSession.id))
     }
 
     /** Jank: per-frame in the field, tagged with what the user was doing. */
@@ -336,7 +335,7 @@ A Baseline Profile is a shipped list of classes and methods that guides ART's ah
 Without an installed profile, ART's Profile Guided Optimization must learn hot methods from runtime use, so early launches can pay interpretation and JIT warmup. Cloud Profiles aggregate field profiles but need enough data for that app version. Baseline Profiles let developers ship useful profile information from the outset.
 
 ### 3 · Why it was designed this way
-Full AOT of an entire app was Android 5's approach and it was abandoned: install times ran to minutes and storage ballooned. Pure JIT (Android 7) fixed install cost but moved the work to runtime. The profile-guided middle ground compiles only the code that matters — but the runtime cannot know what matters on a first run. Baseline Profiles close that gap by making "what matters" a build artefact. Google's guidance is a **~30 % improvement in code execution speed on the covered paths from first launch**.
+Android 5 and 6 leaned heavily on ahead-of-time compilation, increasing install time and storage. Android 7 introduced JIT compilation with runtime profiling, and later background dexopt uses that profile to compile hot code. The runtime still lacks app-specific history on a first run; Baseline Profiles supply it. Google's guidance is about a **~30 % improvement in code execution speed on covered paths from first launch**.
 
 ### 4 · 🏗️ How it works internally
 
@@ -362,7 +361,7 @@ AGP does **not** ship that text file. R8/D8 compile the rules — rewriting them
 
 **Startup Profiles are a different lever.** The same rule format, but consumed by R8 at build time to order classes within the DEX files so that startup-critical code lands in contiguous pages. Fewer page faults, less I/O, faster class loading — and it needs no runtime support at all. Baseline Profile = *what to AOT-compile*; Startup Profile = *where to put it*.
 
-**Build-variant rules.** Profiles apply to **non-debuggable, release-like** variants. Debug builds disable the optimisations that make a profile meaningful. Since **AGP 8.4**, local installs of non-debuggable builds (Gradle CLI or Studio) also install the profile, so a local `benchmark` variant behaves like production. When *generating* a profile, the generating variant must have `isMinifyEnabled = false`; R8 rewrites the rules onto the minified release build.
+**Build-variant rules.** Profiles apply to **non-debuggable, release-like** variants. Debug builds disable the optimisations that make a profile meaningful. Since **AGP 8.4**, local installs of non-debuggable builds (Gradle CLI or Studio) also install the profile. Generate with the Baseline Profile plugin's non-minified release-like target; AGP/R8 then rewrites the packaged rules for the optimised release code.
 
 ### 5 · Example
 ```kotlin
@@ -882,7 +881,7 @@ class FeedScrollBenchmark {
 ### 10 · 🔍 How to observe it
 - Studio console output plus the JSON in `build/outputs/connected_android_test_additional_output/`.
 - Each Macrobenchmark iteration produces a `.perfetto-trace` — open the slowest one directly.
-- `androidx.benchmark.output.enable=true` to keep artefacts in CI.
+- Gradle test runs copy artefacts to the host automatically; for direct `am instrument` runs, set the documented `additionalTestOutputDir` argument and pull that directory.
 - Plot p50/p90 per commit; alert on a sustained shift, not on a single spike.
 
 ### 11 · 📚 References
@@ -1056,7 +1055,7 @@ The original in-kernel LMK driver hooked the slab shrinker and used hard-coded f
 | 800 | service B | services demoted for being old |
 | **900–999** | **cached** | no active components; **empty processes rank within this range**, at the expendable end |
 
-**The kill loop.** `lmkd` subscribes to PSI thresholds (`some`/`full` memory stall over a window). When pressure and the configured reclaim conditions warrant a kill, it selects an eligible process from the highest expendability band. Selection within that band is configuration-dependent: with `ro.lmk.kill_heaviest_task=true`, `lmkd` searches for the heaviest eligible task; otherwise it can choose the first eligible task. Thresholds and policy are device-configurable, so do not infer one universal victim algorithm from AOSP defaults.
+**The kill loop.** `lmkd` subscribes to PSI thresholds (`some`/`full` memory stall over a window). When pressure and the configured reclaim conditions warrant a kill, it selects an eligible process from the highest expendability band. Selection within that band is configuration-dependent: with `ro.lmk.kill_heaviest_task=true`, `lmkd` searches for the heaviest eligible task; otherwise it can take the faster path and choose an eligible task without that search. Thresholds and policy are device-configurable, so do not infer one universal victim algorithm from AOSP defaults.
 
 **Why "my app restarted".** The user leaves your app → your process drops to 700 (previous), then 900+ (cached) once nothing holds it. Memory pressure arrives from whatever they opened next. `lmkd` kills from the most expendable eligible bands first — potentially including yours. When the user comes back, they get a *cold start* and, unless you saved it, no state. A larger process raises system pressure and may be preferred when heaviest-task selection is enabled, but importance remains the primary protection boundary.
 
@@ -1321,7 +1320,8 @@ private fun ApplicationExitInfo.isMemoryLimiterKill(): Boolean {
     val desc = description.orEmpty()
     return (reason == ApplicationExitInfo.REASON_OTHER &&
         desc.contains("MemoryLimiter:AnonSwap")) ||
-        reason == ApplicationExitInfo.REASON_MEMORY_LIMITER
+        (Build.VERSION.SDK_INT >= 37 &&
+            reason == ApplicationExitInfo.REASON_MEMORY_LIMITER)
 }
 
 fun reportPreviousExit(context: Context, report: (String) -> Unit) {
@@ -1498,7 +1498,7 @@ private val requestContext = ThreadLocal<RequestContext>()
 
 fun handleWithoutCleanup(request: Request) {
     requestContext.set(RequestContext(request))
-    process(request)          // if this throws, the value stays on the pool thread
+    process(request)          // the value stays after return; an exception does too
 }
 
 // ✅ Always clear in finally.

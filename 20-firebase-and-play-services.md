@@ -1,6 +1,6 @@
 # 20 · Firebase & Google Play Services
 
-> Google Play services and Firebase are Android's answer to a problem the OS release cycle cannot solve: shipping capability to devices whose platform version you do not control. The price is a permanent dependency on a private, updatable, closed system that lives in another process and another company's datacentre — and every senior decision in this chapter is about where that boundary should sit.
+> Google Play services and Firebase are Android's answer to a problem the OS release cycle cannot solve: shipping capability to devices whose platform version you do not control. The price is a permanent dependency on private, updatable systems that live in another process and/or another company's datacentre — and every senior decision in this chapter is about where that boundary should sit.
 
 **In this chapter:**
 [Play services](#what-google-play-services-actually-is) · [Firebase setup](#firebase-setup-and-initialisation) · [Analytics](#firebase-analytics-and-ga4) · [Crashlytics](#crashlytics) · [Performance Monitoring](#firebase-performance-monitoring) · [Remote Config](#remote-config) · [FCM](#cloud-messaging-fcm) · [Firestore / RTDB / Storage](#firestore-realtime-database-and-cloud-storage) · [Auth](#firebase-auth) · [App Distribution & Test Lab](#app-distribution-and-test-lab) · [Play Billing](#play-billing) · [Play Integrity](#play-integrity-api) · [Review & Updates](#in-app-review-and-in-app-updates) · [Play Console](#play-console-and-the-release-model) · [Other Google APIs](#other-google-apis-worth-knowing) · [Costs & risks](#costs-and-risks-of-building-on-googles-stack) · [Patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
@@ -28,19 +28,19 @@
 
 | Term | Precise definition | Informal gloss | Why it matters to a senior engineer |
 |---|---|---|---|
-| **GMS device** | A device shipping licensed Google Mobile Services — Play Store plus the `com.google.android.gms` package — having passed Google's compatibility and licensing requirements. | "Has Play services." | FCM's shared socket, Play Integrity, Maps, and Billing all assume it. Roughly nothing in this chapter works without it. |
+| **GMS device** | A device shipping licensed Google Mobile Services — Play Store plus the `com.google.android.gms` package — having passed Google's compatibility and licensing requirements. | "Has Play services." | FCM, Play Integrity, Maps and Play-owned commerce/UI require it; Auth, Firestore, Storage, Crashlytics, Performance and Remote Config do not. |
 | **Non-GMS device** | An Android-compatible or Android-derived device without Google Mobile Services: AOSP builds, de-Googled ROMs, Huawei HMS devices, most China-market phones. | "Android without Google." | Either you degrade gracefully, ship a second provider, or explicitly scope those markets out. |
 | **GMSCore** | The privileged, separately updated APK implementing Play services APIs in its own process, reached over Binder. | "The Google system app." | It is not part of AOSP; its version is independent of the platform API level. |
 | **Firebase BoM** | A Gradle `platform()` dependency that constrains versions for the whole Firebase library family without contributing any dependency itself. | "One version table." | Prevents transitive version skew between Firebase modules; does **not** reduce dependency surface. |
-| **`google-services.json`** | Build-time project configuration containing app id, project id, API key, sender id and bucket names, converted to Android string resources by the Gradle plugin. | "Config, not credentials." | The API key inside it is an identifier, not an authorisation secret. Security lives in rules, App Check and backend verification. |
+| **`google-services.json`** | Build-time project configuration containing app id, project id, API key, sender id and storage bucket, converted to Android resources by the Gradle plugin. | "Config, not credentials." | The API key inside it is an identifier, not an authorisation secret. Security lives in rules, App Check and backend verification. |
 | **Component discovery** | The Firebase mechanism where each SDK registers a `ComponentRegistrar` via manifest `<meta-data>`; `FirebaseApp` builds a lazy dependency graph from them at initialisation. | "Firebase's internal DI." | Explains why merely adding a dependency changes runtime behaviour and startup cost. |
-| **Event taxonomy** | The governed schema of Analytics event names, parameter names and types, owners, and deprecation policy. | "The analytics contract." | Without it, the 500-event-type ceiling is consumed by typos and dashboards stop being comparable across releases. |
+| **Event taxonomy** | The governed schema of Analytics event names, parameter names and types, owners, and deprecation policy. | "The analytics contract." | Without it, typoed and dynamic names fragment reports and can exhaust the 500-name per-app-instance limit. |
 | **Non-fatal** | An exception recorded deliberately while the process keeps running. | "A failure that didn't kill us." | Should represent a failed user outcome, not a retried request; otherwise it drowns the signal. |
 | **Remote Config default** | The value the app reads before any successful fetch **and** activate, and whenever fetching is offline or throttled. | "The safe fallback." | First run and stale state are normal, not edge cases. Defaults must be shippable on their own. |
 | **Activate** | The operation that promotes an already-fetched Remote Config template into the values the app reads. | "Make fetched values live." | Splitting fetch from activate is what stops config changing under a user mid-flow. |
 | **Registration token** | An FCM routing address for one app instance on one device, subject to rotation and invalidation. | "Push address." | It is not a user id, not a device id, and not stable enough to key anything durable. |
 | **Notification message** | An FCM payload with a `notification` key, which the SDK hands to the system tray when the app is backgrounded. | "System-drawn push." | `onMessageReceived` is **not** called for it in the background — the single most misdiagnosed FCM behaviour. |
-| **Data message** | An FCM payload with only `data` keys, always delivered to `onMessageReceived`. | "App-drawn push." | The only shape you can process programmatically in every app state. |
+| **Data message** | An FCM payload with only `data` keys, routed to `onMessageReceived` in foreground and background when delivered. | "App-drawn push." | The only shape you can process programmatically in every app state. |
 | **Entitlement** | Durable server-side business state saying an account currently has access to a product. | "What the user may use." | A `Purchase` object is evidence for an entitlement decision, never the decision itself. |
 | **Acknowledgement** | The Play Billing confirmation that your app delivered the purchased content. Not done within three days ⇒ automatic refund and revocation. | "Tell Play you delivered." | A lifecycle invariant, not an optimisation. It must survive process death and network failure. |
 | **Integrity verdict** | A signed, server-decodable JSON payload describing app, device, account and environment risk signals for one request. | "Risk signal." | It says nothing about *who* the user is. Authentication and authorisation are separate concerns. |
@@ -128,7 +128,7 @@ The important part is the third branch. `GmsState.Unavailable` must lead somewhe
 | Myth | Reality |
 |---|---|
 | "Play services is part of Android." | It is a licensed app. AOSP is Android; GMS is a commercial layer on top. |
-| "Firebase works everywhere Android runs." | Almost every Firebase product routes through GMSCore on Android. No GMSCore, no shared FCM socket. |
+| "Every Firebase SDK requires Play services." | Requirements are product-specific: FCM and the App Check Play Integrity provider require it; Analytics recommends it; Auth, Firestore, Storage, Crashlytics, Performance, RTDB and Remote Config do not. |
 | "The `play-services-*` version is the GMSCore version." | The client library version is what you compile against; the installed GMSCore version is what actually executes. They are independent. |
 | "If `isGooglePlayServicesAvailable` returns SUCCESS, every API works." | It reports package presence and minimum version, not per-API availability, quota, or account state. |
 
@@ -161,6 +161,7 @@ The important part is the third branch. `GmsState.Unavailable` must lead somewhe
 - `GoogleApiAvailability`: <https://developers.google.com/android/reference/com/google/android/gms/common/GoogleApiAvailability>
 - `ConnectionResult` status codes: <https://developers.google.com/android/reference/com/google/android/gms/common/ConnectionResult>
 - Play services release notes: <https://developers.google.com/android/guides/releases>
+- Firebase SDK Play-services requirements: <https://firebase.google.com/docs/android/android-play-services>
 
 ---
 
@@ -170,7 +171,7 @@ The important part is the third branch. `GmsState.Unavailable` must lead somewhe
 🟢 **Do this:** depend on the Firebase BoM, let the Gradle plugin turn `google-services.json` into resources, and treat `FirebaseInitProvider` as cold-start work you own — because it runs before `Application.onCreate`.
 
 ### 2 · The problem it solves
-Firebase is not one library; it is a dozen libraries that share a transport, a component graph, an installations id and an options object. Before the BoM, teams pinned versions individually and hit `NoSuchMethodError` at runtime when `firebase-analytics` and `firebase-crashlytics` disagreed about the version of `firebase-common` they resolved to. Before the Gradle plugin, project configuration was hand-copied strings that silently pointed a release build at a debug project.
+Firebase is not one library; it is a dozen libraries that share common foundations such as a component graph, an installations id and an options object. Before the BoM, teams pinned versions individually and hit `NoSuchMethodError` at runtime when `firebase-analytics` and `firebase-crashlytics` disagreed about the version of `firebase-common` they resolved to. Before the Gradle plugin, project configuration was hand-copied strings that silently pointed a release build at a debug project.
 
 ### 3 · Why it was designed this way
 Three separate design decisions, each with a visible trade-off:
@@ -182,7 +183,7 @@ Three separate design decisions, each with a visible trade-off:
 | Auto-init via `ContentProvider` | It is the only hook that runs before *any* app code, so `Firebase.analytics` is usable from `Application.onCreate` | You pay for it on every cold start, and it runs before a consent gate can |
 
 ### 4 · 🏗️ How it works internally
-**Build time.** The `com.google.gms.google-services` plugin reads `google-services.json` for the current variant's application id, and generates a values resource file containing `google_app_id`, `gcm_defaultSenderId`, `google_api_key`, `project_id`, `google_storage_bucket`, `firebase_database_url` and `default_web_client_id`. It fails the build if no `client` entry matches the variant's application id — which is exactly why `applicationIdSuffix ".debug"` breaks a build until you register the debug app in the console.
+**Build time.** The `com.google.gms.google-services` plugin selects the `client` whose package name matches the current variant, then generates `values.xml` (and `global_tracker.xml` when that legacy Analytics configuration is present). Resources include `google_app_id`, `gcm_defaultSenderId`, `google_api_key` and `project_id`, plus optional values such as `google_storage_bucket`, `firebase_database_url`, `default_web_client_id` and service-specific keys. It fails the build if no client matches — which is exactly why `applicationIdSuffix ".debug"` breaks a build until you register the debug app in the console.
 
 **Runtime.** `firebase-common` contributes `FirebaseInitProvider` to the merged manifest. The exact ordering inside `ActivityThread.handleBindApplication` is:
 
@@ -214,7 +215,7 @@ So Firebase initialisation happens **after** `attachBaseContext` and **before** 
 <meta-data android:name="firebase_performance_collection_enabled"  android:value="false" />
 ```
 
-**Multiple projects.** `FirebaseApp.initializeApp(context, options, name)` creates a named secondary app; every product SDK has a `getInstance(FirebaseApp)` overload. This is how one APK reads from two Firebase projects (for example a shared content project plus a tenant project).
+**Multiple projects.** `FirebaseApp.initializeApp(context, options, name)` creates a named secondary app. Products that support named apps expose a `FirebaseApp`-aware factory; support is product-specific, so verify it rather than assuming every SDK can use the secondary app. This is how one APK can, for example, read databases from two Firebase projects.
 
 ### 5 · Example
 ```kotlin
@@ -223,6 +224,7 @@ plugins {
     id("com.android.application")
     id("com.google.gms.google-services")
     id("com.google.firebase.crashlytics")
+    id("com.google.firebase.firebase-perf")
 }
 
 dependencies {
@@ -230,6 +232,7 @@ dependencies {
     implementation("com.google.firebase:firebase-analytics")
     implementation("com.google.firebase:firebase-crashlytics")
     implementation("com.google.firebase:firebase-config")
+    implementation("com.google.firebase:firebase-perf")
 }
 ```
 
@@ -302,7 +305,7 @@ data class ConsentState(val analytics: Boolean, val diagnostics: Boolean)
 ## Firebase Analytics and GA4
 
 ### 1 · In one line
-Analytics is a governed event-plus-parameter model with hard ceilings (500 distinct event types, 25 user properties) — which is exactly why production apps put a typed façade in front of it.
+Analytics is a governed event-plus-parameter model with hard ceilings (500 distinct event names per app instance, 25 custom user properties per project) — which is exactly why production apps put a typed façade in front of it.
 
 ### 2 · The problem it solves
 Product questions ("did the new checkout increase conversion?") cannot be answered from crash rates or server logs alone, because the interesting failures are the ones where nothing breaks and the user leaves anyway. Firebase Analytics gives a free, app-shaped event pipeline with retention, funnels, audiences and BigQuery export — the thing teams used to build badly in-house with a `/track` endpoint and no schema.
@@ -311,7 +314,7 @@ Product questions ("did the new checkout increase conversion?") cannot be answer
 GA4 unified web and app under one event model — everything is an event with up to 25 parameters, and there is no separate "screen view" primitive with different semantics. The consequences you feel:
 
 - Events are **batched and uploaded on the SDK's own schedule** (roughly hourly, sooner when the app backgrounds), because per-event uploads would wreck battery and radio state. This is why Analytics is not a transport for anything the app needs back.
-- The 500-distinct-event-type ceiling exists so the backend can maintain per-event columns and pre-aggregations. It is per app, not per release — a typo'd event name consumes a slot permanently.
+- The app-stream limit is 500 distinctly named events **per app user/app instance**. Different instances can emit different names, so a property can show more than 500 overall; typoed names are still costly because they fragment reports and can exhaust an individual instance's limit.
 - Consent Mode exists because the same SDK ships to jurisdictions with incompatible legal defaults.
 
 ### 4 · 🏗️ How it works internally
@@ -321,9 +324,9 @@ GA4 unified web and app under one event model — everything is an event with up
 
 **Screen tracking** is automatic for `Activity` transitions via `ActivityLifecycleCallbacks`. It is *not* automatic for Compose destinations or fragment-per-screen apps — a single-Activity Compose app reports one screen forever unless you log `screen_view` yourself with `SCREEN_NAME` and `SCREEN_CLASS`.
 
-**Limits that bite.** 500 distinct event types per app; 25 user properties per project; 25 parameters per event; name and value lengths are capped (event and parameter names in the tens of characters, parameter values around 100). 🟡 The exact character counts differ slightly between GA4 property types — check the GA4 limits page before designing a schema close to the edge.
+**Limits that bite.** 500 distinct event names per app user/app instance; 25 custom user properties per project; 25 parameters per event; name and value lengths are capped (event and parameter names in the tens of characters, parameter values around 100). 🟡 The exact character counts differ slightly between GA4 property types — check the GA4 limits page before designing a schema close to the edge.
 
-**Advertising id.** On API 33+ an app must declare `com.google.android.gms.permission.AD_ID` to read the advertising id. `firebase-analytics` declares it for you through manifest merging. If your app must not collect it — children's apps, or a Data safety declaration you do not want to make — remove it explicitly:
+**Advertising id.** An app that **targets API 33+** must declare `com.google.android.gms.permission.AD_ID` to read the advertising id. `firebase-analytics` declares it for you through manifest merging. If your app must not collect it — children's apps, or a Data safety declaration you do not want to make — remove it explicitly:
 
 ```xml
 <uses-permission android:name="com.google.android.gms.permission.AD_ID" tools:node="remove" />
@@ -334,7 +337,7 @@ GA4 unified web and app under one event model — everything is an event with up
 **BigQuery export** is the only view of raw, unsampled, unaggregated events (`events_YYYYMMDD` tables, plus streaming intraday). Anything that matters commercially should be answered there, not from a console card.
 
 ### 5 · Example
-🔴 **Broken** — stringly-typed calls scattered through UI code. Nothing prevents `"checkout_start"` in one screen and `"checkoutStarted"` in another; both consume event-type slots and neither is comparable.
+🔴 **Broken** — stringly-typed calls scattered through UI code. Nothing prevents `"checkout_start"` in one screen and `"checkoutStarted"` in another; both count as distinct names on instances that emit them and neither is comparable.
 
 ```kotlin
 @Composable
@@ -391,7 +394,7 @@ class RecordingAnalytics : Analytics {
 
 ### 6 · ⚠️ Caveats & gotchas
 - Never log PII or free-text into parameters. "Search query" is a classic accidental PII leak, and Analytics data is not covered by your own deletion pipeline.
-- Dynamic event names (`"view_$screenId"`) burn the 500-type ceiling and cannot be un-burnt.
+- Dynamic event names (`"view_$screenId"`) can exhaust an app instance's 500-name limit and make property-wide reports unusable.
 - `setUserId` is a *cross-device analytics key*, not an authentication fact and not a device identifier. Setting it to an email address is a policy violation.
 - Console cards are sampled and pre-aggregated; BigQuery is the reference. Reconciling the two is a normal, expected discrepancy — not a bug report.
 - Analytics delivery is best-effort and delayed. If a business decision depends on an event arriving, that event belongs on your own backend as well.
@@ -401,7 +404,7 @@ class RecordingAnalytics : Analytics {
 | Myth | Reality |
 |---|---|
 | "Analytics is real time." | It is batched, roughly hourly. DebugView and the realtime card are deliberate exceptions with reduced fidelity. |
-| "500 events is plenty." | It is 500 *distinct names* for the lifetime of the app, including every typo and every experiment left in the code. |
+| "500 events is a permanent project-wide pool." | It is enforced per app user/app instance, not as 500 lifetime slots for the whole property. Governance still matters because inconsistent names fragment analysis. |
 | "Adding a parameter is free." | Parameter cardinality drives BigQuery cost and reporting usability; high-cardinality parameters are effectively unusable in the console. |
 | "Consent Mode is a checkbox." | It changes which signals are sent and how modelling works; it must be wired to your actual consent state, not hardcoded. |
 
@@ -410,7 +413,7 @@ class RecordingAnalytics : Analytics {
 |---|---|---|
 | Cost | Event collection is free; audiences and Remote Config targeting come with it | BigQuery storage/query is billed and grows with parameter cardinality |
 | Integration | Feeds Remote Config conditions, A/B Testing and Crashlytics breadcrumbs for free | Deeply couples product analytics to one vendor unless you abstract it |
-| Schema | Enforced ceilings prevent unbounded growth | Ceilings are permanent; a mistake is not reversible |
+| Schema | Enforced ceilings discourage unbounded per-instance growth | Different names still fragment reports across versions and instances |
 | Latency | Batching is battery-friendly | Unusable for anything operational |
 | Debuggability | DebugView is genuinely good | Requires an adb command most engineers do not know exists |
 
@@ -470,7 +473,7 @@ At crash time it writes the stack, thread dump, custom keys, the rolling log buf
 
 | Artifact | Produced by | Uploaded by | Failure symptom |
 |---|---|---|---|
-| R8 mapping file | R8/minification | `mappingFileUploadEnabled` in the `firebase { crashlytics { } }` DSL, wired to the assemble/bundle task | Obfuscated JVM frames (`a.b.c()`) |
+| R8 mapping file | R8/minification | Crashlytics Gradle plugin; `mappingFileUploadEnabled` in the per-variant `CrashlyticsExtension` controls it | Obfuscated JVM frames (`a.b.c()`) |
 | Native debug symbols | NDK build, unstripped `.so` | `nativeSymbolUploadEnabled = true` plus the `uploadCrashlyticsSymbolFile<Variant>` task | Native frames shown as raw addresses |
 
 Miss either one and the report arrives, is grouped, counted — and is useless.
@@ -508,24 +511,24 @@ suspend fun loadFeedOrFail(): Feed = retry(times = 3) { api.feed() }
 
 ```kotlin
 // build.gradle.kts — make symbolication a build guarantee, not a CI convention.
+import com.google.firebase.crashlytics.buildtools.gradle.CrashlyticsExtension
+
 android {
     buildTypes {
-        release {
+        getByName("release") {
             isMinifyEnabled = true
             ndk { debugSymbolLevel = "FULL" }
+
+            configure<CrashlyticsExtension> {
+                mappingFileUploadEnabled = true
+                nativeSymbolUploadEnabled = true
+            }
         }
     }
 }
-
-firebase {
-    crashlytics {
-        mappingFileUploadEnabled = true
-        nativeSymbolUploadEnabled = true
-        unstrippedNativeLibsDir = file("build/intermediates/merged_native_libs")
-    }
-}
 ```
-> 🟡 *The `firebase { crashlytics { } }` DSL properties have moved between plugin versions; verify names against the Crashlytics Gradle plugin release notes for the version your BoM resolves.*
+
+For standard CMake/`ndkBuild` layouts the plugin finds unstripped libraries itself. Set `unstrippedNativeLibsDir` only for custom or third-party native-library locations, and run `assembleRelease` plus `uploadCrashlyticsSymbolFileRelease` in the release pipeline.
 
 ### 6 · ⚠️ Caveats & gotchas
 - Reports upload on the *next* launch. Uninstall-after-crash is invisible, and so is a crash during a forced update.
@@ -586,32 +589,43 @@ Macrobenchmark measures a device you chose, on a network you control, in a state
 ### 3 · Why it was designed this way
 Sampling is the central trade-off. Instrumenting every session of every user would cost battery, bandwidth and backend storage proportional to your DAU, so Firebase samples sessions. That single decision explains most of the product's limitations: rare events are invisible, per-user debugging is impossible, and the numbers are distributions rather than facts about any individual.
 
-Automatic instrumentation is done at **build time** rather than runtime because the alternative — reflective hooks or a runtime agent — is either impossible on ART or ruinously slow. The cost lands on your build instead of your users, which is the right side to put it on, but it is not free.
+HTTP/S and `@AddTrace` instrumentation is done at **build time** rather than by a runtime agent. App-start, foreground/background and screen-rendering traces come from the runtime SDK. The bytecode cost lands on your build instead of your users, which is the right side to put it on, but it is not free.
 
 ### 4 · 🏗️ How it works internally
-The `com.google.firebase.firebase-perf` Gradle plugin rewrites bytecode during the build to insert trace start/stop around:
+Performance Monitoring has two collection paths:
 
-| Automatic trace | What it measures |
-|---|---|
-| `_app_start` | Process start until the first `Activity` reaches `onResume` — this is why it captures Firebase's own provider init |
-| Screen traces | Per-`Activity` slow frames and frozen frames while the screen is displayed |
-| Network request traces | Response time, payload size and response code for `HttpURLConnection`/OkHttp requests it can instrument |
+| Trace | Source | What it measures |
+|---|---|---|
+| `_app_start` | Runtime SDK/provider | Process start until the first `Activity` reaches `onResume` — this is why it captures Firebase's own provider init |
+| Screen traces | Runtime SDK | Per-`Activity` slow frames and frozen frames while the screen is displayed |
+| Network request traces | Gradle bytecode instrumentation | Response time, payload size and response code for supported HTTP clients |
+| `@AddTrace` methods | Gradle bytecode instrumentation | Entry-to-exit duration for annotated methods |
 
 Custom measurement uses two runtime types:
 
-- `Trace` — a named span with `putMetric`/`incrementMetric` counters and `putAttribute` string dimensions (a small cap, around 5 custom attributes per trace 🟡).
+- `Trace` — a named span with `putMetric`/`incrementMetric` counters and `putAttribute` string dimensions (at most **five** custom attributes per trace).
 - `HttpMetric` — manual network timing for clients the plugin cannot instrument (gRPC, Ktor's CIO engine, custom transports).
 
 Collected data is aggregated per app version, country, device class, radio type and OS version — never per user.
 
-**The build cost.** Bytecode rewriting runs over the whole app plus dependencies on every non-incremental build. On large multi-module projects this is measured in tens of seconds to minutes. The standard mitigation is to disable instrumentation everywhere except release-like builds:
+**The build cost.** Bytecode rewriting runs over the whole app plus dependencies on every non-incremental build. On large multi-module projects this is measured in tens of seconds to minutes. The standard mitigation is to disable instrumentation for specific local/debug variants:
 
-```properties
-# gradle.properties — turn off perf instrumentation for local/debug builds
-firebasePerformanceInstrumentationEnabled=false
+```kotlin
+// build.gradle.kts
+import com.google.firebase.perf.plugin.FirebasePerfExtension
+
+android {
+    buildTypes {
+        getByName("debug") {
+            configure<FirebasePerfExtension> {
+                setInstrumentationEnabled(false)
+            }
+        }
+    }
+}
 ```
 
-and to keep runtime collection off in debug via the manifest flags (`firebase_performance_collection_enabled`), so local runs never pollute production percentiles.
+The project property `firebasePerformanceInstrumentationEnabled=false` disables instrumentation for **all** variants, not just debug. Keep runtime collection off in debug via `firebase_performance_collection_enabled` so local runs never pollute production percentiles.
 
 ### 5 · Example
 ```kotlin
@@ -627,6 +641,8 @@ class CheckoutTracer(private val performance: FirebasePerformance) {
         trace.start()
         return try {
             block().also { trace.incrementMetric("success", 1) }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             trace.incrementMetric("failure", 1)
             throw e
@@ -645,10 +661,13 @@ val trace = performance.newTrace("checkout_${order.id}")
 // HttpMetric for a transport the plugin cannot rewrite.
 val metric = Firebase.performance.newHttpMetric(url.toString(), FirebasePerformance.HttpMethod.POST)
 metric.start()
-val response = customTransport.send(request)
-metric.setHttpResponseCode(response.code)
-metric.setResponsePayloadSize(response.bodyLength)
-metric.stop()
+try {
+    val response = customTransport.send(request)
+    metric.setHttpResponseCode(response.code)
+    metric.setResponsePayloadSize(response.bodyLength)
+} finally {
+    metric.stop()
+}
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
@@ -727,7 +746,7 @@ flowchart LR
   RT -->|auto-fetch bypasses<br/>the interval| F
 ```
 
-- **Defaults** — set from `R.xml.remote_config_defaults` or a map. Available with zero latency, on first run, offline, and when throttled.
+- **Defaults** — packaged in `R.xml.remote_config_defaults` or supplied as a map. Installing them is a local asynchronous task with no network dependency; once complete they cover first run, offline operation and throttling.
 - **Fetched** — persisted on disk after a successful fetch, invisible to `getString`/`getBoolean` until activated.
 - **Active** — what the getters read. `FirebaseRemoteConfigValue.getSource()` returns `VALUE_SOURCE_REMOTE`, `VALUE_SOURCE_DEFAULT` or `VALUE_SOURCE_STATIC`, which is how you tell "the server said false" from "we never got an answer".
 
@@ -752,27 +771,31 @@ class App : Application() {
 }
 ```
 
-🟢 **Fixed** — defaults are synchronous and local, the fetch is fire-and-forget, and real-time updates land during the session without a restart.
+🟢 **Fixed** — local defaults and settings complete before the asynchronous fetch starts, and only explicitly live-safe real-time changes are activated mid-session.
 
 ```kotlin
 class RemoteFlags(private val config: FirebaseRemoteConfig) {
 
     fun initialise() {
-        config.setDefaultsAsync(R.xml.remote_config_defaults)   // local, instant, always safe
-        config.setConfigSettingsAsync(
-            remoteConfigSettings {
-                // 12 h in production; seconds in debug builds so QA is not blocked by throttling.
-                minimumFetchIntervalInSeconds = if (BuildConfig.DEBUG) 0 else 43_200
-                fetchTimeoutInSeconds = 15                       // fail fast, fall back to defaults
-            }
-        )
-        config.fetchAndActivate()      // async; the first session simply uses defaults
+        Tasks.whenAll(
+            config.setDefaultsAsync(R.xml.remote_config_defaults),
+            config.setConfigSettingsAsync(
+                remoteConfigSettings {
+                    // 12 h in production; zero in debug so QA is not blocked by the interval.
+                    minimumFetchIntervalInSeconds = if (BuildConfig.DEBUG) 0 else 43_200
+                    fetchTimeoutInSeconds = 15
+                }
+            ),
+        ).onSuccessTask {
+            config.fetchAndActivate()
+        } // Never awaited by cold-start UI; defaults can render immediately after local setup.
 
         config.addOnConfigUpdateListener(object : ConfigUpdateListener {
             override fun onUpdate(configUpdate: ConfigUpdate) {
-                // Activate, then decide per key whether it is safe to apply mid-session.
+                // activate() swaps the whole fetched template, so check every changed key first.
+                if (!SAFE_LIVE_KEYS.containsAll(configUpdate.updatedKeys)) return
                 config.activate().addOnSuccessListener {
-                    if (SAFE_LIVE_KEYS.containsAll(configUpdate.updatedKeys)) republishFlags()
+                    republishFlags()
                 }
             }
             override fun onError(error: FirebaseRemoteConfigException) {
@@ -794,7 +817,7 @@ The one defensible reason to await a fetch is a first-run onboarding gate — an
 
 ### 6 · ⚠️ Caveats & gotchas
 - 🔴 **Never** gate security, entitlement or paid access on Remote Config. The values arrive at a client you do not control, and a modified client reads whatever it likes.
-- The first run *always* uses defaults. If your defaults are not shippable on their own, your first-run experience is broken for every new install.
+- A first run begins from packaged/static values and may switch to remote values if fetch and activation complete. Defaults must therefore be shippable, but a successful first fetch is not forbidden from affecting that session.
 - Throttling is per app instance; a QA device that fetches repeatedly gets `FirebaseRemoteConfigFetchThrottledException` and then silently keeps serving old values.
 - N boolean flags means 2ⁿ reachable configurations. Nobody tests 2ⁿ. Keep flags few, short-lived, and owned.
 - Real-time updates only arrive while the app is foregrounded and connected — treat them as an accelerator, not a delivery guarantee.
@@ -865,11 +888,11 @@ The second problem is delivery under Doze and App Standby. A socket that the OS 
 ### 4 · 🏗️ How it works internally
 Your server calls the FCM HTTP v1 API (`POST /v1/projects/{project}/messages:send`) with a target (token, topic, or condition), a priority, a TTL, an optional collapse key, and a payload under 4 KB. FCM stores the message, then delivers it over the device's existing GMSCore connection when connectivity and Doze policy allow. GMSCore routes it to your app's `FirebaseMessagingService` via the `com.google.firebase.MESSAGING_EVENT` intent action — **or** renders it itself, depending on payload shape and app state.
 
-**Tokens.** `FirebaseMessaging.getInstance().token` returns a `Task<String>`. The token identifies one app instance on one device. It rotates on reinstall, data clear, app restore to a new device, and periodically at the server's discretion; `onNewToken` is the only reliable signal. Servers must treat `UNREGISTERED`/`INVALID_ARGUMENT` responses as "delete this token", or their token table grows monotonically and their send costs with it.
+**Tokens.** `FirebaseMessaging.getInstance().token` returns a `Task<String>`. The token identifies one app instance on one device. It rotates on reinstall, data clear, app restore to a new device, and at the service's discretion; `onNewToken` is the reliable refresh signal. Delete a token on `UNREGISTERED`. `INVALID_ARGUMENT` can also mean a malformed payload, so delete the token only after independently validating the message.
 
-**Priority and Doze.** `high` priority can wake a device in Doze and is delivered promptly; `normal` may be batched until the next maintenance window. FCM monitors high-priority usage and can throttle apps that mark everything urgent — the budget is enforced, not advisory.
+**Priority and Doze.** `high` priority can wake a device in Doze and is delivered promptly; `normal` may be batched until the next maintenance window. High priority is for time-sensitive, user-visible content. FCM can deprioritise later messages when an app abuses it, and may proxy eligible notification messages through Play services.
 
-**TTL and collapse.** TTL (0 to 4 weeks) tells FCM how long to retry; `time_to_live: 0` means "deliver now or drop". A collapse key makes a new message replace an undelivered older one with the same key — ideal for "you have 3 unread" style state, useless for events you must not lose.
+**TTL and collapse.** TTL (0 to 4 weeks) tells FCM how long to retry; in HTTP v1, `ttl: "0s"` means "deliver now or drop". A collapse key makes a new message replace an undelivered older one with the same key — ideal for "you have 3 unread" style state, useless for events you must not lose.
 
 **`onDeletedMessages`.** If more than 100 messages are pending for a device, or the device has been offline for over a month, FCM discards them and calls `onDeletedMessages()` instead. The only correct response is a full sync — which is another reason push should carry a hint, not the data itself.
 
@@ -889,7 +912,7 @@ sequenceDiagram
   else notification + data, app backgrounded
     G->>G: system tray posts it; data arrives in launcher Intent extras on tap
   else data-only (any state) or any payload while foregrounded
-    G->>A: onMessageReceived(RemoteMessage) — short window, main thread
+    G->>A: onMessageReceived(RemoteMessage) — short window, worker thread
     A->>W: enqueueUniqueWork(...) and return immediately
     W->>W: run the real work, survive process death, retry on failure
   end
@@ -911,20 +934,20 @@ Two consequences that cause real incidents:
 ```kotlin
 class PushMessagingService : FirebaseMessagingService() {
 
-    // Called on install, on rotation, and after restore. Never assume the old token still routes.
+    // Called for initial token generation and later refreshes. Never assume the old token routes.
     override fun onNewToken(token: String) {
         TokenRegistrationWorker.enqueue(applicationContext, token)
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
-        // Short execution window on the main thread: classify, enqueue, return.
+        // Short execution window on a worker thread: classify, enqueue, return.
         val data = message.data
         if (data.isEmpty()) return   // notification-only in foreground: nothing to process
 
         // messageId is FCM's own de-duplication handle; fall back to an app-level id.
         val messageId = message.messageId ?: data["event_id"] ?: return
 
-        val request = OneTimeWorkRequestBuilder<PushSyncWorker>()
+        val requestBuilder = OneTimeWorkRequestBuilder<PushSyncWorker>()
             .setInputData(
                 workDataOf(
                     "type" to data["type"],
@@ -936,7 +959,12 @@ class PushMessagingService : FirebaseMessagingService() {
                     .setRequiredNetworkType(NetworkType.CONNECTED)
                     .build()
             )
-            .build()
+
+        // High-priority FCM gets a brief expedited-work quota exemption when enqueued promptly.
+        if (message.priority == RemoteMessage.PRIORITY_HIGH) {
+            requestBuilder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        }
+        val request = requestBuilder.build()
 
         // KEEP makes redelivery idempotent: the same message twice enqueues once.
         WorkManager.getInstance(applicationContext).enqueueUniqueWork(
@@ -952,9 +980,10 @@ class PushMessagingService : FirebaseMessagingService() {
     }
 }
 
-class PushSyncWorker(
-    context: Context,
-    params: WorkerParameters,
+@HiltWorker
+class PushSyncWorker @AssistedInject constructor(
+    @Assisted context: Context,
+    @Assisted params: WorkerParameters,
     private val repository: FeedRepository,
     private val notifier: Notifier,
 ) : CoroutineWorker(context, params) {
@@ -972,7 +1001,9 @@ class PushSyncWorker(
 }
 ```
 
-🔴 The anti-pattern this replaces is doing the network call inline in `onMessageReceived` — downloading a rich-notification image, for instance. The callback's window is short and variable (delayed startup, a blocked main thread, or a previous slow `onMessageReceived` all shorten it), and when it is exceeded the OS kills the work with no retry and no report.
+The injected worker constructor requires `androidx.hilt:hilt-work` and a `HiltWorkerFactory` installed in the app's WorkManager configuration. Without a custom `WorkerFactory`, WorkManager can instantiate only a `(Context, WorkerParameters)` constructor.
+
+🔴 The anti-pattern this replaces is doing the network call inline in `onMessageReceived` — downloading a rich-notification image, for instance. The callback's window is short and variable (process startup and earlier slow callbacks consume it), and when it is exceeded the work can be terminated with no durable retry.
 
 **Permission.** On API 33+, `POST_NOTIFICATIONS` is a runtime permission. Without it, tray notifications are silently dropped — including the SDK-rendered ones — while data messages still reach `onMessageReceived`. Request it at a moment where the value is obvious, not on first launch.
 
@@ -992,7 +1023,7 @@ class PushSyncWorker(
 | "High priority guarantees instant delivery." | It permits waking a Dozing device. Network, OEM policy and FCM throttling all still apply. |
 | "The token identifies the user." | It identifies an app installation and rotates. Keying anything durable on it is a bug waiting for a device restore. |
 | "Push is a transport." | It is a doorbell. 4 KB, best-effort, collapsible, droppable after 100 pending messages. |
-| "I can process in `onMessageReceived`, it's just a quick call." | It runs on the main thread in a window you do not control. Hand off to WorkManager. |
+| "I can process in `onMessageReceived`, it's just a quick call." | It is annotated `@WorkerThread`, but still has a short execution window. Hand durable or extended work to WorkManager. |
 | "Sending `notification` + `data` gives me the best of both." | It gives you a tray notification and a callback that never fires in the state you care about. |
 
 ### 8 · ✅❌ Pros & cons
@@ -1121,7 +1152,7 @@ service cloud.firestore {
 ### 6 · ⚠️ Caveats & gotchas
 - Offline persistence means the UI can show stale data indefinitely. Surface `isFromCache` where correctness matters (balances, availability, prices).
 - A listener attached in `onStart` and never removed keeps costing reads and battery while the screen is off. Bind to the lifecycle.
-- Firestore documents are capped around 1 MiB, and a single document sustains only about one write per second. "One document per chat room" is a design that works in testing and collapses in production.
+- Firestore documents are capped at 1 MiB. The old "one write per second per document" rule is no longer a documented limit, but a hot document can still contend; the sustainable rate depends on the workload and must be load-tested.
 - 🔴 Rules that end in `allow read, write: if request.auth != null` are the most common real-world Firebase breach: any signed-in user, including a throwaway anonymous account, reads everything.
 - Composite queries need composite indexes; the SDK's error message contains a console link to create one. That link is a production incident if you discover it after release.
 - Cloud Functions triggered from data changes retry on failure and can fire more than once — handlers must be idempotent.
@@ -1221,25 +1252,26 @@ class SessionRepository(
         auth.currentUser?.getIdToken(true)?.await()   // force refresh, do not wait an hour
     }
 
-    // Upgrade an anonymous user in place: same UID, so their existing data survives.
-    suspend fun upgradeAnonymous(googleIdToken: String): Result<FirebaseUser> = runCatching {
+    // Upgrade an anonymous user in place where possible: same UID, existing data survives.
+    suspend fun upgradeAnonymous(googleIdToken: String): Result<FirebaseUser> {
         val anonymous = auth.currentUser
         require(anonymous?.isAnonymous == true) { "Not an anonymous session" }
+        val guestIdToken = anonymous.getIdToken(false).await().token ?: throw NotSignedIn()
         val credential = GoogleAuthProvider.getCredential(googleIdToken, null)
-        anonymous.linkWithCredential(credential).await().user!!
-    }.recoverCatching { error ->
-        // The Google account already has a Firebase user: the UIDs cannot be merged
-        // automatically. Sign in to the existing account and migrate data deliberately.
-        if (error is FirebaseAuthUserCollisionException) {
-            val existing = auth.signInWithCredential(
-                GoogleAuthProvider.getCredential(googleIdToken, null)
-            ).await().user!!
-            api.mergeGuestData(existing.uid)
-            existing
-        } else throw error
+        return runCatching {
+            anonymous.linkWithCredential(credential).await().user!!
+        }.recoverCatching { error ->
+            // The Google account already has a Firebase user. Preserve proof of the guest
+            // session before sign-in, then let the backend derive both UIDs from tokens.
+            if (error is FirebaseAuthUserCollisionException) {
+                val existing = auth.signInWithCredential(credential).await().user!!
+                api.mergeGuestData(guestIdToken = guestIdToken)
+                existing
+            } else throw error
+        }
     }
 }
-```
+``` 
 
 🔴 The failure this guards against: `api.sync(userId = auth.currentUser!!.uid)`. A client-supplied UID is an attacker-supplied UID. The backend must derive identity from the verified token, never from a parameter.
 
@@ -1319,15 +1351,18 @@ Both products are deliberately **sampling** tools, not correctness tools.
 | **Robo script** | Replays a recorded sequence (e.g. a login) then crawls from there | Crawl coverage behind a gate |
 | **Game Loop** | Runs your game's own scripted loop | Frame timing and stability in a real scene |
 
-Artifacts per device: video, logcat, screenshots, performance metrics and a crash cluster view. AGP's Gradle Managed Devices can target Test Lab devices so the same test task runs locally or in the cloud. 🟡 The Managed Devices ↔ Test Lab integration has changed across AGP versions; check the AGP release notes for your version.
+Artifacts per device: video, logcat, screenshots, performance metrics and a crash cluster view. Build-managed Test Lab devices currently require the separate `com.google.firebase.testlab` plugin (`0.0.1-alpha05` in the current docs) plus `android.experimental.testOptions.managedDevices.customDevice=true`. This remains an alpha, version-sensitive integration rather than a stable AGP contract.
 
 The Play Console's **pre-launch report** is the same crawler run automatically against builds you upload to a Play track — free, and the reason many teams never configure Test Lab explicitly.
 
 ### 5 · Example
 ```kotlin
 // build.gradle.kts — distribute a beta build from CI with the notes derived from git.
+import com.google.firebase.appdistribution.gradle.firebaseAppDistribution
+
 plugins {
     id("com.android.application")
+    id("com.google.gms.google-services")
     id("com.google.firebase.appdistribution")
 }
 
@@ -1350,7 +1385,6 @@ dependencies {
     "betaImplementation"("com.google.firebase:firebase-appdistribution")
 }
 ```
-> 🟡 *`firebaseAppDistribution { }` property names have shifted between plugin versions; verify against the App Distribution Gradle plugin docs for the version you resolve.*
 
 The CI step is then `./gradlew assembleBeta appDistributionUploadBeta`, and the *interesting* design choice is which builds go to which group — a QA group on every merge to `main`, a wider product group only on release candidates, so tester fatigue does not destroy your feedback channel.
 
@@ -1395,7 +1429,9 @@ The CI step is then `./gradlew assembleBeta appDistributionUploadBeta`, and the 
 
 ### 11 · 📚 References
 - App Distribution: <https://firebase.google.com/docs/app-distribution>
+- App Distribution Gradle plugin: <https://firebase.google.com/docs/app-distribution/android/distribute-gradle>
 - Test Lab: <https://firebase.google.com/docs/test-lab>
+- Build-managed Test Lab devices: <https://developer.android.com/studio/test/managed-devices#use-firebase-test-lab-devices>
 - Robo tests: <https://firebase.google.com/docs/test-lab/android/robo-ux-test>
 
 ---
@@ -1406,7 +1442,7 @@ The CI step is then `./gradlew assembleBeta appDistributionUploadBeta`, and the 
 Play Billing is a client purchase flow plus a **server entitlement ledger**; the client tells you a purchase happened, the Play Developer API and Real-time Developer Notifications tell you the truth, and an unacknowledged purchase is auto-refunded after three days.
 
 ### 2 · The problem it solves
-Selling digital goods on Android means integrating a payment system you are not allowed to replace, across a purchase lifecycle that includes refunds, chargebacks, family sharing, promo redemptions, cash payments completed hours later at a physical store, subscription renewals, grace periods, holds, pauses, upgrades and proration. Every one of those events can happen while your app is not running.
+Selling digital goods on Android means integrating a payment system you are not allowed to replace, across a purchase lifecycle that includes refunds, chargebacks, promo redemptions, cash payments completed hours later at a physical store, subscription renewals, grace periods, holds, pauses, upgrades and replacement modes. Every one of those events can happen while your app is not running.
 
 The naive integration — "listener fires, unlock the feature, store a boolean in SharedPreferences" — fails on: reinstall, second device, refund, process death mid-purchase, and a rooted device with a modified APK. All five are ordinary, not exotic.
 
@@ -1422,7 +1458,7 @@ The naive integration — "listener fires, unlock the feature, store a boolean i
 ### 4 · 🏗️ How it works internally
 `BillingClient` binds to a service in the Play Store app. `startConnection` is asynchronous; `onBillingSetupFinished` means you may make calls, and `onBillingServiceDisconnected` means you may not until you reconnect. Since **Play Billing Library 8.0.0**, `enableAutoServiceReconnection()` on the builder makes the library reconnect internally before a call that needs it — which removes most `SERVICE_DISCONNECTED` handling code.
 
-`queryProductDetailsAsync` returns a `QueryProductDetailsResult` carrying both a `productDetailsList` and an `unfetchedProductList` — the second one exists because a product can be missing for reasons that are not errors (not published yet, wrong country, user ineligible). `launchBillingFlow` must be called from the main thread with an `Activity`, and hands control to Play's own UI; your process may be killed while it is showing.
+Since **Play Billing Library 8.0.0**, `queryProductDetailsAsync` returns a `QueryProductDetailsResult` carrying both a `productDetailsList` and an `unfetchedProductList` — the second one exists because a product can be missing for reasons that are not errors (not published yet, wrong country, user ineligible). `launchBillingFlow` must be called from the main thread with an `Activity`, and hands control to Play's own UI; your process may be killed while it is showing.
 
 **Terminology note (PBL 8):** "in-app items" are now **one-time products**, and one-time products gained multiple purchase options and offers, so an offer token is required for both product types.
 
@@ -1439,9 +1475,9 @@ sequenceDiagram
   A->>P: launchBillingFlow(activity, params)
   P-->>A: onPurchasesUpdated(OK, [Purchase state=PURCHASED, isAcknowledged=false])
   A->>B: POST /purchases {purchaseToken, productId}
-  B->>G: purchases.products.get(packageName, productId, token)
-  G-->>B: {purchaseState: 0, orderId, acknowledgementState: 0, obfuscatedAccountId}
-  B->>B: idempotent grant keyed on orderId → entitlement ledger
+  B->>G: purchases.productsv2.getproductpurchasev2(packageName, token)
+  G-->>B: {purchaseStateContext: PURCHASED, acknowledgementState: PENDING, orderId, obfuscatedExternalAccountId}
+  B->>B: idempotent grant keyed on purchaseToken → entitlement ledger
   B->>G: purchases.products.acknowledge(...)   ← must happen within 3 days
   A->>B: GET /entitlements
   B-->>A: entitlement state (the app renders THIS, not the Purchase object)
@@ -1457,7 +1493,7 @@ Two things in that diagram matter more than the rest. First, **step "app renders
 | Failure | Root cause | Fix |
 |---|---|---|
 | Purchase auto-refunded after 3 days | Acknowledgement never completed — app crashed, network failed, or the backend call was fire-and-forget | Acknowledge from the backend with retries; on every launch, `queryPurchasesAsync` and re-submit anything with `isAcknowledged == false` |
-| Consumable granted twice | `consumeAsync` retried, or the listener and `queryPurchasesAsync` both delivered the same purchase | Ledger keyed on `orderId`/`purchaseToken`; grant is an upsert, not an increment |
+| Consumable granted twice | `consumeAsync` retried, or the listener and `queryPurchasesAsync` both delivered the same purchase | Ledger keyed on globally unique `purchaseToken`; grant is an upsert, not an increment |
 | Reinstall shows no purchases | App never called `queryPurchasesAsync`, or trusted a local flag that was wiped | Query on every successful connection; render entitlement from the backend |
 | Process death between purchase and grant | `PurchasesUpdatedListener` never fired because the process was gone | `queryPurchasesAsync` on the next launch returns the unacknowledged purchase |
 | User keeps access after refund | App cached entitlement locally and never re-checked | RTDN `voidedPurchaseNotification` revokes in the ledger; app re-reads |
@@ -1503,7 +1539,14 @@ class BillingRepository(
      */
     private fun reconcile() {
         listOf(BillingClient.ProductType.INAPP, BillingClient.ProductType.SUBS).forEach { type ->
-            val params = QueryPurchasesParams.newBuilder().setProductType(type).build()
+            val params = QueryPurchasesParams.newBuilder()
+                .setProductType(type)
+                .apply {
+                    if (type == BillingClient.ProductType.SUBS) {
+                        includeSuspendedSubscriptions(true)
+                    }
+                }
+                .build()
             client.queryPurchasesAsync(params) { result, purchases ->
                 if (result.responseCode == BillingClient.BillingResponseCode.OK) {
                     purchases.forEach { purchase -> scope.launch { submit(purchase) } }
@@ -1516,7 +1559,7 @@ class BillingRepository(
         // PENDING means the user has not paid yet (cash, parental approval). Grant nothing.
         if (purchase.purchaseState != Purchase.PurchaseState.PURCHASED) return
 
-        // The backend verifies with the Play Developer API, grants idempotently on orderId,
+        // The backend verifies with the Play Developer API, grants idempotently on purchaseToken,
         // and acknowledges/consumes. Doing any of that here would be client-side trust.
         backend.verifyAndGrant(
             purchaseToken = purchase.purchaseToken,
@@ -1581,13 +1624,13 @@ class BillingRepository(
 | Any digital goods sold in a Play-distributed app | A client-only unlock | Backend verification + ledger |
 | Backend ledger as the single source of entitlement truth | Local `SharedPreferences` flags | Read entitlement from your API |
 | RTDN for renewals, cancellations and refunds | Polling the Developer API for every user | Pub/Sub push subscription |
-| Consumables for repeatable purchases | Consumables when the grant is not idempotent | Ledger keyed on `orderId` |
+| Consumables for repeatable purchases | Consumables when the grant is not idempotent | Ledger keyed on `purchaseToken` |
 | Licence testers for lifecycle rehearsal | Concluding production correctness from test purchases | An internal-track run with a real card |
 
 ### 10 · 🔍 How to observe it
 - `adb logcat -s BillingClient` for connection, response codes and flow launches.
 - Play Console → Monetise → Subscriptions/Products, and the Order Management page for the real state of any `orderId`.
-- Call `purchases.subscriptionsv2.get` or `purchases.products.get` manually with a token from a test purchase — it is the ground truth your backend sees.
+- Call `purchases.subscriptionsv2.get` or `purchases.productsv2.getproductpurchasev2` manually with a token from a test purchase — it is the ground truth your backend sees.
 - Log every RTDN message type and count them; a notification type you have never seen in the logs is one you have never handled.
 - A debug screen that renders `Purchase.purchaseState`, `isAcknowledged`, `orderId` and the backend's entitlement side by side makes divergence obvious in seconds.
 
@@ -1602,6 +1645,7 @@ class BillingRepository(
 - Security and verification: <https://developer.android.com/google/play/billing/security>
 - Real-time Developer Notifications: <https://developer.android.com/google/play/billing/rtdn-reference>
 - Play Developer API: <https://developer.android.com/google/play/developer-api>
+- `purchases.productsv2:getproductpurchasev2`: <https://developers.google.com/android-publisher/api-ref/rest/v3/purchases.productsv2/getproductpurchasev2>
 - `purchases.products:acknowledge`: <https://developers.google.com/android-publisher/api-ref/rest/v3/purchases.products/acknowledge>
 - Testing and licence testers: <https://developer.android.com/google/play/billing/test>
 - `BillingClient` reference: <https://developer.android.com/reference/com/android/billingclient/api/BillingClient>
@@ -1641,7 +1685,7 @@ The verdict is JSON, decoded server-side (via the Play Developer API, or locally
 | `requestDetails.timestampMillis` | epoch ms | Freshness — reject tokens older than your window |
 | `appIntegrity.appRecognitionVerdict` | `PLAY_RECOGNIZED`, `UNRECOGNIZED_VERSION`, `UNEVALUATED` | Whether the running binary and certificate match what Play distributes |
 | `appIntegrity.certificateSha256Digest`, `versionCode`, `packageName` | populated unless `UNEVALUATED` | Which build is actually running |
-| `deviceIntegrity.deviceRecognitionVerdict` | `MEETS_DEVICE_INTEGRITY`, `MEETS_BASIC_INTEGRITY`, `MEETS_STRONG_INTEGRITY`, `MEETS_VIRTUAL_INTEGRITY` | An **array**, possibly empty — empty means no integrity signal, which is a decision input, not an error |
+| `deviceIntegrity.deviceRecognitionVerdict` | `MEETS_DEVICE_INTEGRITY`, optional `MEETS_BASIC_INTEGRITY` / `MEETS_STRONG_INTEGRITY`, and `MEETS_VIRTUAL_INTEGRITY` for Google Play Games for PC | An array when present; the field is omitted when the device meets no label |
 | `accountDetails.appLicensingVerdict` | `LICENSED`, `UNLICENSED`, `UNEVALUATED` | Whether this Google account obtained the app from Play |
 | `environmentDetails` | e.g. app-access-risk and Play Protect signals | Optional, opt-in signals about the runtime environment |
 
@@ -1683,14 +1727,13 @@ val response = api.redeemPromo(
     integrityToken = integrityTokens.tokenFor(requestBody),
 )
 ```
-> 🟡 *`StandardIntegrityManager`'s nested builder classes have been reorganised across Play Integrity releases; verify the exact nesting against the standard-request docs for your library version.*
 
 Server-side policy should be **graduated**, not binary: log-only at first, then step up friction (extra verification, delayed reward, reduced limits) for weak verdicts, and hard-block only the combinations you have measured. A hard block on `UNLICENSED` alone will lock out users of legitimate enterprise-managed and pre-installed distributions.
 
 ### 6 · ⚠️ Caveats & gotchas
 - Play Integrity needs Play services and the Play Store. Non-GMS devices produce no verdict at all — the absence of a verdict must have a defined policy.
 - Requests are quota-limited per app per day. A verdict on every API call is neither affordable nor necessary.
-- `deviceRecognitionVerdict` is an array and can be empty. Code that reads `[0]` crashes on exactly the devices you most wanted to inspect.
+- `deviceRecognitionVerdict` is an array when present, but the field can be omitted when no label applies. Code that assumes it exists or reads `[0]` is wrong.
 - Without checking `requestHash`/`nonce` and `timestampMillis`, a valid token from a legitimate device can be replayed by an attacker for a different action.
 - Integrity is not identity and not authorisation. It is one input to a risk score, alongside auth, rate limits and behavioural signals.
 - Rolling out enforcement without a telemetry-first phase reliably locks out a slice of genuine users, and you find out from store reviews.
@@ -1709,7 +1752,7 @@ Server-side policy should be **graduated**, not binary: log-only at first, then 
 |---|---|---|
 | Signal quality | Signed by Google from data your process cannot see | Opaque: you cannot tell *why* a verdict came out weak |
 | Latency | Standard requests are fast enough for a request path | Requires a warm-up call and token caching |
-| Coverage | Every GMS device with the Play Store | Nothing on non-GMS devices, sideloads, or signed-out users |
+| Coverage | Eligible Play devices and Play-distributed builds | No signal on non-GMS devices; licensing is weak/unevaluated for sideloads or signed-out users |
 | Cost | Free within generous daily quotas | Quotas are per app per day; high-volume use needs design |
 | Safety | Remediation dialogs let users self-fix | Aggressive enforcement locks out legitimate users |
 
@@ -1724,7 +1767,7 @@ Server-side policy should be **graduated**, not binary: log-only at first, then 
 ### 10 · 🔍 How to observe it
 - Play Console → Release → App integrity: request volume, verdict distribution and error rates. Look at the distribution *before* enforcing anything.
 - Log the decoded verdict fields server-side (not the raw token) with the action name, and build the distribution per app version.
-- Test on: a Play-installed build (expect `PLAY_RECOGNIZED` + `LICENSED`), a sideloaded build (expect `UNRECOGNIZED_VERSION`/`UNLICENSED`), and an emulator (expect `MEETS_VIRTUAL_INTEGRITY` at best).
+- Test on: a Play-installed build (expect `PLAY_RECOGNIZED` + `LICENSED`), a sideloaded build (expect `UNRECOGNIZED_VERSION`/`UNLICENSED`), and an ordinary Android emulator (usually no device label). `MEETS_VIRTUAL_INTEGRITY` is specifically for Google Play Games for PC.
 - Alert on a sudden shift in verdict distribution after a release — it usually means a signing or upload-key change, not an attack.
 
 ### 11 · 📚 References
@@ -1798,8 +1841,21 @@ class ReviewPrompt(
 class UpdatePrompt(
     private val manager: AppUpdateManager,
     private val launcher: ActivityResultLauncher<IntentSenderRequest>,
+    private val onFlexibleUpdateReady: () -> Unit,
 ) {
+    private val installListener = InstallStateUpdatedListener { state ->
+        if (state.installStatus() == InstallStatus.DOWNLOADED) onFlexibleUpdateReady()
+    }
+
+    init {
+        manager.registerListener(installListener)
+    }
+
     fun check() = manager.appUpdateInfo.addOnSuccessListener { info ->
+        if (info.updateAvailability() != UpdateAvailability.UPDATE_AVAILABLE) {
+            return@addOnSuccessListener
+        }
+
         val staleness = info.clientVersionStalenessDays() ?: 0
         val type = when {
             info.updatePriority() >= 4 && info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE) ->
@@ -1808,7 +1864,6 @@ class UpdatePrompt(
                 AppUpdateType.FLEXIBLE
             else -> return@addOnSuccessListener
         }
-        if (info.updateAvailability() != UpdateAvailability.UPDATE_AVAILABLE) return@addOnSuccessListener
 
         manager.startUpdateFlowForResult(
             info,
@@ -1817,17 +1872,23 @@ class UpdatePrompt(
         )
     }
 
-    // An immediate update interrupted by process death leaves the app in a broken half-state
-    // unless it is resumed here.
     fun onResume() = manager.appUpdateInfo.addOnSuccessListener { info ->
-        if (info.updateAvailability() == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS) {
-            manager.startUpdateFlowForResult(
-                info,
-                launcher,
-                AppUpdateOptions.newBuilder(AppUpdateType.IMMEDIATE).build(),
-            )
+        when {
+            info.updateAvailability() ==
+                UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS ->
+                manager.startUpdateFlowForResult(
+                    info,
+                    launcher,
+                    AppUpdateOptions.newBuilder(AppUpdateType.IMMEDIATE).build(),
+                )
+            info.installStatus() == InstallStatus.DOWNLOADED -> onFlexibleUpdateReady()
         }
     }
+
+    // Call only after showing UI that lets the user choose to restart.
+    fun completeFlexibleUpdate() = manager.completeUpdate()
+
+    fun close() = manager.unregisterListener(installListener)
 }
 ```
 
@@ -1907,13 +1968,13 @@ An app update reaching a hundred million devices in an hour is a distributed dep
 | Open testing | Anyone who opts in from the listing | Hours | Public beta |
 | Production | Everyone, subject to rollout % | Hours to days | Release |
 
-**Staged rollout** assigns a percentage of eligible devices. Increasing the percentage is monotonic — you cannot shrink a rollout, only halt it. Halting stops further distribution; devices that already updated stay updated, which is why the real fix is always a forward release. Play also supports rolling a staged release back to the previous version for users who have not yet updated. 🟡 Rollback availability depends on release type and Console version — confirm in the Console before relying on it in a runbook.
+**Staged rollout** assigns a percentage of eligible devices. Increasing the percentage is monotonic — you cannot shrink a running rollout, only halt it. Devices that already updated are never downgraded. Play now also lets you halt a release after it reached 100% (except on the internal-test track): a previous eligible, fully rolled-out version becomes available to new users and users not already on the halted build. Already-updated users still need a forward fix.
 
 **Pre-launch report** runs the Robo crawler across a set of real devices for every build uploaded to a track, and reports crashes, screenshots per device, accessibility findings and security scan results — before a single user sees the build.
 
-**Play App Signing.** You sign the AAB with an *upload key*; Play verifies it, strips it, and re-signs the artifact with the *app signing key* it holds. Consequences that matter: a lost upload key is a support request rather than an extinction event; the signing certificate SHA-256 that Firebase Auth, Maps, App Check and Play Integrity care about is the **app signing key's**, not your upload key's — which is the single most common "works in debug, fails in production" configuration bug.
+**Play App Signing.** You sign the AAB with an *upload key*; Play verifies it, strips it, and re-signs the artifact with the *app signing key* it holds. Consequences that matter: a lost upload key is a support request rather than an extinction event, and production integrations must use the **app signing** certificate, not the upload certificate. The required fingerprint is API-specific: Maps Android restrictions use SHA-1; App Check's Play Integrity provider uses SHA-256; Firebase Auth provider requirements vary. Play Integrity itself links the Play app to a Cloud project.
 
-**Baseline (August 2026):** new apps and updates must target **API 36+** since 31 August 2026, and Android App Bundles have been mandatory for new apps since 2021.
+**Baseline (August 2026):** starting **31 August 2026**, new apps and updates must target API 36+; Wear/Automotive require API 35+, and TV/XR require API 34+. Android App Bundles have been mandatory for new apps since 2021.
 
 ### 5 · Example
 ```kotlin
@@ -1939,7 +2000,7 @@ The runbook this supports, in order: watch Crashlytics velocity and Play Vitals 
 ### 6 · ⚠️ Caveats & gotchas
 - Halting a rollout does not un-update anyone. Plan for a server-side kill switch for the users who already have the bad build.
 - Rollout percentages cannot be decreased. The only way down is halt.
-- The upload certificate and the app signing certificate are different. Register the **app signing** SHA-256 with Firebase, Maps, App Check and any API that pins it.
+- The upload certificate and app signing certificate are different. Use the app-signing fingerprint each API requests: for example, SHA-1 for a Maps Android key restriction and SHA-256 for App Check.
 - Version codes must increase monotonically across all tracks. A test build with a high version code can block your next production release.
 - Internal-track builds are Play-installed, so Billing/Integrity/updates behave realistically — this is why App Distribution does not replace it.
 - Pre-launch report findings are advisory and often noisy, but a *new* crash in the report is a genuine pre-production signal you got for free.
@@ -1948,7 +2009,7 @@ The runbook this supports, in order: watch Crashlytics velocity and Play Vitals 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
 |---|---|
-| "Staged rollout gives me rollback." | It gives blast-radius control. Devices that updated stay updated unless a rollback path applies and the user has not moved on. |
+| "Halting a release downgrades affected devices." | It changes what Play serves next; devices already on the halted version stay there until a higher-version fix is installed. |
 | "Halting a rollout fixes the incident." | It stops the bleeding for new users only. Existing users need a server-side switch or a forward fix. |
 | "My upload key is my app's identity." | Under Play App Signing, the app signing key is. Everything that pins a certificate pins that one. |
 | "Internal testing skips review." | It has minimal review, not none, and policy-sensitive changes can still be held. |
@@ -1975,14 +2036,17 @@ The runbook this supports, in order: watch Crashlytics velocity and Play Vitals 
 ### 10 · 🔍 How to observe it
 - Play Console → Release → Overview: rollout percentage, adoption curve and any halt state.
 - Play Console → Quality → Android vitals: crash rate and ANR rate per version, against the 1.09% / 0.47% per-DAU bad-behaviour thresholds.
-- Play Console → Setup → App integrity: the **app signing** certificate SHA-256 fingerprint to register with Firebase/Maps/App Check.
+- Play Console → Setup → App integrity: copy the app-signing SHA-1 or SHA-256 required by the specific integration, never the upload-key fingerprint.
 - Crashlytics velocity alerts scoped to the new version code — the fastest signal that a staged rollout is going wrong.
 
 ### 11 · 📚 References
 - Play App Signing: <https://developer.android.com/studio/publish/app-signing>
 - Play App Signing (Console help): <https://support.google.com/googleplay/android-developer/answer/9842756>
 - Prepare and roll out a release: <https://support.google.com/googleplay/android-developer/answer/9859348>
-- Use pre-launch reports: <https://support.google.com/googleplay/android-developer/answer/6346149>
+- Staged rollouts: <https://support.google.com/googleplay/android-developer/answer/6346149>
+- Halt a fully rolled-out release: <https://support.google.com/googleplay/android-developer/answer/16285429>
+- Use pre-launch reports: <https://support.google.com/googleplay/android-developer/answer/9842757>
+- Target API requirements: <https://developer.android.com/google/play/requirements/target-sdk>
 - Android vitals: <https://developer.android.com/topic/performance/vitals>
 - Play Feature Delivery: <https://developer.android.com/guide/playcore/feature-delivery>
 - Install Referrer: <https://developer.android.com/google/play/installreferrer>
@@ -2012,13 +2076,13 @@ The same axis appears in Maps (vector tiles rendered by GMSCore, so the SDK is t
 ### 4 · 🏗️ How it works internally
 **ML Kit.** Bundled artifacts embed the TFLite model in the APK; unbundled artifacts call into GMSCore, which downloads and caches the model per device and shares it across apps. Unbundled builds can declare `<meta-data android:name="com.google.mlkit.vision.DEPENDENCIES" android:value="barcode" />` so the download is triggered at install time rather than at first use — which converts a first-use failure into a background install-time download. ML Kit's on-device GenAI features build on the platform's AICore/Gemini Nano runtime on supported devices only. 🧪 Treat GenAI availability as device-dependent and feature-detect it.
 
-**Maps and Places.** The Maps SDK renders vector tiles through Play services; the API key is restricted by package name plus **app signing** certificate SHA-256. Places, Directions and Geocoding are billed per request against a Cloud billing account, and Places result caching is contractually restricted. 🟡 Google has changed the Maps Platform pricing model more than once; always read the current pricing page before committing to a request volume.
+**Maps and Places.** The Maps SDK renders vector tiles through Play services; restrict its Android API key by package name plus the **app-signing SHA-1** certificate fingerprint. Standard Maps SDK loads currently have an unlimited no-cost usage cap; Places, Routes and Geocoding use metered SKUs after per-SKU free caps, and Places result caching is contractually restricted. Google has changed this model before, so read the live pricing list before committing to volume.
 
 **Health Connect.** An on-device datastore with a permission model of its own. On Android 14+ it is part of the platform; on older versions it is an installable app. Reading health data requires per-data-type permissions *and* Play policy approval for the declared use case — a review process, not a manifest entry.
 
 **Nearby.** Nearby Connections gives fully offline peer-to-peer discovery and transfer over a negotiated mix of Bluetooth, BLE and Wi-Fi. It needs location-adjacent permissions and drains battery while discovering.
 
-**Block Store.** Stores a small opaque payload with Google's backup infrastructure, keyed to the app and the account, so a user restoring to a new device can be signed in without re-authenticating. It replaces "write a refresh token into auto-backup", which is fragile and unencrypted-by-default. 🟡 The exact payload-size limit is documented per API version — check before designing a format.
+**Block Store.** Stores up to **16 byte-array entries**, each at most **4 KB**, with Play services' restore infrastructure so a user restoring to a new device can be signed in without re-authenticating. Data is encrypted locally and cloud backup is optional; end-to-end encryption is used when the device and account support it.
 
 **App Actions, Shortcuts and Glance widgets** are surface-area APIs: they put your app into the assistant, the launcher and the home screen. Glance is the Compose-style widget API — see [22 · KMP & Beyond](22-kmp-and-beyond.md).
 
@@ -2051,28 +2115,28 @@ The `ModelNotReady` branch is the whole point. With a bundled artifact it is unr
 
 ### 6 · ⚠️ Caveats & gotchas
 - Unbundled ML models are unavailable on first use until downloaded. If your product's core flow is the scanner, bundle it.
-- Maps/Places keys restricted to the wrong certificate fail only in release builds signed by Play. Register the app signing SHA-256, not the upload one.
-- Maps and Places are billed per request with no default spending cap. Set a budget alert and quota limits on day one.
+- Maps/Places keys restricted to the wrong certificate fail only in release builds signed by Play. Register the app-signing SHA-1, not the upload-key SHA-1.
+- Maps SDK loads are currently unlimited at no charge; Places, Routes and Geocoding are metered after SKU-specific free caps. Budget alerts do not cap spend, so set quota limits where the API supports them.
 - Health, Wallet and some Nearby use cases require policy declarations and review; budget calendar time, not engineering time.
 - Nearby discovery is a battery sink. Scope it to an explicit user-initiated session with a visible end.
-- All of these are GMS-dependent. On a non-GMS device they are not degraded, they are absent.
+- Dependency is product-specific: Maps, Nearby, Block Store and unbundled ML Kit need Play services; bundled ML Kit and Glance do not; Health Connect is platform-integrated on Android 14+ and a separate app on supported older versions.
 - ML Kit is no longer a Firebase product; older tutorials referencing `firebase-ml-vision` are 🔵 obsolete.
 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
 |---|---|
 | "Unbundled ML Kit is strictly better because the APK is smaller." | It trades size for a first-use availability risk that lands on your worst-connected users. |
-| "Maps is free." | The SDK is; Places, Directions and Geocoding are billed per request against a Cloud account. |
+| "Everything labelled Maps is billed the same way." | Standard Maps SDK loads are currently unlimited at no charge; Places, Routes, Geocoding and advanced map SKUs have separate meters and free caps. |
 | "Health Connect is just a permission." | It is a permission model plus a Play policy review of your declared use case. |
-| "Block Store is secure local storage." | It is account-keyed cloud-backed restore storage. Local secret storage is Keystore's job — see [18 · Security & Privacy](18-security-and-privacy.md). |
+| "Block Store is secure local storage." | It is Play-services-backed restore storage; cloud backup is optional. Local device-only secret storage is Keystore's job — see [18 · Security & Privacy](18-security-and-privacy.md). |
 | "ML Kit is part of Firebase." | It was separated out; it ships under `com.google.mlkit` and `play-services-mlkit-*`. |
 
 ### 8 · ✅❌ Pros & cons
 | Dimension | ✅ Pros | ❌ Cons |
 |---|---|---|
-| Capability | Ships features a small team could not build | Deep coupling to GMS |
+| Capability | Ships features a small team could not build | Several choices couple the feature to Play services or Google policy |
 | APK size | Unbundled and on-demand options keep downloads small | First-use failure paths you must design for |
-| Cost | ML Kit on-device inference is free | Maps/Places/Directions billed per request, no default cap |
+| Cost | ML Kit on-device inference and standard Maps SDK loads are currently free | Places, Routes, Geocoding and advanced map SKUs are metered |
 | Policy | Standard, documented review processes | Health/Wallet reviews are slow and can reject |
 | Quality | On-device models are fast and private | Model quality and API surface change between versions |
 
@@ -2095,6 +2159,7 @@ The `ModelNotReady` branch is the whole point. With a bundled artifact it is unr
 - ML Kit: <https://developers.google.com/ml-kit>
 - Bundled vs unbundled installation paths: <https://developers.google.com/ml-kit/tips/installation-paths>
 - Maps SDK for Android: <https://developers.google.com/maps/documentation/android-sdk>
+- Maps Platform pricing list: <https://developers.google.com/maps/billing-and-pricing/pricing>
 - Health Connect: <https://developer.android.com/health-and-fitness/guides/health-connect>
 - Nearby: <https://developers.google.com/nearby>
 - Block Store: <https://developers.google.com/identity/blockstore/android>
@@ -2121,7 +2186,7 @@ The four risk classes, concretely:
 | **Lock-in** | SDK types leak into domain code: `DocumentSnapshot` in repositories, `RemoteMessage` in use cases, `Purchase` in the UI layer | Migration is a rewrite, and unit tests need Robolectric or a Firebase emulator |
 | **Cost** | Firestore bills per document read; Cloud Functions bill per invocation, GB-second and egress; Maps/Places bill per request | A listener moved into `onStart` multiplies reads by screen entries; a Function fanning out on write multiplies invocations |
 | **Privacy/policy** | Analytics ids, advertising id, crash payloads, Play Data safety declarations, deletion and export obligations | A consent regime you cannot honour because collection starts in a `ContentProvider` before your dialog |
-| **Coverage** | Everything routes through GMSCore | An entire market where push, maps, integrity and billing simply do not exist |
+| **Coverage** | Some capabilities require GMSCore or Play provenance; many Firebase data SDKs connect directly and do not | Non-GMS markets lose push, Maps, Integrity and Play commerce/UI, but not automatically Auth, Firestore, Storage, Crashlytics, Performance or Remote Config |
 
 **Where the abstraction pays and where it does not.** The rule of thumb: abstract where the *domain* has a concept and the vendor has an implementation — analytics events, push messages, feature flags, entitlements, identity. Do not abstract where the vendor *is* the domain concept — there is no meaningful `PurchaseFlow` interface over `launchBillingFlow`, because nothing else could implement it.
 
@@ -2175,7 +2240,7 @@ class FakeFlags(private val enabled: Set<Flag> = emptySet()) : FeatureFlags {
 
 🔺 The version of this that is *not* worth writing is a `FirebaseAnalyticsWrapper` that exposes `logEvent(String, Bundle)`. It has the same shape as the SDK, so it buys neither testability nor portability — only an extra file.
 
-**Balanced verdict.** For a consumer Android app in a GMS market: use Firebase Crashlytics, Analytics, Remote Config and FCM without hesitation — the alternatives cost more engineering than they save, and Crashlytics and FCM have no serious free equivalent. Use Play Billing and Play Integrity because there is no choice. Be genuinely deliberate about Firestore, because its billing model punishes data-model mistakes non-linearly and it is the hardest product to leave. Put a port in front of analytics, flags, push and entitlements — four small interfaces — and accept the SDK directly everywhere else. If you serve non-GMS markets, decide *at design time* whether that is a second implementation or an explicitly unsupported market; discovering it during launch is the expensive path.
+**Balanced verdict.** For a consumer Android app primarily distributed through Play: use Firebase Crashlytics, Analytics, Remote Config and FCM without hesitation — the alternatives cost more engineering than they save, and Crashlytics and FCM have no serious free equivalent. Use Play Billing and Play Integrity where Play distribution requires them. Be genuinely deliberate about Firestore, because its billing model punishes data-model mistakes non-linearly and it is the hardest product to leave. Put a port in front of analytics, flags, push and entitlements — four small interfaces — and accept the SDK directly everywhere else. If you serve non-GMS markets, plan replacements only for the capabilities that actually require GMS/Play; do not discard Firebase SDKs that officially work without it.
 
 ### 6 · ⚠️ Caveats & gotchas
 - Over-abstraction is a real cost with no payoff. A one-method interface over a one-method SDK call is ceremony.
@@ -2207,7 +2272,7 @@ class FakeFlags(private val enabled: Set<Flag> = emptySet()) : FeatureFlags {
 ### 9 · 🎯 When to use / avoid
 | Use | Avoid | Use instead |
 |---|---|---|
-| Crashlytics, FCM, Remote Config, Analytics in GMS markets | Rebuilding them in-house | The SDKs, behind small ports |
+| Crashlytics, Remote Config and Analytics broadly; FCM where GMS is present | Rebuilding them in-house | The SDKs, behind small ports |
 | Firestore for genuinely real-time collaborative data | Firestore as a general application database at scale | Your own API + Room — see [11 · Data & Persistence](11-data-and-persistence.md) |
 | Ports for analytics, push, flags, entitlements | Wrapping every SDK "for symmetry" | Direct SDK use where nothing else could implement the interface |
 | Budget alerts and quotas before launch | Discovering cost from an invoice | Cloud budget alerts + load-modelled estimates |
@@ -2236,7 +2301,8 @@ flowchart LR
     Feature[Feature / ViewModel] --> Port[Domain port]
     Port --> Adapter[Firebase / Play adapter]
     Adapter --> SDK[Vendor SDK]
-    SDK -->|Binder| GMS[GMSCore process]
+    SDK -->|Play-services APIs: Binder| GMS[GMSCore process]
+    SDK -->|Firebase direct clients| Backend[Google backend]
     GMS --> Backend[Google backend]
 ```
 
@@ -2252,7 +2318,7 @@ flowchart LR
 | Remote Config fetch → activate | [Double buffering](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#state) 🟡 — **not** a GoF pattern | A back buffer (fetched) is prepared while a front buffer (active) is read, and swapped explicitly. The same idea as graphics double buffering, applied to configuration. | Front = active set; back = fetched set; swap = `activate()`; producer = fetch; consumers = `getBoolean`/`getString`. |
 | `ConfigUpdateListener` (real-time Remote Config) | [Observer](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#observer) ✅ | The client registers and is notified on server-side template publication. | Subject = the server-side template stream; Observer = `ConfigUpdateListener`; event = `ConfigUpdate` with `updatedKeys`; registration returns a handle you must `remove()`. |
 | FCM → WorkManager handoff | [Command](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#command) ✅ | The push is reified into a `WorkRequest` — an object holding everything needed to run the work later, queued and executed by a separate invoker. | Command = `OneTimeWorkRequest` + input `Data`; Invoker = `WorkManager`; Receiver = `PushSyncWorker`; Client = `FirebaseMessagingService`. Uniqueness key gives idempotence. |
-| `FirebaseMessagingService` | **not** a service layer despite the name 🔴 | It is an Android component callback boundary. Business logic placed here runs on the main thread inside a short window and dies with the process. | Callback adapter = the service; domain receiver = a message router/use case; durable execution = WorkManager. |
+| `FirebaseMessagingService` | **not** a service layer despite the name 🔴 | It is an Android component callback boundary. `onMessageReceived` is a worker-thread callback with a short window and dies with the process. | Callback adapter = the service; domain receiver = a message router/use case; durable execution = WorkManager. |
 | Firestore `addSnapshotListener` | [Observer](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#observer) ✅ | Register a listener, receive snapshots on change, deregister via the returned registration. | Subject = the server-side query watch stream; Observer = `EventListener<QuerySnapshot>`; Event = `QuerySnapshot`; the `ListenerRegistration` is the unsubscribe token. |
 | Firestore security rules | [Specification](https://github.com/sachin2dehury/android-design-patterns/blob/main/06-architectural-patterns.md#specification) 🟡 | Declarative predicates a candidate request must satisfy, composable by `match` scope. Not GoF, but a textbook specification/policy shape. | Specification = the rule expression; Candidate = `request` + `resource` + `request.auth`; Evaluator = Firebase backend; Client = SDK request. |
 | `BillingClient.newBuilder(...)` | [Builder](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md#builder) ✅ | Optional, order-independent configuration (listener, pending purchases, auto-reconnection) assembled before a single `build()`. | Builder = `BillingClient.Builder`; Product = `BillingClient`; Director = your repository. `QueryProductDetailsParams`, `BillingFlowParams` and `AcknowledgePurchaseParams` follow the same shape. |
@@ -2295,7 +2361,7 @@ Different populations and different denominators. Vitals is measured by Play acr
 The verdict describes the app binary, the device integrity tier, the Play licence for the signed-in Google account and optional environment signals. It never establishes *which* user is acting or what they are allowed to do. It should be one input to a server-side risk decision alongside authentication, rate limits and behavioural signals. A correct rollout is telemetry-first: collect verdicts and log the distribution without acting, understand what `UNEVALUATED` and empty `deviceRecognitionVerdict` arrays look like in your real population, then introduce graduated friction, and only hard-block combinations you have measured. Note also that SafetyNet Attestation was fully shut down on 31 January 2025 — there is no fallback path.
 
 **Q11. Analytics dashboards stopped being comparable after a release. What is the likely cause and the structural fix?**
-Taxonomy drift: event or parameter names changed, became dynamic, or a second spelling was introduced from a different screen. Firebase Analytics has a hard ceiling of 500 distinct event types per app, and a burnt slot is not recoverable, so `"view_$screenId"` style names cause permanent damage as well as unusable reports. Verify what the SDK actually sends with DebugView, then confirm against BigQuery, which is the only unsampled view. The structural fix is a sealed `AppEvent` taxonomy behind an `Analytics` port, with a unit test asserting name uniqueness and format — so a new event is a code review, not a string literal.
+Taxonomy drift: event or parameter names changed, became dynamic, or a second spelling was introduced from a different screen. Firebase Analytics enforces 500 distinct event names per app user/app instance; it is not a permanent project-wide pool, but `"view_$screenId"` can still exhaust an instance's limit and makes cross-version reports unusable. Verify what the SDK actually sends with DebugView, then confirm against BigQuery, which is the only raw export. The structural fix is a sealed `AppEvent` taxonomy behind an `Analytics` port, with a unit test asserting name uniqueness and format — so a new event is a code review, not a string literal.
 
 **Q12. Why does ML Kit offer both bundled and Play-services-delivered models, and how do you choose?**
 It is a download-size versus first-use-availability trade-off. Bundled models embed the TFLite model in the APK: larger download, but the feature works immediately and offline after install. Unbundled models live in Play services, shared across apps and auto-updated, so the APK stays small — but the first use can fail or wait while the model downloads, and that lands hardest on users with poor connectivity. Choose bundled when the feature is on a critical path (a scanner that *is* the product), unbundled when it is secondary, and if unbundled, declare the install-time `DEPENDENCIES` metadata so the download happens at install rather than at first tap.
@@ -2307,7 +2373,7 @@ Abstract where the domain has its own concept and the vendor merely implements i
 Halt the rollout in the Play Console first — that stops new users receiving the build, and it is the fastest lever. It does *not* help anyone who already updated, so the second step is a server-side kill switch (Remote Config keyed on version code, or a backend feature flag) that disables the broken path for users already on it. Then diagnose from Crashlytics with the version-code filter, cross-check Vitals for the wider population, fix forward with a new version code, and restart a fresh staged rollout from a low percentage. Rollout percentages cannot be decreased, so "halt plus kill switch plus forward fix" is the only complete sequence.
 
 **Q15. Your app must ship in a market with no Google Play services. What actually breaks, and what is the plan?**
-Push, Maps, Play Integrity, Play Billing, in-app review and updates, ML Kit unbundled models and Firebase's transport all stop existing — not degrade, disappear. The plan is decided at design time, not at launch: put ports in front of push, analytics, flags and entitlements so a second adapter is possible (HMS Push Kit, a self-hosted WebSocket channel, an alternative store's billing), pick a distribution channel that is not Play, and accept that integrity and billing need entirely different answers. The legitimate alternative is to declare the market unsupported — that is a fine decision, provided it is a decision.
+FCM, Maps, Play Integrity, Play Billing, in-app review/updates, Block Store and unbundled ML Kit disappear. Auth, Firestore, RTDB, Storage, Crashlytics, Performance and Remote Config officially work without Play services; Analytics keeps core event collection but loses some automatic insights. The plan is therefore capability-specific: replace push and store-owned commerce/UI, bundle ML models where needed, and keep the Firebase products that still meet requirements. The legitimate alternative is to declare the market unsupported — but do not base that decision on the false claim that all Firebase traffic uses GMSCore.
 
 ---
 
@@ -2319,15 +2385,15 @@ Push, Maps, Play Integrity, Play Billing, in-app review and updates, ML Kit unbu
 - 🔴 Acknowledge or consume every Play purchase within three days, from your backend, with retries — and reconcile with `queryPurchasesAsync` on every successful `BillingClient` connection.
 - 🔴 Grant entitlement only on `purchaseState == PURCHASED`. `PENDING` means the user has not paid.
 - 🔴 Send **data-only** FCM messages when your code must run; a `notification` key means `onMessageReceived` is skipped whenever the app is backgrounded.
-- 🔴 Hand every FCM message to `WorkManager` with `enqueueUniqueWork`; the callback window is short, on the main thread, and outside your control.
+- 🔴 Hand durable or extended FCM work to `WorkManager` with `enqueueUniqueWork`; the callback is on a worker thread but its execution window is still short.
 - 🔴 Test Firestore/Storage security rules in the Emulator Suite in CI. A rule ending `if request.auth != null` grants every signed-in user everything.
-- 🔴 Register the **app signing** certificate SHA-256 (not the upload certificate) with Firebase Auth, Maps, App Check and Play Integrity.
+- 🔴 Use the **app signing** certificate, not the upload certificate, and register the fingerprint each API actually requests: Maps Android uses SHA-1; App Check uses SHA-256; Auth varies by provider.
 - 🔴 Never incentivise, gate or button-trigger the in-app review flow, and never ask "do you like the app?" beforehand.
 - 🟠 Use the Firebase BoM and declare artifacts without versions; if you must pin one above the BoM, comment why and set a removal date.
 - 🟠 Depend only on the `play-services-*` and Firebase artifacts you actually use, and re-check the dependency report when adding an SDK.
 - 🟠 Check `GoogleApiAvailability` at the feature boundary, not at app launch, and make the unavailable branch lead somewhere real.
 - 🟠 Disable Firebase data collection in the manifest and enable it at runtime after consent; measure startup from process start so the provider's cost is visible.
-- 🟠 Put a sealed, typed event taxonomy behind an `Analytics` port, with a test asserting name uniqueness and format. The 500-event-type ceiling is permanent.
+- 🟠 Put a sealed, typed event taxonomy behind an `Analytics` port, with a test asserting name uniqueness and format. The 500-name limit is per app user/app instance, not a permanent project-wide pool.
 - 🟠 Log `screen_view` explicitly in Compose apps; automatic screen tracking only follows `Activity` transitions.
 - 🟠 Automate R8 mapping and native symbol upload in the release pipeline, and verify per release that the deobfuscation banner is clean.
 - 🟠 Reserve `recordException` for failures the user actually experiences; retry-loop noise destroys the signal it is meant to provide.
@@ -2345,4 +2411,3 @@ Push, Maps, Play Integrity, Play Billing, in-app review and updates, ML Kit unbu
 ---
 
 **Next:** [21 · The Library Ecosystem →](21-library-ecosystem.md)
-

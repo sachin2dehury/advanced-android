@@ -264,7 +264,7 @@ class MainActivity : AppCompatActivity(R.layout.activity_main) {
 ### 6 · ⚠️ Caveats & gotchas
 - A hardware layer is capped by the GPU's maximum texture size. A view larger than that (long scrolling content, very wide tables) silently falls back or renders incorrectly.
 - `LAYER_TYPE_HARDWARE` on a `RecyclerView` or `ScrollView` is almost always wrong: content changes every frame, so you pay for the layer *and* the re-render.
-- `Canvas.saveLayer()` inside `onDraw` allocates an off-screen buffer **per frame**. `saveLayerAlpha` with `Canvas.ALL_SAVE_FLAG` is the expensive form; prefer `drawRoundRect`/`BlendMode` where possible.
+- `Canvas.saveLayer()` inside `onDraw` introduces off-screen compositing for that draw. Keep its bounds tight and avoid it in hot paths when clipping or direct blend operations can produce the same result.
 - Software-only canvas ops force `LAYER_TYPE_SOFTWARE` on the subtree. Check the platform's hardware-acceleration support table before using an exotic op in a hot path.
 - `Bitmap.Config.HARDWARE` (API 26+) bitmaps live in graphics memory and have **no** `getPixels()`. Any code path that reads pixels (a blur, a palette extraction) must request a software bitmap.
 - Elevation/shadows are rendered by the RenderThread from the view's outline. A large `elevation` on a large view is real per-frame GPU work, not a static image.
@@ -345,7 +345,7 @@ And underneath all three, **nesting depth itself** was the dominant cost, becaus
 Flattening a real list item and deferring its error state:
 
 ```xml
-<!-- ❌ Before: RelativeLayout (2 measure passes per child) wrapping a LinearLayout,
+<!-- ❌ Before: RelativeLayout (2 measure() calls per non-GONE child) wrapping a LinearLayout,
      plus an always-inflated error TextView that 95% of sessions never show. -->
 <RelativeLayout
     android:layout_width="match_parent"
@@ -424,7 +424,7 @@ fun hideError() {
 ```
 
 **Depth before:** `RelativeLayout` → `LinearLayout` → 2 leaves, plus a sibling `TextView`. `RelativeLayout` issues two `measure()` calls per child; the weighted `LinearLayout` can issue two more to its weighted child → up to 4 calls on `title` (with measurement-cache hits potentially avoiding some `onMeasure()` executions).
-**Depth after:** `ConstraintLayout` → 3 leaves (one of them a 0×0 stub). One solve; `title` is measured once (twice only if the solver has to converge a `wrap_content` chain).
+**Depth after:** `ConstraintLayout` → 3 leaves (one a 0×0 stub). Child remeasurement still depends on constraints and `wrap_content`, but the nested RelativeLayout × weighted-LinearLayout multiplication is gone.
 
 ### 6 · ⚠️ Caveats & gotchas
 - After `inflate()`, `findViewById(R.id.error_stub)` returns **null** — the stub removed itself. Use `android:inflatedId` and look that up, or keep the reference the inflate listener hands you.
@@ -449,7 +449,7 @@ fun hideError() {
 | `ViewStub`: only the tiny stub is allocated; the deferred subtree has no inflation/allocation cost on the common path. | `ViewStub`: one-shot, id disappears after inflation, awkward inside recycled items. |
 | `<merge>`: removes a whole measure/layout level with no code change. | `<merge>`: no design-time preview without `tools:parentTag`; constrained View Binding API. |
 | `<include>`: single source of truth for shared UI, with full qualifier support. | `<include>`: layout-param override rules are subtle and fail silently. |
-| `ConstraintLayout`: flat hierarchy avoids multiplicative nested container policies. | `ConstraintLayout`: helpers and the solver still cost work; large/complex containers can be slower. |
+| `ConstraintLayout`: flat hierarchy avoids multiplicative nested container policies. | `ConstraintLayout`: adds a library/solver, and large or helper-heavy containers can be slower. |
 | All four are pure resource/XML changes — no architectural commitment. | All four are XML-only; none help a Compose screen, so effort here is not portable. |
 
 ### 9 · 🎯 When to use / avoid
@@ -694,7 +694,7 @@ class StarRatingView @JvmOverloads constructor(
 ## Touch dispatch
 
 ### 1 · In one line
-A `MotionEvent` travels **down** the tree through `dispatchTouchEvent`, may be claimed early by any `ViewGroup` via `onInterceptTouchEvent`, and bubbles **up** through `onTouchEvent` until something returns `true`.
+`dispatchTouchEvent` recursively offers a `MotionEvent` to hit-tested children, while each `ViewGroup` may intercept and each dispatch level falls back to its own `onTouchEvent` when no child handles it.
 
 ### 2 · The problem it solves
 A touch is a stream, not an isolated event: `DOWN`, many `MOVE`s, then `UP` or `CANCEL`. Initial touch targets are established on `DOWN`, but an ancestor may intercept later when movement reveals scrolling intent, cancelling the child target.
@@ -738,8 +738,8 @@ The scroll-inside-scroll conflict, traced and then fixed:
 | Step | Event | What happens |
 |---|---|---|
 | 1 | `DOWN` | `NestedScrollView.onInterceptTouchEvent` returns `false` — it cannot know direction yet. |
-| 2 | `DOWN` | `RecyclerView.onInterceptTouchEvent` returns `false`; `RecyclerView.onTouchEvent` records the pointer start and returns `true`, becoming the touch target. |
-| 3a | `MOVE`, `dx > slop` first | `RecyclerView.onInterceptTouchEvent` detects a horizontal drag, calls `parent.requestDisallowInterceptTouchEvent(true)`, and takes the gesture. The `NestedScrollView` is now locked out for this stream. |
+| 2 | `DOWN` | `RecyclerView.onInterceptTouchEvent` records the pointer and returns `false`; the event reaches an item child. The RecyclerView subtree handles the `DOWN`, so it is the outer parent's touch target. |
+| 3a | `MOVE`, `dx > slop` first | `RecyclerView.onInterceptTouchEvent` detects a horizontal drag, disallows ancestor interception, cancels its item-child target, and handles scrolling. |
 | 3b | `MOVE`, `dy > slop` first | `NestedScrollView.onInterceptTouchEvent` returns `true`. `RecyclerView` receives `ACTION_CANCEL`, aborts its fling, and the parent scrolls vertically. |
 | 4 | `UP` / `CANCEL` | `resetTouchState()` clears the disallow flag and the touch targets on every ancestor. |
 
@@ -765,6 +765,7 @@ class PannableTimelineView @JvmOverloads constructor(
     })
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!isEnabled) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x
@@ -1010,7 +1011,7 @@ class OrderViewHolder(private val binding: ItemOrderBinding) :
 - Inspect the generated source under `app/build/generated/data_binding_base_class_source_out/…` (View Binding shares this output tree) to confirm nullability decisions and `<include>` field types.
 - Android Studio's **Build → Analyze APK** shows how many `*Binding` classes made it into the dex.
 - Lint's `LifecycleOwner` / `FragmentLiveDataObserve` checks catch the "wrong lifecycle owner" variant of the bug statically.
-- Enable **Developer Options → Don't keep activities** and navigate; a stale binding reference usually surfaces as an immediate `IllegalStateException` from the `checkNotNull` accessor rather than a silent leak.
+- **Don't keep activities** can stress activity/view recreation, but it is not a leak detector. Use LeakCanary and tests that deliver callbacks after `onDestroyView()` to verify binding access fails or is cancelled correctly.
 
 ### 11 · 📚 References
 - <https://developer.android.com/topic/libraries/view-binding>
@@ -1143,7 +1144,7 @@ binding.verifiedBadge.isVisible = state.badgeVisible
 - Setting `binding.lifecycleOwner = this` in a **Fragment** (instead of `viewLifecycleOwner`) reintroduces the classic Fragment leak, this time inside the binding runtime.
 - Binding execution is normally scheduled. If `onBindViewHolder` must synchronously measure or otherwise inspect values just assigned through Data Binding, call `executePendingBindings()` first; it is not universally required for every row bind.
 - Expressions with side effects run on every rebind, including rebinds caused by unrelated flags.
-- `@BindingAdapter` name collisions across modules are resolved by "last processor wins" with a warning that is easy to miss.
+- `@BindingAdapter` attributes are visible across module dependencies. Overlapping names/signatures can make adapter selection ambiguous or bind to a more-specific overload than expected; namespace custom attributes deliberately.
 - Two-way binding without an equality guard in the setter produces an infinite rebind loop that presents as 100% main-thread CPU.
 - Data Binding and View Binding can coexist in one module. With AGP 9 built-in Kotlin, use `com.android.legacy-kapt` only for separate annotation processors that still need KAPT; enabling Data Binding alone is not a reason to apply it.
 
@@ -1244,7 +1245,7 @@ flowchart TD
 ```
 
 - **`Adapter`** owns the data set and produces/binds holders. It notifies via `AdapterDataObserver`.
-- **`AdapterHelper`** batches pending `notifyItem*` operations into a minimal op list and translates positions between the pre-layout and post-layout coordinate spaces.
+- **`AdapterHelper`** batches, reorders, splits, and postpones pending `notifyItem*` operations while translating positions between pre-layout and post-layout coordinates; it does not promise a mathematically minimal edit script.
 - **`ChildHelper`** sits between `LayoutManager` and `RecyclerView.addView/removeView`, keeping "hidden" views (mid-animation) attached to the window but invisible to the `LayoutManager`'s index arithmetic.
 - **`Recycler`** is the view supply. `LayoutManager` never inflates; it calls `recycler.getViewForPosition(i)`.
 - **`GapWorker`** is a shared, per-thread prefetcher that fills idle time at the end of a frame.
@@ -1267,9 +1268,6 @@ This two-coordinate-space design is what makes *predictive* animations possible:
 class OrderAdapter(
     private val onClick: (orderId: String) -> Unit,
 ) : ListAdapter<Order, OrderAdapter.OrderViewHolder>(OrderDiff) {
-
-    override fun getItemViewType(position: Int): Int =
-        if (getItem(position).isRefund) TYPE_REFUND else TYPE_PURCHASE
 
     // Called rarely: only when no holder of this viewType is available anywhere in the caches.
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): OrderViewHolder {
@@ -1316,10 +1314,6 @@ class OrderAdapter(
         }
     }
 
-    private companion object {
-        const val TYPE_PURCHASE = 0
-        const val TYPE_REFUND = 1
-    }
 }
 ```
 
@@ -1328,7 +1322,7 @@ class OrderAdapter(
 - `bindingAdapterPosition` returns `NO_POSITION` (-1) between a `notifyItem*` call and the next layout pass. Every use must guard for it.
 - With `ConcatAdapter`, `bindingAdapterPosition` is the position within the *child* adapter and `absoluteAdapterPosition` is within the concatenation. Mixing them up produces off-by-N bugs that only appear when a header is present.
 - Setting a `LayoutManager` after the `Adapter` is fine, but omitting it leaves the list empty and logs `E/RecyclerView: No layout manager attached; skipping layout`.
-- `notifyItemChanged` during a scroll triggers a change animation that swaps the view; combined with a running `ItemAnimator` this produces the classic "row flickers while scrolling".
+- A full `notifyItemChanged(position)` may trigger `DefaultItemAnimator`'s change path and visible cross-fade during scrolling. A meaningful non-null payload lets the animator reuse the holder and supports a partial bind.
 - Calling `notifyDataSetChanged()` invalidates attached and cached holders and forces visible content to rebind. `mCachedViews` is cleared immediately when the adapter lacks stable IDs; with stable IDs, invalid cached holders may remain for ID-based reuse, but still require validation/rebinding.
 - A `ViewHolder` must not hold a reference to the `Adapter`'s data list; it holds views. Data lives in the adapter.
 
@@ -1364,7 +1358,7 @@ class OrderAdapter(
 - **Perfetto / system trace** shows RecyclerView slices including `RV OnLayout`, `RV Scroll`, `RV Prefetch`, and `RV Nested Prefetch`. Current RecyclerView source names create/bind slices dynamically as `RV onCreateViewHolder type=0x…` and `RV onBindViewHolder type=0x…`.
 - Count `onCreateViewHolder` calls in a debug build. On a steady scroll they should plateau at roughly (visible items + cache + prefetch) per view type.
 - `recyclerView.recycledViewPool.getRecycledViewCount(viewType)` reports live pool occupancy per type.
-- In debug-only startup code, `RecyclerView.setDebugAssertionsEnabled(true)` enables the library's additional consistency assertions; this is a real public API, not a substitute for tracing.
+- In RecyclerView 1.4.0/current, debug-only startup code can call `RecyclerView.setDebugAssertionsEnabled(true)` for additional consistency checks; it can affect performance/stability and is not a substitute for tracing.
 - **Layout Inspector** on a running list shows exactly how many item views are attached — more than screenful + a few means recycling is not happening.
 - Add a counter in `onBindViewHolder`; binds for items that never left the screen indicate redundant `notifyDataSetChanged()` calls.
 
@@ -1424,7 +1418,7 @@ After the search, the holder is bound if `holder.isBound()` is false, or `holder
 **What blocks recycling.** `recycleViewHolderInternal()` normally cannot recycle a holder when:
 
 - `holder.isRecyclable()` is false (`setIsRecyclable(false)` was called and not balanced), or
-- `holder.itemView.hasTransientState()` is true — which a running `ViewPropertyAnimator` or an active `TextView` selection sets.
+- `holder.itemView.hasTransientState()` is true — commonly because an animation or widget-specific transient operation is active.
 
 For transient state, `Adapter.onFailedToRecycleView()` can explicitly opt into recycling. Otherwise a running item animation commonly excludes the holder until the state clears, which can make creation spike.
 
@@ -1432,7 +1426,7 @@ For transient state, `Adapter.onFailedToRecycleView()` can explicitly opt into r
 
 ### 5 · Example
 
-**Trace: `LinearLayoutManager`, vertical, ~8 rows visible, `setItemViewCacheSize` left at the default 2.**
+**Illustrative trace:** vertical `LinearLayoutManager`, ~8 rows visible, requested cache size 2, no updates or stable IDs, and prefetch ignored so the tier transitions are visible.
 
 | Action | Tier consulted | `onCreateViewHolder`? | `onBindViewHolder`? |
 |---|---|---|---|
@@ -1521,7 +1515,7 @@ class CarouselRowViewHolder(
 
 | Situation | Do this | Instead of |
 |---|---|---|
-| Short list the user scrolls back and forth | raise `setItemViewCacheSize` to ~4–6 | raising the pool size |
+| Repeat back-scrolls show avoidable binds | raise `setItemViewCacheSize` modestly, then remeasure memory/binds | blindly raising the pool size |
 | Nested horizontal carousels of the same row type | shared `RecycledViewPool` + `recycleChildrenOnDetach = true` | per-carousel pools |
 | Many rows of one type in a long list | `setMaxRecycledViews(type, n)` above the default 5 | increasing the item view cache |
 | Image-heavy rows | keep the cache small; cancel loads in `onViewRecycled` | a large item view cache |
@@ -1548,7 +1542,7 @@ class CarouselRowViewHolder(
 ## RecyclerView performance
 
 ### 1 · In one line
-Scrolling jank in a `RecyclerView` is almost always one of five things: inflation on the bind path, non-idempotent binds forcing full rebinds, `notifyDataSetChanged()`, blocked recycling, or a `RecyclerView` measured with an `UNSPECIFIED` spec.
+Common RecyclerView jank sources are creation/inflation during scroll, expensive or redundant binds, coarse updates, blocked recycling, and unbounded measurement.
 
 ### 2 · The problem it solves
 The frame budget is 16.6 ms at 60 Hz and **8.3 ms at 120 Hz**, and during a scroll that budget must cover: the `LayoutManager`'s layout of newly-visible rows, `onCreateViewHolder` for anything not cached, `onBindViewHolder` for everything from the pool, `ItemDecoration.getItemOffsets` for every child, the draw pass, and whatever else the app is doing. A single 12 ms inflate in the middle of that drops a frame that the user perceives as a stutter exactly when their finger is on the screen.
@@ -1570,7 +1564,7 @@ Payloads exist for a different reason: a "like count changed" update should not 
 
 **`getItemViewType`.** The pool's key. Too many types fragments the pool (each type has its own 5-slot bucket); too few forces conditional binding that is harder to keep idempotent.
 
-**`setHasFixedSize(true)`.** Tells `RecyclerView` that adapter content changes cannot change the `RecyclerView`'s own bounds, so `onItemsChanged` can skip `requestLayout()` and go straight to a child-layout update. Valid only when the `RecyclerView`'s size is fixed by its own layout params or parent — **never** with `wrap_content` height.
+**`setHasFixedSize(true)`.** Tells `RecyclerView` that adapter content changes cannot change the RecyclerView's own bounds, allowing an update fast path. Use it only when the parent/layout contract fixes those bounds; do not use it for a `wrap_content` dimension that genuinely depends on adapter content.
 
 **`GapWorker`.** A thread-local `Runnable` posted during scrolling. It collects targets from `LayoutManager.collectAdjacentPrefetchPositions(dx, dy, state, registry)`, plus `collectInitialPrefetchPositions` for nested RecyclerViews about to appear. Its task comparator puts non-null tasks first, then immediate tasks, then higher view velocity, then shorter item distance. Non-immediate work is deadline-checked using pool timing averages; immediate work uses `FOREVER_NS`. Prefetched holders land in `mCachedViews` or the pool.
 
@@ -1627,9 +1621,8 @@ recyclerView.apply {
     // Safe ONLY because this RecyclerView's height is match_parent, independent of content.
     setHasFixedSize(true)
 
-    // Oscillating scroll is common in feeds; 6 cached holders avoids most rebinds.
-    // Measure the memory cost first if rows hold large bitmaps.
-    setItemViewCacheSize(6)
+    // Keep the default cache until a trace proves repeat binds are material.
+    // Any larger value must be justified against retained row/image memory.
 
     // Live-updating rows (prices, timers) flicker with the default change animation.
     itemAnimator = DefaultItemAnimator().apply { supportsChangeAnimations = false }
@@ -1660,10 +1653,10 @@ recyclerView.adapter = ConcatAdapter(ProfileHeaderAdapter(profile), postAdapter)
 ### 6 · ⚠️ Caveats & gotchas
 - The 3-arg `onBindViewHolder` **must** call `super` (or the 2-arg form) when `payloads` is empty, or full binds silently stop happening.
 - `getChangePayload` is only consulted when `areItemsTheSame` is `true` **and** `areContentsTheSame` is `false`. If `areContentsTheSame` is wrong, payloads never fire.
-- `setHasFixedSize(true)` on a `wrap_content` `RecyclerView` produces items that overlap or never appear after a data change — and no error.
+- A false `setHasFixedSize(true)` assertion can leave the RecyclerView or parent with stale bounds after data changes, with no API error explaining the mismatch.
 - `setItemViewCacheSize(20)` on an image-heavy list retains 20 bound rows with their bitmaps. Measure the heap before shipping it.
 - Prefetch only helps when `onCreateViewHolder`/`onBindViewHolder` are fast. A 15 ms immediate bind may be forced with `FOREVER_NS` and move jank earlier rather than remove it; fix the bind.
-- `setInitialPrefetchItemCount` on the **outer** list does nothing. It belongs on the inner (nested) `LinearLayoutManager`.
+- Setting `initialPrefetchItemCount` on the outer manager does not configure an inner carousel. Set it on each nested `LinearLayoutManager` whose first visible items should be prepared with the outer row.
 - Running a `ViewPropertyAnimator` on an item view sets transient state and removes that holder from recycling until the animation ends or is cancelled.
 - Reading `SharedPreferences`, formatting dates with a fresh `SimpleDateFormat`, or doing string concatenation inside `onBindViewHolder` are all real, measurable, per-row costs. Precompute them into the item model.
 
@@ -2050,8 +2043,8 @@ private class ArchiveSwipeCallback(
 - **`ItemTouchHelper` + `ListAdapter` fight each other.** During a drag, `onMove()` calls `notifyItemMoved()` — a synchronous, manual notification. `ListAdapter`'s `AsyncListDiffer` knows nothing about it, so the next `submitList()` diffs from a stale snapshot and either reverts the move or animates a phantom. The fix is to keep the drag in a local mutable list, suppress `submitList()` while a drag is in flight, and only submit the final order on `clearView()`.
 - **`ItemDecoration.getItemOffsets()` runs on every measure of every child.** Allocating a `Paint`, a `Rect`, or reading a dimension resource in there costs you frames. Hoist everything into the decoration's constructor.
 - **`StaggeredGridLayoutManager` re-shuffles.** With `GAP_HANDLING_MOVE_ITEMS_BETWEEN_SPANS`, items visibly jump lanes after a removal or a rotation. It is not a bug; it is the gap strategy doing its job. If the jumping is unacceptable, use `GAP_HANDLING_NONE` and accept the holes.
-- **Nested `RecyclerView`s do not share a pool automatically.** Each inner list gets its own `RecycledViewPool`, so a vertical list of 20 horizontal carousels inflates 20 separate sets of item views. Call `innerList.setRecycledViewPool(sharedPool)` — and if you do, `isolateViewTypes` on any `ConcatAdapter` inside becomes critical, or types collide.
-- **`SnapHelper.attachToRecyclerView()` throws if you attach it twice** to different RecyclerViews without detaching (`attachToRecyclerView(null)`) first.
+- **Nested `RecyclerView`s do not share a pool automatically.** Give compatible inner lists the same `RecycledViewPool`. `ConcatAdapter.isolateViewTypes` prevents collisions among children of one ConcatAdapter, but it does not create a process-wide type namespace across separate adapters sharing a pool; the emitted numeric types must still map to compatible holders.
+- **A RecyclerView can have only one `OnFlingListener`.** Moving the same `SnapHelper` to another RecyclerView detaches it from the old one automatically; attachment throws when the destination already has a different fling listener.
 - **`findLastVisibleItemPosition()` describes currently laid-out children.** It is not a promise about pending adapter updates or the next layout; do not use it as durable data identity.
 
 ### 7 · 🧠 Misconceptions
@@ -2230,7 +2223,7 @@ class ListingController(
 
 ### 6 · ⚠️ Caveats & gotchas
 
-- **Every model needs a stable, unique id.** Duplicate ids throw at build time (`IllegalStateException`); missing ids on a model added conditionally cause items to be treated as different objects and re-created. `id(prefix, entityId)` with a domain id is the safe pattern; `id(index)` is a bug waiting for the first insertion.
+- **Every model needs a stable, unique id.** Duplicate ids throw during a model build (`IllegalStateException`); position-derived ids make identity shift on insertion. Use a domain id, optionally namespaced with `id(prefix, entityId)`.
 - **Lambdas break `equals` unless marked `DoNotHash`.** A `{ onShare() }` literal is a fresh instance on every `buildModels()`, so the generated `equals` returns false and every model rebinds on every state change. This is the single most common Epoxy performance bug.
 - **`buildModels()` runs a lot.** It must be pure and cheap: no I/O, no formatting-heavy work, no allocation of large objects. Any expensive derivation belongs in the ViewModel, before `setData()`.
 - **Build-time cost is real.** Epoxy generates code across the model layer. Its KAPT path incurs stub-generation overhead; KSP/KSP2 avoids that path for supported model styles, but not for Epoxy's Data Binding-backed models.
@@ -2276,7 +2269,7 @@ class ListingController(
 - Log inside `bind()`/`unbind()` with the model id. Bind calls firing on models whose data did not change is the `DoNotHash` bug, visible in one scroll.
 - Enable Epoxy's debug logging on the controller (`setDebugLoggingEnabled(true)` in debug builds) to print the diff operations — insertions, removals, moves and changes — per build.
 - Perfetto: trace `buildModels()` explicitly if needed, then correlate updates with `RV onBindViewHolder type=0x…` slices to see whether the diff avoided rebinds.
-- Build-time impact: `./gradlew assembleDebug --scan` (or `-Dorg.gradle.debug` profiling) and look at the annotation-processing task duration for the UI module before and after.
+- Build-time impact: run `./gradlew assembleDebug --scan` or `--profile` and compare the Epoxy KSP/KAPT task duration for the UI module.
 - Generated sources land in the module's build output under the KSP/KAPT generated directory — read the generated `*Model_` to confirm which fields participate in `equals`.
 
 ### 11 · 📚 References
@@ -2300,7 +2293,7 @@ Lottie takes an After Effects animation exported as JSON by the Bodymovin plugin
 
 Before Lottie, a designer's After Effects composition reached Android in one of three degraded forms: a video (huge, opaque background, no interactivity), a GIF or frame-by-frame PNG sequence (enormous APK cost, no scaling, banded colours), or a hand-reimplementation by an engineer (days of work, never quite matching, re-done for every tweak). `AnimatedVectorDrawable` could express vector motion but authoring it meant writing XML path data and object animators by hand — no designer tool exported to it usefully.
 
-Lottie removes the translation step entirely. The designer's `.aep` composition is exported by Bodymovin to a JSON description of layers, shapes, transforms and keyframes. Lottie parses that JSON at runtime and renders it with vector drawing primitives. The animation is resolution-independent, small (kilobytes), supports transparency, and can be scrubbed, reversed, looped, tinted and driven by app state.
+Lottie removes most hand-translation. Bodymovin exports the `.aep` composition to a description of layers, shapes, transforms, keyframes, and optional image/font assets. Vector-only exports scale cleanly and are often small; embedded raster assets and excessive keyframes remove those advantages. Playback remains scrubbable, reversible, loopable, and state-driven.
 
 ### 3 · Why it was designed this way
 
@@ -2403,8 +2396,8 @@ fun CheckoutSuccessAnimation(
 ### 6 · ⚠️ Caveats & gotchas
 
 - **JSON size is APK size and parse time.** A carelessly exported composition can be megabytes: designers leave in hidden layers, uncompressed embedded bitmaps, and thousands of auto-generated keyframes from a converted raster sequence. Always inspect the file size and layer count before shipping; ask for a re-export rather than accepting a 3 MB "animation".
-- **Layer and path count drive per-frame cost, not file size alone.** Every visible shape is `Path` construction plus a `drawPath` per frame. A 60-layer composition at 60 fps is thousands of draw calls per second.
-- **Masks and mattes force `saveLayer()`.** Each one allocates an off-screen buffer and costs a full-surface blend. A composition with several matted layers can miss frame budget on mid-range devices even though it "looks simple".
+- **Layer and path complexity drive per-frame cost, not file size alone.** Static geometry can be cached, but animated properties/paths must be evaluated and visible content still produces Canvas work each frame.
+- **Masks and mattes use off-screen layer compositing.** Their buffers/blends add fill and memory cost over the affected bounds, so several large masked or matted layers can miss frame budget despite simple-looking artwork.
 - **Hardware vs software is composition- and device-dependent.** Hardware is generally faster. Software mode rasterises through Lottie's bitmap path and can win for some mask/matte-heavy compositions, but an animation still redraws as progress changes — the work is not done "once." `RenderMode.AUTOMATIC` uses heuristics (including mask/matte count and old-API limitations); benchmark before overriding it.
 - **Merge paths are experimental and off by default.** They use API-19+ path operations and are not restricted to software rendering. In Views call `enableMergePathsForKitKatAndAbove(true)` (or the corresponding XML attribute); in Compose pass `enableMergePaths = true` to `LottieAnimation`. Enable them only for assets that need them and verify the output.
 - **Infinite background animations are a battery and jank tax.** A looping animation keeps a `Choreographer` callback and the whole draw pipeline awake indefinitely. Pause it when the view is not visible — and in a RecyclerView item, pause in `onViewDetachedFromWindow`.
@@ -2415,7 +2408,7 @@ fun CheckoutSuccessAnimation(
 
 ### 7 · 🧠 Misconceptions
 
-- **"Lottie renders a video."** It renders vectors on a `Canvas`, frame by frame, from a description. There is no decoded frame buffer; that is why it scales losslessly and stays tiny.
+- **"Lottie renders a video."** It evaluates a composition and issues Canvas drawing operations each frame; image layers may still draw decoded bitmaps. It does not decode a video frame stream, and only the vector portions scale losslessly.
 - **"Lottie is always cheaper than a GIF."** Cheaper in *bytes*, usually. Not necessarily cheaper in *CPU/GPU per frame* — a complex composition with mattes can cost far more per frame than blitting decoded bitmaps.
 - **"It runs on the GPU, so it's free."** Path rasterisation is real work, and every mask/matte adds an off-screen layer. Hardware acceleration changes where the work happens, not whether it happens.
 - **"`AnimatedVectorDrawable` is obsolete."** For a small, engineer-authored, state-driven icon transition (play↔pause, hamburger↔back, checkbox tick), AVD is smaller, has zero dependencies, integrates with drawable state and is cheaper per frame. Lottie wins when a *designer* authors the motion and it is non-trivial.
@@ -2427,7 +2420,7 @@ fun CheckoutSuccessAnimation(
 | ✅ Advantage | ❌ Real cost |
 | --- | --- |
 | Designer-authored motion ships as an asset — no engineer reimplementation | Quality depends entirely on export hygiene; a bad export is a performance incident |
-| Kilobytes instead of megabytes, resolution-independent, alpha-preserving | Per-frame path rasterisation cost scales with layer/path count |
+| Vector-only exports can be compact, scalable, and alpha-preserving | Embedded images/keyframe bloat erase the size benefit; path cost scales with complexity |
 | Same JSON on Android, iOS, Web — one source of truth | Feature gaps remain; 3D support is explicitly initial rather than complete |
 | Scrubbable, reversible, speed-controllable, state-drivable | Mixing manual `progress` with the animator produces fighting updates |
 | Runtime tinting/retargeting via `KeyPath` + `addValueCallback` | `KeyPath` strings are stringly-typed against the designer's layer names — renames break silently |
@@ -2486,7 +2479,7 @@ Each of these exists because a common UI pattern was otherwise a pile of manual 
 
 ### 3 · Why it was designed this way
 
-**`ViewPager2` is a `RecyclerView`.** Rather than write a third recycling engine, the team built `ViewPager2` as a `RecyclerView` with a `LinearLayoutManager` and a `PagerSnapHelper`. That one decision gave it RTL support, vertical orientation, `DiffUtil` updates, and `RecycledViewPool` sharing for free — all of which `ViewPager` could never get. `FragmentStateAdapter` replaces `FragmentStatePagerAdapter` with correct lifecycle handling (`Lifecycle.State.RESUMED` only for the current page).
+**`ViewPager2` is built on RecyclerView.** Its internal RecyclerView, layout manager, and snap helper provide RTL/vertical orientation, recycling, and granular adapter updates without a separate pager engine. `FragmentStateAdapter` replaces `FragmentStatePagerAdapter` and caps non-primary fragments below `RESUMED`.
 
 **`MotionLayout` extends `ConstraintLayout`** because the whole idea is to interpolate between two `ConstraintSet`s. Motion becomes "the layout at 0% and the layout at 100%, plus optional `KeyFrame`s in between" — a declaration, not a script.
 
@@ -2574,8 +2567,13 @@ class HelpCentreActivity : AppCompatActivity() {
             override fun shouldOverrideUrlLoading(
                 view: WebView,
                 request: WebResourceRequest,
-            ): Boolean {
-                val uri = request.url
+            ): Boolean = handleNavigation(request.url)
+
+            @Suppress("DEPRECATION")
+            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
+                handleNavigation(Uri.parse(url))
+
+            private fun handleNavigation(uri: Uri): Boolean {
                 // Only our exact HTTPS origin may stay in this WebView.
                 if (isAppAssetUri(uri)) {
                     return false
@@ -2625,7 +2623,7 @@ class HelpSectionAdapter(activity: FragmentActivity) : FragmentStateAdapter(acti
 ### 6 · ⚠️ Caveats & gotchas
 
 - **`TabLayoutMediator` does nothing until you call `attach()`.** Forgetting it produces an empty `TabLayout` with no error.
-- **`FragmentStateAdapter` requires stable, unique item ids.** If you override `getItemId()` you must also override `containsItem()`, or removing a page corrupts fragment state restoration.
+- **Dynamic FragmentStateAdapter pages need stable, unique IDs.** The default position IDs suit a static page set; for removals/reordering, override both `getItemId()` and `containsItem()` consistently.
 - **Nesting a `ViewPager2` inside another horizontally-scrolling parent** re-creates the scroll-inside-scroll conflict from the touch-dispatch section; you need `requestDisallowInterceptTouchEvent` or the inner page's own interception logic.
 - **`offscreenPageLimit` multiplies memory.** Setting it to 3 keeps seven pages alive. Only do it when a page is genuinely too expensive to recreate.
 - **`MotionLayout` and `RecyclerView` scroll interplay is fragile.** A `MotionLayout` driving a collapsing header from a nested list needs the list marked as the motion target correctly; getting it wrong produces a header that jitters or refuses to collapse. `CoordinatorLayout` + `AppBarLayout` remains the more predictable choice for the plain collapsing-toolbar case.
@@ -2633,8 +2631,8 @@ class HelpSectionAdapter(activity: FragmentActivity) : FragmentStateAdapter(acti
 - **`Behavior.onDependentViewChanged()` runs during layout.** Doing anything heavy — or calling `requestLayout()` on the parent — invites layout loops.
 - **`addJavascriptInterface` is exposed to every frame in the WebView and does not provide a trustworthy caller-origin parameter.** Do not claim you can validate origin inside each annotated call. Keep the WebView restricted to trusted content and a minimal API, or prefer `WebViewCompat.addWebMessageListener` with explicit `allowedOriginRules` where supported.
 - **`shouldOverrideUrlLoading` is not a security boundary on its own.** It does not cover subresources, iframes, or XHR. Also validate in `shouldInterceptRequest`, and never rely on string prefixes (`https://example.com.evil.test` passes a naive test) — parse and compare scheme, host, and port.
-- **`setWebContentsDebuggingEnabled(true)` in a release build is a full remote-inspection backdoor.** Always gate it on `BuildConfig.DEBUG`.
-- **`Toast` from the background is suppressed on API 30+**, and custom `Toast` views are deprecated — use a `Snackbar` inside a `CoordinatorLayout`, which is also what gives you the FAB-lift behaviour.
+- **`setWebContentsDebuggingEnabled(true)` exposes WebView contents to DevTools-capable debugging clients.** Do not enable it in production; gate it on `BuildConfig.DEBUG`.
+- **Toast behaviour is restricted and system-standardised on modern Android**, especially for background apps; custom toast views are deprecated. For contextual feedback in a visible screen, prefer a `Snackbar` (and `CoordinatorLayout` can coordinate it with a FAB).
 
 ### 7 · 🧠 Misconceptions
 
@@ -2649,7 +2647,7 @@ class HelpSectionAdapter(activity: FragmentActivity) : FragmentStateAdapter(acti
 
 | ✅ Advantage | ❌ Real cost |
 | --- | --- |
-| `ViewPager2` gets RTL, vertical paging, `DiffUtil` and pool sharing from RecyclerView | Migration from `ViewPager` is an adapter rewrite; `PagerAdapter` code does not port |
+| `ViewPager2` gets RTL, vertical paging, recycling, and granular updates from RecyclerView | Migration from `ViewPager` is an adapter rewrite; `PagerAdapter` code does not port |
 | `FragmentStateAdapter` handles page lifecycle correctly | `getItemId`/`containsItem` must be overridden together or state restoration breaks |
 | `MotionLayout` expresses complex choreography declaratively | XML-heavy, hard to unit test, and awkward when motion depends on runtime data |
 | `CoordinatorLayout` `Behavior`s ship self-contained (bottom sheet, app bar, FAB) | Custom `Behavior`s run inside layout — easy to create layout loops |
@@ -2808,7 +2806,7 @@ fun DeliveryMap(
 - **Fragments should use `DisposeOnViewTreeLifecycleDestroyed`.** It gives the composition the same deterministic destruction boundary as the Fragment's view, instead of relying on detach timing.
 - **A `ComposeView` added to a window without `ViewTree*Owner`s crashes or misbehaves.** `viewModel()`, `collectAsStateWithLifecycle()` and `rememberSaveable` all need those owners. Views added directly via `WindowManager`, or inside some third-party containers, need them set manually.
 - **`update` is not `LaunchedEffect`.** It runs on the applier thread during the apply phase of recomposition, synchronously, every time a state it reads changes. Doing work there that triggers another state write causes an infinite recomposition loop.
-- **`factory` captures.** Anything captured in the `factory` lambda lives as long as the view does. Capturing a ViewModel or a Fragment in `factory` is how you leak across the boundary in the *other* direction.
+- **Capture lifetime still matters.** Listeners installed on the hosted View can retain captured objects until reset/release. A ViewModel reference is not inherently a leak, but capturing a Fragment view, binding, or short-lived Activity object can be.
 - **`onRelease` is the final-reuse boundary.** It is invoked when that View instance has exited the composition hierarchy and will not be reused, so free its resources there. It is not an Activity/Fragment pause callback; use lifecycle observation as well when a resource must stop earlier.
 - **Compose inside RecyclerView items is not free.** Even with pooling honoured, each item hosts its own composition. Nested `LazyColumn`-in-`RecyclerView`-in-`ComposeView` stacks are a known performance trap; measure before shipping a list where every row is a `ComposeView`.
 - **A Compose scrollable under `CoordinatorLayout` needs the interop connection.** Apply `Modifier.nestedScroll(rememberNestedScrollInteropConnection())` or the View app bar will not consume its scroll deltas.
@@ -2873,7 +2871,7 @@ See `04-compose-internals-and-state.md` for what happens inside the composition 
 | Component | Pattern | Why it qualifies | Participants |
 | --- | --- | --- | --- |
 | `View` / `ViewGroup` hierarchy | [Composite](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#composite) ✅ | `ViewGroup` *is-a* `View` and contains `View`s, so measure/layout/draw/touch recurse uniformly over leaves and containers with one interface. | Component = `View`, Composite = `ViewGroup`, Leaf = `TextView`/`ImageView`, Client = `ViewRootImpl` |
-| Touch dispatch chain | [Chain of Responsibility](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#chain-of-responsibility) ✅ | An event travels down the tree offering each `ViewGroup` a chance to intercept, then bubbles up offering each ancestor a chance to consume; the first `true` stops the chain. | Handlers = each `ViewGroup`/`View`, Request = `MotionEvent`, Successor link = parent/child edge, Terminator = `onTouchEvent` returning `true` |
+| Touch dispatch chain | [Chain of Responsibility](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#chain-of-responsibility) ✅ | Recursive `dispatchTouchEvent` offers the request to eligible descendants while each ancestor can intercept or fall back to its own handler; a handled stream establishes the touch target. | Handlers = each `ViewGroup`/`View`, Request = `MotionEvent`, Successor link = parent/child edge, Terminator = a handler returning `true` |
 | `RecyclerView.LayoutManager` | [Strategy](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#strategy) ✅ | Positioning is a swappable algorithm object; `RecyclerView` keeps recycling and delegates all geometry. Swap linear→grid at runtime with no widget change. | Context = `RecyclerView`, Strategy = `LayoutManager`, Concrete = `LinearLayoutManager`/`GridLayoutManager`/`StaggeredGridLayoutManager` |
 | `RecycledViewPool` | [Object Pool](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md#object-pool) ✅ | Expensive `ViewHolder`s are kept for reuse instead of being garbage-collected, with an explicit per-type capacity and an explicit return path. | Pool = `RecycledViewPool`, Reusable = `ViewHolder`, Client = `Recycler`, Capacity policy = `setMaxRecycledViews(type, n)` |
 | `RecyclerView.Adapter` | [Adapter](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#adapter) ❌ **not** GoF Adapter | It does not make an incompatible interface usable by a client — nothing is being adapted *to* an expected interface. It creates view holders on demand and binds data into them. Closest fit is [Factory Method](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md#factory-method) for `onCreateViewHolder` plus a data-source/binder role for `onBindViewHolder`. Name is historical (`ListAdapter` in `android.widget`). | Creator = `Adapter`, Factory method = `onCreateViewHolder`, Product = `ViewHolder`, Binder = `onBindViewHolder`, Data source = the backing list |
@@ -2921,7 +2919,7 @@ The default is `DisposeOnDetachedFromWindowOrReleasedFromPool`: it preserves com
 Look first for custom touch code that calls `requestDisallowInterceptTouchEvent(true)` on `DOWN` or before horizontal intent exceeds slop. A horizontal RecyclerView's own drag detection is axis-aware, but an item listener or wrapper can lock out the vertical ancestor too early. Disallow interception only after horizontal delta dominates, reset gesture state on `UP`/`CANCEL`, and remember that the framework also clears the disallow flag on the next `DOWN`.
 
 **9. Two nested RecyclerViews with the same row layout still inflate hundreds of views. Why, and what is the fix?**
-Every `RecyclerView` creates its own `RecycledViewPool`, so N carousels means N pools and no sharing. The fix is `innerRecyclerView.setRecycledViewPool(sharedPool)` with a pool held by the outer adapter or the fragment. Two follow-through requirements: view types must be globally consistent across the sharing lists (a `ConcatAdapter` with `isolateViewTypes = true` will keep them separate — usually what you want, but it defeats sharing if you assumed otherwise), and the pool's per-type capacity default of 5 is often too small for a shared pool, so raise it with `setMaxRecycledViews(type, n)`.
+Every RecyclerView starts with its own pool, so N carousels do not share holders by default. Give compatible inner lists one pool, ensure each numeric view type denotes the same holder/layout contract across all participating adapters (including separate ConcatAdapter instances), and tune the per-type default maximum of 5 only if measurements show misses.
 
 **10. Why did Google discourage Data Binding after promoting it, and what is the honest technical case?**
 Three reasons, all real. **Build/generated-code cost**: Data Binding adds layout-expression compilation and has no KSP path; measure its actual tasks rather than claiming AGP 9 automatically applies the ordinary Kotlin KAPT plugin to the module. Separate processors that still need KAPT use `com.android.legacy-kapt` with built-in Kotlin. **Opaque errors**: expression mistakes surface in generated code. **Logic in XML**: expressions are hard to test, debug, and refactor. View Binding preserves typed references with a much smaller mechanism, while Compose supplies declarative UI in Kotlin. Kotlin synthetics were removed; Data Binding remains supported but de-emphasised.
@@ -2930,22 +2928,22 @@ Three reasons, all real. **Build/generated-code cost**: Data Binding adds layout
 The view may have no `android:id`, saving may be disabled, or `onSaveInstanceState()` may return null; hierarchy state is stored in a `SparseArray` keyed by id. Another common bug is failing to wrap and restore `superState`, or shipping a malformed `CREATOR`. A loader-aware constructor plus `Parcelable.ClassLoaderCreator` is the robust form when nested parcelables may need the correct class loader, but a plain correct `Creator` is not inherently broken. Duplicate child ids can also overwrite one another.
 
 **12. When is Lottie the wrong tool, and what makes `AnimatedVectorDrawable` better in those cases?**
-Lottie is right when a *designer* authors non-trivial motion in After Effects and you want it to ship as an asset. It is wrong for small, engineer-authored, state-driven transitions — a play↔pause morph, a hamburger↔back arrow, a checkbox tick. For those, `AnimatedVectorDrawable` is a few kilobytes, has no dependency, integrates with drawable state (so it responds to `selected`/`checked` automatically), and costs far less per frame than parsing a composition and evaluating keyframe trees. The deciding question is authorship, not complexity: if an engineer would express it in five lines of `animate*AsState` or an `ObjectAnimator`, Lottie is overhead plus a maintenance dependency.
+Lottie is right when a designer authors non-trivial motion in After Effects and you want it to ship as an asset. For a small engineer-authored morph, `AnimatedVectorDrawable` has no library dependency and typically less machinery; drive it directly or place it in an animated state-list drawable when state transitions should select animations. If the motion is simpler still, an `ObjectAnimator` or Compose animation is easier to own.
 
 **13. A screen migrated to Compose inside a RecyclerView row got *slower*. Why?**
-Each row now hosts its own composition. Even with pooling honoured by the default `ViewCompositionStrategy`, you pay composition setup per holder creation, and the first composition of each row is more expensive than inflating an already-parsed layout. Nested scrolling containers make it worse. The right migration granularity for lists is to replace the **whole list** with a `LazyColumn` in one step, not to put a `ComposeView` in every row. If you must interop at row level, verify the pooling container contract is honoured (`factory`/composition creation should not run on every scroll) before shipping.
+Each row now hosts its own composition and pays composition setup for each created holder; pooling avoids needless disposal but does not remove that cost. Do not assume this is faster or slower than XML without measurement. When feasible, migrating the collection as a whole to `LazyColumn` removes the per-row toolkit boundary. If row-level interop is necessary, verify pooling and benchmark the actual device mix.
 
 **14. Why does disabling change animations sometimes fix "flickering" rows, and what is the real bug you are hiding?**
 `DefaultItemAnimator` runs change animations by cross-fading the old holder against a new one, which requires either a second holder or `setSupportsChangeAnimations(false)`. Flicker appears when you dispatch `notifyItemChanged` for items that did not actually change — usually because `areContentsTheSame` compares object identity, or because a `getChangePayload` opportunity is being missed and the whole row rebinds. Turning animations off makes the symptom invisible while the wasted rebinds continue. Fix the diff first; disable change animations only when the design genuinely calls for instant updates.
 
 **15. Why is `RecyclerView` inside a `ScrollView` catastrophic, and what is the correct structure?**
-Wrapping a `RecyclerView` in a vertically-scrolling parent (or setting `wrap_content` height under an `UNSPECIFIED` spec) makes the RecyclerView measure *all* items to determine its height. Recycling is defeated: every item is inflated and bound at once, so a 500-item list allocates 500 view holders during layout and the screen janks or OOMs. The correct structure is a single `RecyclerView` that owns all scrolling, with the header content expressed as an item view type or a `ConcatAdapter` section. If you truly need nested scrolling containers with different content, `NestedScrollView` with `isNestedScrollingEnabled` is a compromise that still measures everything — it fixes the touch conflict, not the measurement explosion.
+Wrapping a `RecyclerView` in a vertically scrolling parent with content-dependent height can give it an unbounded vertical spec, causing the layout manager to lay out the full adapter to report height. The correct structure is usually one RecyclerView with header/content sections (for example, `ConcatAdapter`). Disabling nested scrolling on the child may change gesture feel, but it does not fix unbounded measurement.
 
 ---
 
 ## ✅ Best practices checklist
 
-- 🔴 Never nest weighted `LinearLayout`s more than one level deep — flatten to `ConstraintLayout`; each nesting level multiplies measure passes.
+- 🔴 Avoid nested weighted `LinearLayout`s where weighted children are measured in both passes (`AT_MOST`/`UNSPECIFIED` or non-zero base sizes); those calls multiply down the hierarchy.
 - 🔴 Never place a `RecyclerView` inside a `ScrollView`, and never give it `wrap_content` height under an unbounded parent — it measures every item and defeats recycling.
 - 🔴 Make `onBindViewHolder` **total and idempotent**: assign every mutable property on every bind, with no bare `if` and no `else`-less conditional state.
 - 🔴 Read `bindingAdapterPosition` (or `absoluteAdapterPosition` for a `ConcatAdapter`'s merged index) at click time; never capture the `position` parameter in a listener.
@@ -2954,7 +2952,7 @@ Wrapping a `RecyclerView` in a vertically-scrolling parent (or setting `wrap_con
 - 🔴 Give any custom view that saves state an `android:id`, or its `onSaveInstanceState` result is silently discarded.
 - 🔴 Always `recycle()` a `TypedArray` from `obtainStyledAttributes` (or use `use { }`).
 - 🔴 Avoid `addJavascriptInterface`; it exposes the object to every frame without trustworthy caller-origin data. Prefer an origin-scoped Web Message listener or strictly trusted content.
-- 🔴 Gate `WebView.setWebContentsDebuggingEnabled` on `BuildConfig.DEBUG`; it is full remote DevTools access.
+- 🔴 Gate `WebView.setWebContentsDebuggingEnabled` on `BuildConfig.DEBUG`; it enables DevTools inspection of WebView contents.
 - 🔴 Never load third-party or user-supplied URLs, or run OAuth flows, in an in-app `WebView` — use Custom Tabs.
 - 🔴 Submit a genuinely new list to `ListAdapter`/`AsyncListDiffer`; in-place mutation makes `DiffUtil` report no changes.
 - 🔴 Allocate nothing in `onDraw`, `onMeasure`, `onLayout` or `getItemOffsets` — hoist `Paint`, `Rect`, `Path` and formatters into the constructor.
@@ -2963,7 +2961,7 @@ Wrapping a `RecyclerView` in a vertically-scrolling parent (or setting `wrap_con
 - 🟠 Reach for `merge` when an included layout's root would duplicate its parent's container type.
 - 🟠 Set `setHasStableIds(true)` only when the ids are genuinely stable and unique; a wrong id is worse than no id.
 - 🟠 Use `getChangePayload` for partial binds on rows where only one field changes frequently (a like count, a progress bar).
-- 🟠 Share a `RecycledViewPool` across nested lists that use identical row layouts, and raise `setMaxRecycledViews` above the default when you do.
+- 🟠 Share a `RecycledViewPool` only across lists with compatible numeric view-type contracts; raise per-type limits only after measuring misses.
 - 🟠 Enable `isSpanIndexCacheEnabled` on any `GridLayoutManager` with a non-trivial `SpanSizeLookup`.
 - 🟠 Suppress `submitList` while an `ItemTouchHelper` drag is in flight, and submit the final order on `clearView`.
 - 🟠 Set `setHasFixedSize(true)` only when the RecyclerView's own dimensions genuinely cannot change with content.

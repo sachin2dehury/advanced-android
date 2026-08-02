@@ -68,7 +68,7 @@ Two constraints forced the design.
 4. `KillApplicationHandler` calls `ActivityManager.getService().handleApplicationCrash(...)` with an `ApplicationErrorReport.ParcelableCrashInfo`. `AppErrors` in `system_server` decides whether to show the "app keeps stopping" dialog, writes a `data_app_crash` DropBox entry, and stores an `ApplicationExitInfo` record with `REASON_CRASH`.
 5. The handler then calls `Process.killProcess(Process.myPid())` and `System.exit(10)`.
 
-**Why chaining is not optional.** If you install a handler that does not forward, steps 4–5 do not run through the platform handler. Correct AMS attribution and process termination are no longer guaranteed, every SDK installed before you is disabled, and the process may linger with a dead main thread. `Runtime.getRuntime().halt(10)` is a last resort only when there is no previous handler: unlike `System.exit()`, it skips shutdown hooks, which is what you want when state is already unsound.
+**Why chaining is not optional.** If you install a handler that does not forward, steps 4–5 do not run through the platform handler. Correct AMS attribution and process termination are no longer guaranteed, every SDK installed before you is disabled, and the process may linger with a dead main thread. Delegate first; `Runtime.getRuntime().halt(10)` is only the last resort when the previous handler is absent, throws, or unexpectedly returns. Unlike `System.exit()`, it skips shutdown hooks, which is what you want when state is already unsound.
 
 **The native path.** libc's `debuggerd_init` installs handlers for `SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP`, and `SIGSYS` in *every* process, on an alternate signal stack (`sigaltstack`) so a stack overflow can still be reported. The handler does almost nothing in-process: it hands off to a separate `crash_dump` process which `ptrace`-attaches, unwinds the crashing thread out-of-process, and writes a **tombstone** to `/data/tombstones/`. Out-of-process unwinding is the whole point — after memory corruption, in-process unwinding is exactly the code least likely to work.
 
@@ -553,7 +553,16 @@ Useful accessors beyond `getReason()`: `getTimestamp()`, `getImportance()` (was 
 ```kotlin
 enum class ExitTraceFormat { ANR_TEXT, NATIVE_TOMBSTONE_PROTO }
 
+data class ExitKey(
+    val timestampMs: Long,
+    val pid: Int,
+    val processName: String,
+    val reasonCode: Int,
+    val status: Int,
+)
+
 data class ExitEvent(
+    val key: ExitKey,
     val timestampMs: Long,
     val pid: Int,
     val processName: String,
@@ -577,7 +586,7 @@ class ExitReporter(private val context: Context, private val prefs: DataStore<Pr
 
     private val lastSeen = longPreferencesKey("last_exit_timestamp")
 
-    /** Read at startup. Advance the cursor only after [events] are durably queued. */
+    /** Read at startup. Advance the cursor only after the returned events are durably queued. */
     suspend fun readNewExits(): ExitBatch = withContext(Dispatchers.IO) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return@withContext ExitBatch(emptyList(), null)
@@ -616,6 +625,13 @@ class ExitReporter(private val context: Context, private val prefs: DataStore<Pr
             info.traceInputStream?.use { readAtMost(it, 64 * 1024) }
         }
         return ExitEvent(
+            key = ExitKey(
+                timestampMs = info.timestamp,
+                pid = info.pid,
+                processName = info.processName,
+                reasonCode = info.reason,
+                status = info.status,
+            ),
             timestampMs = info.timestamp,
             pid = info.pid,
             processName = info.processName,
@@ -685,7 +701,7 @@ fun onScreenEntered(context: Context, screen: String, sessionId: String) {
 }
 ```
 
-Persist `ExitBatch.events` to a local queue before calling `markPersisted`; advancing the watermark first creates a loss window if the process dies between collection and enqueue. `traceTruncated` is also part of the contract: a truncated ANR text prefix can still help, but a truncated native protobuf must not be handed to a protobuf parser as if it were complete.
+Persist `ExitBatch.events` to an idempotent local queue before calling `markPersisted`; advancing the watermark first creates a loss window if the process dies between collection and enqueue. Use `ExitKey` to deduplicate retries rather than treating the timestamp alone as an event id. `traceTruncated` is also part of the contract: a truncated ANR text prefix can still help, but a truncated native protobuf must not be handed to a protobuf parser as if it were complete.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **`setProcessStateSummary` is capped at 128 bytes** and throws `IllegalArgumentException` above it. Store an id you can join server-side, not the data itself.
@@ -717,7 +733,7 @@ Persist `ExitBatch.events` to a local queue before calling `markPersisted`; adva
 | Use | Avoid / use instead |
 |---|---|
 | As the authoritative "why did we die" signal at startup | As a live crash handler — chain `UncaughtExceptionHandler` for that |
-| To correlate an unclean-shutdown sentinel with a real reason | Sentinel-only crash inference — it cannot distinguish swipe-away from a crash |
+| To correlate a previous-session marker with a real reason | Marker-only crash inference — it cannot distinguish swipe-away from a crash |
 | To measure your true LMK/OOM-kill rate | To measure jank or slow frames — use `JankStats`/Frame Timeline |
 | `setProcessStateSummary` for a joinable session id | Packing user data into the 128-byte summary |
 
@@ -934,14 +950,15 @@ Log.d(TAG, "login ok user=${user.email} token=${session.accessToken} body=$respo
 //          ^ PII               ^ credential          ^ unbounded payload
 // Any user can read this with `adb logcat` over USB or wireless debugging. No root needed.
 
-// 🟢 Release tree: forward structure, never content.
+// 🟢 Release tree: forward only warnings/errors; call-site redaction is still mandatory.
 class CrashReportingTree : Timber.Tree() {
     override fun isLoggable(tag: String?, priority: Int) = priority >= Log.WARN
 
     override fun log(priority: Int, tag: String?, message: String, t: Throwable?) {
         val crashlytics = Firebase.crashlytics
         // Bounded breadcrumb attached to the NEXT crash report; not written to logcat.
-        crashlytics.log(if (tag != null) "$tag: $message" else message)
+        val breadcrumb = if (tag != null) "$tag: $message" else message
+        crashlytics.log(breadcrumb.take(1_024))
         if (priority >= Log.ERROR && t != null) {
             crashlytics.recordException(t)   // queued locally; normally sent on next launch/fatal
         }
@@ -1347,7 +1364,7 @@ The reason it is instructive is that the crash path violates normal engineering 
 |---|---|---|
 | Capture before process death | The process is milliseconds from `SIGKILL` | The handler must write **synchronously**; anything asynchronous will not run |
 | Never crash itself | A throw inside the handler recurses or loses the original failure | `AtomicBoolean` re-entry guard, `try/catch` around everything, no reflection |
-| Minimise and bound allocation | The crash may be an `OutOfMemoryError`; public stack APIs allocate | Preallocate buffers/paths, omit OOM frames, and treat capture as best effort |
+| Minimise and bound allocation | The crash may be an `OutOfMemoryError`; public stack APIs allocate | Preallocate buffers/paths, omit the OOM message/frames, and treat capture as best effort |
 | Bounded write | The user is waiting and the kernel may be busy | Fixed byte budget, one `fsync`, no fallback copying |
 | Survive process death | In-memory queues die with the process | Atomic temp-file + rename, then chain to the previous handler |
 | Work offline | Crashes cluster in bad-connectivity conditions | Upload on next cold start via WorkManager, never in the handler |
@@ -1377,12 +1394,19 @@ class StaticContext(
             buildId = BuildConfig.BUILD_ID,          // see §4.6 — you must declare this yourself
             device = "${Build.MANUFACTURER} ${Build.MODEL}",
             apiLevel = Build.VERSION.SDK_INT,
-            processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                Application.getProcessName()
-            } else {
-                app.packageName
-            },
+            processName = processName(app),
         )
+
+        private fun processName(app: Application): String {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                return Application.getProcessName()
+            }
+            val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            return am.runningAppProcesses
+                ?.firstOrNull { process -> process.pid == android.os.Process.myPid() }
+                ?.processName
+                ?: app.packageName
+        }
     }
 }
 
@@ -1396,19 +1420,22 @@ class CrashSlot(
     val output: FileOutputStream,
 )
 
-class SlotPool(dir: File, count: Int = 1) : Closeable {
+class SlotPool(dir: File, ownerId: String, count: Int = 1) : Closeable {
     private val slots: Array<CrashSlot>
     private val next = AtomicInteger(0)
 
     init {
         require(count > 0)
+        require(ownerId.matches(Regex("[A-Za-z0-9-]{1,64}")))
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Cannot create $dir")
-        // Do not delete *.tmp here: another live app process may have one pre-opened.
-        // Normal-start maintenance may remove abandoned temp files under a retention policy.
+        // Process-scoped ownership avoids unlinking another live process's pre-opened slot.
+        dir.listFiles { file ->
+            file.name.startsWith("$ownerId-") && file.extension == "tmp"
+        }?.forEach { file -> file.delete() }
         val created = ArrayList<CrashSlot>(count)
         try {
             repeat(count) {
-                val id = UUID.randomUUID().toString()
+                val id = "$ownerId-${UUID.randomUUID()}"
                 val tmp = File(dir, "$id.tmp")
                 val target = File(dir, "$id.json")
                 created += CrashSlot(
@@ -1440,6 +1467,7 @@ class SlotPool(dir: File, count: Int = 1) : Closeable {
             } catch (_: IOException) {
                 // Best-effort cleanup for tests or explicit reporter shutdown.
             }
+            slot.tmp.delete()
         }
     }
 }
@@ -1472,7 +1500,7 @@ class AsciiJsonSink(maxBytes: Int) {
         private set
 
     init {
-        // The minimum fallback has capped fields whose worst-case \\uXXXX expansion is ~3 KB.
+        // The minimum fallback has capped fields whose worst-case JSON Unicode expansion is ~3 KB.
         require(maxBytes >= 4 * 1024)
     }
 
@@ -1736,7 +1764,7 @@ Two deliberate choices in `encode`: capture **only the crashing thread** (`Threa
 
 #### 4.3 The handler itself
 
-Consent is copied into an atomic gate during normal execution. The handler does not call a repository, decrypt preferences, or invoke arbitrary app code while the process is failing.
+Consent is copied into an atomic gate during normal execution. The handler does not call a repository, decrypt preferences, or invoke app-provided callbacks while the process is failing.
 
 ```kotlin
 class CrashCollectionGate(initiallyEnabled: Boolean = false) {
@@ -1796,25 +1824,41 @@ class MiniCrashReporter private constructor(
     }
 
     companion object {
+        private val installed = AtomicBoolean(false)
+
         fun install(
             app: Application,
             gate: CrashCollectionGate,
             sessionId: String,
             redactor: TextRedactor,
         ): MiniCrashReporter {
-            val dir = File(app.filesDir, "mini-crashes")
-            val breadcrumbs = BreadcrumbRing(capacity = 128, redactor = redactor)
-            val keys = CustomKeys(maxKeys = 64, redactor = redactor)
-            val reporter = MiniCrashReporter(
-                store = CrashStore(gate, SlotPool(dir), CrashEncoder()),
-                breadcrumbs = breadcrumbs,
-                keys = keys,
-                statics = StaticContext.capture(app),
-                sessionId = sessionId,
-                previous = Thread.getDefaultUncaughtExceptionHandler(),
-            )
-            Thread.setDefaultUncaughtExceptionHandler(reporter)
-            return reporter
+            check(installed.compareAndSet(false, true)) { "MiniCrashReporter already installed" }
+            var slots: SlotPool? = null
+            try {
+                val statics = StaticContext.capture(app)
+                val ownerId = UUID.nameUUIDFromBytes(
+                    statics.processName.toByteArray(Charsets.UTF_8)
+                ).toString()
+                val dir = File(app.filesDir, "mini-crashes")
+                val preparedSlots = SlotPool(dir, ownerId)
+                slots = preparedSlots
+                val breadcrumbs = BreadcrumbRing(capacity = 128, redactor = redactor)
+                val keys = CustomKeys(maxKeys = 64, redactor = redactor)
+                val reporter = MiniCrashReporter(
+                    store = CrashStore(gate, preparedSlots, CrashEncoder()),
+                    breadcrumbs = breadcrumbs,
+                    keys = keys,
+                    statics = statics,
+                    sessionId = sessionId,
+                    previous = Thread.getDefaultUncaughtExceptionHandler(),
+                )
+                Thread.setDefaultUncaughtExceptionHandler(reporter)
+                return reporter
+            } catch (error: Throwable) {
+                slots?.close()
+                installed.set(false)
+                throw error
+            }
         }
     }
 }
@@ -2175,7 +2219,12 @@ class CrashUploadWorker @AssistedInject constructor(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        if (!consent.mayUpload()) {
+        val mayUpload = try {
+            consent.mayUpload()
+        } catch (io: IOException) {
+            return@withContext Result.retry()
+        }
+        if (!mayUpload) {
             queue.deleteAll() // revocation means pending personal data must not remain on disk
             return@withContext Result.success()
         }
@@ -2214,7 +2263,7 @@ class CrashUploadWorker @AssistedInject constructor(
 class ObservabilityApp : Application(), Configuration.Provider {
     @Inject lateinit var workerFactory: HiltWorkerFactory
 
-    // WorkManager 2.9+: Configuration.Provider exposes a property, not a getter method.
+    // The Kotlin API exposes Configuration.Provider as a property.
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()
             .setWorkerFactory(workerFactory)
@@ -2263,6 +2312,7 @@ class RateLimiter(maxEvents: Int, private val windowMs: Long) {
     private val capacity = maxEvents.also { require(it > 0) }
     private val stamps = LongArray(capacity)
     private var index = 0
+    private var size = 0
 
     init {
         require(windowMs > 0)
@@ -2271,9 +2321,10 @@ class RateLimiter(maxEvents: Int, private val windowMs: Long) {
     @Synchronized fun tryAcquire(): Boolean {
         val now = SystemClock.elapsedRealtime()
         val oldest = stamps[index]
-        if (oldest != 0L && now - oldest < windowMs) return false
+        if (size == capacity && now - oldest < windowMs) return false
         stamps[index] = now
         index = (index + 1) % capacity
+        if (size < capacity) size++
         return true
     }
 }
@@ -2485,12 +2536,14 @@ Fingerprinting runs at **upload** time, in the next process, not in the handler 
 
 ### 6 · ⚠️ Caveats & gotchas
 - **The payload is bounded; `fsync` latency is not.** Even a 48 KB write can stall on unhealthy storage, and the process can still be killed mid-write.
-- **The sample reserves one single-use slot.** The global re-entry/concurrency guard records only the first uncaught failure; later concurrent failures chain without competing for the mutable encoder.
-- **A pre-opened slot consumes a file descriptor for the process lifetime.** Close it explicitly in tests or if you support uninstalling the reporter at runtime.
+- **The sample reserves one single-use slot.** The global guard lets only the first uncaught failure touch the mutable encoder. A concurrent second failure delegates immediately and can terminate the process before the first `fsync` finishes, so even this design can lose that report.
+- **A pre-opened slot consumes a file descriptor for the process lifetime.** Process death closes it; tests that construct a `SlotPool` directly must close it.
+- **Temporary-slot cleanup must be process-scoped.** In a multi-process app, unlinking another live process's pre-opened path guarantees that process's later `rename` fails. The sample prefixes slots with a deterministic process owner id and deletes only that owner's leftovers.
 - **Atomic publication depends on `rename(2)` semantics.** Keep tmp and target in the same directory/filesystem and use `Os.rename`, not a contractual assumption about `File.renameTo()`.
 - **Quarantine needs its own retention cap**, or a persistently rejected record becomes a permanent disk leak.
 - **The watchdog thread keeps the process alive in `Thread` accounting** but is a daemon, so it will not block JVM exit; it *will* show up in your own ANR traces, which is confusing until you recognise the name.
 - **Consent must gate the write, not just the upload.** Reports sitting in `filesDir` are personal data on the device.
+- **Revocation is an operation, not a boolean.** Update the atomic crash-path gate, cancel/neutralise scheduled upload, and delete pending, temporary, and quarantined records.
 - **Retention:** delete records older than N days on every start, or a user who is offline for a month accumulates megabytes.
 - **The handler cannot capture ANRs.** Apps cannot read `/data/anr`; API 30+ can retrieve a retained trace only after the process exits through `ApplicationExitInfo`.
 
@@ -2645,7 +2698,21 @@ class FirebaseAnalyticsClient(
 
     override fun setUserProperty(key: String, value: String?) {
         if (!consent.analyticsAllowed()) return
-        delegate.setUserProperty(key, value?.take(36))
+        require(
+            USER_PROPERTY_NAME.matches(key) &&
+                RESERVED_PREFIXES.none { prefix -> key.startsWith(prefix, ignoreCase = true) }
+        ) {
+            "Invalid or reserved Analytics user-property name: $key"
+        }
+        require(value == null || value.length <= 36) {
+            "Analytics user-property values are limited to 36 characters"
+        }
+        delegate.setUserProperty(key, value)
+    }
+
+    private companion object {
+        val USER_PROPERTY_NAME = Regex("[A-Za-z][A-Za-z0-9_]{0,23}")
+        val RESERVED_PREFIXES = listOf("firebase_", "google_", "ga_")
     }
 }
 
@@ -3237,7 +3304,7 @@ flowchart TD
 **A:** The report is written synchronously to disk in the handler and uploaded on the **next cold start**. The crashing process has no time and often no connectivity, and any async work — coroutine, `Handler.post`, WorkManager enqueue — is not guaranteed to run before `SIGKILL`. So the timeline is: crash at 09:00, user reopens at 13:40, upload, processing and grouping, visible at 14:00. The corollary is that a crash so severe that users uninstall instead of reopening is systematically **under**-reported by every SDK — Play Vitals is the only source that sees it.
 
 **Q: `encodeToByteArray().take(MAX)` appears in a crash serialiser under review. What do you say?**
-**A:** It does not compile — `ByteArray.take(n)` returns `List<Byte>` and `OutputStream.write` has no such overload. Fixing the type is not enough: cutting an encoded document at an arbitrary byte can split a multi-byte UTF-8 sequence and always breaks JSON structure, so you have traded a truncated report for an unparseable one. And the `String.take(n)` calls on the fields bound UTF-16 code units, not bytes, so a message with emoji is up to 4× the budget. The fix is to bound the *inputs* and re-encode: drop optional fields in priority order until the encoded document fits, and emit one complete valid `ByteArray`. Encoding non-ASCII as `\uXXXX` makes the budget exact and makes UTF-8 splitting structurally impossible.
+**A:** It does not compile — `ByteArray.take(n)` returns `List<Byte>` and `OutputStream.write` has no such overload. Fixing the type is not enough: cutting an encoded document at an arbitrary byte can split a multi-byte UTF-8 sequence and always breaks JSON structure, so you have traded a truncated report for an unparseable one. And the `String.take(n)` calls on the fields bound UTF-16 code units, not bytes, so a message with emoji is up to 4× the budget. The fix is to bound the *inputs* and re-encode: drop optional fields in priority order until one complete document fits the fixed buffer. Escaping non-ASCII as `\uXXXX` makes the byte accounting exact and makes UTF-8 splitting structurally impossible.
 
 **Q: A team wants to classify "sentinel file still present at startup" as a crash. Why is that wrong?**
 **A:** Because the sentinel survives low-memory kills, `am force-stop`, swipe-away from Recents, reboots, app updates, cached-process reclamation, and the freezer — none of which are crashes. There is also no reliable clean-shutdown callback on Android: `onDestroy()` is not guaranteed and `Application.onTerminate()` is never called on a device. So the sentinel can only prove "we did not observe a clean exit". Use it only as a session marker, then correlate process name/time with `ApplicationExitInfo`: user-requested exits and system/freezer kills are non-crashes; `REASON_ANR`, `REASON_CRASH`, and `REASON_CRASH_NATIVE` are failures; unmatched records stay unknown.
@@ -3258,7 +3325,7 @@ flowchart TD
 
 ## ✅ Best practices checklist
 
-- 🔴 **Chain to the previously installed `UncaughtExceptionHandler`.** Capture, then `previous?.uncaughtException(...) ?: Runtime.getRuntime().halt(10)`. Never swallow.
+- 🔴 **Chain to the previously installed `UncaughtExceptionHandler`.** Capture, delegate, and use `Runtime.halt(10)` only if the delegate is absent, throws, or returns. Never swallow.
 - 🔴 **Archive `mapping.txt` per release** keyed to `versionCode` and a build ID you also bake into `BuildConfig`. Losing it makes that release permanently undecodable.
 - 🔴 **Run the NDK symbol-upload task explicitly in CI** if you ship `.so` files — `assembleRelease` does not, and the ELF build IDs must match the shipped binaries exactly.
 - 🔴 **Never log PII, tokens, auth headers, full URLs with query parameters, or request/response bodies.** `adb logcat` needs no root, and crash breadcrumbs leave the device.
