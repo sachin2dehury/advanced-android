@@ -96,9 +96,13 @@ Thread.setDefaultUncaughtExceptionHandler { _, e ->
                                                   // 3. process lingers with a dead thread
 
 // 🟢 Canonical — decorate, never replace.
+fun interface CrashSink {
+    fun writeSynchronously(thread: Thread, error: Throwable)
+}
+
 class ChainingCrashHandler(
     private val previous: Thread.UncaughtExceptionHandler?,
-    private val store: CrashStore,
+    private val store: CrashSink,
 ) : Thread.UncaughtExceptionHandler {
 
     // A crash inside the crash handler must not recurse forever.
@@ -118,7 +122,7 @@ class ChainingCrashHandler(
     }
 
     companion object {
-        fun install(store: CrashStore) {
+        fun install(store: CrashSink) {
             val previous = Thread.getDefaultUncaughtExceptionHandler()
             Thread.setDefaultUncaughtExceptionHandler(ChainingCrashHandler(previous, store))
         }
@@ -496,69 +500,130 @@ val exits: List<ApplicationExitInfo> = am.getHistoricalProcessExitReasons(null, 
 | `REASON_CRASH_NATIVE` | Fatal signal, tombstone written | API 31+: `getTraceInputStream()` returns the **protobuf tombstone** |
 | `REASON_ANR` | The ANR you cannot otherwise see | `getTraceInputStream()` returns the **text ANR trace** |
 | `REASON_LOW_MEMORY` | Killed by LMKD under memory pressure | Correlate with `getPss()`/`getRss()` on the record |
-| `REASON_SIGNALED` | Killed by a signal (`getStatus()` carries the signal number) | `SIGKILL` (9) from force-stop, swipe-away, or the shell |
+| `REASON_SIGNALED` | Killed by an OS signal (`getStatus()` carries the signal number) | The signal alone does not identify who sent it; do not infer force-stop or swipe-away from `SIGKILL` |
 | `REASON_EXCESSIVE_RESOURCE_USAGE` | System-enforced resource cap | Rare, and always worth a bug |
 | `REASON_USER_REQUESTED` / `REASON_USER_STOPPED` | Task-switcher swipe / user stop | **Normal.** Never count as a crash |
 | `REASON_FREEZER` | Cached-app freezer | Normal on modern releases |
 | `REASON_PACKAGE_UPDATED` / `REASON_PACKAGE_STATE_CHANGE` | Update or component state change | Explains "crash spikes" at release time that are not crashes |
 | `REASON_DEPENDENCY_DIED` | A process this one depended on died | Usually a bound service or provider host |
+| `REASON_MEMORY_LIMITER` (API 37) | Process exceeded a system memory limit | Handle it, but also handle the currently documented Android 17 encoding below |
 | `REASON_OTHER` | Everything else — **read `getDescription()`** | See the Android 17 note below |
 | `REASON_EXIT_SELF` | `System.exit()`/`Runtime.halt()` from your own code | If you see this where you expected `REASON_CRASH`, someone is calling `exit()` in a handler |
 
-> ⚠️ **Android 17 · Memory Limiter.** The Memory Limiter reports kills as **`REASON_OTHER` with `getDescription()` starting `MemoryLimiter:`** (e.g. `MemoryLimiter:AnonSwap`), while the API reference also exposes a **`REASON_MEMORY_LIMITER`** constant. Handle **both**: match the constant when present, and fall back to a description prefix check. Classifying these as generic `REASON_OTHER` will silently understate your memory-kill rate on Android 17 devices.
+> ⚠️ **Android 17 · Memory Limiter.** Current Android 17 behavior documentation says these kills use **`REASON_OTHER`** and a description containing `MemoryLimiter:AnonSwap`; the API 37 reference also exposes **`REASON_MEMORY_LIMITER`**. Handle both encodings. Do not depend on the description's complete format: `getDescription()` is explicitly human-readable and unstable.
 
 Useful accessors beyond `getReason()`: `getTimestamp()`, `getImportance()` (was the app foreground when killed?), `getPss()`/`getRss()`, `getStatus()` (exit status or signal number), `getProcessName()` (multi-process apps), `getDescription()`, and `setProcessStateSummary()`/`getProcessStateSummary()` — a ≤128-byte blob **you** write during normal execution and read back after death.
 
 ### 5 · Example
 ```kotlin
+enum class ExitTraceFormat { ANR_TEXT, NATIVE_TOMBSTONE_PROTO }
+
+data class ExitEvent(
+    val timestampMs: Long,
+    val pid: Int,
+    val processName: String,
+    val reason: String,
+    val importance: Int,
+    val pssKb: Long,
+    val rssKb: Long,
+    val description: String?,
+    val stateSummary: String?,
+    val traceFormat: ExitTraceFormat?,
+    val traceBytes: ByteArray?,
+)
+
 class ExitReporter(private val context: Context, private val prefs: DataStore<Preferences>) {
 
     private val lastSeen = longPreferencesKey("last_exit_timestamp")
 
     /** Call once during app start, off the main thread. Returns only unseen exits. */
-    suspend fun collectNewExits(): List<ExitEvent> {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
+    suspend fun collectNewExits(): List<ExitEvent> = withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return@withContext emptyList()
         val watermark = prefs.data.first()[lastSeen] ?: 0L
         val am = context.getSystemService(ActivityManager::class.java)
 
         val events = am.getHistoricalProcessExitReasons(null, 0, 0)
             .filter { it.timestamp > watermark }           // idempotent across restarts
-            .map { info ->
-                ExitEvent(
-                    timestampMs = info.timestamp,
-                    reason = classify(info),
-                    importance = info.importance,          // RunningAppProcessInfo.IMPORTANCE_*
-                    pssKb = info.pss,
-                    // Whatever we stamped while alive: last screen, last flag set, session id.
-                    stateSummary = info.processStateSummary?.decodeToString(),
-                    // ANR trace (any API 30+) or protobuf tombstone (API 31+, native crash).
-                    trace = if (info.reason == ApplicationExitInfo.REASON_ANR)
-                        info.traceInputStream?.use { it.readBytes().decodeToString().take(64_000) }
-                    else null,
-                )
-            }
+            .sortedBy { it.timestamp }
+            .map(::toEvent)
 
         events.maxOfOrNull { it.timestampMs }?.let { newest ->
             prefs.edit { it[lastSeen] = newest }
         }
-        return events
+        events
     }
 
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun toEvent(info: ApplicationExitInfo): ExitEvent {
+        val traceFormat = when {
+            info.reason == ApplicationExitInfo.REASON_ANR -> ExitTraceFormat.ANR_TEXT
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE ->
+                ExitTraceFormat.NATIVE_TOMBSTONE_PROTO
+            else -> null
+        }
+        return ExitEvent(
+            timestampMs = info.timestamp,
+            pid = info.pid,
+            processName = info.processName,
+            reason = classify(info),
+            importance = info.importance,
+            pssKb = info.pss,
+            rssKb = info.rss,
+            description = info.description,
+            stateSummary = info.processStateSummary?.let { String(it, Charsets.UTF_8) },
+            traceFormat = traceFormat,
+            traceBytes = if (traceFormat == null) null else {
+                info.traceInputStream?.use { readAtMost(it, 64 * 1024) }
+            },
+        )
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
     private fun classify(info: ApplicationExitInfo): String = when {
         info.reason == ApplicationExitInfo.REASON_ANR -> "anr"
         info.reason == ApplicationExitInfo.REASON_CRASH -> "crash_jvm"
         info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE -> "crash_native"
         info.reason == ApplicationExitInfo.REASON_LOW_MEMORY -> "lmk"
-        // Android 17 Memory Limiter surfaces through REASON_OTHER + a description prefix.
-        info.description?.startsWith("MemoryLimiter:") == true -> "memory_limiter"
+        Build.VERSION.SDK_INT >= 37 &&
+            info.reason == ApplicationExitInfo.REASON_MEMORY_LIMITER -> "memory_limiter"
+        info.reason == ApplicationExitInfo.REASON_OTHER &&
+            info.description?.contains("MemoryLimiter:") == true -> "memory_limiter"
         else -> "other_${info.reason}"
+    }
+
+    private fun readAtMost(input: InputStream, maxBytes: Int): ByteArray {
+        require(maxBytes > 0)
+        val bytes = ByteArray(maxBytes)
+        var offset = 0
+        while (offset < bytes.size) {
+            val read = input.read(bytes, offset, bytes.size - offset)
+            if (read < 0) break
+            if (read == 0) {
+                val one = input.read()
+                if (one < 0) break
+                bytes[offset++] = one.toByte()
+            } else {
+                offset += read
+            }
+        }
+        return if (offset == bytes.size) bytes else bytes.copyOf(offset)
     }
 }
 
 // Stamp context *while alive* so the next process can read it after an unexplained death.
-fun onScreenEntered(screen: String, sessionId: String) {
-    val summary = "$sessionId|$screen".encodeToByteArray()   // hard limit: 128 bytes
-    getSystemService(ActivityManager::class.java).setProcessStateSummary(summary)
+fun onScreenEntered(context: Context, screen: String, sessionId: String) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+    val encoded = "$sessionId|$screen".encodeToByteArray()
+    val summary = if (encoded.size <= 128) {
+        encoded
+    } else {
+        var end = 128
+        // Do not split a multi-byte UTF-8 sequence at the 128-byte boundary.
+        while (end > 0 && (encoded[end].toInt() and 0xC0) == 0x80) end--
+        encoded.copyOf(end)
+    }
+    context.getSystemService(ActivityManager::class.java).setProcessStateSummary(summary)
 }
 ```
 
@@ -567,7 +632,7 @@ fun onScreenEntered(screen: String, sessionId: String) {
 - **`getTraceInputStream()` returns different formats per reason.** Text for `REASON_ANR`; on API 31+, a **protobuf** tombstone for `REASON_CRASH_NATIVE` — parsing it needs the AOSP `tombstone.proto`, not a text reader.
 - **History is small and shared across your processes.** Read early at startup and persist a watermark, or you will miss records.
 - **The API is a `List` of records, not a stream.** Calling it on the main thread does a Binder round-trip that can take tens of ms with large records.
-- **`REASON_SIGNALED` with `SIGKILL` is ambiguous** — force-stop, swipe-away, and some system kills all look identical. Use `getImportance()` to see whether you were foreground.
+- **`REASON_SIGNALED` with `SIGKILL` is ambiguous.** Use the other fields as evidence, but do not promote importance or description heuristics into a definitive source attribution.
 - **Do not upload trace bytes without redaction review.** ANR traces contain every thread name and class name in the process, including feature-flag and account-manager internals.
 
 ### 7 · 🧠 Misconceptions
@@ -634,11 +699,11 @@ The two-policy split exists because the two classes of problem have different li
 | Thread detector | Catches |
 |---|---|
 | `detectDiskReads()` / `detectDiskWrites()` | Any file I/O through `libcore`, including `SharedPreferences` first load and Room's first open |
-| `detectNetwork()` | Socket operations. The **`NetworkOnMainThreadException`** you already know is `penaltyDeath` on this detector, applied by the VM policy by default since Honeycomb |
+| `detectNetwork()` | Socket operations. `NetworkOnMainThreadException` is thread-policy/default target-SDK enforcement, not a VM-policy penalty |
 | `detectCustomSlowCalls()` | Your own `StrictMode.noteSlowCall("…")` markers |
 | `detectResourceMismatches()` | `getInt()` on a `String` resource and similar type confusions |
 | `detectUnbufferedIo()` (API 26+) | Reads/writes without buffering |
-| `detectExplicitGc()` (API 31+) | Explicit `System.gc()` calls |
+| `detectExplicitGc()` (API 34+) | Explicit `System.gc()` calls |
 
 | VM detector | Catches |
 |---|---|
@@ -650,52 +715,62 @@ The two-policy split exists because the two classes of problem have different li
 | `detectContentUriWithoutPermission()` | Passing a content URI without granting permission |
 | `detectNonSdkApiUsage()` (API 28+) | Reflection on greylisted/blocklisted APIs |
 | `detectUnsafeIntentLaunch()` (API 31+) | Launching an `Intent` parsed from an untrusted source |
-| `detectIncorrectContextUse()` (API 31+) | UI APIs on a non-UI `Context` |
+| `detectIncorrectContextUse()` (API 30+) | UI APIs on a non-UI `Context` |
 
-**Penalties.** `penaltyLog()` writes to logcat; `penaltyDialog()` shows a dialog; `penaltyFlashScreen()` flashes the screen edges; `penaltyDeath()` throws; `penaltyDeathOnNetwork()` throws only for network; `penaltyDropBox()` files a DropBox entry; `penaltyListener(executor, listener)` (API 28+) gives you the `Violation` object programmatically — the hook that lets you route violations to your crash reporter as non-fatals during internal dogfooding.
+**Penalties.** `penaltyLog()` writes to logcat; `penaltyDialog()` shows a dialog; `penaltyFlashScreen()` flashes the screen edges; `penaltyDeath()` terminates on a violation; `penaltyDeathOnNetwork()` throws for network; `penaltyDropBox()` files a DropBox entry; `penaltyListener(executor, listener)` (API 28+) gives you the `Violation` object programmatically — the hook that lets you sample violations into internal telemetry.
 
 ### 5 · Example
 ```kotlin
 class ObservabilityApp : Application() {
+    private val strictModeExecutor by lazy(LazyThreadSafetyMode.NONE) {
+        Executors.newSingleThreadExecutor()
+    }
+
     override fun onCreate() {
-        // Install BEFORE anything else so library ContentProviders and SDK init are covered.
-        if (BuildConfig.DEBUG) installStrictMode()
         super.onCreate()
+        if (BuildConfig.DEBUG) installStrictMode()
     }
 
     private fun installStrictMode() {
-        StrictMode.setThreadPolicy(
-            StrictMode.ThreadPolicy.Builder()
-                .detectDiskReads()
-                .detectDiskWrites()
-                .detectNetwork()
-                .detectCustomSlowCalls()
-                .penaltyLog()
-                // 🟠 penaltyDeath() is correct only once the baseline is clean: the platform
-                // itself violates the policy on some OEM builds during window/theme setup.
-                .penaltyDeath()
-                .build()
-        )
+        val threadPolicy = StrictMode.ThreadPolicy.Builder()
+            .detectDiskReads()
+            .detectDiskWrites()
+            .detectNetwork()
+            .detectCustomSlowCalls()
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) detectUnbufferedIo()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    detectExplicitGc()
+                }
+            }
+            .penaltyLog()
+            .build()
 
-        StrictMode.setVmPolicy(
-            StrictMode.VmPolicy.Builder()
-                .detectLeakedClosableObjects()
-                .detectLeakedSqlLiteObjects()
-                .detectLeakedRegistrationObjects()
-                .detectActivityLeaks()
-                .detectFileUriExposure()
-                .apply {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        detectUnsafeIntentLaunch()
-                        detectIncorrectContextUse()
+        val vmPolicy = StrictMode.VmPolicy.Builder()
+            .detectLeakedClosableObjects()
+            .detectLeakedSqlLiteObjects()
+            .detectLeakedRegistrationObjects()
+            .detectActivityLeaks()
+            .detectFileUriExposure()
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    detectIncorrectContextUse()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    detectUnsafeIntentLaunch()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    // Dogfood only: sample/rate-limit before forwarding every violation.
+                    penaltyListener(strictModeExecutor) { violation ->
+                        Firebase.crashlytics.recordException(violation)
                     }
                 }
-                // API 28+: route violations somewhere durable instead of losing them in logcat.
-                .penaltyListener(Executors.newSingleThreadExecutor()) { violation ->
-                    Firebase.crashlytics.recordException(violation)   // Violation extends Throwable
-                }
-                .build()
-        )
+            }
+            .penaltyLog()
+            .build()
+
+        StrictMode.setThreadPolicy(threadPolicy)
+        StrictMode.setVmPolicy(vmPolicy)
     }
 }
 
@@ -706,9 +781,14 @@ inline fun <T> permittingDiskReads(block: () -> T): T {
 }
 ```
 
+Installing in `Application.onCreate()` covers subsequent work on the main thread, **not** library `ContentProvider` initialisation: providers run first. Diagnose provider startup with startup traces/Perfetto, disable unnecessary auto-initialisers, or install a deliberately early provider while acknowledging that provider ordering across libraries is not absolute.
+
+If you want violations to crash a cleaned-up debug build, add `penaltyDeath()` only after the log is quiet. It is intentionally absent from the baseline above.
+
 ### 6 · ⚠️ Caveats & gotchas
 - **`penaltyDeath()` will crash on OEM framework code you cannot fix.** Roll it out detector-by-detector after the log is quiet, and keep `permittingDiskReads`-style escape hatches for known-bad third-party calls.
 - **Thread policy is thread-local and not inherited.** New threads, executor threads, and coroutine dispatcher threads start with the default policy; setting it in `Application.onCreate` covers the main thread only.
+- **`Application.onCreate()` is too late for manifest `ContentProvider`s.** It cannot retroactively catch I/O done by Firebase, AndroidX Startup, or another provider during process bootstrap.
 - **VM policy violations are reported at finalization**, so the reported stack is the *allocation* site captured earlier — the leak may have happened seconds or minutes before the report.
 - **`penaltyDeath()` on the VM policy kills the process from a finalizer thread**, producing a confusing stack.
 - **Never enable it in release.** The `BlockGuard` checks are on every I/O call; `penaltyDialog`/`penaltyFlashScreen` are user-visible; and `penaltyDeath` turns a slow read into a crash for real users.
@@ -758,7 +838,7 @@ adb shell dumpsys dropbox --print data_app_strictmode   # penaltyDropBox entries
 ## Logging & Timber
 
 ### 1 · In one line
-Logcat is a fixed-size, world-readable ring buffer that silently drops your messages under load — treat it as a live debugging stream, never as telemetry.
+Logcat is a fixed-size debugging ring buffer that silently drops messages under load and is readable by the device owner/debugging tools — never treat it as telemetry.
 
 ### 2 · The problem it solves
 `android.util.Log` requires a tag at every call site. In practice that meant a `private static final String TAG = "MyClass"` in every file, tags that went stale after refactors, tags silently truncated at 23 characters on older releases, and — the real cost — `Log.d` calls with eagerly built strings shipping to production because nobody could strip them safely.
@@ -776,7 +856,7 @@ On the platform side, `logd` was moved out of the kernel (it used to be a kernel
 
 **Log levels are not filters at the call site.** `Log.isLoggable(TAG, Log.DEBUG)` consults `log.tag.<TAG>` system properties, but almost nobody calls it — which means the string argument is *fully built* before `Log.d` decides anything. That is the real cost of debug logging: allocation and `StringBuilder` work on hot paths, in release, forever.
 
-**Timber's `DebugTree` tag derivation.** With no explicit tag, `DebugTree` calls `Throwable().stackTrace` and reads element index `CALL_STACK_INDEX` to recover the calling class name. Creating a `Throwable` captures the whole stack — it is *orders of magnitude* more expensive than the log write itself. This is why `DebugTree` is a **debug-only** tree, and why release trees must never derive tags this way. (R8 also renames classes, so a derived tag in release would read `b.a` anyway.)
+**Timber's `DebugTree` tag derivation.** With no explicit tag, `DebugTree` obtains a stack trace to recover the calling class name. That stack capture allocates and is materially more expensive than a direct tagged log call. This is why `DebugTree` is a **debug-only** tree, and why release trees should not derive tags this way. (R8 also renames classes, so a derived tag in release would read `b.a` anyway.)
 
 **Stripping in release.** R8 can remove `android.util.Log` calls entirely, but only if it can prove the arguments have no side effects:
 ```proguard
@@ -803,7 +883,7 @@ class CrashReportingTree : Timber.Tree() {
         // Bounded breadcrumb attached to the NEXT crash report; not written to logcat.
         crashlytics.log(if (tag != null) "$tag: $message" else message)
         if (priority >= Log.ERROR && t != null) {
-            crashlytics.recordException(t)   // non-fatal, with the current custom keys
+            crashlytics.recordException(t)   // queued locally; normally sent on next launch/fatal
         }
     }
 }
@@ -811,9 +891,11 @@ class CrashReportingTree : Timber.Tree() {
 class ObservabilityApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        // DebugTree builds a Throwable per call to derive the tag: debug builds only.
-        if (BuildConfig.DEBUG) Timber.plant(Timber.DebugTree())
-        Timber.plant(CrashReportingTree())
+        if (BuildConfig.DEBUG) {
+            Timber.plant(Timber.DebugTree())
+        } else {
+            Timber.plant(CrashReportingTree())
+        }
     }
 }
 
@@ -834,7 +916,7 @@ Timber.e(error, "payment authorisation failed provider=%s", providerName)
 - **`adb logcat` needs no root and no special permission** once developer options and USB debugging are on. Anything you log is readable by the device owner and by anything with debugging access. Since API 16 an app can only read *its own* logs, but that is not the threat model that matters here.
 - **`DebugTree` in release is a double bug**: a stack-capturing allocation on every call, producing an obfuscated tag.
 - **Tags are truncated to 23 characters** on older releases (`Log.isLoggable` throws above that limit). Auto-derived tags from long class names silently lose their tail.
-- **Crashlytics' `log()` is not logcat.** It is a bounded in-memory ring attached to the next report and it *does* leave the device — apply the same PII rules, harder.
+- **Crashlytics' `log()` is not logcat.** It is a bounded 64 KB session log attached to subsequent reports and it *does* leave the device — apply stricter PII rules.
 - **`Timber.tag("X")` is single-use**: it applies to the very next log call on that thread and then resets.
 - **Logging inside a tight loop can evict your own crash context** from the ring before you read it.
 
@@ -902,7 +984,7 @@ Crash reporting products exist to make the boring half reliable: writing a repor
 
 **JVM path.** Crashlytics installs its `UncaughtExceptionHandler` decorating whatever was there. On a crash it writes a session directory containing the exception, all thread stacks, the device/app metadata, the custom keys, the log ring, and the session id — then delegates to the previous handler so the platform still terminates and reports.
 
-**Native path.** The NDK component installs signal handlers plus a Crashpad-derived out-of-process handler. Because in-process unwinding after memory corruption is unreliable, the report is produced by a separate handler process reading the crashed process's memory.
+**Native path.** The NDK component captures fatal native signals and produces the data Crashlytics needs for an NDK report. Firebase's public Android documentation does not promise a particular Crashpad/helper-process architecture, so treat that implementation as SDK-version-specific rather than an API contract.
 
 **Upload.** On the next start, the SDK scans the session directory, converts sessions to reports, and uploads with retry. Reports are removed only after acknowledgement.
 
@@ -945,9 +1027,9 @@ android {
 ./gradlew assembleRelease uploadCrashlyticsSymbolFileRelease
 ```
 
-**Custom keys, logs, and non-fatals.** Custom keys are a bounded key/value map (a few dozen entries, short values) snapshotted into the report. `crashlytics.log()` appends to a bounded ring. `recordException(t)` files a **non-fatal**: a full report with the current keys and logs, uploaded on a background thread while the app keeps running.
+**Custom keys, logs, and non-fatals.** Crashlytics accepts at most **64** custom key/value pairs and truncates keys or values beyond **1,024 characters**. `crashlytics.log()` appends to a rolling 64 KB session log. `recordException(t)` records a **non-fatal** on-device; non-fatals are normally batched with the next fatal report or sent when the app next launches. Only the most recent **eight** recorded non-fatals are retained for one session.
 
-**Consent.** `setCrashlyticsCollectionEnabled(false)` (or the `firebase_crashlytics_collection_enabled` manifest flag) suppresses collection until you enable it at runtime. Do this *before* any data is written if your legal basis requires opt-in.
+**Consent.** `setCrashlyticsCollectionEnabled(false)` (or the `firebase_crashlytics_collection_enabled` manifest flag) disables **automatic transmission**, but Crashlytics still stores reports on-device. `checkForUnsentReports()`, `sendUnsentReports()`, and `deleteUnsentReports()` manage that queue. If policy forbids even local pre-consent storage, this switch is insufficient: do not ship/initialise the SDK in that variant or obtain legal approval for the local capture.
 
 ### 5 · Example — a release-only crash, decoded
 
@@ -996,7 +1078,7 @@ The debug build never crashed because nothing was renamed and nothing was inline
 - **Losing `mapping.txt` is unrecoverable.** Archive it as a build artefact keyed to `versionCode` *and* the mapping ID, retained at least as long as the release is installable.
 - **Native symbols must come from the same build**, not the same version string. Rebuilding "the same" commit produces different build IDs unless the toolchain is byte-reproducible.
 - **The native symbol upload task is not part of `assembleRelease`.** CI must invoke it, and the NDK must be present on that machine.
-- **Non-fatals are not free.** Each one is a full report upload with its own quota; a `recordException` in a retry loop can generate thousands per user.
+- **Non-fatals are not breadcrumbs.** They carry exception/report context and only eight are retained per session; a hot retry loop both wastes work and evicts the exceptions you wanted.
 - **Crash-free rate is not comparable to Play's crash rate.** Different denominators, different windows, and Crashlytics only sees crashes its SDK captured.
 - **A late-installed SDK that replaces the handler without chaining silently disables yours.** Initialise crash reporting first, and verify with a forced test crash on a release-configured build.
 - **User identifiers turn every report into personal data.** `setUserId` is a retention and deletion obligation.
@@ -1026,7 +1108,7 @@ The debug build never crashed because nothing was renamed and nothing was inline
 | Crashlytics (or Sentry/Bugsnag) **plus** Play Vitals — they see different failures | Relying on one dashboard as the source of truth |
 | `recordException` for handled-but-wrong states worth acting on | `recordException` inside retry loops or hot paths |
 | Custom keys for the 10–20 dimensions you actually slice by | Dumping request bodies or user objects into keys |
-| `setCrashlyticsCollectionEnabled(false)` until consent, where required | Collecting first and asking later |
+| Automatic reporting disabled until consent, plus an explicit send/delete choice for stored reports | Assuming `setCrashlyticsCollectionEnabled(false)` prevents local report creation |
 | CI-owned `mapping.txt` archival with the release artefacts | Local release builds — the mapping dies with the developer's machine |
 | 🔴 Never | App Center |
 
@@ -1056,7 +1138,7 @@ adb logcat -s FirebaseCrashlytics
 ## Play Vitals & Android Vitals
 
 ### 1 · In one line
-Vitals is the only quality signal that is measured *by Google, on every device, for every release*, and the only one that changes how discoverable your app is on Play.
+Vitals is the Play-owned quality signal collected on opted-in devices for every release, and the one tied directly to discoverability on Google Play.
 
 ### 2 · The problem it solves
 Every SDK-side metric shares one blind spot: it needs your code to be running. Crashes during startup before SDK init, ANRs on Android 10 and below, LMK kills, and battery misbehaviour are all invisible to your own telemetry. Vitals is collected by the platform and aggregated by Play, so it sees the failures your app was never alive to report — and it applies the same definitions to your competitors, which is what makes it a ranking input.
@@ -1085,7 +1167,7 @@ Play additionally reports an **overall** crash/ANR rate (all crash types, not ju
 
 | Metric | Definition |
 |---|---|
-| **Stuck partial wake locks** | A wake lock held for **≥ 2 hours cumulatively within a 24-hour session**, flagged when it affects **> 5 % of sessions over the trailing 28 days** |
+| **Stuck partial wake locks** | A wake lock held for **≥ 2 hours cumulatively within a 24-hour period**, flagged when it affects **> 5 % of sessions over the trailing 28 days** |
 | **Excessive wakeups** | Sessions where the app schedules alarm wakeups above the Vitals rate threshold, draining battery in the background |
 | **Excessive background Wi-Fi / mobile data** | Network sent/received while the app has no foreground presence |
 | **Slow rendering** | Sessions where a significant share of frames exceed the frame budget |
@@ -1104,10 +1186,13 @@ data class ReleaseHealth(
     val usersWithCrash: Int,
     val usersWithUserPerceivedAnr: Int,
 ) {
-    val crashRate: Double get() = usersWithCrash.toDouble() / dauSampled
-    val anrRate: Double get() = usersWithUserPerceivedAnr.toDouble() / dauSampled
+    private fun rate(count: Int): Double =
+        if (dauSampled == 0) 0.0 else count.toDouble() / dauSampled
 
-    // Internal gate at roughly half of Play's bad-behaviour thresholds.
+    val crashRate: Double get() = rate(usersWithCrash)
+    val anrRate: Double get() = rate(usersWithUserPerceivedAnr)
+
+    // Illustrative internal gate; choose the sample floor from your own power analysis.
     fun rolloutDecision(): Decision = when {
         dauSampled < 5_000 -> Decision.WaitForSignal        // not enough data to act on
         crashRate > 0.0109 || anrRate > 0.0047 -> Decision.Halt      // Play thresholds hit
@@ -1186,14 +1271,14 @@ Play Console → **Quality → Android vitals**, then **Crashes and ANRs**, **Ex
 ## Building your own crash reporter (a mini-Crashlytics)
 
 ### 1 · In one line
-A crash reporter is a consent-aware, disk-first failure recorder plus a reliable next-start uploader — and every genuinely hard part (allocating nothing while dying, proving a session was clean, grouping, symbolication, ANR attribution) is a correctness problem, not a plumbing problem.
+A crash reporter is a consent-aware, disk-first failure recorder plus a reliable next-start uploader — and every genuinely hard part (surviving a damaged process, correlating sessions, grouping, symbolication, ANR attribution) is a correctness problem, not plumbing.
 
-> 🏗️ This section builds the thing. Everything below compiles as written **except** the two blocks explicitly labelled *pseudocode*; `CrashApi`, `ConsentState`, and `Redactor` are your own interfaces and are left abstract, and `CustomKeys` is omitted because it is `BreadcrumbRing` with a `name`/`value` pair instead of a `level`/`message` pair — same preallocated arrays, same `snapshot(): IntArray` contract, same redact-on-write rule.
+> 🏗️ This is a reference design, not a drop-in library. App-specific contracts such as `CrashApi`, redaction, consent persistence, and Hilt bindings are shown as explicit interfaces. The JVM exposes no public allocation-free stack iterator: non-OOM capture is bounded **best effort**, and the OOM path deliberately omits frames.
 
 ### 2 · The problem it solves
 You would build this for exactly four reasons: an on-prem/air-gapped or regulated environment where no vendor SDK may receive data; a consent regime no vendor SDK models; an existing internal incident pipeline you must feed; or — most commonly and most legitimately — to understand what Crashlytics is doing so you can debug it when it lies to you.
 
-The reason it is instructive is that the crash path violates every normal engineering assumption: you cannot allocate, cannot block, cannot use the network, cannot trust the heap, cannot post to a `Looper`, and cannot run anything after you return.
+The reason it is instructive is that the crash path violates normal engineering assumptions: allocation can fail, blocking can outlive the process, the network is unusable, the heap and stack may be damaged, and asynchronous work may never run.
 
 ### 3 · Why it was designed this way
 
@@ -1201,7 +1286,7 @@ The reason it is instructive is that the crash path violates every normal engine
 |---|---|---|
 | Capture before process death | The process is milliseconds from `SIGKILL` | The handler must write **synchronously**; anything asynchronous will not run |
 | Never crash itself | A throw inside the handler recurses or loses the original failure | `AtomicBoolean` re-entry guard, `try/catch` around everything, no reflection |
-| Allocate nothing | The crash may be an `OutOfMemoryError`; the next `new` throws too | Preallocate buffers, paths, and identifiers during **normal** execution |
+| Minimise and bound allocation | The crash may be an `OutOfMemoryError`; public stack APIs allocate | Preallocate buffers/paths, omit OOM frames, and treat capture as best effort |
 | Bounded write | The user is waiting and the kernel may be busy | Fixed byte budget, one `fsync`, no fallback copying |
 | Survive process death | In-memory queues die with the process | Atomic temp-file + rename, then chain to the previous handler |
 | Work offline | Crashes cluster in bad-connectivity conditions | Upload on next cold start via WorkManager, never in the handler |
@@ -1223,34 +1308,78 @@ class StaticContext(
     val buildId: String,
     val device: String,
     val apiLevel: Int,
+    val processName: String,
 ) {
     companion object {
-        fun capture(): StaticContext = StaticContext(
+        fun capture(app: Application): StaticContext = StaticContext(
             appVersion = BuildConfig.VERSION_NAME,
             buildId = BuildConfig.BUILD_ID,          // see §4.6 — you must declare this yourself
             device = "${Build.MANUFACTURER} ${Build.MODEL}",
             apiLevel = Build.VERSION.SDK_INT,
+            processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                Application.getProcessName()
+            } else {
+                app.packageName
+            },
         )
     }
 }
 
-/** A file pair reserved up front so the handler never allocates a UUID or creates a directory. */
-class CrashSlot(val id: String, val tmp: File, val target: File)
+/** Paths and the output object are reserved before a crash. Each slot is single-use. */
+class CrashSlot(
+    val id: String,
+    val tmp: File,
+    val target: File,
+    val tmpPath: String,
+    val targetPath: String,
+    val output: FileOutputStream,
+)
 
-class SlotPool(dir: File, count: Int = 3) {
+class SlotPool(dir: File, count: Int = 3) : Closeable {
     private val slots: Array<CrashSlot>
     private val next = AtomicInteger(0)
 
     init {
-        dir.mkdirs()                                  // NOW, not while crashing
-        slots = Array(count) {
-            val id = UUID.randomUUID().toString()     // NOW, not while crashing
-            CrashSlot(id, File(dir, "$id.tmp"), File(dir, "$id.json"))
+        require(count > 0)
+        if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Cannot create $dir")
+        dir.listFiles { file -> file.extension == "tmp" }?.forEach { it.delete() }
+        val created = ArrayList<CrashSlot>(count)
+        try {
+            repeat(count) {
+                val id = UUID.randomUUID().toString()
+                val tmp = File(dir, "$id.tmp")
+                val target = File(dir, "$id.json")
+                created += CrashSlot(
+                    id = id,
+                    tmp = tmp,
+                    target = target,
+                    tmpPath = tmp.absolutePath,
+                    targetPath = target.absolutePath,
+                    output = FileOutputStream(tmp, false),
+                )
+            }
+        } catch (error: Throwable) {
+            created.forEach { slot ->
+                try { slot.output.close() } catch (_: IOException) { }
+                slot.tmp.delete()
+            }
+            throw error
         }
+        slots = created.toTypedArray()
     }
 
     /** Null once exhausted: three crashes in one process life is already pathological. */
     fun take(): CrashSlot? = next.getAndIncrement().let { if (it < slots.size) slots[it] else null }
+
+    override fun close() {
+        for (slot in slots) {
+            try {
+                slot.output.close()
+            } catch (_: IOException) {
+                // Best-effort cleanup for tests or explicit reporter shutdown.
+            }
+        }
+    }
 }
 ```
 
@@ -1271,20 +1400,31 @@ out.write(bytes)
 The fix is to bound the *inputs* and emit one complete, valid document. The encoder below writes **pure ASCII** — every non-ASCII character is escaped as `\uXXXX` — so one character equals one byte, the byte budget is exact, and splitting a UTF-8 sequence becomes structurally impossible.
 
 ```kotlin
-/**
- * Allocation-free ASCII JSON writer. Preallocated at install time and reused by the crash path.
- * Emitting `\uXXXX` for everything outside 0x20..0x7E makes the byte budget exact.
- */
+/** Fixed-capacity ASCII JSON writer, allocated at reporter installation. */
 class AsciiJsonSink(maxBytes: Int) {
-    private val buffer = ByteArrayOutputStream(maxBytes)
+    private val buffer = ByteArray(maxBytes)
     private val digits = ByteArray(24)
+    private var length = 0
 
-    fun reset() = buffer.reset()
-    fun size(): Int = buffer.size()
-    fun writeTo(out: OutputStream) = buffer.writeTo(out)
+    var overflowed: Boolean = false
+        private set
 
-    fun raw(c: Char) = buffer.write(c.code)
-    fun literal(text: String) { for (c in text) buffer.write(c.code) }
+    init {
+        require(maxBytes >= 1_024)
+    }
+
+    fun reset() {
+        length = 0
+        overflowed = false
+    }
+
+    fun writeTo(out: OutputStream) {
+        check(!overflowed)
+        out.write(buffer, 0, length)
+    }
+
+    fun raw(c: Char) = put(c.code)
+    fun literal(text: String) { for (c in text) put(c.code) }
     fun key(name: String) { string(name); raw(':') }
 
     /** Escaped JSON string, hard-capped at [maxChars] source characters. */
@@ -1299,7 +1439,7 @@ class AsciiJsonSink(maxBytes: Int) {
                 '\n' -> literal("\\n")
                 '\r' -> literal("\\r")
                 '\t' -> literal("\\t")
-                else -> if (c.code in 0x20..0x7E) buffer.write(c.code) else unicodeEscape(c.code)
+                else -> if (c.code in 0x20..0x7E) put(c.code) else unicodeEscape(c.code)
             }
         }
         raw('"')
@@ -1315,91 +1455,224 @@ class AsciiJsonSink(maxBytes: Int) {
             digits[n++] = ('0'.code + if (d < 0) -d else d).toByte()
             v /= 10
         }
-        while (n > 0) buffer.write(digits[--n].toInt())
+        while (n > 0) put(digits[--n].toInt())
     }
 
     private fun unicodeEscape(code: Int) {
         literal("\\u")
-        for (shift in intArrayOf(12, 8, 4, 0)) raw(HEX[(code shr shift) and 0xF])
+        raw(HEX[(code shr 12) and 0xF])
+        raw(HEX[(code shr 8) and 0xF])
+        raw(HEX[(code shr 4) and 0xF])
+        raw(HEX[code and 0xF])
+    }
+
+    private fun put(value: Int) {
+        if (length == buffer.size) {
+            overflowed = true
+        } else {
+            buffer[length++] = value.toByte()
+        }
     }
 
     private companion object { const val HEX = "0123456789abcdef" }
 }
 ```
 
-Now the shrink loop. It re-encodes with progressively fewer optional fields until the document fits — at most six passes, each into the same reused buffer:
+Now the shrink loop. It re-encodes with progressively fewer optional fields until the document fits, using a bounded series of passes over the same fixed buffer:
 
 ```kotlin
-class CrashEncoder(private val maxBytes: Int = 48 * 1024) {
+class CrashEncoder(maxBytes: Int = 48 * 1024) {
 
     private val sink = AsciiJsonSink(maxBytes)
 
-    /**
-     * Produces ONE complete, valid JSON document of at most [maxBytes] bytes by dropping
-     * optional fields — never by truncating encoded output.
-     * Returns false if even the irreducible minimum exceeds the budget (then the caller
-     * writes it anyway: a slightly oversized valid document beats a truncated one).
-     */
-    fun encodeBounded(record: RawCrash): Boolean {
-        var otherThreads = record.otherThreadCount
-        var breadcrumbs = record.breadcrumbCount
-        var keys = record.keyCount
-        var frames = MAX_FRAMES
-        var messageChars = 300
+    fun encodeBounded(
+        thread: Thread,
+        error: Throwable,
+        statics: StaticContext,
+        sessionId: String,
+        timestampMs: Long,
+        breadcrumbs: BreadcrumbRing,
+        keys: CustomKeys,
+        javaHeapFreeBytes: Long,
+        javaHeapSizeBytes: Long,
+        javaHeapMaxBytes: Long,
+    ) {
+        val stack = if (error is OutOfMemoryError) {
+            NO_FRAMES
+        } else {
+            try {
+                error.stackTrace       // Public API materialises the complete array.
+            } catch (_: Throwable) {
+                NO_FRAMES
+            }
+        }
+        val breadcrumbSequence = breadcrumbs.sequence()
+        var breadcrumbLimit = minOf(breadcrumbs.countAt(breadcrumbSequence), 128)
+        var keyLimit = minOf(keys.size(), 64)
+        var frameLimit = minOf(stack.size, MAX_FRAMES)
+        var messageChars = if (error is OutOfMemoryError) 0 else 300
 
         while (true) {
             sink.reset()
-            encode(record, otherThreads, breadcrumbs, keys, frames, messageChars)
-            if (sink.size() <= maxBytes) return true
+            encode(
+                thread = thread,
+                error = error,
+                stack = stack,
+                statics = statics,
+                sessionId = sessionId,
+                timestampMs = timestampMs,
+                breadcrumbs = breadcrumbs,
+                breadcrumbSequence = breadcrumbSequence,
+                breadcrumbLimit = breadcrumbLimit,
+                keys = keys,
+                keyLimit = keyLimit,
+                frameLimit = frameLimit,
+                messageChars = messageChars,
+                javaHeapFreeBytes = javaHeapFreeBytes,
+                javaHeapSizeBytes = javaHeapSizeBytes,
+                javaHeapMaxBytes = javaHeapMaxBytes,
+            )
+            if (!sink.overflowed) return
             when {
-                otherThreads > 0 -> otherThreads = 0
-                breadcrumbs > 16 -> breadcrumbs = 16
-                keys > 8 -> keys = 8
-                frames > 64 -> frames = 64
-                breadcrumbs > 0 -> { breadcrumbs = 0; keys = 0 }
-                messageChars > 80 -> { messageChars = 80; frames = 32 }
-                else -> return false          // type + top 32 frames is the floor
+                breadcrumbLimit > 16 -> breadcrumbLimit = 16
+                keyLimit > 8 -> keyLimit = 8
+                frameLimit > 64 -> frameLimit = 64
+                breadcrumbLimit > 0 -> breadcrumbLimit = 0
+                keyLimit > 0 -> keyLimit = 0
+                messageChars > 80 -> messageChars = 80
+                frameLimit > 16 -> frameLimit = 16
+                else -> {
+                    encodeMinimum(error, statics, sessionId, timestampMs)
+                    return
+                }
             }
         }
     }
 
     fun writeTo(out: OutputStream) = sink.writeTo(out)
 
-    private fun encode(/* … writes the document into `sink` … */) { /* … */ }
+    private fun encode(
+        thread: Thread,
+        error: Throwable,
+        stack: Array<StackTraceElement>,
+        statics: StaticContext,
+        sessionId: String,
+        timestampMs: Long,
+        breadcrumbs: BreadcrumbRing,
+        breadcrumbSequence: Long,
+        breadcrumbLimit: Int,
+        keys: CustomKeys,
+        keyLimit: Int,
+        frameLimit: Int,
+        messageChars: Int,
+        javaHeapFreeBytes: Long,
+        javaHeapSizeBytes: Long,
+        javaHeapMaxBytes: Long,
+    ) {
+        sink.raw('{')
+        sink.key("schema"); sink.number(1L); sink.raw(',')
+        sink.key("timestamp_ms"); sink.number(timestampMs); sink.raw(',')
+        sink.key("session_id"); sink.string(sessionId, 128); sink.raw(',')
+        sink.key("process"); sink.string(statics.processName, 160); sink.raw(',')
+        sink.key("thread"); sink.string(thread.name, 160); sink.raw(',')
 
-    private companion object { const val MAX_FRAMES = 256 }
+        sink.key("exception"); sink.raw('{')
+        sink.key("type"); sink.string(error.javaClass.name, 200); sink.raw(',')
+        sink.key("message"); sink.string(error.message, messageChars); sink.raw(',')
+        sink.key("frames"); sink.raw('[')
+        for (i in 0 until frameLimit) {
+            if (i > 0) sink.raw(',')
+            val frame = stack[i]
+            sink.raw('{')
+            sink.key("class"); sink.string(frame.className, 200); sink.raw(',')
+            sink.key("method"); sink.string(frame.methodName, 160); sink.raw(',')
+            sink.key("file"); sink.string(frame.fileName, 120); sink.raw(',')
+            sink.key("line"); sink.number(frame.lineNumber.toLong())
+            sink.raw('}')
+        }
+        sink.raw(']'); sink.raw('}'); sink.raw(',')
+
+        sink.key("app"); sink.raw('{')
+        sink.key("version"); sink.string(statics.appVersion, 80); sink.raw(',')
+        sink.key("build_id"); sink.string(statics.buildId, 128); sink.raw(',')
+        sink.key("device"); sink.string(statics.device, 160); sink.raw(',')
+        sink.key("api"); sink.number(statics.apiLevel.toLong())
+        sink.raw('}'); sink.raw(',')
+
+        sink.key("java_heap"); sink.raw('{')
+        sink.key("free"); sink.number(javaHeapFreeBytes); sink.raw(',')
+        sink.key("size"); sink.number(javaHeapSizeBytes); sink.raw(',')
+        sink.key("max"); sink.number(javaHeapMaxBytes)
+        sink.raw('}'); sink.raw(',')
+
+        sink.key("breadcrumbs"); sink.raw('[')
+        val firstSequence = breadcrumbSequence - breadcrumbLimit
+        for (offset in 0 until breadcrumbLimit) {
+            if (offset > 0) sink.raw(',')
+            val sequence = firstSequence + offset
+            sink.raw('{')
+            sink.key("time_ms"); sink.number(breadcrumbs.timeAt(sequence)); sink.raw(',')
+            sink.key("level"); sink.string(breadcrumbs.levelAt(sequence), 16); sink.raw(',')
+            sink.key("message"); sink.string(breadcrumbs.messageAt(sequence), 240)
+            sink.raw('}')
+        }
+        sink.raw(']'); sink.raw(',')
+
+        sink.key("keys"); sink.raw('[')
+        for (i in 0 until keyLimit) {
+            if (i > 0) sink.raw(',')
+            sink.raw('{')
+            sink.key("name"); sink.string(keys.nameAt(i), 64); sink.raw(',')
+            sink.key("value"); sink.string(keys.valueAt(i), 240)
+            sink.raw('}')
+        }
+        sink.raw(']')
+        sink.raw('}')
+    }
+
+    private fun encodeMinimum(
+        error: Throwable,
+        statics: StaticContext,
+        sessionId: String,
+        timestampMs: Long,
+    ) {
+        sink.reset()
+        sink.raw('{')
+        sink.key("schema"); sink.number(1L); sink.raw(',')
+        sink.key("timestamp_ms"); sink.number(timestampMs); sink.raw(',')
+        sink.key("session_id"); sink.string(sessionId, 128); sink.raw(',')
+        sink.key("process"); sink.string(statics.processName, 160); sink.raw(',')
+        sink.key("type"); sink.string(error.javaClass.name, 200)
+        sink.raw('}')
+        check(!sink.overflowed)
+    }
+
+    private companion object {
+        const val MAX_FRAMES = 256
+        val NO_FRAMES = emptyArray<StackTraceElement>()
+    }
 }
 ```
 
-Two deliberate choices in `encode`: capture **only the crashing thread** by default (`Thread.getAllStackTraces()` suspends every thread and allocates a `StackTraceElement[]` per thread — exactly the wrong thing to do while dying), and walk `throwable.stackTrace` frame by frame rather than calling `stackTraceToString()`, which builds one multi-kilobyte `String`.
+Two deliberate choices in `encode`: capture **only the crashing thread** (`Thread.getAllStackTraces()` suspends every thread and allocates per thread), and omit frames entirely for `OutOfMemoryError`. For other failures, `Throwable.stackTrace` still materialises the complete array before the encoder caps what it writes; Android exposes no public bounded iterator. This is why the design is best effort, not allocation-free.
 
 #### 4.3 The handler itself
 
-`RawCrash` is the only object the handler allocates. It is deliberately flat and array-free — every field is either a primitive, an already-interned `String`, or a reference to something the ring buffers preallocated:
+Consent is copied into an atomic gate during normal execution. The handler does not call a repository, decrypt preferences, or invoke arbitrary app code while the process is failing.
 
 ```kotlin
-class RawCrash(
-    val error: Throwable,
-    val threadName: String,
-    val statics: StaticContext,
-    val sessionId: String,
-    val timestampMs: Long,
-    val breadcrumbs: IntArray,      // borrowed from BreadcrumbRing — not a copy
-    val keys: IntArray,             // borrowed from CustomKeys — not a copy
-    val javaHeapFreeBytes: Long,
-    val javaHeapSizeBytes: Long,
-    val javaHeapMaxBytes: Long,
-) {
-    /** 0 by design: only the crashing thread is captured. Raise it and you re-introduce
-     *  Thread.getAllStackTraces(), which suspends every thread while the process is dying. */
-    val otherThreadCount: Int get() = 0
-    val breadcrumbCount: Int get() = breadcrumbs.size
-    val keyCount: Int get() = keys.size
+class CrashCollectionGate(initiallyEnabled: Boolean = false) {
+    private val enabled = AtomicBoolean(initiallyEnabled)
+
+    fun update(enabled: Boolean) {
+        this.enabled.set(enabled)
+    }
+
+    fun mayWrite(): Boolean = enabled.get()
 }
 
 class MiniCrashReporter private constructor(
     private val store: CrashStore,
-    private val slots: SlotPool,
     private val breadcrumbs: BreadcrumbRing,
     private val keys: CustomKeys,
     private val statics: StaticContext,
@@ -1409,44 +1682,49 @@ class MiniCrashReporter private constructor(
 
     private val handling = AtomicBoolean(false)
 
+    fun recordBreadcrumb(level: String, message: String) {
+        breadcrumbs.record(level, message)
+    }
+
+    fun setKey(name: String, value: String) {
+        keys.put(name, value)
+    }
+
     override fun uncaughtException(thread: Thread, error: Throwable) {
         // Re-entrancy guard: if writing the report throws, we must not handle that too.
         if (handling.compareAndSet(false, true)) {
             try {
-                slots.take()?.let { slot ->
-                    store.write(
-                        slot,
-                        RawCrash(
-                            error = error,
-                            threadName = thread.name,
-                            statics = statics,
-                            sessionId = sessionId,
-                            timestampMs = System.currentTimeMillis(),
-                            breadcrumbs = breadcrumbs.snapshot(),   // reused array, no copy
-                            keys = keys.snapshot(),                 // reused array, no copy
-                            // NOT free device memory. See the note below the listing.
-                            javaHeapFreeBytes = Runtime.getRuntime().freeMemory(),
-                            javaHeapSizeBytes = Runtime.getRuntime().totalMemory(),
-                            javaHeapMaxBytes = Runtime.getRuntime().maxMemory(),
-                        ),
-                    )
-                }
-            } catch (secondary: Throwable) {
-                Log.w("MiniCrash", "reporter failed", secondary)   // never rethrow
+                store.writeSynchronously(
+                    thread = thread,
+                    error = error,
+                    statics = statics,
+                    sessionId = sessionId,
+                    timestampMs = System.currentTimeMillis(),
+                    breadcrumbs = breadcrumbs,
+                    keys = keys,
+                )
+            } catch (_: Throwable) {
+                // Do not format or log a secondary stack in an OOM/stack-overflow path.
             }
         }
         previous?.uncaughtException(thread, error) ?: Runtime.getRuntime().halt(10)
     }
 
     companion object {
-        fun install(app: Application, consent: ConsentState, sessionId: String): MiniCrashReporter {
+        fun install(
+            app: Application,
+            gate: CrashCollectionGate,
+            sessionId: String,
+            redactor: TextRedactor,
+        ): MiniCrashReporter {
             val dir = File(app.filesDir, "mini-crashes")
+            val breadcrumbs = BreadcrumbRing(capacity = 128, redactor = redactor)
+            val keys = CustomKeys(maxKeys = 64, redactor = redactor)
             val reporter = MiniCrashReporter(
-                store = CrashStore(consent, CrashEncoder()),
-                slots = SlotPool(dir),
-                breadcrumbs = BreadcrumbRing(capacity = 128),
-                keys = CustomKeys(maxKeys = 64),
-                statics = StaticContext.capture(),
+                store = CrashStore(gate, SlotPool(dir), CrashEncoder()),
+                breadcrumbs = breadcrumbs,
+                keys = keys,
+                statics = StaticContext.capture(app),
                 sessionId = sessionId,
                 previous = Thread.getDefaultUncaughtExceptionHandler(),
             )
@@ -1456,100 +1734,253 @@ class MiniCrashReporter private constructor(
     }
 }
 
-class CrashStore(private val consent: ConsentState, private val encoder: CrashEncoder) {
-    fun write(slot: CrashSlot, record: RawCrash) {
-        if (!consent.mayCollectCrashData()) return   // gate WRITING, not just uploading
-        encoder.encodeBounded(record)
-        FileOutputStream(slot.tmp).use { out ->
+class CrashStore(
+    private val gate: CrashCollectionGate,
+    private val slots: SlotPool,
+    private val encoder: CrashEncoder,
+) {
+    fun writeSynchronously(
+        thread: Thread,
+        error: Throwable,
+        statics: StaticContext,
+        sessionId: String,
+        timestampMs: Long,
+        breadcrumbs: BreadcrumbRing,
+        keys: CustomKeys,
+    ) {
+        if (!gate.mayWrite()) return
+        val slot = slots.take() ?: return
+        var published = false
+        try {
+            val runtime = Runtime.getRuntime()
+            encoder.encodeBounded(
+                thread = thread,
+                error = error,
+                statics = statics,
+                sessionId = sessionId,
+                timestampMs = timestampMs,
+                breadcrumbs = breadcrumbs,
+                keys = keys,
+                javaHeapFreeBytes = runtime.freeMemory(),
+                javaHeapSizeBytes = runtime.totalMemory(),
+                javaHeapMaxBytes = runtime.maxMemory(),
+            )
+
+            val out = slot.output
             encoder.writeTo(out)
             out.flush()
-            out.fd.sync()                            // bounded because the payload is bounded
+            out.fd.sync()
+            out.close()
+
+            // Both paths are in one directory/filesystem. Os.rename() has rename(2) semantics;
+            // File.renameTo() does not itself promise atomicity in its Java contract.
+            Os.rename(slot.tmpPath, slot.targetPath)
+            published = true
+        } finally {
+            if (!published) {
+                try {
+                    slot.output.close()
+                } catch (_: Throwable) {
+                    // Best effort while already handling a failure.
+                }
+                slot.tmp.delete()
+            }
         }
-        // Atomic publish. If rename fails we drop the report rather than copying: a copy
-        // allocates a buffer and can be interrupted, leaving a half-written *.json that the
-        // uploader would treat as complete.
-        if (!slot.tmp.renameTo(slot.target)) slot.tmp.delete()
     }
 }
 ```
 
-**Safe in the handler:** already-loaded classes, preallocated buffers, atomic flags, small bounded file writes. **Unsafe:** network, `Handler.post`, waiting on a thread, app-wide locks, reflective serializers (`kotlinx.serialization`'s reflective path, Gson, Moshi), dependency-graph creation, database access.
+**Reasonable best effort in the handler:** pre-created paths/output objects, fixed buffers, atomic flags, and one small synchronous write. **Unsafe:** network, `Handler.post`, waiting on another thread, app-wide locks, reflective serializers, dependency-graph creation, and database access. Even this code can lose a report if the heap, stack, filesystem, or runtime is already damaged; no JVM handler can promise otherwise.
 
-🔴 **`Runtime.getRuntime().freeMemory()` is not free device memory, and naming it `freeMemoryBytes` will get your OOM triage wrong.** The three `Runtime` values describe the *current process's Java heap only*: `totalMemory()` is the heap the runtime has committed so far, `freeMemory()` is the unused portion of that committed heap, and `maxMemory()` is the per-process cap ART will grow to (`dalvik.vm.heapgrowthlimit`, typically 128–512 MB depending on the device and `largeHeap`). A crash record showing `javaHeapFreeBytes = 2 MB` therefore says nothing about device RAM — and an `OutOfMemoryError` can fire while the device has gigabytes free, because the process hit `maxMemory()`. The useful derived signal is `javaHeapSizeBytes / javaHeapMaxBytes`: close to 1.0 at crash time means genuine Java-heap exhaustion. It also says nothing about native allocations, bitmaps on the native heap since API 26, or `mmap`ed regions, which is why an LMK kill shows a *healthy* Java heap. For device-level pressure you need `ActivityManager.MemoryInfo` (`availMem`, `lowMemory`, `threshold`) — but that is a Binder call, so read it on a background thread during normal execution and cache it, never from inside the handler. All three `Runtime` calls are safe in the handler: they are intrinsics that allocate nothing.
+🔴 **`Runtime.getRuntime().freeMemory()` is not free device memory, and naming it `freeMemoryBytes` will get your OOM triage wrong.** The three values describe the *current process's Java heap only*: `totalMemory()` is the heap ART has committed so far, `freeMemory()` is the unused portion of that committed heap, and `maxMemory()` is the process heap cap. A crash record showing `javaHeapFreeBytes = 2 MB` says nothing about device RAM, native allocations, API 26+ bitmap storage, or `mmap`ed regions. For device-level pressure use a normally sampled and cached `ActivityManager.MemoryInfo`; querying it in the handler would add a Binder call. The whole handler remains best effort even though these `Runtime` queries are small and local.
 
 #### 4.4 Breadcrumbs
 
 ```kotlin
-class BreadcrumbRing(capacity: Int) {
+fun interface TextRedactor {
+    fun redact(value: String): String
+}
+
+class BreadcrumbRing(
+    val capacity: Int,
+    private val redactor: TextRedactor,
+) {
     private val times = LongArray(capacity)
     private val levels = arrayOfNulls<String>(capacity)
     private val messages = arrayOfNulls<String>(capacity)
-    private val snapshotOrder = IntArray(capacity)     // preallocated: reused by the crash path
-    private val cursor = AtomicInteger(0)
+    private val slotSequences = LongArray(capacity) { Long.MIN_VALUE }
+    private val published = AtomicLong(0)
+
+    init {
+        require(capacity > 0)
+    }
 
     /** Called from normal execution — redaction and truncation happen HERE, not at crash time. */
+    @Synchronized
     fun record(level: String, message: String) {
-        val i = Math.floorMod(cursor.getAndIncrement(), messages.size)
+        val sequence = published.get()
+        val i = Math.floorMod(sequence, capacity.toLong()).toInt()
+        slotSequences[i] = Long.MIN_VALUE
         times[i] = System.currentTimeMillis()
-        levels[i] = level
-        messages[i] = Redactor.redact(message).take(240)
+        levels[i] = redactor.redact(level).take(16)
+        messages[i] = redactor.redact(message).take(240)
+        slotSequences[i] = sequence
+        published.set(sequence + 1)
     }
 
-    /** Oldest-first indices. Returns the same array every time; the caller must not retain it. */
-    fun snapshot(): IntArray {
-        val start = Math.floorMod(cursor.get(), messages.size)
-        for (n in snapshotOrder.indices) snapshotOrder[n] = (start + n) % messages.size
-        return snapshotOrder
+    fun sequence(): Long = published.get()
+
+    fun countAt(sequence: Long): Int =
+        minOf(sequence.coerceAtLeast(0), capacity.toLong()).toInt()
+
+    fun timeAt(sequence: Long): Long {
+        val i = Math.floorMod(sequence, capacity.toLong()).toInt()
+        if (slotSequences[i] != sequence) return 0L
+        val value = times[i]
+        return if (slotSequences[i] == sequence) value else 0L
     }
 
-    fun timeAt(i: Int) = times[i]
-    fun levelAt(i: Int) = levels[i]
-    fun messageAt(i: Int) = messages[i]
+    fun levelAt(sequence: Long): String? {
+        val i = Math.floorMod(sequence, capacity.toLong()).toInt()
+        if (slotSequences[i] != sequence) return null
+        val value = levels[i]
+        return if (slotSequences[i] == sequence) value else null
+    }
+
+    fun messageAt(sequence: Long): String? {
+        val i = Math.floorMod(sequence, capacity.toLong()).toInt()
+        if (slotSequences[i] != sequence) return null
+        val value = messages[i]
+        return if (slotSequences[i] == sequence) value else null
+    }
+}
+
+class CustomKeys(
+    maxKeys: Int,
+    private val redactor: TextRedactor,
+) {
+    private val names = arrayOfNulls<String>(maxKeys)
+    private val values = arrayOfNulls<String>(maxKeys)
+    private val publishedSize = AtomicInteger(0)
+
+    init {
+        require(maxKeys > 0)
+    }
+
+    @Synchronized
+    fun put(name: String, value: String) {
+        val safeName = redactor.redact(name).take(64)
+        val safeValue = redactor.redact(value).take(240)
+        val count = publishedSize.get()
+        for (i in 0 until count) {
+            if (names[i] == safeName) {
+                values[i] = safeValue
+                return
+            }
+        }
+        if (count == names.size) return
+        names[count] = safeName
+        values[count] = safeValue
+        publishedSize.set(count + 1)
+    }
+
+    fun size(): Int = publishedSize.get()
+    fun nameAt(index: Int): String? = names[index]
+    fun valueAt(index: Int): String? = values[index]
 }
 ```
 
-Writers race on the cursor and may overwrite a slot mid-read. That is acceptable: breadcrumbs are diagnostic hints, not an audit log. What is *not* acceptable is redacting at crash time — `Redactor.redact` allocates, so it runs on the normal path.
+The publication sequence advances only after a slot is populated, so a partially written new entry is not counted. A writer can still wrap and replace an old slot while the handler reads it; the per-slot sequence check turns that race into a missing breadcrumb instead of a fabricated one. Redaction and truncation remain on the normal path.
 
-#### 4.5 What a sentinel file can and cannot prove
+#### 4.5 What a session marker can and cannot prove
 
 The classic design writes `open-session.json` at start and deletes it on a clean shutdown, then treats "sentinel still present at next start" as a crash. **This is wrong**, and it is wrong in a way that inflates your crash rate by an order of magnitude. The sentinel survives all of:
 
 low-memory-killer reclamation · `am force-stop` · swipe-away from Recents · device reboot · app update · cached-process reclamation · battery removal · the freezer · a `SIGKILL` from any source.
 
-None of those are crashes. Worse, there is **no clean-shutdown callback on Android**: `onDestroy()` is not guaranteed, `onTerminate()` is never called on a real device, and `ProcessLifecycleOwner`'s `ON_STOP` only means "backgrounded". A sentinel can therefore prove "we did not observe a clean exit" and nothing more.
+None of those are crashes. Worse, there is **no clean-shutdown callback on Android**: `onDestroy()` is not guaranteed, `onTerminate()` is never called on a real device, and `ProcessLifecycleOwner`'s `ON_STOP` only means "backgrounded".
 
-The only correct move is to treat sentinel-present as **unknown** and let `ApplicationExitInfo` decide:
+A marker is still useful as a **correlation key**. At cold start, read the previous marker before atomically replacing it with the new session's id, process name, and wall-clock start. Then match only your own crash header or an `ApplicationExitInfo` record from that process and time window:
 
 ```kotlin
 enum class PreviousExit { Crash, Anr, NativeCrash, SystemKill, Normal, Unknown }
 
-class SessionCorrelator(private val context: Context, private val sentinel: File) {
+data class SessionMarker(
+    val sessionId: String,
+    val processName: String,
+    val startedAtMs: Long,
+)
 
-    fun classifyPreviousSession(ownCrashFileExists: Boolean): PreviousExit {
-        if (!sentinel.exists()) return PreviousExit.Normal      // we marked it clean ourselves
-        if (ownCrashFileExists) return PreviousExit.Crash       // our handler ran: certain
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return PreviousExit.Unknown
+data class CrashHeader(
+    val sessionId: String,
+    val processName: String,
+    val timestampMs: Long,
+)
+
+class SessionCorrelator(private val context: Context) {
+
+    suspend fun classifyPreviousSession(
+        previous: SessionMarker?,
+        currentSessionStartedAtMs: Long,
+        ownCrashes: List<CrashHeader>,
+    ): PreviousExit = withContext(Dispatchers.IO) {
+        previous ?: return@withContext PreviousExit.Unknown
+
+        val ownCrash = ownCrashes.any { crash ->
+            crash.sessionId == previous.sessionId &&
+                crash.processName == previous.processName &&
+                crash.timestampMs >= previous.startedAtMs &&
+                crash.timestampMs < currentSessionStartedAtMs
+        }
+        if (ownCrash) return@withContext PreviousExit.Crash
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return@withContext PreviousExit.Unknown
+        }
 
         val am = context.getSystemService(ActivityManager::class.java)
-        val exit = am.getHistoricalProcessExitReasons(null, 0, 1).firstOrNull()
-            ?: return PreviousExit.Unknown
+        val exit = am.getHistoricalProcessExitReasons(null, 0, 32)
+            .firstOrNull { info ->
+                info.processName == previous.processName &&
+                    info.timestamp >= previous.startedAtMs &&
+                    info.timestamp < currentSessionStartedAtMs
+            }
+            ?: return@withContext PreviousExit.Unknown
 
-        return when (exit.reason) {
-            ApplicationExitInfo.REASON_ANR -> PreviousExit.Anr
-            ApplicationExitInfo.REASON_CRASH -> PreviousExit.Crash
-            ApplicationExitInfo.REASON_CRASH_NATIVE -> PreviousExit.NativeCrash
-            ApplicationExitInfo.REASON_LOW_MEMORY,
-            ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> PreviousExit.SystemKill
-            ApplicationExitInfo.REASON_USER_REQUESTED,      // force-stop or swipe from Recents
-            ApplicationExitInfo.REASON_USER_STOPPED,
-            ApplicationExitInfo.REASON_PACKAGE_UPDATED,
-            ApplicationExitInfo.REASON_FREEZER,
-            ApplicationExitInfo.REASON_EXIT_SELF -> PreviousExit.Normal
-            else -> PreviousExit.Unknown                     // includes REASON_OTHER: log the
-        }                                                    // description, do not guess
+        classify(exit)
     }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun classify(exit: ApplicationExitInfo): PreviousExit =
+        when {
+            exit.reason == ApplicationExitInfo.REASON_ANR -> PreviousExit.Anr
+            exit.reason == ApplicationExitInfo.REASON_CRASH ||
+                exit.reason == ApplicationExitInfo.REASON_INITIALIZATION_FAILURE ->
+                PreviousExit.Crash
+            exit.reason == ApplicationExitInfo.REASON_CRASH_NATIVE -> PreviousExit.NativeCrash
+            exit.reason == ApplicationExitInfo.REASON_LOW_MEMORY ||
+                exit.reason == ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE ||
+                exit.reason == ApplicationExitInfo.REASON_FREEZER ||
+                exit.reason == ApplicationExitInfo.REASON_DEPENDENCY_DIED ->
+                PreviousExit.SystemKill
+            Build.VERSION.SDK_INT >= 37 &&
+                exit.reason == ApplicationExitInfo.REASON_MEMORY_LIMITER ->
+                PreviousExit.SystemKill
+            exit.reason == ApplicationExitInfo.REASON_OTHER &&
+                exit.description?.contains("MemoryLimiter:") == true ->
+                PreviousExit.SystemKill
+            exit.reason == ApplicationExitInfo.REASON_USER_REQUESTED ||
+                exit.reason == ApplicationExitInfo.REASON_USER_STOPPED ||
+                exit.reason == ApplicationExitInfo.REASON_PACKAGE_UPDATED ||
+                exit.reason == ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE ||
+                exit.reason == ApplicationExitInfo.REASON_PERMISSION_CHANGE ||
+                exit.reason == ApplicationExitInfo.REASON_EXIT_SELF ->
+                PreviousExit.Normal
+            else -> PreviousExit.Unknown
+        }
 }
 ```
+
+This remains best-effort: `ApplicationExitInfo` has no app session id, wall-clock changes can break the time window, and history can be evicted. The key correction is that an unrelated stale `.json` or the newest exit from another process can no longer classify the previous session.
 
 #### 4.6 `BuildConfig.BUILD_ID` does not exist until you create it
 
@@ -1561,6 +1992,9 @@ val buildId: String = providers
     .fileContents(layout.projectDirectory.file("build-id.txt"))
     .asText.orNull?.trim()
     ?: "local-${System.currentTimeMillis()}"      // CI writes the file; local builds are unique
+require(buildId.matches(Regex("[A-Za-z0-9._-]{1,128}"))) {
+    "build-id.txt must contain 1..128 safe ASCII characters"
+}
 
 android {
     buildFeatures { buildConfig = true }
@@ -1577,18 +2011,23 @@ Inside a POSIX signal handler you must obey **async-signal-safety**: no `malloc`
 ```text
 // PSEUDOCODE — not compilable, and deliberately so.
 at startup:
-    sigaltstack(alt_stack)                  // the crashing stack may be corrupt or overflowed
-    crash_fd = open(path, O_WRONLY|O_CREAT) // opened NOW; open() is not async-signal-safe
+    crash_fd = open(path, O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0600)
+    // open(2) is on POSIX's async-signal-safe list, but pre-opening removes path lookup,
+    // descriptor exhaustion, and more failure modes from the crash path.
+    as each thread that must be covered starts:
+        sigaltstack(thread_alt_stack)        // alternate signal stacks are per-thread
     for sig in {SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE, SIGTRAP}:
         sigaction(sig, handler, SA_ONSTACK|SA_SIGINFO, save previous)
 
 handler(sig, info, ucontext):
-    write(crash_fd, fixed-size header: signal, si_code, fault address, tid, uptime)
-    restore previous handler for sig
-    raise(sig)                              // let debuggerd write the real tombstone
+    save errno
+    best-effort write loop for a fixed-size BINARY header; handle EINTR/short writes
+    restore errno
+    restore saved disposition and re-deliver sig to the crashing thread
+    _exit(128 + sig)                        // fallback only if re-delivery returns
 ```
 
-In production, use a Crashpad/Breakpad-derived implementation or a vendor NDK SDK. They unwind **out of process** because in-process unwinding after memory corruption is precisely the code least likely to still work.
+`write`, `open`, `sigaction`, `raise`/signal delivery, and `_exit` are async-signal-safe; `malloc`, C++ allocation, locks, JNI, and stdio are not. Preserving the previous action, signal mask, crashing thread, and Android's `debuggerd` path is subtle. Use a maintained NDK crash SDK rather than assuming every vendor uses the same Crashpad/Breakpad or helper-process implementation.
 
 ### 5 · Example
 
@@ -1600,48 +2039,70 @@ The version of this that circulates online cannot be instantiated:
 // 🔴 WorkManager's default reflective factory only knows the
 //    (Context, WorkerParameters) constructor. Extra parameters -> the worker fails to
 //    instantiate at runtime and the work is marked FAILED.
-class CrashUploadWorker(
+class BrokenCrashUploadWorker(
     appContext: Context,
     params: WorkerParameters,
     private val api: CrashApi,      // <- unreachable via reflection
-    private val store: CrashStore,
-) : CoroutineWorker(appContext, params)
+    private val queue: CrashQueue,
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result = Result.success()
+}
 ```
 
 ```kotlin
+data class PendingCrash(val id: String, val file: File)
+
+data class CrashUploadResponse(
+    val code: Int,
+    val acknowledgedIds: Set<String>,
+) {
+    val isSuccessful: Boolean get() = code in 200..299
+}
+
+interface CrashApi {
+    suspend fun upload(records: List<PendingCrash>): CrashUploadResponse
+}
+
+interface CrashQueue {
+    fun pending(limit: Int, maxBytes: Long): List<PendingCrash>
+    fun delete(ids: Set<String>)
+    fun hasPending(): Boolean
+    fun quarantine(ids: List<String>)
+}
+
 // 🟢 Hilt route: @HiltWorker + @AssistedInject + HiltWorkerFactory + custom Configuration.
 @HiltWorker
 class CrashUploadWorker @AssistedInject constructor(
     @Assisted appContext: Context,
     @Assisted params: WorkerParameters,
     private val api: CrashApi,
-    private val store: CrashStore,
+    private val queue: CrashQueue,
 ) : CoroutineWorker(appContext, params) {
 
-    override suspend fun doWork(): Result {
-        val batch = store.pending(limit = 20, maxBytes = 512 * 1024)
-        if (batch.isEmpty()) return Result.success()
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val batch = queue.pending(limit = 20, maxBytes = 512 * 1024L)
+        if (batch.isEmpty()) return@withContext Result.success()
 
         val response = try {
             api.upload(batch)
         } catch (io: IOException) {
-            return Result.retry()                       // transport failure: always retryable
+            return@withContext Result.retry()           // transport failure: always retryable
         }
 
-        return when {
+        when {
             response.isSuccessful -> {
                 // Per-record acks make the upload idempotent: a batch that half-succeeded is
                 // safe to resend, and only acknowledged ids are deleted.
-                store.delete(response.acknowledgedIds)
-                if (store.hasPending()) Result.retry() else Result.success()
+                queue.delete(response.acknowledgedIds)
+                if (queue.hasPending()) Result.retry() else Result.success()
             }
             // Transient: back off and try again.
             response.code == 408 || response.code == 429 -> Result.retry()
-            response.code in 500..504 -> Result.retry()
+            response.code in 500..599 -> Result.retry()
             // Permanent: a rejected or malformed record will never succeed. Quarantine it so
             // one poison report cannot burn the queue forever.
             response.code in 400..499 -> {
-                store.quarantine(batch.map { it.id })
+                queue.quarantine(batch.map { it.id })
                 Result.success()
             }
             else -> Result.retry()
@@ -1661,8 +2122,10 @@ class ObservabilityApp : Application(), Configuration.Provider {
             .build()
 }
 ```
+`CrashApi` and `CrashQueue` need concrete Hilt bindings installed in `SingletonComponent`; `@HiltWorker` dependencies may only come from that component (or be unscoped). The queue implementation owns file parsing, retention, quarantine caps, and deletion. `withContext(Dispatchers.IO)` keeps its blocking file operations off `CoroutineWorker`'s default dispatcher.
+
 ```xml
-<!-- AndroidManifest.xml — a custom Configuration requires disabling on-demand auto-init. -->
+<!-- AndroidManifest.xml — a custom Configuration requires removing the default initializer. -->
 <provider
     android:name="androidx.startup.InitializationProvider"
     android:authorities="${applicationId}.androidx-startup"
@@ -1700,6 +2163,11 @@ class RateLimiter(private val maxEvents: Int, private val windowMs: Long) {
     private val stamps = LongArray(maxEvents)
     private var index = 0
 
+    init {
+        require(maxEvents > 0)
+        require(windowMs > 0)
+    }
+
     @Synchronized fun tryAcquire(): Boolean {
         val now = SystemClock.elapsedRealtime()
         val oldest = stamps[index]
@@ -1710,20 +2178,42 @@ class RateLimiter(private val maxEvents: Int, private val windowMs: Long) {
     }
 }
 
+class UiVisibility : DefaultLifecycleObserver {
+    private val visible = AtomicBoolean(false)
+
+    override fun onStart(owner: LifecycleOwner) {
+        visible.set(true)
+    }
+
+    override fun onStop(owner: LifecycleOwner) {
+        visible.set(false)
+    }
+
+    fun isVisible(): Boolean = visible.get()
+}
+
 class MainThreadWatchdog(
     private val probeIntervalMs: Long = 1_000,
     private val missesBeforeReport: Int = 5,        // ~5 s of no main-thread progress
     private val maxFrames: Int = 64,
     private val limiter: RateLimiter = RateLimiter(maxEvents = 3, windowMs = 60 * 60_000L),
-    private val onSuspectedAnr: (Long, String, List<StackTraceElement>) -> Unit,
+    private val isUiVisible: () -> Boolean,
+    private val onSuspectedAnr: (Long, String, Array<StackTraceElement>) -> Unit,
 ) : Closeable {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(true)
-    private val pending = AtomicInteger(0)
+    private val postedSequence = AtomicLong(0)
+    private val acknowledgedSequence = AtomicLong(0)
     private val thread = Thread(::loop, "mini-anr-watchdog").apply {
         priority = Thread.MIN_PRIORITY
         isDaemon = true
+    }
+
+    init {
+        require(probeIntervalMs > 0)
+        require(missesBeforeReport > 0)
+        require(maxFrames > 0)
     }
 
     fun start() = thread.start()
@@ -1731,55 +2221,80 @@ class MainThreadWatchdog(
 
     private fun loop() {
         var misses = 0
+        var awaitingSequence = 0L
         while (running.get()) {
             // 1. A breakpoint is indistinguishable from a hang. Never report under a debugger.
             if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {
-                misses = 0; pending.set(0); sleep(); continue
+                misses = 0
+                awaitingSequence = 0L
+                sleep()
+                continue
             }
-            // 2. Only a foreground process can produce a user-perceived ANR. A cached process
-            //    whose main thread is simply descheduled is not a bug.
-            if (!isForeground()) { misses = 0; pending.set(0); sleep(); continue }
+            // 2. Foreground-service importance is not visible UI. ProcessLifecycleOwner's
+            //    STARTED state tracks at least one visible Activity, including multi-window.
+            if (!isUiVisible()) {
+                misses = 0
+                awaitingSequence = 0L
+                sleep()
+                continue
+            }
 
-            pending.incrementAndGet()
-            mainHandler.post { pending.decrementAndGet() }
+            if (awaitingSequence == 0L ||
+                acknowledgedSequence.get() >= awaitingSequence
+            ) {
+                val sequence = postedSequence.incrementAndGet()
+                awaitingSequence = sequence
+                val posted = mainHandler.post {
+                    if (sequence > acknowledgedSequence.get()) {
+                        acknowledgedSequence.set(sequence)
+                    }
+                }
+                if (!posted) {
+                    running.set(false)
+                    break
+                }
+            }
             sleep()
+            if (!running.get()) break
 
-            if (pending.get() > 0) {
+            if (acknowledgedSequence.get() < awaitingSequence) {
                 misses++
                 // 3. Confirmation: one missed probe is a GC pause or a scheduling hiccup.
-                if (misses >= missesBeforeReport && limiter.tryAcquire()) {
-                    val main = Looper.getMainLooper().thread
-                    // 4. Bounded capture: the crashing thread only, capped frames. NOT
-                    //    getAllStackTraces(), which suspends every thread in the process.
-                    onSuspectedAnr(
-                        System.currentTimeMillis(),
-                        main.name,
-                        main.stackTrace.take(maxFrames),
-                    )
+                if (misses >= missesBeforeReport) {
+                    if (limiter.tryAcquire()) {
+                        val main = Looper.getMainLooper().thread
+                        // Thread.stackTrace materialises the full array. We cap only the
+                        // retained report because no public API accepts a frame limit.
+                        val fullStack = main.stackTrace
+                        val reportedStack = if (fullStack.size <= maxFrames) {
+                            fullStack
+                        } else {
+                            fullStack.copyOf(maxFrames)
+                        }
+                        onSuspectedAnr(
+                            System.currentTimeMillis(),
+                            main.name,
+                            reportedStack,
+                        )
+                    }
                     misses = 0
                 }
             } else {
                 misses = 0
+                awaitingSequence = 0L
             }
         }
     }
 
-    private fun isForeground(): Boolean {
-        val state = ActivityManager.RunningAppProcessInfo()
-        ActivityManager.getMyMemoryState(state)
-        return state.importance <=
-            ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
-    }
-
     private fun sleep() {
-        try { Thread.sleep(probeIntervalMs) } catch (interrupted: InterruptedException) {
+        try { Thread.sleep(probeIntervalMs) } catch (_: InterruptedException) {
             running.set(false)
         }
     }
 }
 ```
 
-Even with all four guards, a watchdog report is a **suspicion**, not an ANR. Only `ApplicationExitInfo.REASON_ANR` confirms one.
+Register `UiVisibility` with `ProcessLifecycleOwner.get().lifecycle` on the main thread, then pass `visibility::isVisible`. Sequence numbers prevent stale queued callbacks from decrementing a reset counter below zero, and only one unacknowledged probe is queued at a time. Even with these guards, a watchdog report is a **suspicion**, not an ANR. Only `ApplicationExitInfo.REASON_ANR` confirms one.
 
 #### 5.3 Fingerprinting — a versioned policy whose code matches its prose
 
@@ -1849,14 +2364,15 @@ object CrashFingerprinter {
 Fingerprinting runs at **upload** time, in the next process, not in the handler — `MessageDigest.getInstance` loads a provider and allocates, which is exactly what the crash path must not do.
 
 ### 6 · ⚠️ Caveats & gotchas
-- **`fsync` is bounded only because the payload is.** A 48 KB write on a busy eMMC device can still take tens of milliseconds; a 5 MB one can take seconds and the process may be killed mid-write.
+- **The payload is bounded; `fsync` latency is not.** Even a 48 KB write can stall on unhealthy storage, and the process can still be killed mid-write.
 - **A slot pool that runs out silently drops reports.** Three is a deliberate choice: a process crashing four times has bigger problems, and refilling means allocating.
-- **`renameTo` is atomic only within the same filesystem.** Keep tmp and target in the same directory.
+- **Pre-opened slots consume file descriptors for the process lifetime.** Three is modest; close them explicitly in tests or if you support uninstalling the reporter at runtime.
+- **Atomic publication depends on `rename(2)` semantics.** Keep tmp and target in the same directory/filesystem and use `Os.rename`, not a contractual assumption about `File.renameTo()`.
 - **Quarantine needs its own retention cap**, or a persistently rejected record becomes a permanent disk leak.
 - **The watchdog thread keeps the process alive in `Thread` accounting** but is a daemon, so it will not block JVM exit; it *will* show up in your own ANR traces, which is confusing until you recognise the name.
 - **Consent must gate the write, not just the upload.** Reports sitting in `filesDir` are personal data on the device.
 - **Retention:** delete records older than N days on every start, or a user who is offline for a month accumulates megabytes.
-- **You cannot capture ANRs this way.** No API on any release lets an app read its own ANR trace from `/data/anr`.
+- **The handler cannot capture ANRs.** Apps cannot read `/data/anr`; API 30+ can retrieve a retained trace only after the process exits through `ApplicationExitInfo`.
 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
@@ -1875,8 +2391,8 @@ Fingerprinting runs at **upload** time, in the next process, not in the handler 
 |---|---|
 | No third-party SDK sees your users' data — the only argument that survives scrutiny | ~1,500–2,500 lines plus a backend, a symbolication service, and dedup/storage |
 | Exact control over payload, redaction, retention, and deletion | You now own a data-retention and deletion-request obligation |
-| Fits an existing internal incident pipeline | No NDK unwinding unless you also integrate Crashpad |
-| Tiny APK cost (~20–40 KB) vs a vendor SDK (hundreds of KB plus native) | No ANR coverage beyond `ApplicationExitInfo` — the same ceiling vendors hit |
+| Fits an existing internal incident pipeline | No NDK unwinding unless you integrate a maintained native crash component |
+| Potentially smaller than a full vendor SDK if the scope stays minimal | No ANR coverage beyond `ApplicationExitInfo` — the same platform ceiling vendors face |
 | You genuinely understand your own crash pipeline | Crash storms: one bad release can DDoS your own backend without sampling and quotas |
 | Works fully offline / on-prem | No velocity alerts, no release dashboards, no regression detection until you build them |
 
@@ -1887,25 +2403,25 @@ Fingerprinting runs at **upload** time, in the next process, not in the handler 
 | A consent regime no vendor SDK models | "We want more control" without a named requirement |
 | Feeding an existing internal incident pipeline | Replacing an existing reporter that works |
 | As a learning exercise to debug the real tools | As a second reporter alongside Crashlytics — two handlers doubles the crash-path risk |
-| The breadcrumb ring and typed keys *alone*, feeding Crashlytics | Rolling your own native signal handling — use Crashpad-derived code |
+| The breadcrumb ring and typed keys *alone*, feeding an existing reporter | Rolling your own native unwinder — use a maintained vendor NDK SDK |
 
 ### 10 · 🔍 How to observe it
 ```bash
 adb shell run-as com.example.app ls -l files/mini-crashes   # debuggable builds only
 adb shell run-as com.example.app cat files/mini-crashes/<id>.json | python -m json.tool
-adb shell am kill com.example.app       # simulate an LMK-like kill; sentinel survives -> Unknown
+adb shell am kill com.example.app       # a system-requested kill; a marker alone remains Unknown
 adb shell am force-stop com.example.app # REASON_USER_REQUESTED -> must classify as Normal
 ```
 | Test | How |
 |---|---|
 | Forced crash | Debug-only entry point throwing `RuntimeException("test crash")`; verify a `.json` appears **and** the platform crash dialog/log still happens (proves chaining) |
 | Survives process death | Crash, then `adb shell kill -9 <pid>` before restart; the record must still be there |
-| OOM path | Debug stress test that allocates until `OutOfMemoryError`; the handler must still produce a valid document |
+| OOM path | Debug stress test that allocates until `OutOfMemoryError`; verify the no-frame fallback when possible, and record loss as an accepted outcome |
 | Byte bound | Property test: random unicode messages of every length must produce parseable JSON ≤ budget |
 | Offline upload | Airplane mode; verify `Result.retry()`, exponential backoff, and deletion only after acks |
 | Poison record | Server returns 400; verify quarantine, not an infinite retry loop |
-| Watchdog | `Thread.sleep(7000)` on main in a debug build; verify one report, then verify the limiter suppresses a second within the hour |
-| Sentinel correctness | Force-stop, swipe-away, and reboot must all classify as `Normal`/`Unknown`, never `Crash` |
+| Watchdog | Block main repeatedly; with the sample `3/hour` limiter, the first three reports pass and the fourth is suppressed |
+| Marker correlation | Force-stop, swipe-away, reboot, stale files, and a different process's exit must never become `Crash` |
 
 ### 🔴 …and the honest verdict
 
@@ -1919,6 +2435,7 @@ The value of building it is diagnostic literacy. Once you have written the handl
 - Custom `WorkerFactory` and `Configuration.Provider`: <https://developer.android.com/topic/libraries/architecture/workmanager/advanced/custom-configuration> · <https://developer.android.com/reference/androidx/work/WorkerFactory> · <https://developer.android.com/reference/androidx/work/Configuration.Provider>
 - `@HiltWorker`: <https://developer.android.com/reference/androidx/hilt/work/HiltWorker> · <https://developer.android.com/training/dependency-injection/hilt-jetpack>
 - Native crash handling and tombstones: <https://source.android.com/docs/core/tests/debug/native-crash>
+- POSIX signal safety and alternate stacks: <https://man7.org/linux/man-pages/man7/signal-safety.7.html> · <https://man7.org/linux/man-pages/man2/sigaltstack.2.html>
 - What a production reporter does instead: <https://firebase.google.com/docs/crashlytics/ndk-reports>
 - Build pipeline and mapping archival: [16 · Gradle, Build, R8 & App Delivery](16-gradle-build-r8-delivery.md)
 
@@ -1926,33 +2443,33 @@ The value of building it is diagnostic literacy. Once you have written the handl
 ## Analytics & product observability
 
 ### 1 · In one line
-Analytics is a schema you govern, not a function you call — and GA4's hard limits (**500 distinct event names, 25 user properties**) are the reason governance has to exist before the first `logEvent`.
+Analytics is a schema you govern, not a function you call — GA4 app streams allow up to **500 developer-defined event names per app user**, while Firebase supports **25 user-property names**.
 
 ### 2 · The problem it solves
 Crash and ANR data answer "did it break". They cannot answer "did anyone reach checkout", "did the new onboarding lose 8 % of users", or "is the failure concentrated in one country". Product observability closes that loop, and it is also how you detect the *silent* regressions: a release with a perfect crash rate that quietly halves conversion because a button became invisible on one screen size.
 
 ### 3 · Why it was designed this way
-GA4's model — an **event name** plus up to **25 parameters**, with **user properties** as slow-changing per-user dimensions — replaced Universal Analytics' rigid category/action/label triple because mobile behaviour does not decompose into three strings. The trade-off is that a free-form event space needs a cap, and GA4's cap is **500 distinct event names per app**. Once you hit it, new names are silently dropped.
+GA4's model — an **event name** plus up to **25 parameters**, with **user properties** as slow-changing per-user dimensions — replaced Universal Analytics' rigid category/action/label triple because mobile behaviour does not decompose into three strings. For app streams, the collection cap is **500 distinct developer-defined event names per app user**; automatically collected events do not count. This is not a permanent project-wide registry: different users can trigger different sets, so a property can display more than 500 names in aggregate.
 
-That single constraint drives the correct design: **parameters carry variation, names carry kind.** `checkout_step_completed(step="payment")` scales; `checkout_step_payment_completed` burns one of your 500 names per step, per variant, forever — event names cannot be deleted or renamed.
+The constraint still drives the correct design: **parameters carry variation, names carry kind.** `checkout_step_completed(step="payment")` scales; `checkout_step_payment_completed` fragments reports and consumes one of an individual user's 500 names if that user encounters it. Historical events cannot be retroactively renamed, but stopping an event does not reserve a project slot forever.
 
 ### 4 · 🏗️ How it works internally
 
-The SDK buffers events on disk and uploads in batches (roughly hourly on Android, immediately in DebugView, and faster for high-value conversion events). Automatically collected events — `first_open`, `session_start`, `screen_view`, `app_update`, `app_remove`, `app_exception`, in-app purchase events — arrive without any code.
+The SDK buffers events locally and uploads them in batches. Debug mode reduces the delay for device-level validation in DebugView; standard reports remain processed, aggregate data. Automatically collected events such as `first_open`, `session_start`, `screen_view`, `app_update`, and `app_exception` arrive without your own `logEvent` call.
 
 | Limit | Value | Consequence when exceeded |
 |---|---|---|
-| Distinct event names per app | **500** | New names are dropped, silently |
+| Developer-defined event names per app user (app streams) | **500** | Additional distinct names for that user are not collected; automatic events are excluded |
 | User properties per project | **25** | Registration of the 26th fails |
 | Parameters per event | 25 | Extra parameters dropped |
 | Event name length | 40 chars | Rejected |
-| Parameter name / value length | 40 / 100 chars | Truncated or rejected |
+| User-property name / value length | 24 / 36 chars | Invalid names are rejected; overlong values are not a safe truncation strategy |
 
 **Reserved prefixes.** `firebase_`, `google_`, and `ga_` are reserved for event names, parameter names, and user property names alike.
 
 **DebugView** shows a single device's event stream in near real time once debug mode is enabled — the only practical way to validate a taxonomy before it is baked into a release.
 
-**BigQuery export** is where analytics stops being a dashboard and becomes data: one row per event with nested parameter records, joinable against Crashlytics' BigQuery export by `app_instance_id`. That join — "which users who hit this crash abandoned checkout" — is the entire reason to wire both exports up.
+**BigQuery export** is where analytics stops being a dashboard and becomes data: one row per event with nested parameter records. Do **not** assume GA4's `user_pseudo_id` and Crashlytics' `installation_uuid` are a guaranteed common `app_instance_id`; they are different schema fields with no documented automatic join contract. Cross-product joins need an explicitly shared, privacy-reviewed identifier or a documented Firebase Sessions integration where the products expose the same session id.
 
 **Why a wrapper.** Calling `FirebaseAnalytics.logEvent` from a Composable or ViewModel spreads three separate decisions (name, parameter schema, consent) across hundreds of files. A typed facade centralises all three, makes the taxonomy reviewable in one place, makes the whole thing fakeable in tests, and makes a vendor swap a one-module change.
 
@@ -1960,9 +2477,9 @@ The SDK buffers events on disk and uploads in batches (roughly hourly on Android
 ```kotlin
 // 🔴 Anti-pattern: schema decisions scattered through the UI layer.
 @Composable
-fun CheckoutButton(cart: Cart) {
+fun CheckoutButton(cart: Cart, onCheckout: () -> Unit) {
     Button(onClick = {
-        Firebase.analytics.logEvent("checkout_button_tapped_v2") {   // one of 500, forever
+        Firebase.analytics.logEvent("checkout_button_tapped_v2") {   // schema drift
             param("cart", cart.toString())                           // unbounded + PII risk
             param("user_email", cart.userEmail)                      // 🔴 never
         }
@@ -1973,13 +2490,13 @@ fun CheckoutButton(cart: Cart) {
 // 🟢 A sealed taxonomy: reviewable in one file, testable, vendor-agnostic.
 sealed interface AnalyticsEvent {
     val name: String
-    val params: Map<String, Any>
+    fun parameters(): Bundle
 
     data class CheckoutStarted(val itemCount: Int, val totalCents: Long, val currency: String) :
         AnalyticsEvent {
         override val name = "checkout_started"
-        override val params = mapOf(
-            "item_count" to itemCount,
+        override fun parameters() = bundleOf(
+            "item_count" to itemCount.toLong(),
             "value" to totalCents / 100.0,
             "currency" to currency,          // ISO code, never a formatted price string
         )
@@ -1988,7 +2505,7 @@ sealed interface AnalyticsEvent {
     // Variation lives in a PARAMETER, so adding a step costs zero event names.
     data class CheckoutStepCompleted(val step: String) : AnalyticsEvent {
         override val name = "checkout_step_completed"
-        override val params = mapOf("step" to step)
+        override fun parameters() = bundleOf("step" to step)
     }
 }
 
@@ -2003,7 +2520,7 @@ class FirebaseAnalyticsClient(
 ) : Analytics {
     override fun track(event: AnalyticsEvent) {
         if (!consent.analyticsAllowed()) return
-        delegate.logEvent(event.name, bundleOf(*event.params.toList().toTypedArray()))
+        delegate.logEvent(event.name, event.parameters())
     }
 
     override fun setUserProperty(key: String, value: String?) {
@@ -2019,12 +2536,19 @@ class RecordingAnalytics : Analytics {
     override fun setUserProperty(key: String, value: String?) = Unit
 }
 ```
+For opt-in collection, also set `firebase_analytics_collection_enabled=false` in the manifest so the SDK does not collect before the first runtime decision; the runtime override persists across launches.
+
 ```kotlin
 // Consent must reach the SDK, not just your wrapper: GA4 has its own consent signals.
-Firebase.analytics.setConsent {
-    analyticsStorage(if (granted) ConsentStatus.GRANTED else ConsentStatus.DENIED)
-    adStorage(ConsentStatus.DENIED)
-}
+Firebase.analytics.setConsent(
+    mapOf(
+        FirebaseAnalytics.ConsentType.ANALYTICS_STORAGE to
+            if (granted) FirebaseAnalytics.ConsentStatus.GRANTED
+            else FirebaseAnalytics.ConsentStatus.DENIED,
+        FirebaseAnalytics.ConsentType.AD_STORAGE to
+            FirebaseAnalytics.ConsentStatus.DENIED,
+    )
+)
 Firebase.analytics.setAnalyticsCollectionEnabled(granted)
 ```
 ```bash
@@ -2033,7 +2557,7 @@ adb shell setprop debug.firebase.analytics.app .none.            # turn it off a
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
-- **Event names are permanent.** You cannot delete or rename one. A typo shipped once occupies a slot for the life of the project.
+- **Historical event names remain historical.** You cannot retroactively rename a typo in already collected data, but the 500-name limit is per app user, not a permanent project slot.
 - **High-cardinality parameters make reports unusable.** `order_id` as a parameter is fine for BigQuery and useless in the console; the UI cannot aggregate millions of values.
 - **`setUserId` and any user-linked property are personal data** and must be covered by your privacy policy and Play Data safety declaration.
 - **Debug builds pollute production data** unless you use a separate Firebase project or filter by a `build_type` user property.
@@ -2044,8 +2568,8 @@ adb shell setprop debug.firebase.analytics.app .none.            # turn it off a
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
 |---|---|
-| "500 events is plenty." | It is 500 distinct **names**, cumulative and permanent, across every experiment and every deprecated feature. Teams hit it in 2–3 years without governance. |
-| "Log everything now, decide later." | Cardinality is a one-way door. Cheap to add, impossible to reclaim. |
+| "500 events is plenty." | It is 500 distinct developer-defined names **per app user**. Ungoverned experiments still fragment reports and can exhaust the cap for heavy users. |
+| "Log everything now, decide later." | Historical data cannot be renamed retroactively, and high-cardinality schemas remain expensive to query and govern. |
 | "Analytics is the product team's problem." | Analytics failures look exactly like product failures. Owning the schema is an engineering responsibility. |
 | "A wrapper is over-engineering." | The wrapper is what makes consent enforceable in one place and the taxonomy reviewable in one diff. |
 | "GA4 gives realtime data." | DebugView is near-realtime for one device. Standard reporting lags hours. |
@@ -2054,7 +2578,7 @@ adb shell setprop debug.firebase.analytics.app .none.            # turn it off a
 ### 8 · ✅❌ Pros & cons
 | Option | ✅ Pros | ❌ Cons / real cost |
 |---|---|---|
-| Firebase/GA4 | Free at high volume, BigQuery export, joins with Crashlytics, DebugView | 500-name and 25-property caps; console aggregation is weak for high cardinality |
+| Firebase/GA4 | Free at high volume, BigQuery export, DebugView | 500-name-per-user and 25-property caps; no automatic documented Crashlytics join key |
 | Amplitude / Mixpanel | Purpose-built funnels/cohorts, better exploratory UI | Priced per event or MTU; another SDK and another consent surface |
 | Segment-style routing | One instrumentation, many destinations | Adds a hop, a cost, and a second place consent can go wrong |
 | Self-hosted (PostHog etc.) | Full data ownership and residency control | You operate ingestion, storage, and dashboards |
@@ -2063,7 +2587,7 @@ adb shell setprop debug.firebase.analytics.app .none.            # turn it off a
 ### 9 · 🎯 When to use / avoid
 | Use | Avoid / use instead |
 |---|---|
-| Parameters for variation (`step`, `source`, `result`) | A new event name per variation — it burns the 500-name budget |
+| Parameters for variation (`step`, `source`, `result`) | A new name per variation — it fragments reporting and counts toward each exposed user's 500-name cap |
 | A sealed/typed event hierarchy behind an interface | `logEvent` calls in Composables and Fragments |
 | A separate Firebase project for debug builds | Filtering production data after the fact |
 | BigQuery export from day one for anything analytical | The console UI for high-cardinality analysis |
@@ -2091,7 +2615,7 @@ Field performance telemetry — automatic app-start, screen-rendering, and netwo
 Macrobenchmark tells you what your app does on *your* device, on a warm filesystem, at full CPU frequency, with no other apps installed. The p90 of your real user base is a different app: thermally throttled, on an encrypted nearly-full filesystem, behind a congested cell tower, with 40 other apps competing for memory. Lab numbers set direction; field numbers set priorities.
 
 ### 3 · Why it was designed this way
-Instrumenting app start, screen rendering, and every HTTP call *without* code changes requires touching bytecode, so Firebase ships a Gradle plugin that rewrites classes at build time. That is the central trade-off: you get zero-instrumentation coverage of `OkHttp`/`HttpURLConnection` and activity rendering, and you pay a real, measurable increase in build time on every assemble.
+Instrumenting app start, screen rendering, and supported HTTP client calls *without* code changes requires touching bytecode, so Firebase ships a Gradle plugin that rewrites classes at build time. That is the central trade-off: you get automatic coverage of supported `OkHttp`/`URLConnection` paths and activity rendering, and you pay a measurable build-time cost.
 
 The SDK samples aggressively because uploading a trace per screen per session from every user would cost more than the insight is worth. That makes it a **distribution** tool, not an audit log: you can trust p50/p90 shapes, and you cannot ask "what happened to this specific user at 14:32".
 
@@ -2101,7 +2625,7 @@ The SDK samples aggressively because uploading a trace per screen per session fr
 
 | Trace | What it measures |
 |---|---|
-| `_app_start` | Time from process creation to the first `onResume()` of the first Activity |
+| `_app_start` | From completion of `FirebasePerfProvider.onCreate()` to the first Activity's `onResume()`; no trace for a process cold-started only by a service or receiver |
 | `_app_in_foreground` / `_app_in_background` | Session-level foreground/background durations |
 | Screen traces | Per-Activity frame statistics: slow frames (> 16 ms) and frozen frames (> 700 ms) |
 | Network requests | Response time, payload sizes, and response codes for `OkHttp` and `HttpURLConnection` calls, captured by the instrumentation plugin |
@@ -2146,11 +2670,12 @@ suspend fun loadFeed(): Feed {
 
 // 🟢 Fixed — always stopped, with attributes for slicing and counters for cache behaviour.
 suspend fun loadFeed(source: FeedSource): Feed {
+    val connection = networkClass()
     val trace = Firebase.performance.newTrace("feed_load").apply {
+        start()
         // Attributes are console filter dimensions. Max 5 per trace, low cardinality only.
         putAttribute("source", source.name)
-        putAttribute("connection", networkClass())   // "wifi" | "cellular" | "offline"
-        start()
+        putAttribute("connection", connection)       // "wifi" | "cellular" | "offline"
     }
     return try {
         val feed = repository.feed(source)
@@ -2182,11 +2707,11 @@ fun recordUpload(url: String, bytes: Long, block: () -> Int) {
 ### 6 · ⚠️ Caveats & gotchas
 - **A `Trace` that is never `stop()`ped is silently discarded**, which biases the metric towards success. Always `finally`.
 - **Attributes are for low-cardinality dimensions** (max 5 per trace). A user id or URL as an attribute makes the console useless and is a privacy problem.
-- **Full URLs go into network traces.** Query-string tokens or ids end up in the dashboard — strip them or use path templates.
+- **Firebase aggregates network traces under URL patterns and does not use query parameters in the reported pattern.** Still never put credentials or personal data in URLs: proxies, servers, other logs, and manual instrumentation can expose them.
 - **Sampling means small-N traces are noise.** A custom trace on a screen 0.1 % of users reach will not produce a usable distribution.
-- **Data appears in the console with a delay** (typically up to ~12 hours for aggregates); it is not a live debugging tool.
+- **Console processing is not guaranteed to be immediate.** Use local SDK logs to validate capture; use the console for aggregated field data.
 - **The plugin instruments *your* code paths, not the OS.** A slow frame caused by another app's background work still lands on your screen trace.
-- **App-start traces on Android 10+ measure from process fork**, so `ContentProvider` initialisation from libraries is inside your number whether you wrote it or not.
+- **`_app_start` does not begin at process fork.** It starts after `FirebasePerfProvider.onCreate()` completes, so earlier provider work is outside this metric. Use Macrobenchmark/Perfetto for end-to-end startup.
 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
@@ -2195,7 +2720,7 @@ fun recordUpload(url: String, bytes: Long, block: () -> Int) {
 | "It replaces Macrobenchmark." | Macrobenchmark is a controlled, reproducible, pre-merge regression gate. Firebase Perf is an uncontrolled field distribution. You need both. |
 | "It replaces JankStats." | Firebase Perf reports slow/frozen frame *counts* per screen. `JankStats` gives per-frame data with your own state attached, so you can attribute jank to a specific UI condition. |
 | "Network traces cover everything." | Only clients the plugin instruments. gRPC, WebSocket, and custom transports need `HttpMetric`. |
-| "`_app_start` is my cold-start time." | It ends at the first `onResume()`, which is usually *before* first meaningful content. Instrument your own fully-drawn point. |
+| "`_app_start` is my complete cold-start time." | It starts after the Firebase performance provider and ends at first `onResume()`, usually before meaningful content. Use platform startup metrics and instrument your fully-drawn point. |
 | "Traces are exact." | They are sampled. Treat them as distributions, not as an event log. |
 
 ### 8 · ✅❌ Pros & cons
@@ -2219,14 +2744,15 @@ fun recordUpload(url: String, bytes: Long, block: () -> Int) {
 
 ### 10 · 🔍 How to observe it
 ```bash
-# Force immediate dispatch and verbose logs while validating instrumentation.
-adb shell setprop log.tag.FirebasePerformance DEBUG
+# With firebase_performance_logcat_enabled=true in a debug manifest overlay:
 adb logcat -s FirebasePerformance
 ```
+Verbose logging confirms that the SDK recorded a trace or request; it does **not** force immediate upload or console processing.
 Console → **Performance**: the *Traces* tab for custom and automatic traces (with the attribute filters you set), the *Network* tab for per-endpoint success rate and latency, and per-screen slow/frozen frame percentages. Cross-check against `adb shell dumpsys gfxinfo <package>` and Perfetto's Frame Timeline for anything that looks wrong.
 
 ### 11 · 📚 References
 - Get started on Android: <https://firebase.google.com/docs/perf-mon/get-started-android>
+- App-start/foreground/background trace boundaries: <https://firebase.google.com/docs/perf-mon/app-start-foreground-background-traces?platform=android>
 - Custom code traces, counters, and attributes: <https://firebase.google.com/docs/perf-mon/custom-code-traces?platform=android>
 - Disabling the SDK and the build-time instrumentation: <https://firebase.google.com/docs/perf-mon/disable-sdk?platform=android>
 - `JankStats` for per-frame field data: <https://developer.android.com/topic/performance/jankstats>
@@ -2418,7 +2944,7 @@ Rollout percentage cannot be *decreased* on Play, and users who took the new ver
 | Frozen frames, no ANR | `JankStats` + Frame Timeline + Firebase Perf screen traces | Layout/draw cost, GC, image decode, main-thread decode | Profile the screen, defer or cache |
 | Wake-lock warning | `dumpsys batterystats --charged` + Vitals | Missing `release()` on an exception path; unbounded loop | Timeout on `acquire()`, `finally { release() }` |
 | Excessive wakeups | Vitals + `dumpsys alarm` | Aggressive `AlarmManager` use, often inside an SDK | Move to WorkManager with constraints |
-| Funnel drop, clean crash rate | GA4 funnel + BigQuery join with Crashlytics | Silent failure, layout break, latency | Segment by version, device, locale, connection |
+| Funnel drop, clean crash rate | GA4 funnel; Crashlytics correlation only with a privacy-reviewed shared key | Silent failure, layout break, latency | Segment by version, device, locale, connection |
 | Report volume collapses | Crashlytics upload logs + release config | SDK init broken, consent gate stuck, handler chain broken | Verify with a forced test crash on a release-configured build |
 | LMK-kill rate rises | `ApplicationExitInfo` `REASON_LOW_MEMORY` + PSS | Leak or new cache | Heap dump; compare PSS across versions |
 
@@ -2625,7 +3151,7 @@ flowchart TD
 - 🟠 Collect `ApplicationExitInfo` at every startup with a persisted timestamp watermark, and handle both `REASON_MEMORY_LIMITER` and `REASON_OTHER` + a `MemoryLimiter:` description prefix.
 - 🟠 Plant `Timber.DebugTree()` only in debug — its stack-capturing tag derivation is expensive and yields obfuscated tags in release.
 - 🟠 Strip `Log.v`/`Log.d` with `-assumenosideeffects`, keep `w`/`e`, and prefer format-arg overloads so the message is not built when nothing consumes it.
-- 🟠 Put event variation in **parameters**, not in event names — the 500-name GA4 budget is permanent and cannot be reclaimed.
+- 🟠 Put event variation in **parameters**, not in event names — GA4's 500 developer-defined names are capped per app user, and historical schema mistakes cannot be renamed retroactively.
 - 🟠 Keep analytics behind a typed facade and enforce consent there **and** at the SDK (`setConsent`, `setAnalyticsCollectionEnabled`).
 - 🟠 Use a separate Firebase project for debug builds so test data never enters production analytics.
 - 🟠 Disable Firebase Performance's build-time instrumentation for debug variants; keep runtime collection settings separate from it.

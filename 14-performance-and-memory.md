@@ -1,6 +1,6 @@
 # 14 · Performance, Memory & Leaks
 
-> Performance is not one number. It is five separate user-visible failures — a slow launch, a stuttering scroll, an unresponsive tap, a hot battery, and a download the user abandons — each with its own pipeline, its own tool, and its own row on the Play Vitals scoreboard. This chapter is the dedicated page for optimising all five.
+> Performance is not one number. Slow launch, stuttering, unresponsive input, memory loss, battery drain, and download size have different pipelines and evidence. Play Vitals covers several of them; local benchmarks and traces explain causes.
 
 **In this chapter:** [The performance mental model](#the-performance-mental-model) · [App startup](#app-startup) · [Baseline Profiles & Startup Profiles](#baseline-profiles--startup-profiles) · [Jank & the frame pipeline](#jank--the-frame-pipeline) · [Tracing & profiling](#tracing--profiling) · [Benchmarking](#benchmarking) · [Memory model on Android](#memory-model-on-android) · [The low-memory killer](#the-low-memory-killer) · [ART garbage collection](#art-garbage-collection) · [Android 17 Memory Limiter](#android-17-memory-limiter) · [Memory leaks — the catalogue](#memory-leaks--the-catalogue) · [LeakCanary internals](#leakcanary-internals) · [Heap-dump analysis without LeakCanary](#heap-dump-analysis-without-leakcanary) · [Battery & network efficiency](#battery--network-efficiency) · [App size](#app-size) · [A performance workflow](#a-performance-workflow) · [Precise definitions](#precise-definitions) · [Design patterns](#-design-patterns-in-play) · [Senior questions](#-senior-level-questions) · [Best practices](#-best-practices-checklist)
 
@@ -77,7 +77,10 @@ object PerfSession {
     val id: String = UUID.randomUUID().toString()
 }
 
-class PerfReporter(private val sink: (String, Map<String, Any>) -> Unit) {
+class PerfReporter(
+    // Must enqueue and return immediately; never perform I/O in the frame callback.
+    private val sink: (String, Map<String, Any>) -> Unit,
+) {
 
     /** TTFD: reported once, only when the screen is genuinely usable. */
     fun onContentUsable(activity: ComponentActivity, sinceProcessStartMs: Long) {
@@ -130,7 +133,7 @@ class PerfReporter(private val sink: (String, Map<String, Any>) -> Unit) {
 | Setting release-gate thresholds | Avoid gating on averages — gate on p95 and per-model |
 
 ### 10 · 🔍 How to observe it
-- Play Console → **Android vitals**, with the per-device and per-version breakdowns; export raw rows to BigQuery for custom thresholds.
+- Play Console → **Android vitals**, with per-device and per-version breakdowns; use Play's reporting API or exports if you need warehouse queries.
 - Firebase Performance Monitoring or your own sink for pre-release cohorts.
 - Locally: `adb shell dumpsys gfxinfo <pkg>` for a frame histogram, `adb shell am start -W` for launch time.
 
@@ -144,7 +147,7 @@ class PerfReporter(private val sink: (String, Map<String, Any>) -> Unit) {
 
 ## App startup
 
-🟢 **Do this:** optimise assuming a cold start; warm and hot starts improve for free.
+🟢 **Do this:** optimise cold start first, then measure warm and hot paths separately rather than assuming the same fix covers them.
 
 ### 1 · In one line
 A cold start is everything from `ActivityManagerService` asking Zygote to fork, through `ContentProvider` installation and `Application.onCreate`, to the first frame (**TTID**) and finally to the app's own declaration that the screen is usable (**TTFD** via `reportFullyDrawn()`).
@@ -206,14 +209,14 @@ WaitTime: 2406
 
 `Application.onCreate` itself is 84 ms. **The providers cost 905 ms — before a single line of app code ran.**
 
-**Step 3 — move the work.** Replace the SDK providers with `androidx.startup` in *manual* mode, and run them from an `IdleHandler`, which fires when the main looper has nothing left to do — in practice just after the first frame is committed.
+**Step 3 — move the work.** Replace the SDK providers with `androidx.startup` in *manual* mode, and schedule non-critical work from an `IdleHandler`. Queue-idle timing is best-effort, so the work must also be safe if it runs earlier or much later than expected.
 
 **Step 4 — re-measure.** `TotalTime: 1187`, Macrobenchmark `timeToInitialDisplayMs` p50 1 195 ms / p90 1 420 ms. TTFD lands at 1 840 ms; the feed render is the next piece of work, but it no longer blocks the launch target.
 
 ### 5 · Example
 ```kotlin
 // ❌ Broken: every SDK initialised eagerly, on the main thread, before the first frame.
-class DeliveryApp : Application() {
+class EagerDeliveryApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Analytics.initBlocking(this)      // opens a Room DB, fetches remote config
@@ -271,7 +274,7 @@ class LauncherActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splash = installSplashScreen() // must run before super.onCreate()
         super.onCreate(savedInstanceState)
-        setContent { DeliveryApp(viewModel) }
+        setContent { DeliveryRoot(viewModel) }
         splash.setKeepOnScreenCondition { !viewModel.isReady.value }
     }
 }
@@ -327,10 +330,10 @@ class LauncherActivity : ComponentActivity() {
 🟢 **Do this:** ship a Baseline Profile for startup plus your two or three hottest journeys, and verify on-device that it actually applied.
 
 ### 1 · In one line
-A Baseline Profile is a list of classes and methods, shipped inside the app, that tells ART which code to **AOT-compile at install time** instead of interpreting and JIT-compiling on the user's device; a Startup Profile uses the same rule format at *build* time to decide **DEX layout**.
+A Baseline Profile is a shipped list of classes and methods that guides ART's ahead-of-time compilation — during install when the install flow integrates it, or during later dexopt otherwise. A Startup Profile uses the same rule format at *build* time to decide **DEX layout**.
 
 ### 2 · The problem it solves
-ART's Profile Guided Optimization learns which methods are hot by watching the user — which means the first launch after install or update is the *slowest* launch, exactly when a new user decides whether to keep the app. Cloud Profiles (aggregated ART profiles distributed by Play) eventually fix this, but they need a population of users on that version first. Baseline Profiles let you do the profiling once, on a developer machine, and ship the answer.
+Without an installed profile, ART's Profile Guided Optimization must learn hot methods from runtime use, so early launches can pay interpretation and JIT warmup. Cloud Profiles aggregate field profiles but need enough data for that app version. Baseline Profiles let developers ship useful profile information from the outset.
 
 ### 3 · Why it was designed this way
 Full AOT of an entire app was Android 5's approach and it was abandoned: install times ran to minutes and storage ballooned. Pure JIT (Android 7) fixed install cost but moved the work to runtime. The profile-guided middle ground compiles only the code that matters — but the runtime cannot know what matters on a first run. Baseline Profiles close that gap by making "what matters" a build artefact. Google's guidance is a **~30 % improvement in code execution speed on the covered paths from first launch**.
@@ -381,13 +384,29 @@ class DeliveryBaselineProfile {
     }
 }
 
-// Proof: A/B the same journey with and without the profile.
-@Test
-fun startupNoAot() = measureStartup(CompilationMode.None())
+// Proof: A/B the same startup with and without the profile.
+@RunWith(AndroidJUnit4::class)
+class DeliveryStartupBenchmark {
+    @get:Rule val rule = MacrobenchmarkRule()
 
-@Test
-fun startupWithProfile() =
-    measureStartup(CompilationMode.Partial(BaselineProfileMode.Require)) // fails if absent
+    @Test
+    fun startupNoAot() = measureStartup(CompilationMode.None())
+
+    @Test
+    fun startupWithProfile() =
+        measureStartup(CompilationMode.Partial(BaselineProfileMode.Require))
+
+    private fun measureStartup(mode: CompilationMode) = rule.measureRepeated(
+        packageName = "com.example.delivery",
+        metrics = listOf(StartupTimingMetric()),
+        compilationMode = mode,
+        startupMode = StartupMode.COLD,
+        iterations = 10,
+        setupBlock = { pressHome() },
+    ) {
+        startActivityAndWait()
+    }
+}
 ```
 
 ```kotlin
@@ -542,7 +561,7 @@ class FeedActivity : ComponentActivity() {
 ```kotlin
 // ❌ Allocating inside onDraw: a Rect and a Paint per frame, at 120 Hz that is
 // 240 allocations/second of pure GC pressure on the frame path.
-class BadgeView(context: Context) : View(context) {
+class AllocatingBadgeView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         val bounds = Rect(0, 0, width, height)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.RED }
@@ -550,7 +569,7 @@ class BadgeView(context: Context) : View(context) {
     }
 }
 
-// ✅ Hoisted: allocate once, mutate in place. Same pixels, zero per-frame garbage.
+// ✅ Hoisted: allocate once, mutate in place. No explicit allocation in onDraw().
 class BadgeView(context: Context) : View(context) {
     private val bounds = Rect()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.RED }
@@ -572,8 +591,8 @@ class BadgeView(context: Context) : View(context) {
 
 ### 7 · 🧠 Misconceptions
 - *"Jank means the main thread is blocked."* It can equally be the RenderThread (texture upload, shader compile), the GPU (overdraw), or SurfaceFlinger (buffer stuffing).
-- *"A frozen frame is an ANR."* No. ANR is a 5 s input-dispatch timeout; a frozen frame is a > 700 ms frame with the app still responsive to the system.
-- *"60 fps is the target."* The target is *the panel's* refresh period, and hitting a stable 60 on a 120 Hz screen still looks worse than a stable 120.
+- *"A frozen frame is an ANR."* No. A frozen frame crosses the rendering threshold; an ANR is raised only when a specific responsiveness deadline is missed.
+- *"60 fps is always the target."* Frame deadlines follow the display mode and the rate requested for the content. Read the actual expected timeline rather than hard-coding 16.6 ms.
 - *"Compose is janky because recomposition is slow."* Usually the cost is unstable parameters forcing recomposition of subtrees, or work done during composition that belongs in a side effect — see chapters 04 and 05.
 
 ### 8 · ✅❌ Pros & cons
@@ -621,7 +640,7 @@ Perfetto is built around a ring-buffer tracing daemon with per-data-source produ
 
 ### 4 · 🏗️ How it works internally
 
-**Recording.** `traced` (the daemon) owns the ring buffers; `traced_probes` collects kernel ftrace events; each app process is a producer through the `atrace` bridge (`Trace.beginSection`/`endSection` write to `/sys/kernel/tracing`). A trace config selects data sources, buffer sizes and duration:
+**Recording.** The Perfetto tracing service manages buffers, `traced_probes` collects kernel ftrace events, and app trace APIs feed named events through Android's tracing bridge. A trace config selects data sources, buffer sizes, and duration:
 
 ```bash
 adb shell perfetto -o /data/misc/perfetto-traces/feed.pftrace -t 20s \
@@ -674,7 +693,7 @@ Slice labels are capped at 127 characters and *must* be constant enough to aggre
 | CPU — **instrumented** | exact call counts | 🔴 overhead per call inflates small methods; do not read absolute times |
 | **Memory** | allocation tracking, heap dumps | see the heap-dump topic below |
 | **Power Profiler** | on-device power-rail measurements | it is the *Power* Profiler; the old "Energy Profiler" estimate was removed |
-| Network | request timeline | OkHttp `EventListener` is usually better |
+| **Network Inspector** | request/response timeline for supported network stacks | OkHttp `EventListener` gives more granular client timings |
 
 `systrace` 🔵 is the historical predecessor — a Python script wrapping `atrace`. It was removed from platform-tools; every reference to it should be read as "use Perfetto".
 
@@ -709,7 +728,7 @@ fun prefetchImages(scope: CoroutineScope, urls: List<String>) {
 - `Trace.beginSection` must be matched by `endSection` **on the same thread**; use `trace { }` only for non-suspending work. Use async sections with a unique cookie and `try`/`finally` across suspension.
 - On API 31+, app trace sections are available in all apps when tracing is active. On older releases, debuggable/profileable state (or an intentional `forceEnableAppTracing()` call) controls availability.
 - Instrumented method tracing can make a 2 ms method report as 20 ms. Never compare instrumented numbers across builds.
-- Perfetto needs a physical device for meaningful `sched`/`freq` data; emulator CPU tracks are fiction.
+- Use physical hardware for performance conclusions; emulator scheduling and frequency tracks describe a virtual environment, not a phone's CPU or thermal behaviour.
 
 ### 7 · 🧠 Misconceptions
 - *"The method with the highest self-time is the bottleneck."* Only in CPU-bound code. If the main thread is in uninterruptible sleep, the "hot" method is whatever happened to be on the stack during a disk read.
@@ -722,7 +741,7 @@ fun prefetchImages(scope: CoroutineScope, urls: List<String>) {
 |---|---|
 | System-wide causality: app, system, kernel, GPU on one timeline | Steep learning curve; the UI rewards practice |
 | Low overhead — safe to leave categories on during real interaction | Trace files are big and awkward to attach to bug reports |
-| SQL query engine over the trace enables automated analysis | Requires a physical, profileable/debuggable build |
+| SQL query engine over the trace enables automated analysis | Some app-level data needs a profileable/debuggable target; hardware conclusions need a physical device |
 | Custom slices give app-level semantics to kernel-level data | Poorly chosen labels make traces unaggregatable |
 
 ### 9 · 🎯 When to use / avoid
@@ -793,7 +812,7 @@ class FeedParsingBenchmark {
             .open("feed_500_items.json").bufferedReader().use { it.readText() }
 
     // Stored, not discarded: prevents the optimiser from deleting the parse.
-    private var sink: Feed? = null
+    @Volatile private var sink: Feed? = null
 
     @Test
     fun parse500Items() {
@@ -815,7 +834,6 @@ class FeedScrollBenchmark {
         packageName = "com.example.delivery",
         metrics = listOf(FrameTimingMetric(), TraceSectionMetric("Feed.load")),
         compilationMode = CompilationMode.Partial(BaselineProfileMode.Require),
-        startupMode = StartupMode.WARM,
         iterations = 10,
         setupBlock = {
             pressHome()
@@ -875,16 +893,16 @@ class FeedScrollBenchmark {
 
 ## Memory model on Android
 
-🟢 **Do this:** budget caches as a fraction of `ActivityManager.getMemoryClass()`, never as a fixed byte count.
+🟢 **Do this:** budget in-memory caches as a measured fraction of `ActivityManager.getMemoryClass()`, not a fixed byte count.
 
 ### 1 · In one line
-An Android process's memory is not one number: it is the ART (Java) heap, the native heap, graphics buffers, mapped code, thread stacks and shared pages — and only **Private Dirty** memory is what your process actually costs the system.
+An Android process's memory is not one number: it is the ART heap, native heap, graphics buffers, mapped code, thread stacks and shared pages — use **PSS** for fair-share process cost, **USS** for pages freed on death, and **Private Dirty** to find especially actionable private allocations.
 
 ### 2 · The problem it solves
 Developers reason about "the heap" because that is where their objects live, but the ART heap is frequently the *smallest* contributor to a process that gets killed. A photo app can hold 30 MB of Java objects and 400 MB of graphics buffers. Without a per-category breakdown, memory work is guesswork, and `OutOfMemoryError` is only one of several ways to die.
 
 ### 3 · Why it was designed this way
-ART uses mmap and paging. Any page an app *modifies* becomes dirty and cannot be evicted; only clean, unmodified mapped pages (chiefly code) can be paged out. That single constraint dictates everything else: the only way to free memory is to drop references and let GC run, memory ceilings must be enforced per-app rather than by the kernel alone, and the accounting must distinguish shared pages (framework code, Zygote heap) from private ones.
+ART and native libraries rely heavily on mmap and demand paging. Clean file-backed pages can be discarded and faulted in again; private dirty anonymous pages can be compressed or swapped, but not simply discarded without preserving their contents. Memory accounting must therefore distinguish shared from private and clean from dirty, while reclamation depends on the owner: GC for unreachable managed objects, explicit lifetime management for native/graphics resources, and kernel paging for mapped files.
 
 ### 4 · 🏗️ How it works internally
 
@@ -892,32 +910,25 @@ ART uses mmap and paging. Any page an app *modifies* becomes dirty and cannot be
 
 | Category | Contents | Freed by |
 |---|---|---|
-| **Java / ART heap** | your objects, capped by `memoryClass` | GC, after references drop |
+| **Java / ART heap** | managed objects, bounded by the runtime heap limit (`memoryClass` is a sizing hint) | GC, after references drop |
 | **Native heap** | `malloc` from NDK, framework natives, some bitmaps | `free`, or the owning Java object's cleanup |
 | **Graphics** | GL textures, `SurfaceFlinger` buffers, Vulkan allocations | releasing surfaces/textures |
 | **Code** | mapped `.dex`/`.oat`/`.so` — mostly clean, mostly shared | pageable; the kernel evicts under pressure |
 | **Stack** | one per thread, ~1 MB reserved each | ending threads |
 | **Other/system** | ashmem, Binder buffers, `.art` image | system-managed |
 
-**The ART heap ceiling.** `ActivityManager.getMemoryClass()` returns, in MB, how far the Java heap may grow before `OutOfMemoryError`. It varies by device (commonly 64–512 MB). `getLargeMemoryClass()` is the ceiling when the manifest declares `android:largeHeap="true"`.
+**The ART heap budget.** `ActivityManager.getMemoryClass()` returns an **approximate per-app heap class** in MB, intended for sizing budgets. `Runtime.maxMemory()` is the runtime's byte-level maximum heap value for this process. `getLargeMemoryClass()` reports the corresponding approximate class when the manifest declares `android:largeHeap="true"`.
 
-> 🔺 `largeHeap` is rarely correct. It does not give you more *system* memory; it raises your ART ceiling, which makes GC pauses longer, makes your process a bigger low-memory-killer target, and — since Android 17 — brings you closer to a Memory Limiter kill. It is for genuinely large working sets (photo/video editors), not for postponing a leak fix.
+> 🔺 `largeHeap` is rarely correct. It raises the ART ceiling, not physical RAM or the Android 17 limiter budget. If the app consumes that headroom, its live set, collection work, and system memory pressure grow. Reserve it for measured, genuinely large working sets, not for postponing a leak fix.
 
-**`onTrimMemory` levels.** The system calls `ComponentCallbacks2.onTrimMemory(level)` on Activities, Services and the Application. The constants are grouped, and — a real trap — **the numeric values are not ordered by severity across groups**:
+**`onTrimMemory` levels on modern Android.** The current app-facing signals are:
 
 | Constant | Value | Meaning |
-|---|---|---|
-| `TRIM_MEMORY_RUNNING_MODERATE` | 5 | foreground, system getting low |
-| `TRIM_MEMORY_RUNNING_LOW` | 10 | foreground, system low |
-| `TRIM_MEMORY_RUNNING_CRITICAL` | 15 | foreground, system about to kill background apps |
-| `TRIM_MEMORY_UI_HIDDEN` | 20 | your UI is no longer visible — drop UI resources |
-| `TRIM_MEMORY_BACKGROUND` | 40 | you are on the cached LRU list |
-| `TRIM_MEMORY_MODERATE` | 60 | middle of the LRU list |
-| `TRIM_MEMORY_COMPLETE` | 80 | next to be killed |
+|---|---:|---|
+| `TRIM_MEMORY_UI_HIDDEN` | 20 | the app UI became hidden — release UI-only allocations |
+| `TRIM_MEMORY_BACKGROUND` | 40 | the process entered the background/LRU and is eligible for killing |
 
-`TRIM_MEMORY_UI_HIDDEN` is the one signal you can rely on across releases and the highest-value hook: it is the moment your entire UI-side cache is dead weight. `ComponentCallbacks2.onLowMemory()` is superseded by `onTrimMemory` and should not be used in new code.
-
-> 🟡 *Which trim levels are dispatched has changed across recent releases; treat anything beyond `TRIM_MEMORY_UI_HIDDEN` as advisory and verify against current release notes.*
+Since API 34, apps are **not sent** `RUNNING_MODERATE`, `RUNNING_LOW`, `RUNNING_CRITICAL`, `MODERATE`, or `COMPLETE`; those constants were deprecated in API 35. `onLowMemory()` is never called from API 34 and was deprecated in API 35. Handle the two current levels with `>=` comparisons so future higher levels remain compatible.
 
 **Reading `dumpsys meminfo`.** The header rows that matter:
 
@@ -936,8 +947,8 @@ ART uses mmap and paging. Any page an app *modifies* becomes dirty and cannot be
 
 - **PSS** (Proportional Set Size) — private pages plus a *share* of each shared page. The system's fairest single number for "what this process costs".
 - **RSS** — every resident page, shared ones counted in full. Always ≥ PSS; over-attributes framework pages.
-- **USS** — private pages only. Exactly what is freed if the process dies.
-- **Private Dirty** — the number that actually matters. It is memory only your process can free and the kernel cannot evict. In the dump above, `Graphics` at 214 MB dwarfs both heaps: this is a bitmap problem, not a Java problem.
+- **USS** — all private resident pages (clean and dirty). This is the resident memory freed when the process dies.
+- **Private Dirty** — modified private pages. They are highly actionable, but can still be compressed/swapped to zRAM; they are not identical to USS. In the dump above, `Graphics` at 214 MB dwarfs both heaps, pointing to bitmaps, textures, surfaces, or other graphics buffers rather than necessarily a Java-heap problem.
 
 ### 5 · Example
 ```kotlin
@@ -945,30 +956,22 @@ class ThumbnailCache(context: Context) {
 
     private val activityManager = context.getSystemService(ActivityManager::class.java)
 
-    // memoryClass is the ART heap ceiling in MB. Budgeting a *fraction* of it means the
-    // same code is safe on a 512 MB entry phone and a 16 GB flagship.
+    // memoryClass is an approximate heap-class value in MB. A fraction provides a
+    // device-relative starting budget; field measurements still decide the fraction.
     private val budgetKb = (activityManager.memoryClass * 1024) / 8
 
     private val cache = object : LruCache<String, Bitmap>(budgetKb) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount / 1024
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            maxOf(1, value.allocationByteCount / 1024)
     }
 
     fun put(key: String, bitmap: Bitmap) { cache.put(key, bitmap) }
     fun get(key: String): Bitmap? = cache.get(key)
 
     fun onTrimMemory(level: Int) {
-        when (level) {
-            // The single most valuable hook: the UI is gone, so UI caches are pure cost.
-            ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
-            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> cache.trimToSize(budgetKb / 2)
-
-            ComponentCallbacks2.TRIM_MEMORY_MODERATE,
-            ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> cache.evictAll()
-
-            // Handled explicitly: RUNNING_CRITICAL is 15 while UI_HIDDEN is 20, so a
-            // `level >= TRIM_MEMORY_UI_HIDDEN` check silently ignores the most urgent
-            // foreground signal the system sends.
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> cache.trimToSize(budgetKb / 4)
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> cache.evictAll()
+            level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> cache.trimToSize(budgetKb / 2)
         }
     }
 }
@@ -976,39 +979,39 @@ class ThumbnailCache(context: Context) {
 
 ### 6 · ⚠️ Caveats & gotchas
 - Bitmap memory has moved between the native and Java heaps across releases. Do not build accounting that assumes either.
-- A `Bitmap`'s cost is `width × height × bytesPerPixel`, independent of the compressed file size. A 100 KB JPEG at 4000×3000 in `ARGB_8888` is 48 MB.
-- Thread stacks are ~1 MB of reserved address space each. An unbounded thread pool is a memory bug as well as a scheduling one.
+- A bitmap's decoded pixel storage is roughly `rowBytes × height` (often `width × height × bytesPerPixel`, but row padding/configuration can differ), independent of the compressed file size. A 4000×3000 `ARGB_8888` image is roughly 48 MB.
+- Thread stacks commonly reserve roughly 1 MB of address space each, with implementation-dependent sizing. An unbounded thread pool is a memory bug as well as a scheduling one.
 - `Runtime.getRuntime().maxMemory()` reflects the ART ceiling but not native or graphics memory — it cannot predict a Memory Limiter or LMK kill.
 - Memory taken by mapped code is largely shared and clean; blaming it wastes a sprint.
 
 ### 7 · 🧠 Misconceptions
-- *"PSS is my app's memory."* PSS is a fair-share accounting number for comparing processes. For "what do I free by dying?", that is USS / Private Dirty.
-- *"`largeHeap` fixes OOM."* It raises a ceiling and worsens GC and kill-risk. Fix the working set.
-- *"The Java heap is where memory goes."* On graphics-heavy apps it is routinely under 10 % of the total.
-- *"`onTrimMemory` is only for background apps."* The `RUNNING_*` levels arrive while you are in the foreground.
+- *"PSS is my app's memory."* PSS is a fair-share accounting number. For resident pages freed by process death, use USS; Private Dirty is a useful subset, not a synonym.
+- *"`largeHeap` fixes OOM."* It raises one ceiling without adding physical memory or limiter budget; consuming the headroom can increase GC and system pressure.
+- *"The Java heap is where all memory goes."* In graphics-heavy apps it can be a minority of the process footprint.
+- *"`onTrimMemory` still reports foreground pressure."* Not on current Android: the legacy `RUNNING_*` callbacks stopped being delivered from API 34.
 
 ### 8 · ✅❌ Pros & cons
 | Technique | ✅ Benefit | ❌ Cost |
 |---|---|---|
 | `LruCache` sized from `memoryClass` | scales across the device population | needs an honest `sizeOf` |
-| `onTrimMemory(UI_HIDDEN)` eviction | large, immediate reclaim at zero UX cost | re-decode cost when the user returns |
+| `onTrimMemory(UI_HIDDEN)` eviction | reclaims UI-only memory while hidden | re-decode cost when the user returns |
 | Downsampled decode (`inSampleSize`, Coil/Glide sizing) | order-of-magnitude bitmap reduction | slight quality loss; needs target dimensions |
-| `largeHeap` 🔺 | more Java headroom | longer GC pauses, higher kill risk, hides bugs |
-| Native allocation for large buffers | off the ART heap, no GC pressure | manual lifetime; leaks are invisible to LeakCanary |
+| `largeHeap` 🔺 | more managed-heap headroom | larger live sets can increase GC and system pressure; easily hides bugs |
+| Native allocation for large buffers | bypasses the ART heap cap | still creates system pressure; manual lifetime and native tooling are required |
 
 ### 9 · 🎯 When to use / avoid
 | Use | Avoid / use instead |
 |---|---|
-| `memoryClass`-relative budgets for every cache | Avoid fixed MB constants — they are wrong on both ends of the range |
+| `memoryClass`-relative budgets for in-memory caches | Avoid fixed MB constants without device-population evidence |
 | `dumpsys meminfo` to find *which category* grew | Use a heap dump instead once you know it is the Java heap |
 | `largeHeap` for photo/video editors with measured need | Use downsampling and streaming instead in every other case |
 | `onTrimMemory` to drop re-creatable caches | Never drop unsaved user data there |
 
 ### 10 · 🔍 How to observe it
 - `adb shell dumpsys meminfo <pkg>` — the category table above; run it before and after a navigation loop.
-- `adb shell dumpsys meminfo --package <pkg>` across processes; `dumpsys procstats` for time-weighted history.
+- `adb shell dumpsys meminfo <pkg>` across that package's processes; `dumpsys procstats` for time-weighted history.
 - Android Studio Profiler → memory track for a live category breakdown.
-- Perfetto `memory` data source for a timeline of RSS/PSS alongside frames.
+- Perfetto process-stats data (`linux.process_stats`) for polled process memory alongside frames.
 
 ### 11 · 📚 References
 - <https://developer.android.com/topic/performance/memory-overview>
@@ -1022,10 +1025,10 @@ class ThumbnailCache(context: Context) {
 🟢 **Do this:** treat process death as a normal lifecycle event you must survive, not an error you can prevent.
 
 ### 1 · In one line
-`lmkd`, a userspace daemon, watches kernel pressure-stall information and — when memory runs short — kills the process with the **highest `oom_score_adj`** first, which is why "my app restarted itself" is almost always a memory story, not a crash.
+`lmkd` is a userspace daemon that reacts to kernel memory-pressure signals and chooses victims from the most expendable eligible `oom_score_adj` bands; process restarts therefore require exit-reason evidence, not an assumption that the app crashed.
 
 ### 2 · The problem it solves
-Android must keep dozens of processes warm so switching apps feels instant, on devices that may have 2 GB of RAM. Something has to decide who dies. Linux's own OOM killer fires only at total exhaustion and picks by heuristic; Android needs to kill *early*, *predictably*, and *by app importance* so that the app the user is looking at never dies.
+Android must keep dozens of processes warm so switching apps feels instant, on devices that may have 2 GB of RAM. Something has to decide who dies. Linux's own OOM killer fires only at total exhaustion and picks by heuristic; Android needs to kill *early* and *by app importance* so user-visible processes are protected as long as possible.
 
 ### 3 · Why it was designed this way
 The original in-kernel LMK driver hooked the slab shrinker and used hard-coded free-memory thresholds. It could not scale with pressure, tuned badly on low-RAM devices, slowed `vmscan`, and every OEM patched it. It was removed from the upstream kernel at 4.12. The userspace `lmkd` replaced it because policy — *which app matters* — is Android-specific knowledge that belongs next to `ActivityManagerService`, not in the kernel. From Android 10, `lmkd` prefers **PSI monitors**, which measure how long tasks are actually stalled on memory, over `vmpressure` events, which produced enough false positives to require filtering.
@@ -1036,7 +1039,7 @@ The original in-kernel LMK driver hooked the slab shrinker and used hard-coded f
 
 | Score | State | Meaning |
 |---:|---|---|
-| −1000 | native | never killed by lmkd |
+| −1000 | native | maximally protected from `lmkd` selection |
 | −900 | system | `system_server` |
 | −800 / −700 | persistent | persistent apps and their services |
 | **0** | **foreground** | the app the user is interacting with |
@@ -1050,9 +1053,9 @@ The original in-kernel LMK driver hooked the slab shrinker and used hard-coded f
 | 800 | service B | services demoted for being old |
 | **900–999** | **cached** | no active components; **empty processes rank within this range**, at the expendable end |
 
-**The kill loop.** `lmkd` subscribes to PSI thresholds (`some`/`full` memory stall over a window). When a threshold trips, it walks its process list from the **highest** `oom_score_adj` downward and kills until the pressure signal clears. On low-RAM devices (`ro.config.low_ram=true`) higher pressure is tolerated as normal; on high-performance devices pressure is treated as an anomaly and acted on sooner.
+**The kill loop.** `lmkd` subscribes to PSI thresholds (`some`/`full` memory stall over a window). When pressure and the configured reclaim conditions warrant a kill, it selects an eligible process from the highest expendability band. Selection within that band is configuration-dependent: with `ro.lmk.kill_heaviest_task=true`, `lmkd` searches for the heaviest eligible task; otherwise it can choose the first eligible task. Thresholds and policy are device-configurable, so do not infer one universal victim algorithm from AOSP defaults.
 
-**Why "my app restarted".** The user leaves your app → your process drops to 700 (previous), then 900+ (cached) once nothing holds it. Memory pressure arrives from whatever they opened next. `lmkd` kills the cached processes first — including yours. When the user comes back, they get a *cold start* and, unless you saved it, no state. The bigger your process, the more attractive a target it is at any given adj.
+**Why "my app restarted".** The user leaves your app → your process drops to 700 (previous), then 900+ (cached) once nothing holds it. Memory pressure arrives from whatever they opened next. `lmkd` kills from the most expendable eligible bands first — potentially including yours. When the user comes back, they get a *cold start* and, unless you saved it, no state. A larger process raises system pressure and may be preferred when heaviest-task selection is enabled, but importance remains the primary protection boundary.
 
 **What you actually control:** your process's *size* (reduces the benefit of killing you and delays pressure), and whether state survives death (`SavedStateHandle`, `rememberSaveable`, persisted store).
 
@@ -1069,8 +1072,8 @@ fun describeLastExit(context: Context): String {
         ApplicationExitInfo.REASON_ANR -> "ANR"
         ApplicationExitInfo.REASON_CRASH -> "Java crash"
         ApplicationExitInfo.REASON_CRASH_NATIVE -> "native crash"
-        ApplicationExitInfo.REASON_USER_REQUESTED -> "user swiped it away"
-        ApplicationExitInfo.REASON_SIGNALED -> "signalled (often SIGKILL from the system)"
+        ApplicationExitInfo.REASON_USER_REQUESTED -> "user-requested termination"
+        ApplicationExitInfo.REASON_SIGNALED -> "terminated by signal ${exit.status}"
         else -> "other(${exit.reason})"
     }
     // importance is the process importance at kill time — the app-facing view of adj.
@@ -1087,8 +1090,8 @@ class FeedViewModel(
     private val drafts: DraftStore,
 ) : ViewModel() {
 
-    // Restored automatically after process death; capped by the Binder transaction
-    // budget (~1 MB per process) so keep it to ids and scroll positions.
+    // Restored automatically after process death. Saved state shares Binder's finite
+    // transaction buffer with other state, so keep it to ids and scroll positions.
     var scrollIndex: Int
         get() = savedState["scrollIndex"] ?: 0
         set(value) { savedState["scrollIndex"] = value }
@@ -1102,21 +1105,21 @@ class FeedViewModel(
 
 ### 6 · ⚠️ Caveats & gotchas
 - A foreground service does **not** make you immortal — it moves you to ~200, which is still killable under enough pressure and, on Android 17, still subject to the Memory Limiter.
-- `REASON_LOW_MEMORY` is not universally reported; some LMK kills surface as `REASON_SIGNALED` with SIGKILL. Check both.
+- Use `REASON_LOW_MEMORY` when the device supports explicit LMK reporting. On devices that do not, an LMK death can fall back to `REASON_SIGNALED` with `status == OsConstants.SIGKILL`; SIGKILL alone is not proof because other system or shell actions can send it.
 - OEM "memory managers" add aggressive proprietary killing on top of `lmkd`. Behaviour on some devices will not match AOSP.
 - Killing is per **process**, not per Activity. A `:remote` process for heavy work isolates its memory *and* its death.
-- Cached processes are frozen (and, from Android 17, maximally reclaimed) before they are killed — so a cached process may be slow to resume even when it survives.
+- Cached processes can be frozen; Android 17's Memory Limiter freezes and maximally reclaims its cached tier. A surviving cached process can therefore resume slowly.
 
 ### 7 · 🧠 Misconceptions
 - *"It's `oom_adj`."* `oom_adj` is the obsolete kernel interface (−17…15). The current one is **`oom_score_adj`** (−1000…1000), and the AOSP landmarks above are in that scale.
-- *"My app crashed."* No exception, no stack, no crash report — the process received SIGKILL. Look at `ApplicationExitInfo`, not Crashlytics.
-- *"`lmkd` kills the biggest process."* It kills by **score first**; size only breaks ties and influences how much pressure one kill relieves.
+- *"An LMK exit is a Java crash."* It has no Java exception stack; use `ApplicationExitInfo` rather than relying on crash reporting alone.
+- *"`lmkd` always kills the biggest process."* It protects by `oom_score_adj` eligibility first. Within an eligible band, selecting the heaviest task is controlled by `ro.lmk.kill_heaviest_task`; it is not a universal tie-break rule.
 - *"Handling `onTrimMemory` prevents the kill."* It reduces your footprint, which reduces the chance and the payoff — but a cached process is a target regardless.
 
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros (of the design) | ❌ Cons |
 |---|---|
-| Users never lose the foreground app | Background work can vanish with no notification |
+| User-visible processes receive the strongest protection | Background work can vanish with no notification |
 | Warm app switching on modest hardware | Developers must design for process death, not assume it away |
 | Policy lives with AMS, so importance is app-aware | OEM customisation makes behaviour device-specific |
 | PSI-driven detection reacts to real stalls, not free-page guesses | Requires kernel PSI support; older devices fall back to `vmpressure` |
@@ -1144,22 +1147,22 @@ class FeedViewModel(
 
 ## ART garbage collection
 
-🟢 **Do this:** reduce allocation rate on hot paths. That is the only GC tuning knob an app author has.
+🟢 **Do this:** reduce avoidable allocation on hot paths and keep the live set bounded; app code should not try to select or tune ART's collector.
 
 ### 1 · In one line
-ART's collector is concurrent and compacting, allocation is a pointer bump in a thread-local buffer, and the app's only lever is *how much garbage it creates* — because `System.gc()` is a request, and no collector can reclaim an object that is still reachable.
+Modern ART uses concurrent, compacting collectors and normally allocates small objects with a pointer bump in a thread-local buffer. App code controls allocation rate and live-set size — not the collector — and no collector can reclaim an object that remains reachable.
 
 ### 2 · The problem it solves
-Dalvik used a stop-the-world mark-sweep collector with no compaction: pauses were tens of milliseconds — several frames — and the heap fragmented until large allocations failed despite free memory. Every list-scrolling app on Android 4.x had visible GC stutter. ART's successive collectors exist to remove pauses from the frame path and fragmentation from the failure modes.
+Early Dalvik used stop-the-world mark-sweep, while Android 2.3 added mostly concurrent collection; Dalvik still did not compact the application heap. ART's successive collectors reduced pause time and fragmentation further, but concurrent collection still has brief stop-the-world phases and allocation churn can still cause jank.
 
 ### 3 · Why it was designed this way
-Two constraints pull in opposite directions. Compaction removes fragmentation but requires moving objects, which normally requires stopping every thread. Concurrency removes pauses but makes moving objects hard, because a mutator can read a reference while it is being relocated. ART's answer is read barriers plus, more recently, kernel `userfaultfd` support so that page-level relocation can be resolved lazily instead of under a global stop. The generational refinement adds the observation that most objects die young, so scanning only the young generation reclaims most garbage for a fraction of the work.
+Two constraints pull in opposite directions. Compaction removes fragmentation but moving objects must remain safe while application threads read references. ART collectors use concurrent phases and barriers to keep most work off stop-the-world pauses, while implementation details evolve through Mainline updates. Generational collection adds the observation that most objects die young, so young-generation work can reclaim substantial garbage without scanning the entire heap.
 
 ### 4 · 🏗️ How it works internally
 
-**Allocation.** Each thread owns a **TLAB** (Thread-Local Allocation Buffer). Allocating is a pointer bump inside the TLAB — no lock, a handful of instructions. When the TLAB is exhausted the thread grabs a new region. This is why allocation *itself* is cheap and why the cost of churn is entirely in collection, not creation.
+**Allocation.** Threads can allocate small objects from a **TLAB** (Thread-Local Allocation Buffer). The fast path is a pointer bump with no shared lock; exhausting the TLAB or allocating a large object takes a slower path. Creation is therefore often cheap, but sustained churn still consumes CPU and increases collection frequency.
 
-**Collector timeline.** ART is delivered as a **Mainline module** (`com.google.android.art`), updatable independently of the platform, so the collector on a device depends on the ART module version:
+**Collector timeline.** ART is delivered as a **Mainline module** (`com.android.art`, with Google-signed builds commonly packaged as `com.google.android.art`), updatable independently of the platform, so the collector on a device depends on its ART module:
 
 | Release | Collector |
 |---|---|
@@ -1167,58 +1170,48 @@ Two constraints pull in opposite directions. Compaction removes fragmentation bu
 | Android 10 | CC gains a **generational** mode — young-generation collections do far less work |
 | Android 16 QPR2 | **Generational Concurrent Mark-Compact (CMC)** — collection effort focused on newly allocated objects; Google reports lower GC CPU, less jank and better battery |
 
-> 🟡 *A `userfaultfd`-based Concurrent Mark-Compact collector shipped in the Android 14 timeframe as the step between CC and generational CMC; verify the exact release against current ART documentation before quoting it.*
-
 **Do not claim one universal collector.** Because ART updates through Mainline, two devices on the same platform version can run different collectors. Write code that is insensitive to it.
 
-**What triggers a collection:** allocation pressure against the current heap target, an explicit `System.gc()` request, `TRIM_MEMORY_*` handling by the runtime, and the debugger/profiler. What does *not* trigger one on demand: your desire for one.
+**What triggers a collection:** allocation pressure against the runtime's heap target, runtime heuristics, an explicit `System.gc()` request, and some debugger/profiler operations. `System.gc()` is only a request; the runtime decides how and when to act on it.
 
 **Reference types, honestly:**
 
 | Type | Cleared when | Correct use |
 |---|---|---|
 | Strong | never (by definition) | everything, by default |
-| `WeakReference` | at the next GC after the referent becomes weakly reachable | leak detection, caches keyed by a lifecycle owner, back-references |
-| `SoftReference` | at the collector's discretion under memory pressure | 🔴 caching — see below |
-| `PhantomReference` + `ReferenceQueue` | after finalisation, for cleanup notification | native-resource cleanup |
+| `WeakReference` | when the collector determines that the referent is weakly reachable | leak detection and genuine non-owning back-references |
+| `SoftReference` | at the collector's discretion in response to memory demand | 🔴 caching — see below |
+| `PhantomReference` + `ReferenceQueue` | after the referent becomes phantom reachable (`get()` always returns null) | post-mortem cleanup notification; explicit `close()` remains primary |
 | `finalize()` | 🔴 never rely on it | nothing. Deprecated; unbounded delay; resurrects objects; runs on a single finalizer thread that can be starved |
 
-**Why `SoftReference` is the wrong cache.** The collector has no idea which entries are valuable — there is no access-recency or cost information in a soft reference. Under pressure it clears them broadly, so you get "everything survived" or "everything is gone", never a useful working set. A bounded `LruCache` puts the eviction policy where the knowledge is: in your code.
+**Why `SoftReference` is the wrong cache.** The collector has no application value, access-recency, or recomputation-cost model. Clearing policy and timing are therefore unsuitable as an application cache budget. A bounded `LruCache` puts eviction policy where that knowledge exists: in your code.
 
 ### 5 · Example
 ```kotlin
-// 🔴 Wrong: a soft-reference map as a bitmap cache. Eviction order is the
-// collector's whim, so hit rate collapses exactly when memory is tight.
+// 🔴 Wrong: a soft-reference map has no application-defined budget or eviction order.
 private val softCache = HashMap<String, SoftReference<Bitmap>>()
 
-// 🟢 Right: a bounded LruCache. You own the budget and the eviction order, and
-// entryRemoved gives you a deterministic hook for recycling native resources.
+// 🟢 Right: a bounded LruCache. You own the budget and eviction order.
 private val lruCache = object : LruCache<String, Bitmap>(budgetKb) {
-    override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount / 1024
-
-    override fun entryRemoved(
-        evicted: Boolean,
-        key: String,
-        oldValue: Bitmap,
-        newValue: Bitmap?,
-    ) {
-        // Only safe because this cache is the sole owner of these bitmaps.
-        if (evicted && !oldValue.isRecycled) oldValue.recycle()
-    }
+    override fun sizeOf(key: String, value: Bitmap): Int =
+        maxOf(1, value.allocationByteCount / 1024)
 }
 ```
 
 ```kotlin
-// ❌ Churn on a hot path: 3 allocations per item, and this runs per bind, per frame.
-fun bind(item: FeedItem, holder: FeedViewHolder) {
-    val formatter = SimpleDateFormat("HH:mm", Locale.getDefault()) // allocation
-    holder.time.text = formatter.format(Date(item.epochMillis))    // 2 more
+// ❌ Recreates expensive formatting machinery on every bind.
+fun bindWithFormatterAllocation(item: FeedItem, holder: FeedViewHolder) {
+    val formatter = SimpleDateFormat("HH:mm", Locale.getDefault())
+    holder.time.text = formatter.format(Date(item.epochMillis))
 }
 
-// ✅ Hoisted: one formatter, one reusable Date, zero garbage per bind.
+// ✅ Reuses formatter state on the main thread. Formatting still returns a String,
+// so this reduces allocation; it does not make the bind allocation-free.
+// Accessed only by the @MainThread bind() below; SimpleDateFormat is not thread-safe.
 private val formatter = SimpleDateFormat("HH:mm", Locale.getDefault())
 private val scratchDate = Date()
 
+@MainThread
 fun bind(item: FeedItem, holder: FeedViewHolder) {
     scratchDate.time = item.epochMillis
     holder.time.text = formatter.format(scratchDate)
@@ -1226,9 +1219,10 @@ fun bind(item: FeedItem, holder: FeedViewHolder) {
 ```
 
 ```kotlin
-// 🔴 Cannot work. A leaked object is *reachable*; GC never collects reachable
-// objects. This only adds a pause — often on the frame you were trying to save.
-System.gc()
+// 🔴 Cannot fix a leak. A leaked object is reachable, so collection cannot reclaim it.
+fun tryToFixLeak() {
+    System.gc()
+}
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
@@ -1236,11 +1230,11 @@ System.gc()
 - Allocation is cheap; *collection* scales with live-set size and survivor count. Long-lived caches make every collection more expensive.
 - Large allocations (big bitmaps, big arrays) bypass the TLAB path and can force a collection immediately.
 - `WeakHashMap` weakly references **keys**, not values. A value that strongly references its key is never collected — a classic silent leak.
-- `finalize()` 🔴 delays reclamation by at least two GC cycles and can resurrect objects. Use `try`/`finally`, `use { }`, or an explicit `close()`.
-- GC slices in a Perfetto trace on the RenderThread's critical path are a symptom of allocation in `onDraw`/`onBindViewHolder`, not of a "bad collector".
+- `finalize()` 🔴 delays reclamation unpredictably and can resurrect objects. Use `try`/`finally`, `use { }`, or an explicit `close()`.
+- If GC slices overlap missed frames, correlate them with allocation traces before blaming the collector; draw/bind churn is one common cause.
 
 ### 7 · 🧠 Misconceptions
-- *"Android uses generational mark-sweep."* It has not since Android 8. Naming the current collector confidently is itself a mistake — ART is Mainline-updatable, so the honest statement is "concurrent, compacting, generational on modern module versions".
+- *"Every Android 17 device uses the same collector."* ART is Mainline-updatable. The safe statement is that modern ART collector generations are concurrent, compacting, and generational; the exact collector depends on the installed ART module.
 - *"`System.gc()` frees memory."* It *requests* a collection, and it cannot free anything reachable. If you needed it, you have a reference problem.
 - *"`SoftReference` is a memory-friendly cache."* It is a cache with no value model and no policy. `LruCache`.
 - *"Nulling a local variable helps."* The JIT already knows the last use. Nulling *fields* on long-lived objects is what matters.
@@ -1249,8 +1243,8 @@ System.gc()
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Cons |
 |---|---|
-| TLAB bump allocation makes object creation nearly free | Cheap allocation encourages churn that is expensive to collect |
-| Compaction eliminates the fragmentation failures of Dalvik | Moving objects requires read barriers, a small steady-state cost |
+| TLAB bump allocation makes the small-object fast path cheap | Cheap allocation encourages churn that is expensive to collect |
+| Compaction greatly reduces fragmentation | Moving objects requires barriers and some pause coordination |
 | Generational collection cuts routine GC work dramatically | Long-lived caches promote objects and raise the cost of every cycle |
 | Mainline delivery ships collector improvements without an OS update | You cannot assume which collector a given device runs |
 
@@ -1259,7 +1253,7 @@ System.gc()
 |---|---|
 | `LruCache` with a `sizeOf` budget | Avoid `SoftReference`/`WeakReference` maps as caches |
 | `WeakReference` for lifecycle-scoped back-references and leak detection | Avoid it as a general "make the leak go away" tool — fix ownership |
-| Object pooling for per-frame `Rect`/`Paint`/matrices | 🔺 Avoid pooling ordinary objects — TLAB allocation is cheaper than pool bookkeeping |
+| Reuse owned mutable `Rect`/`Paint`/matrix state on frame paths | 🔺 Avoid general object pools — bookkeeping can cost more than TLAB allocation |
 | `use { }` / explicit `close()` for native resources | 🔴 Never `finalize()` |
 | Allocation tracking to find churn | Never `System.gc()` in production code |
 
@@ -1281,10 +1275,10 @@ System.gc()
 🟢 **Do this:** instrument `ApplicationExitInfo` for limiter kills **before** Android 17 adoption grows, and match on both reporting shapes.
 
 ### 1 · In one line
-Android 17 enforces per-process memory limits derived from the device's total RAM using Linux **cgroup v2** (`memory.high` and `memory.swap.max`), and an app that keeps allocating past them is throttled, swapped, and eventually killed — with no stack trace.
+Android 17 can enforce per-process, RAM-tiered limits with Linux **cgroup v2** (`memory.high` and `memory.swap.max`). Crossing them causes throttling and reclaim; continued allocation can fail and the process may terminate, often without a useful Java stack trace.
 
 ### 2 · The problem it solves
-One bloated app used to degrade the entire device. An app holding a foreground service is shielded from `lmkd`; as it hoards RAM the killer compensates by killing dozens of well-behaved cached apps and background jobs. The user sees other apps cold-starting, losing scroll position and game progress, plus the CPU and battery cost of constant reclaim — and blames the *device*, not the offender. The limiter puts the cost back on the process that caused it.
+One bloated app can degrade the entire device. A process holding a foreground service receives substantially more `lmkd` protection than cached apps; as it hoards RAM, reclaim and kills can fall disproportionately on less important processes. The user sees other apps cold-starting, losing state, plus the CPU and battery cost of constant reclaim. The limiter constrains the process causing that pressure rather than relying only on system-wide victim selection.
 
 ### 3 · Why it was designed this way
 Per-process enforcement has to happen below the runtime, because the problem is total process memory — native buffers, graphics, WebView — not the ART heap, which already has a ceiling. cgroup v2's `memory.high` is a *soft* limit: crossing it triggers throttling and reclaim rather than an immediate kill, giving a bloated-but-recoverable app a chance to shrink. Limits are tiered by whether the process is showing UI, because a visible process legitimately needs a larger working set than a background one.
@@ -1293,9 +1287,9 @@ Per-process enforcement has to happen below the runtime, because the problem is 
 
 **Mechanism.** A system service integrates with `ActivityManagerService` to track process state changes and writes cgroup v2 attributes per process:
 - `memory.high` — soft limit. Beyond it the kernel evicts file-backed pages and swaps out anonymous memory; the process runs slower.
-- `memory.swap.max` — swap ceiling. If the app keeps allocating anonymous memory and swap runs out, allocation fails and the process is likely to die.
+- `memory.swap.max` — swap ceiling. If the process keeps allocating anonymous memory and cannot reclaim enough, allocations can fail and the process may crash or otherwise terminate.
 
-**Scope.** App processes (UID ≥ 10000) by default; system processes are exempt. There is **no allowlist** — preinstalled apps are limited too.
+**Scope.** App processes (UID ≥ 10000) are covered by default; system processes are exempt. There is no app-facing exemption API, and preinstalled app processes are not inherently exempt.
 
 **Tiering by process state:**
 
@@ -1312,7 +1306,7 @@ Note that `FOREGROUND_SERVICE` maps to the **not visible** tier: a media or uplo
 
 **There is no runtime query API.** As of Android 17 (SDK 37), an app cannot ask what its limit is. You cannot adapt at runtime; you can only stay well under, and detect after the fact.
 
-**Detecting the kill — two shapes, handle both.** In the field on Android 17, the exit is reported as `REASON_OTHER` with the description string containing **`MemoryLimiter:AnonSwap`**. The API reference also exposes a dedicated **`REASON_MEMORY_LIMITER`** constant. Match on both or your telemetry will silently miss the event.
+**Detecting the exit — two documented shapes, handle both.** Android's release guidance shows `REASON_OTHER` with a description containing **`MemoryLimiter:AnonSwap`**. The API reference also exposes **`REASON_MEMORY_LIMITER`** (value 17). Match both when compiling against API 37.
 
 **Catching it live.** `ProfilingManager` trigger-based capture with `TRIGGER_TYPE_ANOMALY` can automatically capture a heap dump when the memory limit is reached, which turns an untraceable kill into a heap you can analyse.
 
@@ -1322,7 +1316,8 @@ Note that `FOREGROUND_SERVICE` maps to the **not visible** tier: a media or uplo
 // which one you see depends on the device's platform build.
 private fun ApplicationExitInfo.isMemoryLimiterKill(): Boolean {
     val desc = description.orEmpty()
-    return (reason == ApplicationExitInfo.REASON_OTHER && desc.contains("MemoryLimiter")) ||
+    return (reason == ApplicationExitInfo.REASON_OTHER &&
+        desc.contains("MemoryLimiter:AnonSwap")) ||
         reason == ApplicationExitInfo.REASON_MEMORY_LIMITER
 }
 
@@ -1331,8 +1326,8 @@ fun reportPreviousExit(context: Context, report: (String) -> Unit) {
     am.getHistoricalProcessExitReasons(context.packageName, 0, 10)
         .filter { it.isMemoryLimiterKill() }
         .forEach { exit ->
-            // rss/pss at kill time are the only forensic evidence you get:
-            // there is no stack trace for a limiter kill.
+            // Exit memory and description are useful field evidence; anomaly-triggered
+            // profiling can provide a heap dump on supported Android 17 devices.
             report(
                 "memory-limiter kill: rss=${exit.rss}kB pss=${exit.pss}kB " +
                     "importance=${exit.importance} desc=${exit.description}",
@@ -1352,24 +1347,24 @@ adb shell am memory-limiter ignore none            # resume normal enforcement
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
-- The limit is on **total process memory**, dominated in most apps by bitmaps, graphics buffers, WebView and native allocations — not by the ART heap. `Runtime.maxMemory()` tells you nothing about it.
+- The limit covers process memory beyond just the ART heap, including native allocations and memory used by graphics/WebView. `Runtime.maxMemory()` is therefore not a query for the limiter budget.
 - Crossing `memory.high` does not kill you immediately; it *slows you down* through eviction and swap. A mysterious device-specific slowdown may be limiter throttling, not your code.
-- `largeHeap="true"` 🔺 raises your ART ceiling while the limiter caps your process — a combination that converts an `OutOfMemoryError` you could have caught into a silent SIGKILL you cannot.
+- `largeHeap="true"` 🔺 raises the ART heap ceiling but not the limiter budget. If the app uses that extra headroom, it can encounter limiter reclaim or termination before reaching the enlarged ART maximum.
 - Limits are per-device and vendor-configured, so the same app can be killed on one 8 GB phone and survive on another.
-- Foreground services get the *restrictive* tier. Long-running upload/transcode services are the most exposed code in most apps.
-- The `am memory-limiter` overrides live only for the current process; a restart returns it to state-derived limits.
+- Foreground services get the *not-visible* tier. Memory-heavy upload or transcode services therefore need bounded working sets despite their higher `lmkd` importance.
+- `am memory-limiter` commands are development controls, not persistent app configuration. A manual PID limit ends with that process; clear ignored UIDs after testing and do not rely on overrides surviving reboot.
 
 ### 7 · 🧠 Misconceptions
-- *"This is just the low-memory killer with a new name."* No. `lmkd` kills by importance when the **system** is under pressure; the limiter kills **you** for exceeding **your own** budget even when the device has free RAM.
+- *"This is just the low-memory killer with a new name."* No. `lmkd` selects victims by importance under system pressure; the limiter applies reclaim and allocation pressure to a process that exceeds its own configured cgroup budget.
 - *"I can query my limit and adapt."* There is no runtime API in Android 17. Design for the budget; do not negotiate with it.
 - *"It only affects background apps."* Visible processes get a bigger budget, not an exemption.
 - *"We can request an exemption for our app."* There is no allowlist. `am memory-limiter ignore` is a local development tool only.
-- *"It will show up in Crashlytics."* There is no exception and no stack trace. `ApplicationExitInfo` is the only signal.
+- *"It will always show up as a normal Crashlytics exception."* It may terminate without a useful Java exception. Record `ApplicationExitInfo`; it is the platform attribution signal.
 
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros (for the ecosystem) | ❌ Cons (for you) |
 |---|---|
-| One bad app can no longer degrade the whole device | A new, silent termination mode with no stack trace |
+| One bad app is constrained before it can monopolise memory | A new failure mode that may lack a useful Java stack trace |
 | Fewer cascading LMK kills means better multitasking and warm resumes | Vendor-configured limits fragment behaviour across devices |
 | Soft limit gives a throttling window before death | Throttling manifests as unexplained slowness before it manifests as a kill |
 | Forces genuine memory discipline (R8, image sizing, leak fixes) | Foreground-service-heavy apps must re-architect their working set |
@@ -1377,10 +1372,10 @@ adb shell am memory-limiter ignore none            # resume normal enforcement
 ### 9 · 🎯 When to use / avoid
 | Use | Avoid / use instead |
 |---|---|
-| `ApplicationExitInfo` matching on both shapes, shipped now | Don't wait for a Play Console metric that does not exist yet |
+| `ApplicationExitInfo` matching on both shapes | Do not rely on aggregate dashboards as the only attribution source |
 | `am memory-limiter manual` in QA to reproduce the ceiling | Avoid inferring the limit from a single device — it is vendor-specific |
 | `TRIGGER_TYPE_ANOMALY` profiling to capture a heap at the limit | Avoid periodic heap dumps in production — they freeze the app |
-| Downsampled decoding, R8 full mode, bounded caches | 🔺 Avoid `largeHeap` as a mitigation — it makes limiter kills more likely |
+| Downsampled decoding, R8 optimisation, bounded caches | 🔺 Avoid `largeHeap` as a mitigation — it does not raise the limiter budget |
 
 ### 10 · 🔍 How to observe it
 - `adb shell am memory-limiter status` — `visibleMem`, `notVisibleMem`, swap limits, and the `events` counter (times a process exceeded its limit).
@@ -1420,22 +1415,23 @@ Every leak has the same anatomy: **GC root → chain of strong references → de
 | 4 | `static Context` / `static View` | static field | never released for the process lifetime | store `applicationContext`, never a View |
 | 5 | Singleton holding an Activity `Context` | static field | classic "pass the context to the manager" | inject `@ApplicationContext` |
 | 6 | Unregistered `BroadcastReceiver` / `ContentObserver` / `SensorEventListener` | system service (via Binder) | the framework holds your callback | mirror every `register` with an `unregister` |
-| 7 | Fragment observing with `this` instead of `viewLifecycleOwner` | `LiveData`/`Flow` observer list | the observer outlives the *view* and holds the destroyed view tree | `viewLifecycleOwner` for anything touching views |
+| 7 | Fragment observing with `this` instead of `viewLifecycleOwner` | `LiveData` observer or collector coroutine | the observation outlives the *view* and touches the destroyed view tree | `viewLifecycleOwner` for anything touching views |
 | 8 | `ViewBinding` field not nulled | Fragment instance | the Fragment survives on the back stack and keeps the whole binding's view tree | null the backing field in `onDestroyView()` |
-| 9 | `ComposeView` with the wrong `ViewCompositionStrategy` | composition + view tree | the default disposes on window detach, which is wrong inside a Fragment | `DisposeOnViewTreeLifecycleDestroyed` |
+| 9 | `ComposeView` with a strategy mismatched to its owner | composition + view tree | the default is `DisposeOnDetachedFromWindowOrReleasedFromPool`; Fragment views should follow the view-tree lifecycle | `DisposeOnViewTreeLifecycleDestroyed` |
 | 10 | RxJava subscription never disposed | the source (often a singleton) | the observer chain holds downstream references | `CompositeDisposable` cleared in `onDestroy`/`onDestroyView` |
-| 11 | `GlobalScope` / a scope you never cancel | coroutine machinery on a thread stack | the continuation captures the calling object | `viewModelScope`, `lifecycleScope`, or an owned `CoroutineScope` |
+| 11 | `GlobalScope` / a scope you never cancel | coroutine job, continuation, or dispatcher queue | suspended work captures the calling object beyond its lifecycle | `viewModelScope`, `lifecycleScope`, or an owned `CoroutineScope` |
 | 12 | `ValueAnimator`/`ObjectAnimator` never cancelled | `Choreographer` callback list | the animator holds its target View | `cancel()` in `onDestroy`/`onDetachedFromWindow` |
-| 13 | `WebView` inflated from an Activity-context layout | native WebView internals | notoriously retains its `Context` | host in its own process, or create with `applicationContext` and add manually |
-| 14 | `ThreadLocal` on a pooled thread | thread stack (a GC root) | the pool thread never dies, so the value never clears | `remove()` in `finally` |
-| 15 | Framework leaks (`InputMethodManager`, `TextLine`, `AccessibilityManager`) | system-held references | not your bug | mitigate: clear focus before finish; LeakCanary excludes known ones |
+| 13 | `WebView` retained after its owner is destroyed | app fields plus WebView/native internals | a long-lived owner keeps the WebView and its required Activity context | remove it from its parent, stop work, call `destroy()`, and drop references; isolate especially heavy WebView flows if measured |
+| 14 | `ThreadLocal` on a pooled thread | the live `Thread` object's `ThreadLocalMap` | the pool thread never dies, so the value never clears | `remove()` in `finally` |
+| 15 | Framework leaks (`InputMethodManager`, `TextLine`, `AccessibilityManager`) | system-held references | not your bug | mitigate where practical; LeakCanary classifies many known patterns as library leaks |
 | 16 | `WeakHashMap` with self-referencing values | the map | values that strongly reference their key make the key permanently reachable | store an id, not the key object |
 
 ### 5 · Example
 ```kotlin
 // ❌ Leak #1 + #7 + #8 together — the most common Fragment in the ecosystem.
-class FeedFragment : Fragment(R.layout.fragment_feed) {
+class BrokenFeedFragment : Fragment(R.layout.fragment_feed) {
     private val handler = Handler(Looper.getMainLooper())
+    private val viewModel: FeedViewModel by viewModels()
     private lateinit var binding: FragmentFeedBinding
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -1452,7 +1448,8 @@ class FeedFragment : Fragment(R.layout.fragment_feed) {
 }
 
 // ✅ Fixed — three independent bugs, three independent fixes.
-class FeedFragment : Fragment(R.layout.fragment_feed) {
+class FixedFeedFragment : Fragment(R.layout.fragment_feed) {
+    private val viewModel: FeedViewModel by viewModels()
     private var _binding: FragmentFeedBinding? = null
     private val binding get() = checkNotNull(_binding) { "accessed outside view lifecycle" }
 
@@ -1477,30 +1474,32 @@ class FeedFragment : Fragment(R.layout.fragment_feed) {
 ```
 
 ```kotlin
-// ❌ Leak #9: inside a Fragment the default strategy disposes on *window* detach,
-// which never happens for a fragment on the back stack.
-val composeView = ComposeView(requireContext()).apply {
-    setContent { FeedScreen() }
-}
+// The default is DisposeOnDetachedFromWindowOrReleasedFromPool. For a ComposeView
+// owned by a Fragment view, bind disposal explicitly to that view-tree lifecycle.
+fun Fragment.createDefaultStrategyView(): ComposeView =
+    ComposeView(requireContext()).apply {
+        setContent { FeedScreen() }
+    }
 
 // ✅ Dispose when the view-tree lifecycle is destroyed — matches Fragment semantics.
-val composeView = ComposeView(requireContext()).apply {
-    setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-    setContent { FeedScreen() }
-}
+fun Fragment.createLifecycleOwnedComposeView(): ComposeView =
+    ComposeView(requireContext()).apply {
+        setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+        setContent { FeedScreen() }
+    }
 ```
 
 ```kotlin
-// ❌ Leak #14: a ThreadLocal on a pool thread is reachable from a GC root forever.
+// ❌ Leak #14: a pool thread can keep this value for as long as that thread lives.
 private val requestContext = ThreadLocal<RequestContext>()
 
-fun handle(request: Request) {
+fun handleWithoutCleanup(request: Request) {
     requestContext.set(RequestContext(request))
     process(request)          // if this throws, the value stays on the pool thread
 }
 
 // ✅ Always clear in finally.
-fun handle(request: Request) {
+fun handleSafely(request: Request) {
     requestContext.set(RequestContext(request))
     try {
         process(request)
@@ -1513,8 +1512,8 @@ fun handle(request: Request) {
 ### 6 · ⚠️ Caveats & gotchas
 - A leak is not the same as high memory. An app can leak an Activity per rotation and never OOM — until a user rotates forty times.
 - `WeakReference` around a leaked object silences the detector without fixing ownership. Ask *who should own this*, not *how do I weaken it*.
-- Kotlin lambdas capture the enclosing instance exactly like anonymous inner classes. `object : Runnable` and `{ … }` leak identically.
-- `ViewModel` outlives configuration changes by design. A `ViewModel` holding a `View` or an Activity `Context` is a guaranteed leak.
+- Kotlin lambdas can capture the enclosing instance just like anonymous inner classes when they reference it; syntax does not change ownership.
+- `ViewModel` outlives configuration changes by design. Holding a `View` or Activity `Context` there can retain a destroyed UI owner and is structurally wrong.
 - Some framework leaks cannot be fixed from app code, only mitigated. Do not spend a week on `InputMethodManager`.
 - Leak fixes must be verified with a heap dump. "I removed the reference" is a hypothesis.
 
@@ -1522,13 +1521,13 @@ fun handle(request: Request) {
 - *"Leak = memory grows."* Leak = an object is **reachable after its lifetime**. Growth is the eventual symptom, not the definition.
 - *"The GC is broken."* The GC is behaving perfectly. It cannot collect what your code still points to.
 - *"Static is fine if it's small."* The static field's size is irrelevant; what it *transitively retains* is the leak.
-- *"Coroutines can't leak."* `GlobalScope`, a scope you construct and never cancel, or a `SupervisorJob` on a singleton all leak exactly like a thread.
+- *"Coroutines can't leak."* Long-lived jobs and scopes can retain captured UI owners just as queued callbacks can.
 - *"`viewLifecycleOwner` is a style preference."* It is a correctness requirement for anything that touches views from a Fragment.
 
 ### 8 · ✅❌ Pros & cons
 | Mitigation | ✅ Benefit | ❌ Cost |
 |---|---|---|
-| Lifecycle-scoped coroutines | cancellation is automatic and total | needs discipline about *which* scope |
+| Lifecycle-scoped coroutines | lifecycle cancellation is automatic | blocking/non-cooperative work still needs correct cancellation design |
 | Nulling bindings in `onDestroyView` | removes the single most common Fragment leak | boilerplate; easy to forget in new code |
 | `@ApplicationContext` injection | structurally impossible to leak an Activity | some APIs genuinely need an Activity/themed context |
 | `WeakReference` | breaks the chain immediately | hides the ownership bug; nullable access everywhere |
@@ -1545,8 +1544,8 @@ fun handle(request: Request) {
 
 ### 10 · 🔍 How to observe it
 - LeakCanary in debug builds — see the next topic.
-- Rotate a screen twenty times, then `adb shell dumpsys meminfo <pkg>` and count `Activities:` in the `Objects` section: it should return to 1.
-- `adb shell am dumpheap` + Android Studio's **Leaks** tab.
+- Rotate a screen repeatedly, then use `adb shell dumpsys meminfo <pkg>` and confirm the `Activities:` count returns to its expected baseline.
+- `adb shell am dumpheap <pkg> <path>` + Android Studio's **Show activity/fragment leaks** filter.
 - `LeakAssertions.assertNoLeaks()` in instrumentation tests for CI enforcement.
 
 ### 11 · 📚 References
@@ -1561,23 +1560,23 @@ fun handle(request: Request) {
 🟢 **Do this:** `debugImplementation` only — and add instrumentation leak assertions so leaks fail CI instead of a developer's notification shade.
 
 ### 1 · In one line
-LeakCanary watches objects that should be dead with a `WeakReference` registered against a `ReferenceQueue`; if the reference is not enqueued after a wait and a forced GC, it dumps the heap with `Debug.dumpHprofData` and uses **Shark** to compute the shortest strong reference path from a GC root to the retained object.
+LeakCanary watches objects with a `WeakReference` and `ReferenceQueue`; after a wait and GC re-check, enough retained objects trigger `Debug.dumpHprofData`, and **Shark** computes a prioritised shortest strong-reference path from a GC root.
 
 ### 2 · The problem it solves
 Before LeakCanary, finding a leak meant capturing an HPROF, converting it, loading it into MAT, and manually hunting a dominator chain — an expert task nobody did routinely. Leaks were therefore found in production, as `OutOfMemoryError` reports with no context. LeakCanary's insight was to make detection *automatic and continuous* in every developer's debug build.
 
 ### 3 · Why it was designed this way
-The four-stage pipeline exists because each stage is expensive and must be justified by the previous one. Weak-reference watching is nearly free, so it can run always. GC and re-check filters transient retention. Heap dumping freezes the app for a noticeable moment, so it waits for a *threshold* of retained objects. Parsing must not itself OOM the device, which is why Square wrote Shark — a streaming HPROF parser with a low, bounded memory profile — to replace HAHA.
+The four-stage pipeline exists because each stage is more expensive than the previous one. Weak-reference watching is cheap, so it can run continuously. A wait, GC request, and re-check filter transient retention. Heap dumping freezes the app briefly, so LeakCanary waits for a retained-object threshold. **Shark** is Square's purpose-built HPROF parsing and heap-analysis library.
 
 ### 4 · 🏗️ How it works internally
 
 **Stage 1 — detecting retained objects.** `AppWatcher` installs lifecycle callbacks and hands objects to `ObjectWatcher` when they should become collectable: destroyed `Activity` instances, destroyed `Fragment` instances, destroyed fragment `View` instances, and cleared `ViewModel` instances. `ObjectWatcher` stores a **`KeyedWeakReference`** (a `WeakReference` with a UUID key and a description) registered against a shared `ReferenceQueue`.
 
-After **5 seconds**, LeakCanary drains the queue. Anything still not enqueued gets one **forced GC** and a re-check. Survivors are **retained**.
+After **5 seconds** and a garbage-collection request, LeakCanary checks the queue again. A watched referent whose weak reference has not cleared is classified as **retained** — evidence that it may be leaking, not proof by itself.
 
 **Stage 2 — dumping the heap.** LeakCanary waits for the retained count to cross a threshold — **5 objects while the app is visible, 1 while it is not** — then calls `Debug.dumpHprofData(path)`. This freezes the app briefly; that is why the threshold exists. Backgrounding the app drops the threshold to 1 and triggers a dump within seconds.
 
-**Stage 3 — analysing.** **Shark** parses the `.hprof` off the main thread, locates the `KeyedWeakReference` instances by key, finds their referents, and runs a breadth-first search **from the GC roots** to each retained object. BFS is what yields the *shortest* path, which is almost always the most actionable one. Known library and framework leaks are matched against a fingerprint database and reported separately from your bugs.
+**Stage 3 — analysing.** **Shark** parses the `.hprof`, locates watched referents, and computes a prioritised shortest strong-reference path from a GC root to each retained object. Known library and framework leaks are matched against reference patterns and reported separately from application leaks.
 
 **Stage 4 — categorising.** Each trace gets a **signature** so that four retained objects caused by one bug are reported as one leak. Every node is labelled:
 
@@ -1586,7 +1585,7 @@ After **5 seconds**, LeakCanary drains the queue. Anything still not enqueued ge
 | `Leaking: YES` | proven past its lifetime (`Activity#mDestroyed == true`, view detached, …) |
 | `Leaking: NO` | expected to be alive (e.g. `Application`) |
 | `Leaking: UNKNOWN` | LeakCanary cannot decide |
-| `~~~` under a field | LeakCanary's fingerprint for the most likely culprit — the first node between a known-alive and a known-dead object |
+| `~~~` under a reference | a reference LeakCanary marks as suspect; the set of suspect references contributes to the leak signature |
 | `Retaining X MB` | heap reachable **only** through this object |
 
 #### 🔬 Reading a leak trace
@@ -1598,10 +1597,8 @@ HEAP ANALYSIS RESULT
 1 APPLICATION LEAKS
 
 ┬───
-│ GC Root: Thread object (main)
+│ GC Root: main-thread runtime state
 │
-├─ android.os.Looper instance
-│    Looper#mQueue
 ├─ android.os.MessageQueue instance
 │    MessageQueue#mMessages
 ├─ android.os.Message instance
@@ -1609,28 +1606,32 @@ HEAP ANALYSIS RESULT
 ├─ com.example.feed.FeedFragment$onViewCreated$1 instance
 │    ↓ FeedFragment$onViewCreated$1#this$0   ← the lambda captured its Fragment
 ├─ com.example.feed.FeedFragment instance
-│    ~~~ FeedFragment#mHost                  ← SUSPECT
-╰─→ com.example.detail.DetailActivity instance
+│    ↓ FeedFragment#_binding                 ← binding was not cleared
+├─ com.example.feed.FragmentFeedBinding instance
+│    ↓ FragmentFeedBinding#root
+├─ androidx.recyclerview.widget.RecyclerView instance
+│    ↓ View#mContext
+╰─→ com.example.feed.FeedActivity instance
       Leaking: YES (Activity#mDestroyed is true)
-      Retaining 2.4 MB in 1 object
+      Retaining 2.4 MB in 3,842 objects
 ====================================
 ```
 
 Node by node:
 
-1. **GC root: the main thread.** A live thread stack is a root; `Looper` → `MessageQueue` hangs off it.
+1. **GC root: main-thread runtime state.** The condensed trace starts at the live main queue; a real trace includes the concrete root path chosen by Shark.
 2. **A `Message` is still queued** with a `callback`. Something called `postDelayed` and the delay has not expired.
 3. **The lambda captured `this$0`** — the `FeedFragment`. Kotlin lambdas capture the enclosing instance just like anonymous inner classes.
-4. **`~~~` marks the suspect field.** The Fragment's host reference should have been cleared on detach; it was not, because the Fragment itself is still reachable through the queued message.
-5. **`DetailActivity` is `Leaking: YES`** — `mDestroyed` is true, yet it is strongly reachable.
-6. **2.4 MB retained:** the Activity's whole view tree, the RecyclerView's recycled holders, and every bitmap those holders reference.
+4. **The Fragment still holds `_binding`.** The binding reaches the old root view, whose `mContext` is the destroyed Activity.
+5. **`FeedActivity` is `Leaking: YES`** — `mDestroyed` is true, yet it is strongly reachable.
+6. **2.4 MB retained:** the Activity's view tree and objects exclusively dominated by this chain.
 
-The fix is at node 2/3, not node 6: stop posting a raw delayed lambda from a Fragment (see the fixed `FeedFragment` in the previous topic).
+Both ownership mistakes matter: cancel the queued callback with the view lifecycle and clear the binding in `onDestroyView()`.
 
 ### 5 · Example
 ```kotlin
-// build.gradle.kts — debug only. Shipping LeakCanary means shipping heap dumping,
-// a background analysis service, an extra launcher icon, and a large binary.
+// build.gradle.kts — debug only. Shipping LeakCanary would include heap-dump,
+// analysis, and diagnostic UI code that does not belong in production.
 dependencies {
     debugImplementation("com.squareup.leakcanary:leakcanary-android:<version>")
     androidTestImplementation("com.squareup.leakcanary:leakcanary-android-instrumentation:<version>")
@@ -1639,10 +1640,14 @@ dependencies {
 
 ```kotlin
 // Watch objects LeakCanary does not know about: presenters, custom scopes,
-// detached views, or anything with a manual lifecycle.
+// detached views, or anything with a manual lifecycle. In LeakCanary 2.14+,
+// expectWeaklyReachable() replaces the deprecated watch() name.
 class CheckoutPresenter(private val view: CheckoutView) {
     fun detach() {
-        AppWatcher.objectWatcher.watch(this, "CheckoutPresenter was detached")
+        AppWatcher.objectWatcher.expectWeaklyReachable(
+            this,
+            "CheckoutPresenter was detached",
+        )
     }
 }
 ```
@@ -1658,16 +1663,16 @@ class CheckoutFlowTest {
     fun completesCheckoutWithoutLeaking() {
         launchActivity<CheckoutActivity>().use {
             onView(withId(R.id.pay)).perform(click())
-            // Assert at a specific point, not just at the end of the test.
-            LeakAssertions.assertNoLeaks("after payment confirmation")
         }
+        // The ActivityScenario is closed, so the Activity is now expected to be gone.
+        LeakAssertions.assertNoLeaks(tag = "after payment confirmation")
     }
 }
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
 - Heap dumping freezes the app for a visible moment on a large heap. That is expected, and it is the reason for the retained-object threshold.
-- `Leaking: UNKNOWN` on every node usually means the object has no lifecycle LeakCanary understands — add your own `ObjectWatcher.watch` call and a reachability annotation.
+- `Leaking: UNKNOWN` on every node usually means the object has no lifecycle LeakCanary understands — call `expectWeaklyReachable()` at the lifecycle boundary and, when necessary, add a custom `ObjectInspector`.
 - Library leaks are reported separately and are usually not yours to fix, but they still consume memory. Read them; do not chase them.
 - LeakCanary detects **Java-heap** leaks only. Native, graphics and file-descriptor leaks are invisible to it.
 - A leak reproduced only under Espresso may be an Espresso artefact. Confirm manually.
@@ -1676,15 +1681,15 @@ class CheckoutFlowTest {
 ### 7 · 🧠 Misconceptions
 - *"`ObjectWatcher` is the GoF Observer pattern."* It is not. Nothing notifies it of a state change; it holds a weak reference and polls a `ReferenceQueue` for reachability. That is a reachability probe, not an event subscription.
 - *"The `~~~` line is where I fix the bug."* It is where LeakCanary's heuristic sees the boundary between alive and dead. The *cause* is usually further up the chain.
-- *"No LeakCanary notification means no leaks."* It watches four object types by default. Presenters, controllers, custom scopes and native handles need explicit watching.
-- *"Forcing GC fixes it."* LeakCanary forces GC precisely to *rule out* transient retention. A survivor of a forced GC is a real leak.
+- *"No LeakCanary notification means no leaks."* It watches four object types by default. Custom-lifecycle Java/Kotlin owners need explicit watching, while native-resource leaks need native/FD tooling.
+- *"Surviving the GC check proves a leak."* It proves **retention** at that moment. Lifecycle evidence and the heap path determine whether that retention is actually erroneous.
 - *"The retained size is the leak's cost."* Retained size is what is freed if this one object goes; overlapping leaks share retained subgraphs.
 
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Cons |
 |---|---|
 | Zero-configuration detection of the four most common leak types | Debug-only, so it never sees production-only paths |
-| Shortest-path leak trace turns a heap dump into a two-line diagnosis | Heap dump pauses the app noticeably |
+| Prioritised shortest-path leak trace makes ownership actionable | Heap dump pauses the app noticeably |
 | Signature grouping collapses many retentions into one bug | Java heap only — no native, graphics or FD leaks |
 | Instrumentation module makes leaks a CI failure | Adds test flakiness if the app has known library leaks |
 
@@ -1692,7 +1697,7 @@ class CheckoutFlowTest {
 | Use | Avoid / use instead |
 |---|---|
 | Always, in every debug build | 🔴 Never in release |
-| `ObjectWatcher.watch` for custom-lifecycle objects | Use Studio's heap dump instead for one-off investigations |
+| `expectWeaklyReachable` for custom-lifecycle objects | Use Studio's heap dump instead for one-off investigations |
 | `DetectLeaksAfterTestSuccess` on core navigation flows | Avoid it on every test — dump cost dominates the suite |
 | Reading library-leak reports for context | Don't file bugs against the framework without a reproduction |
 
@@ -1713,10 +1718,10 @@ class CheckoutFlowTest {
 🟢 **Do this:** capture the dump *after* reproducing the growth, and always compare two dumps rather than reading one.
 
 ### 1 · In one line
-`adb shell am dumpheap` plus Android Studio's Memory Profiler gives you the same evidence LeakCanary automates — the dominator tree, retained versus shallow size, and the Leaks tab — for the cases LeakCanary cannot see: release builds, native-adjacent growth, and objects with no lifecycle.
+For a debuggable build, `adb shell am dumpheap` plus Android Studio's Memory Profiler exposes shallow size, retained size, instance counts, and incoming references. Use it for one-off retention questions and object types that LeakCanary does not watch automatically.
 
 ### 2 · The problem it solves
-LeakCanary only runs in debug builds and only watches four object types. Real questions it cannot answer include "which cache is holding 200 MB in our release build?", "why does memory grow only after two hours of use?", and "is this a leak or an unbounded cache?" — all of which are *retention* problems, not leaks, and therefore invisible to a lifecycle-based watcher.
+LeakCanary normally runs only in debug builds and automatically watches four lifecycle categories. Questions such as "which cache is holding 200 MB?", "why does memory grow only after two hours?", and "is this a leak or bounded retention?" require inspecting the whole managed heap rather than waiting for a lifecycle watcher.
 
 ### 3 · Why it was designed this way
 An HPROF file is a full object graph, so the useful questions are graph questions, and the classic answer is the **dominator tree**: object A dominates B if every path from a GC root to B goes through A. That single transformation converts "who references this?" (a tangle) into "who is responsible for this memory?" (a tree you can sort). Retained size is then simply the size of a node's subtree in that tree.
@@ -1726,7 +1731,8 @@ An HPROF file is a full object graph, so the useful questions are graph question
 **Capturing:**
 
 ```bash
-# Any build, including release-signed ones on a debuggable-enabled device.
+# On a production user build, the target app must be debuggable.
+# userdebug/eng devices can provide additional privileged debugging access.
 adb shell am dumpheap com.example.delivery /data/local/tmp/feed.hprof
 adb pull /data/local/tmp/feed.hprof
 
@@ -1734,7 +1740,7 @@ adb pull /data/local/tmp/feed.hprof
 hprof-conv feed.hprof feed-mat.hprof
 ```
 
-Android Studio's Profiler can also capture a heap dump directly, and dumps captured through the IDE arrive already converted.
+Android Studio's Profiler can also capture and open a heap dump directly. Convert an exported Android-format HPROF only when an external Java analyzer requires the Java SE format.
 
 **The three sizes, which are constantly confused:**
 
@@ -1744,16 +1750,16 @@ Android Studio's Profiler can also capture a heap dump directly, and dumps captu
 | **Retained** | everything freed if this object were collected — its dominator subtree | "what is this object *costing* me?" |
 | **Deep / reachable** | everything reachable, including shared objects | almost never useful — double counts |
 
-A `FeedAdapter` with a shallow size of 48 bytes and a retained size of 180 MB is the whole story in two numbers.
+A `FeedAdapter` with a shallow size of 48 bytes and a retained size of 180 MB is a high-priority ownership suspect, not proof that the adapter itself is erroneous.
 
 **Reading a dump, in order:**
-1. **Leaks tab** — Studio automatically flags destroyed Activities and Fragments still reachable. Free wins first.
+1. **Class filter → "Show activity/fragment leaks"** — Studio flags suspicious destroyed Activities and Fragments. Check these first.
 2. **Sort by retained size, "arrange by class".** The top entries are your suspects.
 3. **Instance count over time.** Two dumps taken before and after a navigation loop: any class whose count grows by exactly the number of loops is retained per iteration.
-4. **Open the instance → References → "Show nearest GC root".** That is the manual equivalent of a leak trace.
-5. **Check the byte arrays.** In most apps the largest retained blocks are `byte[]`/`int[]` behind bitmaps or caches; walk *up* from them to find the owner.
+4. **Open the instance → References.** Use incoming references and the instance's root depth to walk toward the owner; a dedicated heap analyzer can compute the full leak path.
+5. **Check large arrays and native-size columns.** Arrays often back caches and payloads, while Studio reports native size for framework types such as `Bitmap`; walk incoming references to find the owner.
 
-**Leak versus unbounded cache.** They look identical in one dump. In two dumps, a leak grows with *component churn* (rotations, navigations) while a cache grows with *data volume* and stops at its bound — if it has one.
+**Leak versus cache retention.** Controlled comparisons help: a leak often correlates with component churn, while a cache correlates with distinct data and should plateau at its bound. The incoming reference path and intended lifetime, not growth shape alone, establish the diagnosis.
 
 ### 5 · Example
 ```kotlin
@@ -1770,9 +1776,9 @@ class HeapDumpTripwire(private val context: Context) {
 
         // Freezes the app for hundreds of ms and writes tens of MB —
         // QA and internal builds only, never a production rollout.
-        val file = File(context.cacheDir, "heap-$tag-${System.currentTimeMillis()}.hprof")
+        val file = File(context.cacheDir, "heap-${System.currentTimeMillis()}.hprof")
         Debug.dumpHprofData(file.absolutePath)
-        Log.w("Perf", "heap dump written: ${file.absolutePath} (${file.length()} bytes)")
+        Log.w("Perf", "heap dump for $tag: ${file.absolutePath} (${file.length()} bytes)")
     }
 }
 ```
@@ -1781,37 +1787,38 @@ class HeapDumpTripwire(private val context: Context) {
 - The dump reflects the heap *at that instant*; unreachable-but-uncollected objects appear. Force a GC in the profiler first, or you will chase garbage that was about to be freed.
 - HPROF files are large (tens to hundreds of MB) and slow to parse. Studio can run out of heap on a big dump — raise the IDE's `Xmx` before blaming the file.
 - `am dumpheap` requires a debuggable app or a userdebug/eng build.
-- Bitmap pixel memory has lived in the native heap on some releases, where a Java heap dump cannot see it. Cross-check with `dumpsys meminfo`'s `Graphics` row.
+- Bitmap pixels use native memory on current Android. Studio can attribute native size to some Java wrapper types such as `Bitmap`, but a Java HPROF is not a complete native/graphics accounting source; cross-check `dumpsys meminfo`.
 - Retained sizes do not add up: two objects can jointly dominate a subgraph that neither dominates alone.
 - Comparing dumps across app versions is meaningless once class shapes change.
+- Heap dumps can contain credentials, messages, and other user data. Keep captures on controlled test devices and handle them as sensitive artifacts.
 
 ### 7 · 🧠 Misconceptions
 - *"Shallow size tells me what to fix."* Shallow size finds fat *classes*; retained size finds expensive *ownership*. You almost always want the latter.
 - *"The biggest object is the problem."* The biggest object is usually a legitimate `byte[]`. The problem is whoever is still pointing at it.
-- *"Growth means a leak."* Growth with data volume is a cache; growth with navigation count is a leak. Two dumps distinguish them; one cannot.
-- *"I need MAT."* Studio's Leaks tab and dominator view cover the great majority of Android investigations; MAT is for OQL queries and very large dumps.
+- *"Growth proves a leak."* Growth patterns guide the experiment; only reachability beyond the intended lifetime establishes a leak.
+- *"I need MAT."* Studio's leak filter, retained-size columns, and reference views cover many Android investigations; MAT or Shark helps when you need richer graph queries or automated paths.
 
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Cons |
 |---|---|
-| Works on release-like builds where LeakCanary is absent | Manual, slow, and needs a reproduction |
+| Works in debuggable internal builds configured like release where LeakCanary is absent | Manual, slow, and needs a reproduction |
 | Finds retention (unbounded caches) that leak detectors ignore | Cannot see native or graphics memory |
-| Dominator tree gives exact ownership attribution | Big dumps are painful to move and to parse |
-| Two-dump diffing is the definitive leak proof | Requires disciplined, identical before/after steps |
+| Dominator analysis exposes exclusive retention ownership | Big dumps are painful to move and to parse |
+| Two-dump diffing exposes repeatable retention growth | Requires disciplined, identical before/after steps |
 
 ### 9 · 🎯 When to use / avoid
 | Use | Avoid / use instead |
 |---|---|
-| Release-build or long-session memory growth | Use LeakCanary instead for routine debug-build leaks |
+| Internal debuggable build or long-session managed-heap growth | Use LeakCanary instead for routine lifecycle leaks |
 | Distinguishing a leak from an unbounded cache | Use `dumpsys meminfo` first to confirm it is the Java heap at all |
 | Attributing a large `byte[]`/bitmap to an owner | Use Perfetto native heap profiling instead for NDK allocations |
 | Two-dump diffs across a navigation loop | Avoid single-dump conclusions |
 
 ### 10 · 🔍 How to observe it
-- Android Studio Profiler → memory → capture heap dump → **Leaks** tab, then arrange by class and sort by retained size.
+- Android Studio Profiler → **Analyze Memory Usage (Heap Dump)** → filter **Show activity/fragment leaks**, or arrange by class and sort by retained size.
 - `adb shell am dumpheap <pkg> <path>` + `hprof-conv` for MAT.
 - `adb shell dumpsys meminfo <pkg>` before and after, to confirm which category moved.
-- Perfetto's `heapprofd` for native allocations and `java_hprof` data source for on-device Java heap capture.
+- Perfetto's `heapprofd` for native allocations and `android.java_hprof` data source for on-device Java heap capture.
 
 ### 11 · 📚 References
 - <https://developer.android.com/topic/performance/memory-overview>
@@ -1825,13 +1832,13 @@ class HeapDumpTripwire(private val context: Context) {
 🟢 **Do this:** let WorkManager own wakefulness and let the system choose when your work runs.
 
 ### 1 · In one line
-Battery cost is dominated by how long you keep the CPU and the radio awake, not by how much you compute — so batching, constraint-driven scheduling and releasing wake locks matter far more than algorithmic efficiency.
+Battery cost depends on screen, CPU, radios, sensors, and device state. For background work, the highest-leverage controls are avoiding unnecessary wakefulness, batching network traffic, and letting the system schedule deferrable work.
 
 ### 2 · The problem it solves
 Apps polled. Every app had a background service on a timer, each one waking the device, spinning up the radio, and holding a `PARTIAL_WAKE_LOCK` "just to be safe". Nothing coordinated them, so a phone with thirty apps never slept. Doze, App Standby buckets, `JobScheduler` and finally WorkManager exist to make the *system* the scheduler, coalescing everybody's work into shared wake windows.
 
 ### 3 · Why it was designed this way
-The radio's power curve is the key insight. An LTE/NR modem does not turn on and off per packet: it transitions into a high-power connected state, and after the last packet it stays there for a **tail** of several seconds before demoting through intermediate states to idle. That tail is charged to whoever woke the radio. Therefore *one 500 KB request costs far less battery than fifty 10 KB requests spread over a minute* — the payload is nearly irrelevant, the number of wake-ups is everything. Every batching API on Android follows from this.
+The radio's power curve is the key insight. A cellular modem does not turn on and off per packet: it transitions through radio-resource states and can remain active after a transfer. Consequently, many small requests spread over time can cost more than one batched transfer of similar total size. Payload size still matters; batching reduces connection setup, wakeups, and time spent in higher-power states.
 
 ### 4 · 🏗️ How it works internally
 
@@ -1839,14 +1846,14 @@ The radio's power curve is the key insight. An LTE/NR modem does not turn on and
 
 **Android vitals threshold — with its denominator:** wake-lock use is *excessive* when **all non-exempt partial wake locks together are held for ≥ 2 hours in a 24-hour period**, and it affects your Play visibility when that occurs in **more than 5 % of app sessions across a 28-day window**. Vitals counts a lock only while the app is in the background or running a foreground service, and it exempts locks created by audio, location, and user-initiated `JobScheduler` APIs.
 
-**Doze and App Standby.** With the screen off and the device stationary, Doze batches deferred work into periodic maintenance windows and blocks network access and wake locks in between. App Standby buckets (active → working set → frequent → rare → restricted) throttle jobs and alarms by how recently the user engaged. Neither can be opted out of; both are why "my sync stopped working overnight" is a scheduling bug, not a platform bug.
+**Doze and App Standby.** With the screen off and the device stationary, Doze batches deferred work into periodic maintenance windows and restricts network access and wake locks between them. App Standby buckets (active → working set → frequent → rare → restricted) throttle jobs and alarms based on engagement. Narrow battery-optimization exemptions exist, but ordinary apps must design for these restrictions rather than request an exemption as a scheduling strategy.
 
 **Batching in practice:**
 
 | Lever | Effect |
 |---|---|
 | `WorkManager` constraints (`UNMETERED`, `BATTERY_NOT_LOW`, `DEVICE_IDLE`) | the system picks a moment that is already cheap |
-| Coalescing N requests into one | pays the radio tail once instead of N times |
+| Coalescing N requests into one | amortises connection, wakeup, and radio-state overhead |
 | `setBackoffCriteria(EXPONENTIAL, …)` | avoids retry storms on a flaky network |
 | HTTP/2 multiplexing over one connection | many logical requests, one radio session |
 | Push (FCM, ≤ 4 KB) instead of polling | zero wake-ups until there is something to say |
@@ -1883,8 +1890,8 @@ class OrderSyncWorker(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result = try {
-        // One batched call instead of one request per pending order:
-        // the radio tail is paid once.
+        // One batched call instead of one request per pending order amortises
+        // connection and radio-state overhead.
         api.uploadBatch(orderDao.pending())
         Result.success()
     } catch (e: IOException) {
@@ -1907,25 +1914,25 @@ val sync = PeriodicWorkRequestBuilder<OrderSyncWorker>(6, TimeUnit.HOURS)
 - Wake locks are reference-counted unless you call `setReferenceCounted(false)`. Two `acquire()` calls need two `release()` calls.
 - `acquire()` with no timeout is a permanent lock if any code path skips `release()`. Always prefer the timeout overload.
 - You are charged for wake locks acquired *on your behalf* by SDKs. Vitals attributes them to your package; `dumpsys batterystats` names them.
-- Foreground services keep the CPU awake for their duration and count toward the wake-lock metric.
+- A foreground service does **not** keep the CPU awake by itself. Only an actual partial wake lock does; vitals counts that lock's duration while the app is backgrounded or running a foreground service.
 - Periodic work has a **15-minute minimum interval**, and Doze can defer it well beyond that. Do not build UX that assumes punctuality.
 - An exponential backoff with a short floor plus many clients produces a synchronised retry storm. Add jitter.
 
 ### 7 · 🧠 Misconceptions
-- *"Small requests are cheap."* The payload is nearly free; the radio session is not. Fifty small requests can cost more battery than one large one.
+- *"Small requests are always cheap."* Payload still matters, but scattered requests can spend disproportionate energy on wakeups, connection setup, and radio state.
 - *"A wake lock guarantees my work completes."* It keeps the CPU on. It does not exempt you from Doze network restrictions, from being killed by `lmkd`, or from App Standby throttling.
 - *"Vitals measures a single long wake lock."* It sums **all** non-exempt partial wake locks over a 24-hour period, and the visibility impact needs > 5 % of sessions over 28 days.
 - *"Doze only affects background apps."* It affects the device. A foreground service changes your throttling class, not the device's power state.
-- *"Battery drain is CPU."* On a modern phone, radio and screen usually dominate; CPU work matters mostly because it prevents sleep.
+- *"Battery drain is only CPU time."* Screen, radios, sensors, wakeups, and thermal effects can dominate. Measure the relevant subsystem instead of inferring it from CPU time.
 
 ### 8 · ✅❌ Pros & cons
 | Approach | ✅ Benefit | ❌ Cost |
 |---|---|---|
 | WorkManager constraints | system-chosen cheap windows; wakefulness handled | no timing guarantees |
-| Batched/coalesced requests | radio tail paid once | latency; needs a buffering layer |
+| Batched/coalesced requests | amortised connection and radio-state cost | latency; needs a buffering layer |
 | FCM push instead of polling | zero wake-ups when idle | 4 KB payload cap; needs a server and Play services |
-| Direct `PARTIAL_WAKE_LOCK` | precise control | 🔴 the most common battery bug in the ecosystem |
-| Foreground service | user-visible, high priority | notification required; restrictive Memory Limiter tier; counts as wake-lock time |
+| Direct `PARTIAL_WAKE_LOCK` | precise control | 🔴 high leak and timeout risk |
+| Foreground service | user-visible, higher process importance | notification and type restrictions; restrictive Memory Limiter tier; no implicit wake lock |
 
 ### 9 · 🎯 When to use / avoid
 | Use | Avoid / use instead |
@@ -1951,16 +1958,16 @@ val sync = PeriodicWorkRequestBuilder<OrderSyncWorker>(6, TimeUnit.HOURS)
 
 ## App size
 
-🟢 **Do this:** ship an AAB, turn on R8 and resource shrinking, and measure **download** size, not APK size.
+🟢 **Do this:** ship an AAB, enable AGP 9.3 app optimisation, and measure **download** size rather than raw APK bytes.
 
 ### 1 · In one line
 Download size is a conversion metric: every megabyte costs installs, especially on metered networks and entry-level devices, and the levers are R8, resource shrinking, modern image formats, and letting Play generate per-device splits from an App Bundle.
 
 ### 2 · The problem it solves
-A universal APK ships every ABI, every screen density, and every language to every device — commonly 60–70 % waste. Before App Bundles, the alternative was hand-maintained split APKs with version-code arithmetic, which almost nobody got right. The bundle format moves split generation to Play, where it can be done per device.
+A universal APK ships every included ABI, density, and language to every device. Before App Bundles, teams had to publish and version split APK sets themselves. The bundle format moves serving-time split selection to Play, which knows the requesting device configuration.
 
 ### 3 · Why it was designed this way
-Splitting must happen *after* the device is known, which means it cannot happen at build time on the developer's machine. The AAB is therefore an **upload** format, not an install format: it carries all configurations plus metadata, and Play generates and signs the actual APK set. That also enables Play Feature Delivery (install-time / on-demand modules) and Play Asset Delivery for large assets, neither of which is expressible in a single APK.
+The final split set depends on the target device configuration. The AAB is therefore an **upload/publishing** format rather than an installable package: it carries configurations plus metadata, and Play generates and signs the APK set it serves. `bundletool` can generate equivalent local test sets when given device parameters.
 
 ### 4 · 🏗️ How it works internally
 
@@ -1970,18 +1977,18 @@ Splitting must happen *after* the device is known, which means it cannot happen 
 |---|---|---|
 | `classes*.dex` | compiled bytecode | R8 shrinking + obfuscation; fewer/leaner dependencies |
 | `lib/<abi>/*.so` | native libraries per ABI | ABI splits (Play does this from an AAB) |
-| `res/` | non-compiled resources: drawables, layouts | WebP/AVIF, vector drawables, density splits |
+| `res/` | compiled XML and packaged drawables/raw resources | WebP/AVIF, vector drawables, density splits |
 | `resources.arsc` | compiled resource table | resource shrinking, fewer configurations |
 | `assets/` | raw assets, ML models, fonts | on-demand asset delivery, compression |
 | `META-INF/` | signatures | — |
 
-**R8** shrinks (removes unreachable code), optimises (inlines, devirtualises, removes dead branches) and obfuscates (shortens names) in one pass. Beyond size, shrinking reduces the resident code footprint at runtime, which lowers memory pressure and therefore LMK risk. `isShrinkResources = true` then removes resources no remaining code references — it requires `isMinifyEnabled = true` to work, because it uses R8's reachability results.
+**R8** removes unreachable code/resources, rewrites code, and shortens names. Beyond download size, removing code can reduce runtime code footprint. On the chapter baseline, **AGP 9.3**, `optimization { enable = true }` enables code and resource optimisation together; keep rules live under `src/<variant>/keepRules/` in files ending in `.keep`. The legacy `isMinifyEnabled`/`isShrinkResources` DSL remains relevant only to older AGP versions.
 
-**Formats:** WebP is smaller than PNG/JPEG at equivalent quality and supports both lossless and transparency; AVIF is smaller still on modern platform versions. Vector drawables replace whole density ladders with one file — for simple icons. A complex vector is *slower to draw* than a bitmap and can hurt frame time, so it is a size/CPU trade, not a free win.
+**Formats:** WebP and AVIF can reduce image size for suitable assets and quality settings; measure rather than assuming one format always wins. Vector drawables replace density ladders for simple scalable art. A complex vector can cost more to render than a bitmap, so this is a size/CPU trade.
 
-**Splits.** From an AAB, Play generates: base APK + configuration APKs per ABI, per density bucket, and per language. The user downloads only what their device needs. Play enforces a **200 MB compressed download-size limit** for the delivered set; Play Feature Delivery and Play Asset Delivery raise the practical ceiling.
+**Splits.** From an AAB, Play generates a base APK plus configuration APKs for ABI, density, and language. Current Play compressed-download limits are **500 MB for the base module**, **500 MB per feature module**, and **4 GB cumulative for all modules plus install-time asset packs**. Individual asset packs and on-demand/fast-follow content have separate limits. At more than **200 MB**, mobile-data installs show a non-blocking large-app warning; 200 MB is not the AAB hard limit.
 
-**Measuring the right number.** APK file size is not download size (assets compress differently) and neither is install size. Use `bundletool get-size total` on the generated APK set, broken down by dimension.
+**Measuring the right number.** APK file size is not download size (assets compress differently) and neither is install size. Use `bundletool get-size total` on a generated APK set for a close estimate; Play Console is authoritative for Play's calculation.
 
 ### 5 · Example
 ```kotlin
@@ -1989,13 +1996,9 @@ Splitting must happen *after* the device is known, which means it cannot happen 
 android {
     buildTypes {
         release {
-            isMinifyEnabled = true      // R8: shrink + optimise + obfuscate
-            isShrinkResources = true    // requires isMinifyEnabled
-            proguardFiles(
-                // -optimize: the legacy proguard-android.txt disables optimisations.
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro",
-            )
+            optimization {
+                enable = true // AGP 9.3+: code and resource optimisation
+            }
         }
     }
 
@@ -2007,6 +2010,9 @@ android {
         abi { enableSplit = true }
     }
 }
+
+// Put app keep rules in, for example:
+// src/main/keepRules/reflection.keep
 ```
 
 ```bash
@@ -2014,7 +2020,7 @@ android {
 apkanalyzer apk file-size      app-release.apk
 apkanalyzer apk download-size  app-release.apk
 apkanalyzer dex packages --defined-only app-release.apk | sort -k3 -nr | head -20
-apkanalyzer files list app-release.apk | sort -k1 -nr | head -20
+unzip -l app-release.apk | sort -k1,1nr | head -20
 
 # The number that maps to conversion: per-device download from the bundle.
 bundletool build-apks --bundle=app-release.aab --output=app.apks
@@ -2023,7 +2029,7 @@ bundletool get-size total --apks=app.apks \
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
-- `isShrinkResources` without `isMinifyEnabled` silently does nothing.
+- With AGP 9.3's `optimization` DSL, keep rules must use the `src/<variant>/keepRules/*.keep` source set; do not assume a legacy `proguardFiles(...)` entry is being consumed by that DSL.
 - Broad keep rules (`-keep class com.example.** { *; }`) can disable most of R8's benefit for whole packages. Scope them to the reflective entry points only.
 - Reflection, JNI-called methods and serialization models need keep rules, or you get release-only `ClassNotFoundException` / `NoSuchMethodError`. See chapter 16.
 - Resource shrinking is conservative with `Resources.getIdentifier()`; dynamic resource lookup defeats it.
@@ -2032,18 +2038,18 @@ bundletool get-size total --apks=app.apks \
 
 ### 7 · 🧠 Misconceptions
 - *"APK size is what users download."* Users download a Play-generated split set. Measure with `bundletool get-size total`.
-- *"Obfuscation is only for security."* R8's obfuscation genuinely shrinks the DEX string pool and method tables. Size is a real, measurable benefit.
+- *"Obfuscation is only for security."* Shorter names reduce DEX string data; measure the size effect as part of R8's broader optimisation.
 - *"Vectors are always better."* Better for simple icons, worse for complex art — both in size and in draw cost.
-- *"R8 is just ProGuard."* R8 is a different compiler that does shrinking, optimisation, desugaring and DEX generation in one step, and it rewrites Baseline Profile rules for you.
+- *"R8 is just ProGuard."* R8 is Android's optimiser/shrinker and DEX compiler, and AGP rewrites packaged profile rules to match its transformed code.
 - *"Size doesn't matter, everyone has fast internet."* Install conversion drops measurably with size on metered and low-bandwidth networks — the markets with the most growth.
 
 ### 8 · ✅❌ Pros & cons
 | Lever | ✅ Benefit | ❌ Cost |
 |---|---|---|
 | AAB + splits | large per-device saving with no code change | must upload to Play to see the real number |
-| R8 full mode | biggest single DEX reduction; also cuts runtime memory | keep-rule maintenance; release-only failures if wrong |
+| R8 optimisation | often a major DEX/resource reduction; can cut runtime footprint | keep-rule maintenance; release-only failures if wrong |
 | Resource shrinking | removes unreferenced resources automatically | breaks on `getIdentifier()` lookups |
-| WebP / AVIF | 20–50 % smaller images at equal quality | AVIF needs recent platform support; conversion pipeline |
+| WebP / AVIF | can reduce suitable image assets | support/decoder and conversion-pipeline considerations |
 | Feature / asset delivery | base download shrinks dramatically | significant architectural work; runtime install failures to handle |
 
 ### 9 · 🎯 When to use / avoid
@@ -2063,6 +2069,7 @@ bundletool get-size total --apks=app.apks \
 
 ### 11 · 📚 References
 - <https://developer.android.com/topic/performance/reduce-apk-size>
+- <https://support.google.com/googleplay/android-developer/answer/9859372>
 - <https://developer.android.com/blog/posts/prioritizing-memory-efficiency-essential-steps-for-android-17>
 - The Android App Bundle, `bundletool` and R8 keep-rules documentation (cited by name); build mechanics are covered in chapter 16.
 
@@ -2093,9 +2100,9 @@ Each step exists to kill a specific class of error. *Measure* kills "I think it'
 | One long freeze, no ANR | frozen-frame rate | Perfetto | main-thread I/O, huge bitmap decode, synchronous Binder call |
 | Tap does nothing, then dialog | ANR rate | ANR trace + StrictMode | main-thread I/O, lock contention, Binder — see chapter 15 |
 | "The app restarted itself" | `REASON_LOW_MEMORY` | `ApplicationExitInfo`, `dumpsys meminfo` | large working set → cached process killed |
-| Silent kill, no stack, Android 17 | `MemoryLimiter:AnonSwap` | `ApplicationExitInfo`, `am memory-limiter status` | process total memory over the cgroup limit |
+| Unexplained Android 17 memory exit | limiter exit reason/description | `ApplicationExitInfo`, `am memory-limiter status` | process exceeded its cgroup memory budget |
 | Memory grows with navigation | retained Activities | LeakCanary / heap dump | leak — see the catalogue |
-| Memory grows with data volume | retained size by class | two heap dumps | unbounded cache — not a leak |
+| Memory grows with data volume | retained size by class | controlled heap-dump comparisons | possible unbounded cache or data-correlated leak |
 | Battery complaints | wake-lock hours | Battery Historian, `dumpsys batterystats` | untimed wake locks, polling, chatty requests |
 | Low install conversion | download size | `bundletool get-size`, APK Analyzer | universal APK, no R8, uncompressed assets |
 | GC spikes in a trace | allocation count | Studio allocation tracker | churn in `onDraw`/`onBindViewHolder` |
@@ -2123,8 +2130,10 @@ class StartupRegressionGate {
         compilationMode = CompilationMode.Partial(BaselineProfileMode.Require),
         startupMode = StartupMode.COLD,
         iterations = 15,
+        setupBlock = {
+            pressHome()
+        },
     ) {
-        pressHome()
         startActivityAndWait()
     }
     // The threshold itself lives in the CI job, comparing the emitted JSON against a
@@ -2181,22 +2190,23 @@ class StartupRegressionGate {
 | **Retention** | memory deliberately held by a live owner, e.g. a cache | on purpose | an unbounded cache is a bug that is not a leak |
 | **Memory churn** | high-rate allocation of short-lived objects | garbage treadmill | raises GC frequency without raising retained heap |
 | **Jank** | a frame that misses its presentation deadline | visible stutter | budget is the vsync period: 16.6 / 11.1 / 8.3 ms |
-| **Frozen frame** | a frame taking **> 700 ms** | screen looks stuck | not an ANR — input dispatch has not timed out |
-| **ANR** | the system's timeout on unhandled input dispatch (5 s) or on a component deadline | app declared unresponsive | a 4.9 s frame is not an ANR; it is 590 frozen frames' worth of pain |
-| **AOT** | compiling bytecode to native code before execution, at install-time `dexopt` using a profile | precompiled | trades install time and storage for runtime speed |
-| **JIT** | compiling at runtime after the interpreter observes a method is hot | learns as you run | the first users of a code path always pay warmup |
+| **Frozen frame** | a frame taking **> 700 ms** | screen looks stuck | not synonymous with ANR; a longer stall can also cross an ANR deadline |
+| **ANR** | the system's timeout on unhandled input dispatch (normally 5 s) or on a component-specific deadline | app declared unresponsive | a frame can be severely frozen without crossing an ANR deadline |
+| **AOT** | compiling bytecode to native code before that code executes, often guided by a profile | precompiled | compilation can occur during install or later dexopt, depending on platform/version |
+| **JIT** | compiling at runtime after the runtime observes a method is hot | learns as you run | unprofiled paths can still pay interpretation and warmup |
 | **Interpreted** | executing bytecode with no compiled native code for that method | slowest path | debug/profiling state forces more interpretation |
 | **Cold / warm / hot start** | no process / process but no activity instance / process and activity both alive | full / half / resume | Vitals thresholds are 5 s / 2 s / 1.5 s on TTID |
 | **TTID** | time to initial display — the first frame drawn | first pixels | may be an empty skeleton |
 | **TTFD** | time to full display — app-declared via `reportFullyDrawn()` | actually usable | calling it early only corrupts the metric |
 | **PSS** | private pages + a proportional share of shared pages | fair-share total | best for comparing processes to each other |
 | **RSS** | all resident pages, shared counted in full | resident total | over-attributes framework pages |
-| **USS / Private Dirty** | pages private to this process that cannot be evicted | what you actually cost | the number to optimise |
+| **USS** | resident pages private to this process, both clean and dirty | resident bytes freed on death | not directly identical to a `dumpsys meminfo` Private Dirty column |
+| **Private Dirty** | modified private pages attributable only to this process | actionable private memory | can be compressed/swapped; it is a subset of private memory, not USS |
 | **Shallow size** | an object's own fields | how fat this object is | almost never the answer |
 | **Retained size** | everything freed if this object were collected (its dominator subtree) | what it costs | overlapping owners do not sum |
 | **Dominator** | A dominates B if every GC-root path to B passes through A | the responsible owner | turns a reference tangle into a tree you can sort |
 | **`oom_score_adj`** | the per-process kill-priority value AMS writes to `/proc/<pid>/oom_score_adj` (−1000…1000) | how expendable you are | not the obsolete `oom_adj` (−17…15) |
-| **Baseline Profile** | shipped rules telling ART which classes/methods to AOT-compile at install | precompile the hot path | ~30 % on **covered code paths**, not a blanket startup number |
+| **Baseline Profile** | shipped rules guiding ART compilation of selected classes and methods | precompile the hot path | ~30 % on **covered code paths**; install-time versus later dexopt depends on platform support |
 | **Startup Profile** | the same rule format used at build time to order code within DEX | better code locality | build-time only; no runtime component |
 
 ---
@@ -2238,7 +2248,7 @@ OW -- retained? --> Shark[Shark heap analysis]
 ## 🎤 Senior-level questions
 
 **Q: Why does Android need both TTID and TTFD, rather than one launch metric?**
-**A:** Because the system and the app know different things. The system owns the first frame, so it can measure TTID without cooperation — but it cannot know whether that frame contains a skeleton or real content. TTFD must therefore be app-declared through `reportFullyDrawn()`. The design consequence is that TTID is trustworthy and comparable across apps, while TTFD is only as honest as the developer. That is also why `setKeepOnScreenCondition` is an anti-pattern: it moves the boundary of "first frame" without moving any work, improving TTID while the user waits exactly as long.
+**A:** Because the system and the app know different things. The system can observe the first app frame and measure TTID, but it cannot know whether that frame contains a skeleton or usable content. TTFD must therefore be app-declared through the Activity's `reportFullyDrawn()`. `setKeepOnScreenCondition` blocks the first app draw while it remains true, so it **increases TTID**; use it only for a deliberately brief splash transition, not to disguise arbitrary loading.
 
 **Q: Why was the low-memory killer moved out of the kernel into userspace?**
 **A:** The in-kernel LMK driver hooked the slab shrinker and used hard-coded free-memory thresholds, so it could not scale with pressure, tuned badly on low-RAM devices, slowed `vmscan`, and was patched differently by every OEM; it was removed upstream at kernel 4.12. More fundamentally, the *policy* — which app matters — is Android knowledge that lives in `ActivityManagerService`, not kernel knowledge. Userspace `lmkd` reads pressure signals (PSI since Android 10, replacing noisy `vmpressure` events) and applies AMS's `oom_score_adj` ordering.
@@ -2247,13 +2257,13 @@ OW -- retained? --> Shark[Shark heap analysis]
 **A:** Two things. First, the official figure is roughly **30 % faster code execution on the code paths the profile covers** — not a blanket startup number. Second, how much of your startup that represents depends entirely on the ratio of your bytecode execution to everything else. If 900 ms of a 2.4 s launch is three `ContentProvider`s doing disk and network I/O, no amount of AOT compilation touches it. Baseline Profiles remove interpretation and JIT warmup; they cannot remove a blocking read.
 
 **Q: Production: users report the app "restarts itself" when they switch back to it, but crash-free sessions are 99.9 %. Diagnose it.**
-**A:** There is no crash because the process received SIGKILL. Query `ApplicationExitInfo` — `REASON_LOW_MEMORY` (or `REASON_SIGNALED`) with the recorded `pss`/`rss` confirms a low-memory kill. The mechanism: when the user leaves, your process drops through *previous* (700) to *cached* (900–999); pressure from whatever they opened next makes `lmkd` kill from the highest score down. Two workstreams follow: shrink the resident working set (bitmap sizing, R8, drop caches at `TRIM_MEMORY_UI_HIDDEN`) so you are a smaller, later target, and make the restart invisible by restoring state from `SavedStateHandle` and durable storage.
+**A:** Query `ApplicationExitInfo`. `REASON_LOW_MEMORY` is explicit attribution; only on devices without that reporting should `REASON_SIGNALED` plus `status == SIGKILL` be treated as a possible fallback, because SIGKILL has other causes. When the user leaves, the process can drop through *previous* (700) to *cached* (900–999), where pressure makes it eligible for `lmkd`. Shrink the working set and make restart invisible with saved and durable state.
 
 **Q: Production, Android 17: a subset of users see the app vanish with no crash, no ANR, and no LMK reason. What now?**
-**A:** Check `ApplicationExitInfo.getDescription()` for `MemoryLimiter:AnonSwap`. Android 17 enforces per-process cgroup v2 limits (`memory.high`, `memory.swap.max`) derived from device RAM, and an app that keeps allocating anonymous memory past them is throttled, swapped, then killed with no stack. Match on **both** shapes — the field reports `REASON_OTHER` plus that description, while the API reference exposes a dedicated `REASON_MEMORY_LIMITER` constant. Reproduce locally with `am memory-limiter manual <pid> <limit>`, and note the limit covers *total* process memory, so the suspects are graphics buffers, WebView and native allocations rather than the ART heap.
+**A:** Check `ApplicationExitInfo.getDescription()` for `MemoryLimiter:AnonSwap`. Android 17 uses RAM-tiered cgroup v2 controls (`memory.high`, `memory.swap.max`): excess usage triggers throttling and reclaim, and continued allocation can fail or terminate the process. Match both documented exit shapes — `REASON_OTHER` plus that description and `REASON_MEMORY_LIMITER`. Reproduce with `am memory-limiter manual <pid> <limit>` and inspect ART, native, WebView, and graphics memory.
 
 **Q: Why is `SoftReference` the wrong primitive for a bitmap cache, when it looks purpose-built for one?**
-**A:** Because the collector has no value model. A soft reference carries no information about access recency, re-creation cost, or importance, so under pressure ART clears them broadly — you get "everything survived" or "everything is gone", never a useful working set, and the clearing happens exactly when you most need cache hits. A bounded `LruCache` puts the policy where the knowledge is: you set the budget from `getMemoryClass()`, you define `sizeOf`, and you get deterministic eviction order.
+**A:** Because the collector has no application value model. A soft reference carries no access-recency, recreation-cost, or importance information, and its clearing policy is not an application cache budget. A bounded `LruCache` makes the policy explicit: choose a measured budget, define `sizeOf`, and get deterministic LRU eviction.
 
 **Q: Why can `System.gc()` never fix a leak?**
 **A:** A leak, by definition, is an object that is still *strongly reachable* from a GC root. No collector, however aggressive, may collect a reachable object — doing so would break the language. `System.gc()` is additionally only a *request*: ART may schedule, defer or ignore it. Calling it on a hot path adds a pause to the frame you were trying to save. The only fix is to break the reference chain, which is why the actionable output of a leak tool is a *path*, not a size.
@@ -2262,19 +2272,19 @@ OW -- retained? --> Shark[Shark heap analysis]
 **A:** The RenderThread (large texture uploads, first-draw shader compilation), the GPU (overdraw, expensive blends, oversized surfaces), and SurfaceFlinger (too many layers, buffer stuffing). Perfetto's Frame Timeline distinguishes them: it classifies each missed frame as `AppDeadlineMissed`, `SurfaceFlingerCpuDeadlineMissed` or `BufferStuffing`. If you only profile the main thread you will conclude "nothing is wrong" while the user watches a stutter.
 
 **Q: When do Microbenchmark numbers actively mislead you?**
-**A:** Whenever the user-visible cost is system-level: startup, frame pacing, Binder, disk, GPU or thermal behaviour. Microbenchmark runs inside an already-warm process with locked clocks and thousands of warmed-up iterations — the least representative environment possible for a cold start. It also silently measures nothing if dead-code elimination removes the unconsumed result. Use it for parsing, sorting, diffing and crypto; use Macrobenchmark for journeys and Perfetto for causality.
+**A:** Whenever the user-visible cost is system-level: startup, frame pacing, Binder, disk, GPU, or thermal behaviour. Microbenchmark runs in-process and repeatedly exercises a small code path; clock locking is an optional controlled-device technique, not a universal property. It can also measure nothing useful if optimisation removes an unconsumed result. Use it for CPU-local algorithms; use Macrobenchmark for journeys and Perfetto for causality.
 
 **Q: How do you tell a leak from an unbounded cache, given both show as growing memory?**
-**A:** Take two heap dumps around a controlled loop. Navigate in and out of a screen twenty times: a **leak** grows with the number of *component lifecycles* — twenty retained `FeedFragment` instances — while a **cache** grows with *data volume* and plateaus if it has a bound. The retained-size column plus instance counts by class distinguishes them in seconds. It matters because the fixes are opposite: a leak is a reference-ownership bug, an unbounded cache is a missing policy.
+**A:** Take comparable heap dumps around controlled lifecycle and data-volume experiments. A **leak** often grows with component churn; a **cache** usually grows with distinct data and should plateau at its bound. Those patterns identify suspects, but the reference path and intended lifetime decide whether an object is leaked. The fixes differ: break erroneous ownership versus add or reduce a retention policy.
 
 **Q: Why does one 500 KB request cost less battery than fifty 10 KB requests?**
-**A:** The radio does not power up per packet. It transitions into a high-power connected state and, after the last packet, holds a **tail** of several seconds before demoting to idle — and that tail is charged to whoever woke it. Fifty scattered requests can pay that tail fifty times; one batched request pays it once. This is why every Android scheduling API (WorkManager constraints, JobScheduler, Doze maintenance windows, FCM push instead of polling) is fundamentally a batching mechanism rather than a throughput mechanism.
+**A:** Cellular radios transition through resource states and can remain active after a transfer. Scattered requests can repeatedly extend or re-enter higher-power states, while a batch amortises connection and wakeup overhead. Payload size still matters, and exact state timing is network-dependent; the robust rule is to avoid chatty background traffic and let system schedulers coalesce deferrable work.
 
 **Q: Play flagged the app for excessive wake locks. What exactly did it measure?**
 **A:** Not one long lock. Vitals sums **all non-exempt partial wake locks** attributed to your package and flags a session when the total reaches **2 hours within a 24-hour period**; it affects Play visibility when that happens in **more than 5 % of sessions across a 28-day window**. Only locks held while in the background or running a foreground service count, and locks created by audio, location and user-initiated `JobScheduler` APIs are exempt. Two practical consequences: SDK-acquired locks are attributed to you, and the fix is usually to hand wakefulness to WorkManager rather than to shorten a lock.
 
 **Q: Why does `largeHeap="true"` make things worse on Android 17?**
-**A:** It only raises your *ART heap* ceiling — it grants no additional system memory. Larger heaps mean longer collections and a bigger process, which raises your value as an `lmkd` target. Under the Android 17 Memory Limiter, total process memory is capped by cgroup v2 regardless of your ART ceiling, so raising the ceiling lets you allocate past the point where you would have caught an `OutOfMemoryError` and straight into a silent kill with no stack trace. You have converted a catchable, debuggable failure into an invisible one.
+**A:** It raises the *ART heap* ceiling, not physical RAM or the Android 17 cgroup budget. If the app consumes that headroom, its live set and GC cost grow and it can reach limiter reclaim or termination before the enlarged ART maximum. `largeHeap` is therefore not a limiter mitigation; use it only for a measured, legitimate working set.
 
 ---
 
@@ -2285,17 +2295,17 @@ OW -- retained? --> Shark[Shark heap analysis]
 - 🔴 Keep `Application.onCreate` free of disk, network and DI-graph construction; check for library `ContentProvider`s in a trace, not in code review.
 - 🟠 Consolidate library auto-init providers behind `androidx.startup`, and defer non-critical initialisation to an `IdleHandler` or a background dispatcher.
 - 🔴 Call `reportFullyDrawn()` on the frame where real content appears — never earlier to improve a dashboard.
-- 🔴 Never use `setKeepOnScreenCondition` as a loading gate. It hides latency behind the metric boundary instead of removing it.
+- 🔴 Keep `setKeepOnScreenCondition` brief and deliberate. While true it blocks the first app draw and increases TTID; never use it to wait on open-ended loading.
 - 🔴 Ship a Baseline Profile, and **verify** it applied with `ProfileVerifier` or `dumpsys package dexopt`. Packaging it is not the same as ART using it.
 - 🟠 Add a Startup Profile once the Baseline Profile is in place; the DEX-layout win is free at runtime.
 - 🔴 Benchmark Baseline Profiles with `CompilationMode.Partial(BaselineProfileMode.Require)`, so a missing profile fails the test instead of being silently measured away.
 - 🔴 Budget frames against the **panel's** refresh period (16.6 / 11.1 / 8.3 ms), never a hard-coded 16 ms.
-- 🔴 Allocate nothing in `onDraw`, `onBindViewHolder`, or any per-frame callback. Hoist `Paint`, `Rect`, formatters and matrices.
+- 🔴 Remove avoidable churn from `onDraw`, `onBindViewHolder`, and per-frame callbacks; hoist reusable `Paint`, `Rect`, formatter, and matrix state where ownership and thread safety permit.
 - 🟠 Instrument user-visible boundaries with constant `androidx.tracing` labels so `TraceSectionMetric` can aggregate them in CI.
 - 🟠 Use sampled profiling or system traces; treat instrumented method-trace *timings* as unusable, and read only its call counts.
 - 🔴 Size every cache as a fraction of `ActivityManager.getMemoryClass()`, never as a fixed byte count.
-- 🔴 Handle `onTrimMemory`, and handle `TRIM_MEMORY_RUNNING_CRITICAL` explicitly — the constants are not ordered by severity across groups.
-- 🔺 Do not set `largeHeap="true"` without a measured working-set justification; on Android 17 it increases the risk of a silent Memory Limiter kill.
+- 🔴 Handle modern `onTrimMemory` signals: `UI_HIDDEN` and `BACKGROUND`. The five legacy pressure levels stopped being dispatched from API 34.
+- 🔺 Do not set `largeHeap="true"` without a measured working-set justification; it does not increase Android 17's Memory Limiter budget.
 - 🔴 Instrument `ApplicationExitInfo` for both `REASON_LOW_MEMORY` and the Memory Limiter (`REASON_OTHER` + `MemoryLimiter:AnonSwap`, **and** `REASON_MEMORY_LIMITER`).
 - 🔴 Save UI state to `SavedStateHandle`/`rememberSaveable` and user data to durable storage. Assume the process will be killed.
 - 🔴 Never call `System.gc()` in production code, and never use `SoftReference` as a cache — use a bounded `LruCache`.
@@ -2305,8 +2315,8 @@ OW -- retained? --> Shark[Shark heap analysis]
 - 🔴 `debugImplementation` LeakCanary only, and add `LeakAssertions`/`DetectLeaksAfterTestSuccess` to core navigation tests so leaks fail CI.
 - 🟠 Diff two heap dumps around a navigation loop before deciding whether growth is a leak or an unbounded cache.
 - 🔴 Prefer WorkManager over direct wake locks; if you must hold one, use the timeout overload inside `try`/`finally`.
-- 🟠 Batch network requests and use push instead of polling — the radio tail, not the payload, is the cost.
-- 🟠 Ship an AAB with `isMinifyEnabled` and `isShrinkResources` enabled, narrow keep rules, and track **download** size via `bundletool get-size total`.
+- 🟠 Batch network requests and use push instead of polling; both payload volume and radio/wakeup state affect cost.
+- 🟠 On AGP 9.3, ship an AAB with `optimization { enable = true }`, narrow `*.keep` rules, and track **download** size via `bundletool get-size total`.
 - 🟠 Guard every performance fix with a CI gate — a Macrobenchmark threshold, a size gate, or a leak assertion — or it will regress.
 
 ---

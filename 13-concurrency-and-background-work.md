@@ -37,8 +37,9 @@ sequenceDiagram
   C->>C: CALLBACK_INPUT
   C->>C: CALLBACK_ANIMATION
   C->>C: CALLBACK_INSETS_ANIMATION
-  C->>VRI: CALLBACK_TRAVERSAL (measure/layout/draw)
+  C->>VRI: CALLBACK_TRAVERSAL
   VRI->>MQ: removeSyncBarrier(token)
+  VRI->>VRI: measure/layout/draw
   VRI->>RT: syncAndDrawFrame()
   C->>C: CALLBACK_COMMIT
 ```
@@ -50,15 +51,15 @@ sequenceDiagram
 | Term | Precise definition | Senior-level trap |
 |---|---|---|
 | **Thread** | A `java.lang.Thread` on ART is 1:1 with a kernel task created by `pthread_create`. It has its own stack, its own `nice` value, and its own scheduler entity. | There are no green threads on ART. Every `Thread` you create is a kernel-visible resource. |
-| **Looper** | A per-thread object holding one `MessageQueue`, stored in a static `ThreadLocal`, that runs an infinite dispatch loop over that queue. | A thread has 0 or 1 Loopers, forever. You cannot move a Looper between threads or create a second one. |
+| **Looper** | A per-thread object holding one `MessageQueue`, stored in a static `ThreadLocal`, that runs a dispatch loop until a quit-capable queue terminates. | A thread has 0 or 1 Loopers for its lifetime. You cannot move a Looper between threads or prepare a second one after quitting. |
 | **Message loop / event loop** | A single-threaded consumer that pulls units of work from a queue and executes them to completion, one at a time. | "Single-threaded" is a *safety* property, not a *performance* property; a 200 ms callback stalls everything behind it. |
 | **Main thread vs UI thread** | On Android they are the same thread for the ordinary app process: the thread that runs `ActivityThread.main()` and owns `Looper.getMainLooper()`. | A `SurfaceView`/`Presentation` on a secondary display still dispatches through this same Looper; "UI thread" is not per-window. |
 | **Blocking** | Occupying a kernel thread until an operation completes — parking, `sleep`, or synchronous I/O. | Blocking the main Looper is measured against the 5 s input-dispatch ANR budget, not against "feels slow". |
 | **Suspending** | Saving a coroutine continuation and returning the carrier thread to its dispatcher until resumption. | Suspension does not survive process death; only a persisted `WorkSpec` row does. |
 | **Deferrable work** | Work whose correctness does not depend on *when* it runs, only that it eventually runs. | This is the single question that decides WorkManager vs `AlarmManager`. Get it wrong and you either burn battery or miss a user-visible deadline. |
-| **Exact alarm** | A scheduling request the system promises to deliver at a specific wall-clock or elapsed-time instant, subject to exact-alarm authorization. | `setAlarmClock()` is Doze-exempt, but on API 31+ it still requires `SCHEDULE_EXACT_ALARM`, `USE_EXACT_ALARM`, or an applicable system exemption. |
+| **Exact alarm** | A request for delivery at a specified wall-clock or elapsed-time instant without ordinary batching, as close to that instant as the running system permits. | `setAlarmClock()` is Doze-exempt, but on API 31+ it still requires `SCHEDULE_EXACT_ALARM`, `USE_EXACT_ALARM`, or an applicable system exemption. |
 | **Idempotence** | Running the operation twice produces the same externally visible result as running it once. | Every WorkManager `Worker` must be idempotent, because `Result.retry()`, process death, and OS rescheduling can all replay it. |
-| **Quota** | A rolling-window budget of execution time or wakeups granted by the system per app, per standby bucket. | Quota is consumed by *runtime*, not by *job count*; one long job can exhaust the bucket for the rest of the window. |
+| **Quota** | A rolling-window budget of execution time or wakeups granted by the system per app, per standby bucket. | The charged unit depends on the mechanism: jobs consume runtime, while alarm limits count wakeups. One long job or too many alarms can exhaust its budget. |
 | **Happens-before** | A partial order such that if A *happens-before* B, all writes visible to A are visible to B. | Absence of a happens-before edge means a legal-but-surprising reordering, and ARM devices actually perform those reorderings that your x86 unit tests never will. |
 | **Safe publication** | Making an object visible to other threads only after its construction is complete and its state is reachable through a happens-before edge. | Starting a thread or registering a listener inside a constructor publishes a partially-built `this`. |
 
@@ -82,9 +83,9 @@ ART has no green threads. `Thread.start()` bottoms out in `pthread_create`, so a
 `Thread.start()` → `Thread.nativeCreate()` → `Thread::CreateNativeThread` in ART → `pthread_create` with an explicitly sized stack.
 
 - **Stack size.** The commonly quoted figure is ~1 MB per thread. Treat it as *reserved virtual address space*, not resident memory: pages are committed lazily as the stack actually grows, so a mostly-idle thread costs far less RSS than 1 MB. The real default is runtime- and ABI-dependent (64-bit ARM differs from 32-bit). 🟡 Do not quote a single number in a design review; measure instead.
-- **Priority.** `Process.setThreadPriority(tid, priority)` calls `setpriority(PRIO_PROCESS, tid, nice)`. `THREAD_PRIORITY_BACKGROUND` is **+10 nice**, and on Android the framework additionally moves such threads into a **background cgroup / cpuset with a reduced CFS scheduler weight**. The practical effect is that under contention a background thread receives a much smaller share of CPU than a foreground thread — it is a *relative weight*, **not** a guaranteed percentage, and on an idle device a background thread can use 100% of a core.
+- **Priority.** `Process.setThreadPriority(tid, priority)` calls `setpriority(PRIO_PROCESS, tid, nice)`. `THREAD_PRIORITY_BACKGROUND` is **+10 nice**, and Android additionally places such threads in a **background scheduling group/cgroup with reduced weight**. Under contention they receive a smaller CPU share than foreground work; this is relative weighting, **not** a guaranteed percentage, and on an idle device a background thread can use 100% of a core.
 - **Inheritance.** A new thread inherits the priority of the thread that created it. A worker spawned from the main thread starts at *foreground* priority and will happily compete with rendering until you demote it.
-- **Naming.** Linux truncates thread names to 15 characters (`prctl(PR_SET_NAME)`), which is why long names look mangled in Perfetto and `/proc/<pid>/task/<tid>/comm`.
+- **Naming.** Linux `comm` names are limited to 15 bytes plus the null terminator (`prctl(PR_SET_NAME)`), which is why long names look truncated in Perfetto and `/proc/<pid>/task/<tid>/comm`.
 
 ### 5 · Example
 ```kotlin
@@ -173,7 +174,7 @@ class DetailViewModel(private val io: CoroutineDispatcher = Dispatchers.IO) : Vi
 A `Looper` is the per-thread engine that owns one `MessageQueue` and runs `for(;;) { dispatch(queue.next()) }` — turning a bare thread into a serialized executor with a stable identity.
 
 ### 2 · The problem it solves
-Without a Looper, "run this on the UI thread" has no meaning: there is no rendezvous point where another thread can hand work to a running thread. Before the loop existed as a first-class object, cross-thread UI updates required either locking the View hierarchy (which the toolkit refuses to do, for frame-rate reasons) or polling. The Looper gives every thread that wants one a **named, addressable, ordered inbox** and gives the framework a place to hook input, vsync, lifecycle callbacks, and Binder replies into a single serialized timeline.
+Without a Looper, "run this on the UI thread" has no meaning: there is no rendezvous point where another thread can hand work to a running thread. Before the loop existed as a first-class object, cross-thread UI updates required either locking the View hierarchy (which the toolkit refuses to do, for frame-rate reasons) or polling. The Looper gives every thread that wants one a **named, addressable, ordered inbox** and gives the framework a place to serialize input, vsync, lifecycle callbacks, and framework-posted IPC results.
 
 ### 3 · Why it was designed this way
 Thread confinement was chosen over locking because the UI thread has a hard 16.6/11.1/8.3 ms deadline. Fine-grained locks inside `View` would add uncontended-lock overhead to every property write and would still permit priority inversion against the render thread. Confinement serializes mutation; within a frame, `Choreographer` then imposes its input → animation → traversal order. The cost — one blocking callback stalls everything — is accepted deliberately and made visible through ANRs.
@@ -239,7 +240,7 @@ thread.quitSafely()
 - `HandlerThread.getLooper()` returns `null` if the thread has not started; the real implementation `wait()`s until `run()` has prepared the Looper, so calling it *before* `start()` returns `null` and calling it *after* blocks briefly. Always `start()` first.
 - Forgetting `quit()`/`quitSafely()` on a `HandlerThread` leaks a live kernel thread for the life of the process — it will never be garbage collected because a running thread is a GC root.
 - `quit()` on a queue with a pending `postDelayed` cleanup callback silently drops that cleanup. Prefer `quitSafely()` unless you are tearing down for real.
-- Any exception escaping `dispatchMessage` unwinds out of `Looper.loop()` and kills the process — on the main thread that is your crash report, on a `HandlerThread` that silently kills the loop and every future post is dropped.
+- Any exception escaping `dispatchMessage` unwinds out of `Looper.loop()` and terminates that thread; Android's default uncaught-exception handler then kills the app process. If custom infrastructure intercepts the exception without terminating the process, the Looper thread is still gone and later posts fail.
 - In a local JVM test, Android Looper APIs are stubbed (or return defaults only under special test configuration). Use Robolectric or an instrumentation test.
 
 ### 7 · 🧠 Misconceptions
@@ -255,7 +256,7 @@ thread.quitSafely()
 |---|---|---|
 | Ordering | Total order per thread; reasoning is trivial | Head-of-line blocking is total too |
 | Cost | One thread, one queue, one eventfd; idle cost ≈ 0 | Every Looper thread is a permanent GC root |
-| Cross-thread handoff | Lock-free from the producer's perspective (one short lock in `enqueueMessage`) | No return value; results need a second hop |
+| Cross-thread handoff | The producer never waits for the consumer; it holds only the queue's short monitor | No return value; results need a second hop |
 | Debuggability | `setMessageLogging`, `dumpsys`, Perfetto slices | Stack traces show only the *dispatch*, not the *post* site |
 
 ### 9 · 🎯 When to use / avoid
@@ -303,7 +304,7 @@ Three constraints drove it:
 4. **`needWake` is conditional, and this is the subtle part.** For a mid-list insert it starts as `mBlocked && head.target == null && msg.isAsynchronous()` — i.e. *only* when the consumer is asleep **and** a sync barrier sits at the head **and** the new message is asynchronous. During the walk, if any earlier asynchronous message is found, `needWake` is cleared again, because the sleeper is already scheduled to wake for that earlier one.
 5. `nativeWake(mPtr)` is called only if `needWake` survived.
 
-> The consequence: enqueuing a *synchronous* message behind an active sync barrier does **not** wake the poller at all. It will simply be found on the next natural wake-up. This is why "my `postDelayed` fired late during a janky frame" is a barrier story, not a scheduler story.
+> The consequence: enqueuing a *synchronous* message behind an active sync barrier does **not** wake the poller at all. It will simply be found on the next natural wake-up. A late post during frame scheduling can therefore be barrier-induced; lateness can also come from an already-running callback, so a delay alone does not prove the cause.
 
 **`next()`** — the consumer:
 1. Calls `nativePollOnce(mPtr, nextPollTimeoutMillis)` which enters `epoll_wait()` on the wake `eventfd` plus any registered fds. `-1` means sleep indefinitely; `0` means poll and return.
@@ -326,7 +327,7 @@ handler.postDelayed({ updateBadge() }, 100)
 //    The Runnable is wrapped: msg.callback = r, msg.target = handler, msg.when = t+100.
 // 2. enqueueMessage walks the list and links msg by `when`.
 //    needWake is FALSE here if a frame sync barrier is active and msg is synchronous.
-// 3. The main thread is asleep inside nativePollOnce → epoll_wait(timeout = headWhen - now).
+// 3. The main thread sleeps in nativePollOnce → epoll_wait(timeout = eligibleWhen - now).
 // 4. On wake, next() returns msg; Looper.loop() calls msg.target.dispatchMessage(msg);
 //    because msg.callback != null the Runnable path runs and handleMessage is skipped.
 // 5. msg.recycleUnchecked() clears the fields and returns it to Message.sPool.
@@ -335,15 +336,15 @@ handler.postDelayed({ updateBadge() }, 100)
 ```
 Main-thread timeline during a janky frame
  t=0 ms    ViewRootImpl.scheduleTraversals() → postSyncBarrier()   [sync msgs blocked]
- t=1 ms    postDelayed(r, 100) enqueued as a SYNCHRONOUS message, when = 101
+ t=1 ms    handler.post(r) enqueued as a SYNCHRONOUS message behind the barrier
  t=8 ms    vsync → Choreographer posts an ASYNC message → bypasses the barrier ✅
- t=8–58 ms doTraversal(): measure/layout/draw takes 50 ms (jank)
- t=58 ms   removeSyncBarrier(token) — synchronous messages eligible again
- t=101 ms  epoll timeout expires; r dispatched on time (the barrier ended first)
+ t=8 ms    doTraversal() removes the barrier, then begins measure/layout/draw
+ t=8–58 ms traversal occupies main for 50 ms (jank)
+ t=58 ms   r finally dispatches; it was barrier-blocked first, then head-of-line blocked
 ```
 ```kotlin
-// Observing barrier-induced starvation without @hide APIs:
-// an IdleHandler tells you the queue actually drained.
+// Observing idle transitions without @hide APIs:
+// an IdleHandler tells you that nothing is due at this instant.
 Looper.myQueue().addIdleHandler {
     Log.d("mq", "main queue idle at ${SystemClock.uptimeMillis()}")
     true   // keep observing; return false to unregister
@@ -370,9 +371,9 @@ Looper.myQueue().addIdleHandler {
 | Property | ✅ Benefit | ❌ Cost |
 |---|---|---|
 | Sorted linked list | No separate node allocation per insert; the earliest eligible timestamp determines the sleep deadline | O(n) insert; pathological with large queues |
-| `epoll` + `eventfd` sleep | Truly 0% CPU when idle; input/vsync/messages share one wait | Requires JNI + a native peer (`mPtr`); not testable in pure JVM |
+| `epoll` + `eventfd` sleep | No busy-spin while idle; input/vsync/messages share one wait | Requires JNI + a native peer (`mPtr`); not testable in pure JVM |
 | Sync barrier | Frame work preempts stale app work without priorities | `@hide`; invisible in stack traces; causes "late timer" mysteries |
-| Unbounded | Never rejects, so no lost UI work | No backpressure — a spamming producer is only visible as jank/OOM |
+| Unbounded | No capacity rejection while the queue is live | No backpressure — a spamming producer is only visible as jank/OOM |
 
 ### 9 · 🎯 When to use / avoid
 | Use | Avoid — use instead |
@@ -497,7 +498,7 @@ fun postThumbnailFixed(handler: Handler, cacheKey: String) {
 ### 10 · 🔍 How to observe it
 - Android Studio Memory Profiler → record a Java/Kotlin allocation trace while scrolling; a healthy app shows very few `android.os.Message` allocations relative to dispatch count.
 - LeakCanary reports the retention path `MessageQueue → Message → obj` distinctly from `Message → target → Handler`, which tells you which of the two leak classes you have.
-- `adb shell dumpsys activity <pkg>` prints pending messages per Handler in the ViewRootImpl dump, including `what` values.
+- There is no public full-queue dump API; a heap dump can reveal retained `Message` instances and their `target`/`obj` chains when diagnosing a leak.
 
 ### 11 · 📚 References
 - `Message`: <https://developer.android.com/reference/android/os/Message>
@@ -673,7 +674,7 @@ Looper.myQueue().addIdleHandler {
 - **A Handler bound to a quit Looper silently fails.** `post` returns `false` and logs `Handler … sending message to a Handler on a dead thread`. Check the return value in library code.
 - **`Handler()` (no args) is deprecated since API 30** and, worse, throws on a thread without a Looper. Always pass the Looper explicitly.
 - **`View.post` before attach is not the same as `Handler.post`**: it queues into `View.mRunQueue` and executes at attach time, so it can run *much* later, or never if the View is never attached.
-- **`postAtFrontOfQueue` is a starvation tool.** The framework itself uses it only for teardown paths.
+- **`postAtFrontOfQueue` is a starvation tool.** Framework code uses it sparingly for exceptional ordering; application code should not use it as a general priority mechanism.
 - Rebinding is impossible: a Handler's `mLooper` is `final` in effect. To move work to a different loop you need a different Handler.
 
 ### 7 · 🧠 Misconceptions
@@ -729,7 +730,7 @@ Before it (pre-Jelly Bean / Project Butter), animations ran off `postDelayed` ti
 ### 3 · Why it was designed this way
 Two design choices carry the value:
 
-1. **One timestamp per frame.** Every callback in a frame receives the *same* `frameTimeNanos`, so an animation that computes `progress = (frameTime - startTime) / duration` produces identical values regardless of how long earlier callbacks took. Using `System.nanoTime()` inside animation code instead reintroduces intra-frame drift and is a real source of visual stutter.
+1. **One frame clock.** Public `FrameCallback`s for a frame advance from the same vsync-derived `frameTimeNanos`, so animation progress does not depend on how long an earlier callback took. Using `System.nanoTime()` inside each animation callback reintroduces intra-frame drift. The internal commit phase may correct the recorded frame time after a large overrun, which is why it exists as a separate final phase.
 2. **Priority without a priority queue.** Rather than adding priorities to `MessageQueue` (which would complicate every enqueue), the framework reuses two cheap primitives: a *sync barrier* to stop ordinary messages, and an *async* flag on frame messages so they pass. Frame work therefore preempts a backlog of app messages without any scheduling policy at all.
 
 ### 4 · 🏗️ How it works internally
@@ -739,16 +740,16 @@ Two design choices carry the value:
 
 | Order | Callback type | Who registers | What it does |
 |---|---|---|---|
-| 0 | `CALLBACK_INPUT` | `InputEventReceiver` | Deliver batched touch/key events |
+| 0 | `CALLBACK_INPUT` | `ViewRootImpl` input pipeline | Consume batched touch/key input |
 | 1 | `CALLBACK_ANIMATION` | `ValueAnimator`, Compose `withFrameNanos` | Advance animation values |
-| 2 | `CALLBACK_INSETS_ANIMATION` | `InsetsAnimationThreadControlRunner` | IME/system-bar animation steps |
+| 2 | `CALLBACK_INSETS_ANIMATION` | Insets animation machinery | Advance IME/system-bar animations |
 | 3 | `CALLBACK_TRAVERSAL` | `ViewRootImpl.scheduleTraversals()` | measure → layout → draw |
 | 4 | `CALLBACK_COMMIT` | `Choreographer` itself | Frame-time correction after traversal |
 
   > 🟡 The fixed ordering is a framework dispatch contract. The `CALLBACK_*` constants themselves are `@hide`, so app code must not reference their names or numeric values.
 
 - **`scheduleTraversals()`** does three things in sequence: `mHandler.getLooper().getQueue().postSyncBarrier()` (saving the token), `mChoreographer.postCallback(CALLBACK_TRAVERSAL, mTraversalRunnable, null)`, and sets a flag. `doTraversal()` removes the barrier **before** running measure/layout/draw.
-- `postFrameCallback(FrameCallback)` is the public entry point; the callback receives `frameTimeNanos` and fires once. `postFrameCallbackDelayed` defers registration, not the vsync.
+- `postFrameCallback(FrameCallback)` is the public entry point; the callback receives `frameTimeNanos` and fires once. `postFrameCallbackDelayed` records a future due time, but the callback still runs on an eligible frame rather than on an arbitrary timer tick.
 - **`CALLBACK_COMMIT`** exists to fix up frame time when a frame overran: if the traversal missed its deadline, the commit phase adjusts the recorded frame time so the *next* animation step does not compound the error.
 - Budgets: 60 Hz ≈ **16.6 ms**, 90 Hz ≈ **11.1 ms**, 120 Hz ≈ **8.3 ms** for *everything* — input, animation, layout, draw, and RenderThread sync.
 - **Relation to coroutines.** `Dispatchers.Main` posts async messages, so a `launch(Dispatchers.Main)` resumption is barrier-immune but is **not** frame-aligned. To align with frames use `withFrameNanos { }` (Compose) or `Choreographer.postFrameCallback`. `Dispatchers.Main.immediate` runs inline when already on main and can avoid another queue hop; whether that changes the current frame still depends on the UI framework's current phase.
@@ -787,13 +788,15 @@ class FrameMonitor : Choreographer.FrameCallback {
 
 class TranslationAnimator(
     private val view: View,
-    private val startNanos: Long,
     private val durationNanos: Long,
     private val distance: Float,
 ) : Choreographer.FrameCallback {
+    private var startNanos: Long? = null
+
     override fun doFrame(frameTimeNanos: Long) {
         // ✅ Use the frame timestamp, not System.nanoTime(), for frame-consistent state.
-        val t = ((frameTimeNanos - startNanos).toFloat() / durationNanos)
+        val start = startNanos ?: frameTimeNanos.also { startNanos = it }
+        val t = ((frameTimeNanos - start).toFloat() / durationNanos)
             .coerceIn(0f, 1f)
         view.translationX = t * distance
         if (t < 1f) Choreographer.getInstance().postFrameCallback(this)
@@ -867,7 +870,7 @@ suspend fun animateBadge(alpha: Animatable<Float, *>) {
 Thread-per-task does not survive contact with a mobile device: creation cost, stack reservation, and scheduler contention with the render thread all scale linearly with request count. `Executor` decouples *submitting* work from *how many threads run it*, so a burst of 200 image decodes becomes a bounded amount of concurrency and a visible backlog instead of 200 kernel tasks. It also gives libraries a way to accept a caller-supplied execution policy — which is why so many AndroidX APIs take an `Executor` rather than a `Handler` or `Looper`.
 
 ### 3 · Why it was designed this way
-`ThreadPoolExecutor.execute()` implements a specific, non-obvious algorithm that exists to keep the *common* case allocation-free and the *overload* case explicit:
+`ThreadPoolExecutor.execute()` implements a specific, non-obvious algorithm that prefers reusing core workers and queueing before creating additional threads:
 
 ```
 if (workerCount < corePoolSize)          → start a new core thread
@@ -884,7 +887,7 @@ The queue is consulted **before** growing past the core size. That ordering is d
 | `maximumPoolSize` | Ceiling on total threads | **Unreachable with an unbounded queue** |
 | `keepAliveTime` | Idle timeout for non-core threads | Ignored for core threads unless the flag above is set |
 | `workQueue` | Where tasks wait | `SynchronousQueue` (no capacity) / `LinkedBlockingQueue` (unbounded by default) / `ArrayBlockingQueue` (bounded) |
-| `threadFactory` | Names and configures threads | The only place to set `Process.setThreadPriority` and a thread name |
+| `threadFactory` | Names and configures threads | The central place to wrap each worker with Android priority setup |
 | `RejectedExecutionHandler` | Overload policy | Default `AbortPolicy` throws `RejectedExecutionException` |
 
 **The four rejection policies:** `AbortPolicy` (throw — the default), `CallerRunsPolicy` (execute on the submitting thread, which throttles the producer and is genuine backpressure — but 🔴 never on the main thread), `DiscardPolicy` (silently drop), `DiscardOldestPolicy` (evict the queue head, then retry).
@@ -941,7 +944,7 @@ class ImageLoader(scope: CoroutineScope) {
 
 ### 6 · ⚠️ Caveats & gotchas
 - **`CallerRunsPolicy` on the main thread is an ANR generator.** It is correct backpressure only when the submitter is itself a background thread.
-- `ExecutorService.shutdown()` waits for queued tasks; `shutdownNow()` interrupts running ones and returns the un-run queue. Neither is called for you — a pool held in a `companion object` outlives every screen.
+- `ExecutorService.shutdown()` returns immediately but lets queued tasks drain; `awaitTermination()` is what waits. `shutdownNow()` attempts to interrupt running tasks and returns the queue that never started. Neither lifecycle is managed for you.
 - `Future.get()` on the main thread converts an async design into a blocking one and is a top source of ANRs in code that "already uses an executor".
 - An exception thrown from a task submitted with `submit()` is **captured in the `Future`** and silently lost if nobody calls `get()`. `execute()` propagates to the thread's uncaught handler instead. This asymmetry hides bugs for months.
 - `ScheduledExecutorService` schedules are process-local: they do not survive process death and are not Doze-aware. They are not a substitute for `AlarmManager` or `WorkManager`.
@@ -1122,9 +1125,9 @@ class ConfigHolder(private val ctx: Context) {
 
 ### 10 · 🔍 How to observe it
 - `StrictMode.setThreadPolicy(ThreadPolicy.Builder().detectAll().penaltyLog().build())` in `Application.onCreate` for debug builds; add `penaltyDeath()` only in tests.
-- Android Studio's **Concurrency/threading inspections** plus `lint` flag several `this`-escape and unsynchronised-access patterns.
+- Android Studio/lint can enforce annotated thread affinity (`@MainThread`, `@WorkerThread`), but it does not prove JMM correctness or find every unsafe publication.
 - Reproduce on ARM under load: run the suspect path while `adb shell am start … ` cycles the app, on a big.LITTLE device with cores parked (`adb shell cmd power set-fixed-performance-mode-enabled false`).
-- Deterministic race testing belongs in JVM unit tests with `kotlinx-coroutines-test` and explicit `runCurrent()` stepping, not in instrumented tests with sleeps.
+- Use `kotlinx-coroutines-test` to make coroutine scheduling order deterministic. True shared-memory races still need stress/repetition on relevant hardware; sleeps in instrumentation tests prove neither safety nor failure.
 
 ### 11 · 📚 References
 - Java Language Specification, Chapter 17 — Threads and Locks (the normative memory model): <https://docs.oracle.com/javase/specs/jls/se17/html/jls-17.html>
@@ -1139,7 +1142,7 @@ class ConfigHolder(private val ctx: Context) {
 WorkManager is a **Room database of pending work** plus a scheduler bridge: you enqueue a persisted `WorkSpec` row, and the library re-derives OS jobs from that table after retries, app upgrades, process death, and reboot.
 
 ### 2 · The problem it solves
-Deferrable background work used to require choosing, per API level, between `JobScheduler` (API 21+), `GcmNetworkManager` (Play Services, now retired), `AlarmManager` + a `WakefulBroadcastReceiver` (pre-21), and a plain `Service` (killed by the API 26 background execution limits). Each had different constraint support, none survived reboot without hand-written `BOOT_COMPLETED` code, and none could express "upload, then compress, then notify — and if the middle one fails, retry only that". Apps routinely lost uploads on process death because the only record of the intent lived in RAM. WorkManager makes the *intent* durable first and the *execution* a consequence.
+Deferrable background work used to require choosing, per API level, between `JobScheduler` (API 21+), `GcmNetworkManager` (Play Services, now retired), `AlarmManager` + a `WakefulBroadcastReceiver` (pre-21), and a plain `Service` (killed by the API 26 background execution limits). Their persistence and constraint models differed (`JobScheduler.setPersisted(true)` could survive reboot, while alarms needed explicit rebuilding), and none offered a portable dependency graph for "upload, then compress, then notify". Apps routinely lost uploads on process death because the only record of the intent lived in RAM. WorkManager makes the *intent* durable first and the *execution* a consequence.
 
 ### 3 · Why it was designed this way
 The central decision is **persist first, schedule second**. Every enqueue writes to SQLite inside a transaction before any OS scheduler is told anything. That inversion is what buys the guarantees:
@@ -1398,7 +1401,7 @@ class ConstraintSchedulingTest {
 - **Background Task Inspector** in Android Studio shows every `WorkSpec`, its state, constraints, chain graph, and the last failure.
 - `adb shell dumpsys jobscheduler` shows the derived `JobInfo`s, their constraints, and whether each job is ready or pending.
 - `WorkManager.getWorkInfosByTagFlow(TAG_SYNC)` for in-app diagnostics; `WorkInfo.stopReason` tells you why the OS stopped a worker.
-- Force execution during testing with `adb shell cmd jobscheduler run -f <package> <jobId>`.
+- After finding WorkManager's derived platform job id in `dumpsys jobscheduler`, force that job in a manual test with `adb shell cmd jobscheduler run -f <package> <jobId>`.
 
 ### 11 · 📚 References
 - WorkManager overview: <https://developer.android.com/topic/libraries/architecture/workmanager>
@@ -1468,8 +1471,8 @@ class TransferService : JobService() {
                 true
             } catch (cancelled: CancellationException) {
                 throw cancelled // onStopJob owns rescheduling after cancellation
-            } catch (t: Throwable) {
-                Log.e("job", "permanent failure for jobId=${params.jobId}", t)
+            } catch (failure: Exception) {
+                Log.e("job", "permanent failure for jobId=${params.jobId}", failure)
                 false
             }
 
@@ -1511,8 +1514,8 @@ fun scheduleTransfer(context: Context) {
         if (scheduler.schedule(info) != JobScheduler.RESULT_SUCCESS) {
             Log.e("job", "schedule rejected")
         }
-    } catch (tooMany: IllegalStateException) {
-        Log.e("job", "too many distinct scheduled jobs", tooMany)
+    } catch (failure: IllegalStateException) {
+        Log.e("job", "schedule failed (the distinct-job cap is one cause)", failure)
     }
 }
 ```
@@ -1528,7 +1531,7 @@ fun scheduleTransfer(context: Context) {
 ### 6 · ⚠️ Caveats & gotchas
 - **The `BIND_JOB_SERVICE` permission on the `<service>` is mandatory.** Without it the system refuses to bind and your job never runs, with only a logcat line to tell you.
 - `setPersisted(true)` requires `RECEIVE_BOOT_COMPLETED` and survives reboot. A force-stop cancels scheduled execution until the user launches the app again; persistence is not permission to escape force-stop.
-- `setOverrideDeadline(0)` means "run as soon as possible **ignoring all other constraints**" — a common accidental battery drain.
+- `setOverrideDeadline(0)` makes the job immediately overdue, so its declared constraints no longer need to be satisfied; Doze, quota, and other system policy can still defer it. It is a common accidental battery drain.
 - `jobId` collisions between your app and a bundled SDK silently cancel each other. Reserve id ranges if you ship a library.
 - The 10-second `setNotification()` deadline for user-initiated jobs is measured from job start, not from your first coroutine resumption.
 - `onStopJob` is not guaranteed if the process is killed outright; if you must know work was interrupted, persist that fact yourself.
@@ -1541,7 +1544,7 @@ fun scheduleTransfer(context: Context) {
 | "Periodic jobs run on the interval I set." | The interval is a window, batched with other apps and clamped by bucket quota. |
 | "Expedited jobs bypass Doze." | They get a relaxed posture and a separate quota, not an exemption. Exhausted quota means they wait. |
 | "There is no limit on scheduled jobs." | 100 before API 31, **150 from API 31+**, expedited included. |
-| "Using it directly gives maximum control." | 🔺 You lose retry persistence, chaining, testing helpers, and cross-version behaviour — and WorkManager delegates here anyway. |
+| "Using it directly gives maximum control." | 🔺 You lose WorkManager's app-owned attempt/result state, chaining, testing helpers, and cross-version behaviour — and WorkManager delegates here anyway. |
 
 ### 8 · ✅❌ Pros & cons
 | Aspect | ✅ | ❌ |
@@ -1782,7 +1785,7 @@ fun setUserAlarm(context: Context, atMillis: Long, showIntent: PendingIntent, fi
 A foreground service is **visible execution the user has agreed to** — it is the mechanism for work the user is watching, not a loophole for work you want the system to stop killing. (Component mechanics live in ch06; this section is about *choosing*.)
 
 ### 2 · The problem it solves
-Until API 26 a background `Service` was an unlimited execution grant: start one and run forever, invisibly. The result was measurable — apps kept processes alive to poll, and the platform could not distinguish a music player from a tracker. Android 8.0 removed background service starts, leaving exactly two honest options: *the user can see it* (foreground service, with a mandatory notification) or *the system decides when* (job/work). Everything since — FGS types, start restrictions, timeouts, quotas — is the platform closing the gap between "declared a foreground service" and "actually doing something the user asked for".
+Until API 26 a background `Service` was an open-ended execution request for as long as the process remained alive: apps started one and polled invisibly. The platform could not distinguish a music player from a tracker. Android 8.0 restricted background service starts, leaving two honest models: *the user can see ongoing work* (foreground service, with a mandatory notification) or *the system decides when* (job/work). Everything since — FGS types, start restrictions, timeouts, quotas — closes the gap between "declared a foreground service" and "actually doing something the user asked for".
 
 ### 3 · Why it was designed this way
 The design principle is **visibility buys privilege**. A foreground service gets `PROCESS_STATE_FOREGROUND_SERVICE` importance, is less likely to be killed, and receives foreground-process resource treatment — and in exchange the user gets system-visible disclosure, the type is declared in the manifest, and the type-specific permission is auditable by Play. The 5-second `startForeground()` deadline exists because the alternative — a service that starts, does not promote, and lingers — was the exact abuse pattern the API was meant to remove. The API 35 six-hour cap exists because "dataSync" had become the new unlimited-execution loophole.
@@ -1815,26 +1818,44 @@ The design principle is **visibility buys privilege**. A foreground service gets
 class ExportCoordinator(private val context: Context) {
 
     fun exportLibrary(libraryId: String) {
+        // User tapped "Export" and is watching a progress notification:
+        // visible, long-running, user-initiated => foreground service.
+        Notifications.ensureChannels(context)
+        if (Build.VERSION.SDK_INT >= 31) {
+            startOnAndroid12Plus(libraryId)
+        } else {
+            startService(libraryId)
+        }
+    }
+
+    @RequiresApi(31)
+    private fun startOnAndroid12Plus(libraryId: String) {
         try {
-            // User tapped "Export" and is watching a progress notification:
-            // visible, long-running, user-initiated => foreground service.
-            Notifications.ensureChannels(context)
-            ContextCompat.startForegroundService(
-                context,
-                Intent(context, ExportService::class.java).putExtra(EXTRA_ID, libraryId),
-            )
+            startService(libraryId)
         } catch (e: ForegroundServiceStartNotAllowedException) {
             // API 31+: we were backgrounded, or the dataSync quota is exhausted (API 35+).
             // Degrade honestly instead of crashing.
-            WorkManager.getInstance(context).enqueueUniqueWork(
-                "export-$libraryId",
-                ExistingWorkPolicy.KEEP,
-                OneTimeWorkRequestBuilder<ExportWorker>()
-                    .setInputData(workDataOf(EXTRA_ID to libraryId))
-                    .build(),
-            )
+            enqueueDurableExport(libraryId)
         }
     }
+
+    private fun startService(libraryId: String) {
+        ContextCompat.startForegroundService(
+            context,
+            Intent(context, ExportService::class.java).putExtra(EXTRA_ID, libraryId),
+        )
+    }
+
+    private fun enqueueDurableExport(libraryId: String) {
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            "export-$libraryId",
+            ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<ExportWorker>()
+                .setInputData(workDataOf(EXTRA_ID to libraryId))
+                .build(),
+        )
+    }
+
     companion object { const val EXTRA_ID = "library_id" }
 }
 
@@ -1846,7 +1867,6 @@ class ExportService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // MUST happen within 5 s of startForegroundService(), on every start path,
         // including the path where intent == null after a process restart.
-        Notifications.ensureChannels(this)
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
@@ -1936,8 +1956,8 @@ class ExportService : Service() {
 |---|---|---|
 | Process priority | ✅ `PROCESS_STATE_FOREGROUND_SERVICE`; less likely to be killed | Keeps the app process resident and consuming memory |
 | Network in Doze | No blanket exemption; Doze still suspends ordinary network access | User-visible work may need a purpose-specific API or allowlisted case |
-| Start conditions | — | ❌ Cannot start from the background on API 31+ |
-| Duration | ✅ Unbounded for media/location/etc. | ❌ 6 h/24 h for `dataSync`/`mediaProcessing` on API 35+ |
+| Start conditions | — | ❌ Generally blocked from background starts on API 31+, except documented exemptions |
+| Duration | ✅ Playback/location do not inherit the API 35 six-hour cap | ❌ 6 h/24 h for `dataSync`/`mediaProcessing`; other type-specific limits still apply |
 | User trust | ✅ Explicit, dismissible notification | ❌ A visible notification for invisible work reads as spyware |
 | Play review | — | ❌ Each FGS type needs a justification; misuse blocks releases |
 
@@ -1949,7 +1969,7 @@ class ExportService : Service() {
 | Deferrable, and you need a brand-new platform `JobInfo` knob | `JobScheduler` 🔺 | Persisted jobs can survive reboot, but you give up WorkManager's durable attempt state, chaining, and test tooling |
 | Anchored to a wall-clock instant the user will notice (alarm, reminder, calendar) | **`AlarmManager`** (`setAlarmClock` / `setExactAndAllowWhileIdle`) | WorkManager has no timing guarantee at all |
 | User-initiated, long-running, and the user is watching it now (playback, navigation, export, call) | **Foreground service** with the correct type | WorkManager can be deferred; the user would see nothing happening |
-| Long user-initiated *data transfer* on API 34+ | User-initiated job (`setUserInitiated`) or WorkManager expedited work | A `dataSync` FGS burns the 6 h/24 h quota |
+| Long user-initiated *data transfer* on API 34+ | User-initiated job (`setUserInitiated`) | Expedited work has its own quota; a long-running Worker uses an FGS and still burns the `dataSync` limit |
 | Triggered by the server | FCM → enqueue WorkManager | A long `onMessageReceived` is killed mid-flight |
 
 ### 10 · 🔍 How to observe it
@@ -2083,7 +2103,7 @@ adb shell dumpsys jobscheduler | grep -A 20 <package>   # quota + constraint sta
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
 |---|---|
-| "Doze only affects apps in the background." | Doze is a *device* state: while the device is idle it affects every app, including the one the user last used. |
+| "Doze only affects whichever app was backgrounded." | Doze is a *device* state applied broadly while the device is idle, subject to narrow system/user allowlist exemptions. |
 | "A foreground service exempts me from everything." | It raises process importance and makes work visible; it does **not** generally bypass Doze network suspension, API 36 job quota, or API 35 type timeouts. |
 | "The freezer arrived in Android 14 / API 34." | The cached-app freezer originated in **Android 11 / API 30**; Android 14 tightened it. |
 | "Buckets are assigned by how much CPU I use." | They are assigned by how recently and frequently *the user* engages with the app — usage, not resource consumption. |
@@ -2463,7 +2483,7 @@ classDiagram
     Worker ..> Executor : runs on
 ```
 
-🧠 **Structural insight:** every durable mechanism in this chapter is the same idea at a different scale — **reify the work as data, put it in an ordered store, and let a single owner drain it**. `Handler` stores a `Message` in a `MessageQueue` drained by one `Looper`; WorkManager stores a `WorkSpec` in Room drained by one `Processor`; `JobScheduler` stores a `JobInfo` in `system_server` drained by the job controller. The differences are only *where the store lives* (heap, app database, system) and therefore *what the work survives* (nothing, process death, reboot).
+🧠 **Structural insight:** every durable mechanism in this chapter is the same idea at a different scale — **reify the work as data, put it in an ordered store, and let an owner drain it**. `Handler` stores a `Message` in a heap queue drained by one `Looper`; WorkManager stores a `WorkSpec` in an app database; `JobScheduler` stores a `JobInfo` in `system_server`. Location determines lifetime: messages die with the process, both schedulers outlive the app process, WorkManager rebuilds after reboot, and a direct platform job crosses reboot only with `setPersisted(true)`.
 
 ---
 ## 🎤 Senior-level questions
@@ -2471,16 +2491,16 @@ classDiagram
 | Question | Senior answer |
 |---|---|
 | **Why was the main thread designed as a `Looper` loop rather than a thread that returns after each event?** | UI state is a large mutable object graph. Making it thread-safe would need locks on every field, with deadlock and priority-inversion risk on the one thread that must never stall. A single long-lived consumer thread gives *thread confinement*: no locks, no torn reads, deterministic ordering. The loop never returns because returning would end the app's ability to receive input — `ActivityThread.main()` ends with `Looper.loop()` and only unwinds at process death. |
-| **Why is `MessageQueue` a time-sorted singly-linked list instead of a ring buffer or priority heap?** | The dominant operations are "insert at head" (immediate posts) and "pop head" (dispatch), both O(1) on a sorted list. Delayed messages are rare relative to immediate ones and cluster near the tail, so the O(n) insert walk is cheap in practice. A ring buffer cannot express "deliver at time T"; a heap adds allocation and O(log n) with no benefit at these queue depths, and would lose the trivial O(n) `removeMessages` scan and the sync-barrier ordering trick. |
+| **Why is `MessageQueue` a time-sorted singly-linked list instead of a ring buffer or priority heap?** | Dispatch is an O(1) head removal, insertion preserves timestamp/FIFO ordering with no separate node structure, and framework queues are expected to stay short. A ring buffer does not naturally encode "deliver at time T"; a heap improves asymptotic insertion but complicates stable ordering, arbitrary `removeMessages` scans, and the barrier scan for the first eligible async message. The implementation deliberately favors a tiny simple structure over large-queue asymptotics. |
 | **How do sync barriers and async messages actually work, and who uses them?** | `MessageQueue.postSyncBarrier()` inserts a message with a **null `target`**. When `next()` reaches it, it stops considering synchronous messages and scans forward for the first message with `isAsynchronous() == true`. `ViewRootImpl` posts a barrier when it schedules a traversal, and `Choreographer` posts its scheduling messages as async — so frame work can run ahead of ordinary posts. The barrier is removed by token in `removeSyncBarrier()`. Public opt-ins are `Handler.createAsync(looper)` and `Message.setAsynchronous(true)`; they bypass barriers, not ordinary timestamp ordering, and indiscriminate use can interfere with frame ordering. |
-| **`Handler.postDelayed(r, 60_000)` in a `Fragment`. What exactly leaks, and for how long?** | The `Message` sits in the main `Looper`'s queue for 60 s. `Message.target` → your `Handler` → (if non-static/lambda-capturing) the `Fragment` → its `View` hierarchy → the `Activity` `Context` → every bitmap in it. The retention chain is rooted in a **static** field (`Looper.sMainLooper`), so the whole graph is unreachable-for-GC for the full delay even after `onDestroy()`. Fix: `removeCallbacksAndMessages(null)` in `onDestroyView`, or a static handler with a `WeakReference`, or simply `viewLifecycleOwner.lifecycleScope.launch { delay(60_000); … }`, which is cancelled for you. |
+| **`Handler.postDelayed(r, 60_000)` in a `Fragment`. What exactly leaks, and for how long?** | The `Message` stays in the main queue for at least 60 seconds of **uptime** (longer in wall time across deep sleep). `Message.target` → your `Handler` → (if non-static/lambda-capturing) the `Fragment` → its `View` hierarchy → the `Activity` `Context` → every bitmap in it. The chain is rooted in static `Looper.sMainLooper`, so the graph remains reachable after `onDestroyView()`. Fix: remove callbacks there, or use a non-inner handler with a `WeakReference`, or `viewLifecycleOwner.lifecycleScope`, which cancels automatically. |
 | **Why did `AsyncTask` fail badly enough to be deprecated?** | It encouraged non-static inner tasks that retained an `Activity`, silently swapped between parallel execution on early releases and serial execution from Honeycomb, lost a meaningful delivery owner across configuration change, and its process-wide serial executor became a bottleneck shared by unrelated callers. The lesson is not "callbacks are bad" — it is that an execution API must have a *lifecycle owner*, and `AsyncTask` had none. |
 | **When does a `ThreadPoolExecutor` with `corePoolSize=2, maximumPoolSize=32` ever create the 3rd thread?** | Only if the queue rejects the offer. `execute()` is: below core → new thread; else `queue.offer()` → if it succeeds, done; only if the offer **fails** does it grow toward max; only if that fails does the `RejectedExecutionHandler` run. With `LinkedBlockingQueue()` (unbounded) the offer never fails, so the pool stays at 2 forever and `maximumPoolSize` is dead configuration. If you want elasticity you need a bounded queue or a `SynchronousQueue`. |
 | **Why is `Executors.newCachedThreadPool()` dangerous in an app?** | It is `corePoolSize=0, maximumPoolSize=Integer.MAX_VALUE, SynchronousQueue`. Every submission that cannot hand off immediately creates a thread. A burst of 2,000 tasks tries to create 2,000 threads, each reserving stack; you get `OutOfMemoryError: pthread_create failed` — an OOM that has nothing to do with heap size, which is why it survives heap tuning and confuses people. |
 | **`Data` bigger than 10 KB — what happens and what do you do?** | `Data.MAX_DATA_BYTES` is **10,240 serialized bytes**; exceeding it throws `IllegalStateException` at build time, not at run time. The fix is architectural: `Data` is a *reference*, not a payload. Write the blob to a file or Room, pass the id/URI, and let the worker load it — which also makes the work correct across retries, because the payload cannot go stale inside a queued request. |
-| **Production: "WorkManager never runs on some devices." Diagnose it.** | Order of checks: (1) is the app in `restricted` standby or force-stopped — `adb shell am get-standby-bucket`; (2) is a constraint unsatisfiable — `adb shell dumpsys jobscheduler` shows the pending reason; (3) is an OEM killer clearing jobs on swipe-away (Xiaomi/Huawei/Oppo class devices) — reproduce by swiping the app away; (4) is `WorkManagerInitializer` removed from the manifest without a `Configuration.Provider` (custom init) — then `WorkManager.getInstance()` throws or the factory is missing; (5) is your unique name using `KEEP` with a permanently `BLOCKED`/`ENQUEUED` predecessor. Add a `WorkInfo` observer that logs state transitions to telemetry — guessing is not diagnosis. |
+| **Production: "WorkManager never runs on some devices." Diagnose it.** | Order of checks: (1) restricted bucket or force-stop — `am get-standby-bucket`; (2) unsatisfied constraint — inspect `dumpsys jobscheduler`; (3) OEM job clearing after swipe-away; (4) custom-init mismatch — removing `WorkManagerInitializer` without `Configuration.Provider` leaves WorkManager uninitialized, while retaining the initializer makes the default factory win before Hilt; (5) a stable unique name with `KEEP` still points at an `ENQUEUED`/`BLOCKED` chain. Log `WorkInfo` transitions; guessing is not diagnosis. |
 | **Production: after adding a feature, jank appears on a screen that did not change. Thread count doubled. Explain.** | A new library created its own pool (or you used `newCachedThreadPool`) and those threads are `THREAD_PRIORITY_DEFAULT`, i.e. the same nice value as the UI thread. The kernel now schedules them against the UI thread, so the frame callback loses CPU under load. Confirm with Perfetto and `adb shell ps -T`. Fix: have the `ThreadFactory` wrap each worker so `Process.setThreadPriority(THREAD_PRIORITY_BACKGROUND)` runs **inside the new thread**, and cap parallelism rather than adding another pool. |
-| **`THREAD_PRIORITY_BACKGROUND` — what does it actually guarantee?** | Nothing in percentage terms. It sets the Linux nice value to **+10** and, on Android, places the thread in a background cgroup with a much smaller scheduler weight. Under contention such threads get a small share of CPU; on an idle device they can still run at full speed. It is a *relative* hint to CFS, not a quota, and it does not prevent a background thread from holding a lock the UI thread needs — priority inversion is still yours to avoid. |
+| **`THREAD_PRIORITY_BACKGROUND` — what does it actually guarantee?** | Nothing in percentage terms. It sets Linux nice **+10** and places the thread in Android's background scheduling group/cgroup with reduced weight. Under contention it receives a smaller share; on an idle device it can still run at full speed. It is relative scheduling policy, not a quota, and it cannot prevent priority inversion through a lock. |
 | **`SCHEDULE_EXACT_ALARM` vs `USE_EXACT_ALARM` — which do you ship?** | `USE_EXACT_ALARM` (API 33) is a *normal* permission granted at install with no user flow — but Google Play restricts it to apps whose core function is an alarm clock, timer, or calendar. Everything else uses `SCHEDULE_EXACT_ALARM` (API 31), a *special access* permission that is user-revocable and, on fresh Android 14 installs targeting API 33+, **denied by default**. So: check `AlarmManager.canScheduleExactAlarms()` every time, listen for `ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED`, and have an inexact fallback. If you find yourself wanting exact alarms for sync, you want WorkManager. |
 | **Production: a service crashes with `ForegroundServiceDidNotStartInTimeException` only on slow devices.** | You called `startForegroundService()` and then did work — a DI graph build, a disk read, a database open — before `startForeground()`. The 5-second budget is wall-clock from the *start call*, and on a cold start with a contended disk you miss it. The exception is a `RemoteServiceException` delivered by the system, so wrapping your call in `try/catch` does nothing. Fix: promote before any blocking or expensive work on every start path, using an already-created channel and a cheap placeholder notification; enrich it afterwards. This differs from `ForegroundServiceStartNotAllowedException`, where the start or promotion is refused outright. |
 | **Why does `Message.obtain()` exist if the JVM has a generational GC?** | It predates a good Android GC and still matters at the tail: high message rates add young-generation pressure on the rendering thread. The pool caps at **50** — it is a burst absorber, not a memory-management scheme. It reduces allocation; it does not prevent GC. There are two distinct guards: `recycle()` on an in-use message immediately throws `"This message cannot be recycled because it is still in use."`; trying to enqueue an already-in-use message throws `"<msg> This message is already in use."`. |
@@ -2501,7 +2521,7 @@ classDiagram
 - [ ] 🔴 **Hard rule:** Every `Worker`/`CoroutineWorker` must be **idempotent**. It will run again after `Result.retry()`, after process death, and after reboot. Guard with a server-side idempotency key or a local "already applied" record.
 - [ ] 🔴 **Hard rule:** Pass identifiers through `Data`, never payloads. `Data.MAX_DATA_BYTES` is 10,240 serialized bytes and overflow throws `IllegalStateException` at build time.
 - [ ] 🔴 **Hard rule:** Use `enqueueUniqueWork`/`enqueueUniquePeriodicWork` with a stable name for anything that must not run twice concurrently, and choose the policy deliberately (`KEEP` to coalesce, `REPLACE`/`UPDATE` when inputs changed, `APPEND_OR_REPLACE` for ordered pipelines).
-- [ ] 🔴 **Hard rule:** If you supply a custom `WorkerFactory` (Hilt or otherwise), remove `androidx.work.WorkManagerInitializer` from `androidx.startup.InitializationProvider` in the manifest **and** implement `Configuration.Provider` on your `Application`. Doing one without the other is the classic "worker not found" crash.
+- [ ] 🔴 **Hard rule:** If you supply a custom `WorkerFactory` (Hilt or otherwise), remove `androidx.work.WorkManagerInitializer` from `androidx.startup.InitializationProvider` **and** implement `Configuration.Provider`. Keeping the initializer makes the default factory win; removing it without a provider leaves WorkManager unconfigured.
 - [ ] 🔴 **Hard rule:** Call `startForeground()` before blocking or expensive work on every `onStartCommand()` path, including a `null` restart intent. The 5 s budget is wall-clock from `startForegroundService()`, and missing it is a system-delivered crash you cannot catch at the promotion call.
 - [ ] 🔴 **Hard rule:** Catch `ForegroundServiceStartNotAllowedException` at every `startForegroundService()` call site (API 31+) and degrade to WorkManager rather than crashing.
 - [ ] 🔴 **Hard rule:** On API 35+, implement `Service.onTimeout(startId, fgsType)` for `dataSync` and `mediaProcessing` services and `stopSelf()` inside it. Not stopping is a crash at the 6 h / 24 h limit.
@@ -2514,7 +2534,7 @@ classDiagram
 - [ ] 🟠 **Judgement call:** Prefer coroutines over raw `Thread`/`Executor` in new code; drop to an `Executor` only for interop, for a genuinely dedicated single-threaded pipeline, or when a library requires one.
 - [ ] 🟠 **Judgement call:** Prefer `Choreographer.postFrameCallback` over `Handler.postDelayed(16)` for anything that must align with a frame — the display is not always 60 Hz.
 - [ ] 🟠 **Judgement call:** Use `Dispatchers.Main.immediate` where an extra message hop would cost a frame (state emission into UI), and plain `Dispatchers.Main` where ordering after the current message is what you want.
-- [ ] 🟠 **Judgement call:** Set constraints (`NetworkType`, `requiresCharging`, `requiresBatteryNotLow`) on every `WorkRequest` — the tighter and more honest the constraints, the better the system schedules you and the less you fight quotas.
+- [ ] 🟠 **Judgement call:** Set only constraints the work genuinely requires (`NetworkType`, charging, battery/storage state). Invented constraints delay work; omitted real constraints waste retries and quota.
 - [ ] 🟠 **Judgement call:** Return `Result.retry()` only for transient failures (5xx, timeouts, IO). Returning it for a 4xx or a parse error burns the backoff schedule (default exponential, 30 s initial, 10 s minimum) and the standby-bucket quota forever.
 - [ ] 🟠 **Judgement call:** Read `UsageStatsManager.appStandbyBucket` when scheduling periodic work and pick a realistic interval instead of always asking for the 15-minute minimum.
 - [ ] 🟠 **Judgement call:** Reach for `JobScheduler` directly only when you need a platform `JobInfo` knob WorkManager has not exposed. `setPersisted(true)` can survive reboot, but you give up WorkManager's persisted attempt graph, chaining, and `WorkManagerTestInitHelper`.
