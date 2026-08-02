@@ -1082,7 +1082,7 @@ fun StarRatingView.getRatingValue(): Int = rating
 
 @BindingAdapter("ratingAttrChanged")
 fun StarRatingView.setRatingListener(listener: InverseBindingListener?) {
-    onRatingChanged = { listener?.onChange() }
+    onRatingChanged = listener?.let { inverse -> { _: Int -> inverse.onChange() } }
 }
 ```
 
@@ -1412,7 +1412,7 @@ After the search, the holder is bound if `holder.isBound()` is false, or `holder
 
 **`mCachedViews` details.** Requested default capacity `DEFAULT_CACHE_SIZE = 2`, changed with `setItemViewCacheSize(int)`. The *effective* limit is larger than what you request: `updateViewCacheSize()` adds the layout manager's observed prefetch count, so prefetched holders do not evict genuinely-cached ones. Eviction moves the oldest eligible entry to the pool. Position hits are validated against offset position/type and holder flags before use.
 
-**`RecycledViewPool` details.** Internally a `SparseArray<ScrapData>`, one entry per `viewType`, each holding an `ArrayList<ViewHolder>` capped at `DEFAULT_MAX_SCRAP = 5` (per type, changeable with `setMaxRecycledViews(viewType, max)`). Each `ScrapData` also tracks a **running average create time and bind time** for that view type — `GapWorker` reads those averages to decide whether a prefetch will fit in the remaining frame budget. Holders entering the pool go through `holder.resetInternal()`, which clears all flags and the payload list; they are therefore always rebound.
+**`RecycledViewPool` details.** Internally a `SparseArray<ScrapData>`, one entry per `viewType`, each holding an `ArrayList<ViewHolder>` capped at `DEFAULT_MAX_SCRAP = 5` (per type, changeable with `setMaxRecycledViews(viewType, max)`). Each `ScrapData` also tracks running-average create and bind times; `GapWorker` uses them for deadline-bound work (immediate tasks bypass the deadline). Holders entering the pool go through `holder.resetInternal()`, so a pool hit is rebound before use.
 
 **What blocks recycling.** `recycleViewHolderInternal()` normally cannot recycle a holder when:
 

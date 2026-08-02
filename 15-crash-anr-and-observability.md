@@ -28,14 +28,14 @@ Most production arguments are really definition arguments. Pin these down first.
 
 | Term | Precise definition | Why the sloppy version misleads |
 |---|---|---|
-| **Crash** | Process termination initiated by the runtime because an exception propagated out of every handler on a thread, or because a fatal signal was delivered and not handled. | "The app closed" also covers LMK kills, `finish()`, and user swipe-away — none of which are crashes. |
+| **Crash** | Process termination through Android's fatal uncaught-exception path or a fatal native signal. | "The app closed" also covers LMK kills, `finish()`, and user swipe-away — none of which are crashes. |
 | **Non-fatal** | An exception you caught and *chose* to report (`recordException`). The process keeps running. | Non-fatals do not affect Play Vitals and do not prove the user was affected. Thousands of them drown the crash list. |
 | **Exit** | The process ceased to exist, for any of ~18 reasons enumerated by `ApplicationExitInfo`. | A crash is one kind of exit. Most exits are perfectly normal cached-process reclamation. |
 | **ANR** | The system observed that your app failed to complete a *specific system-dispatched operation* (input, broadcast, service start, provider publish, job callback) within that operation's timeout, and recorded it. | An ANR is not "the app was slow". It is a missed deadline on a system contract; a busy app that never receives input can be slow forever without an ANR. |
 | **User-perceived ANR** | Currently, only `Input dispatching timed out` ANRs. This is the core vital Play ranks on. | Broadcast/service ANRs still hurt users but are counted separately and do not gate discoverability the same way. |
 | **Jank** | A single frame that missed its presentation deadline (16.6 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz). | Jank is per-frame and recoverable. Tens of thousands of janky frames can occur with zero ANRs. |
 | **Frozen frame** | A frame that took longer than ~700 ms to render, in Play Vitals terminology. | Feels like a hang, is *not* an ANR, and will never appear in an ANR dashboard. |
-| **Crash rate (Vitals)** | Percentage of **daily active users** who experienced at least one crash. | Crashlytics' "crash-free users" uses a different window, a different denominator, and only counts crashes its SDK saw. The two numbers will never match. |
+| **User-perceived crash rate (Vitals)** | Percentage of **daily active users** who experienced at least one crash while actively using the app. | Crashlytics' "crash-free users" uses a different window, a different denominator, and only counts crashes its SDK saw. The two numbers will never match. |
 | **Tombstone** | The native crash report `debuggerd`/`crash_dump` writes to `/data/tombstones/`. Protobuf-encoded since Android 12. | It is not produced by your process; it is produced by a separate process that ptrace-attaches to yours. |
 | **Breadcrumb** | A small, bounded, redacted event recorded during normal execution and attached to a later failure report. | It is not a log. Logcat is not uploaded; breadcrumbs are. Anything you put in one leaves the device. |
 
@@ -286,7 +286,7 @@ class PushReceiver : BroadcastReceiver() {
 | "5 seconds is *the* ANR timeout." | 5 s is input dispatch only. Broadcast, service, provider, and job deadlines range from ~10 s to 200 s. |
 | "I can read `/data/anr` and self-report ANRs." | Not from a normal app on any release. Use `ApplicationExitInfo`, bugreports, or Play. |
 | "An ANR means the main thread was blocked for 5 s." | It means the *acknowledgement* did not arrive in 5 s. A main thread that is looping through a thousand fast messages never gets to the input event and ANRs while never blocking once. |
-| "`startForeground()` timeout is an ANR." | It is `ForegroundServiceDidNotStartInTimeException`, a crash, for targetSdk 31+. |
+| "`startForeground()` timeout is an ANR." | On current Android it is a `RemoteServiceException.ForegroundServiceDidNotStartInTimeException` crash. |
 | "Play's ANR rate and my SDK's ANR count should match." | Play collects system-side on all releases; third-party SDKs cannot report ANRs on Android 10 and below at all, and use different denominators everywhere else. |
 
 ### 8 · ✅❌ Pros & cons
@@ -507,7 +507,7 @@ val exits: List<ApplicationExitInfo> = am.getHistoricalProcessExitReasons(null, 
 | `REASON_SIGNALED` | Killed by an OS signal (`getStatus()` carries the signal number) | The signal alone does not identify who sent it; do not infer force-stop or swipe-away from `SIGKILL` |
 | `REASON_EXCESSIVE_RESOURCE_USAGE` | System-enforced resource cap | Rare, and always worth a bug |
 | `REASON_USER_REQUESTED` / `REASON_USER_STOPPED` | Task-switcher swipe / user stop | **Normal.** Never count as a crash |
-| `REASON_FREEZER` | Cached-app freezer | Normal on modern releases |
+| `REASON_FREEZER` | Process killed after an invalid interaction while frozen (for example, a synchronous Binder transaction) | System-enforced kill; do not count it as a JVM/native crash |
 | `REASON_PACKAGE_UPDATED` / `REASON_PACKAGE_STATE_CHANGE` | Update or component state change | Explains "crash spikes" at release time that are not crashes |
 | `REASON_DEPENDENCY_DIED` | A process this one depended on died | Usually a bound service or provider host |
 | `REASON_MEMORY_LIMITER` (API 37) | Process exceeded a system memory limit | Handle it, but also handle the currently documented Android 17 encoding below |
@@ -990,7 +990,7 @@ Crash reporting products exist to make the boring half reliable: writing a repor
 
 **Native path.** The NDK component captures fatal native signals and produces the data Crashlytics needs for an NDK report. Firebase's public Android documentation does not promise a particular Crashpad/helper-process architecture, so treat that implementation as SDK-version-specific rather than an API contract.
 
-**Upload.** On the next start, the SDK scans the session directory, converts sessions to reports, and uploads with retry. Reports are removed only after acknowledgement.
+**Upload.** On a later launch, the SDK finalises stored sessions and schedules report transmission/retry. Local lifecycle details are implementation-specific; the public contract is the send/check/delete API when automatic collection is disabled.
 
 **Symbolication — two separate mechanisms that are routinely confused.**
 
@@ -2436,7 +2436,7 @@ The value of building it is diagnostic literacy. Once you have written the handl
 
 ### 11 · 📚 References
 - Uncaught-exception contract: <https://developer.android.com/reference/java/lang/Thread.UncaughtExceptionHandler>
-- Exit reasons for sentinel correlation: <https://developer.android.com/reference/android/app/ApplicationExitInfo>
+- Exit reasons for session-marker correlation: <https://developer.android.com/reference/android/app/ApplicationExitInfo>
 - Custom `WorkerFactory` and `Configuration.Provider`: <https://developer.android.com/topic/libraries/architecture/workmanager/advanced/custom-configuration> · <https://developer.android.com/reference/androidx/work/WorkerFactory> · <https://developer.android.com/reference/androidx/work/Configuration.Provider>
 - `@HiltWorker`: <https://developer.android.com/reference/androidx/hilt/work/HiltWorker> · <https://developer.android.com/training/dependency-injection/hilt-jetpack>
 - Native crash handling and tombstones: <https://source.android.com/docs/core/tests/debug/native-crash>
@@ -2465,7 +2465,7 @@ The SDK buffers events locally and uploads them in batches. Debug mode reduces t
 | Limit | Value | Consequence when exceeded |
 |---|---|---|
 | Developer-defined event names per app user (app streams) | **500** | Additional distinct names for that user are not collected; automatic events are excluded |
-| User properties per project | **25** | Registration of the 26th fails |
+| User-property names | **25** | Additional names are not supported/collected |
 | Parameters per event | 25 | Extra parameters dropped |
 | Event name length | 40 chars | Rejected |
 | User-property name / value length | 24 / 36 chars | Invalid names are rejected; overlong values are not a safe truncation strategy |
@@ -2516,7 +2516,7 @@ sealed interface AnalyticsEvent {
 
 interface Analytics {
     fun track(event: AnalyticsEvent)
-    fun setUserProperty(key: String, value: String?)   // max 25 distinct keys per project
+    fun setUserProperty(key: String, value: String?)   // max 25 distinct names
 }
 
 class FirebaseAnalyticsClient(
@@ -3124,7 +3124,7 @@ flowchart TD
 **A:** It does not compile — `ByteArray.take(n)` returns `List<Byte>` and `OutputStream.write` has no such overload. Fixing the type is not enough: cutting an encoded document at an arbitrary byte can split a multi-byte UTF-8 sequence and always breaks JSON structure, so you have traded a truncated report for an unparseable one. And the `String.take(n)` calls on the fields bound UTF-16 code units, not bytes, so a message with emoji is up to 4× the budget. The fix is to bound the *inputs* and re-encode: drop optional fields in priority order until the encoded document fits, and emit one complete valid `ByteArray`. Encoding non-ASCII as `\uXXXX` makes the budget exact and makes UTF-8 splitting structurally impossible.
 
 **Q: A team wants to classify "sentinel file still present at startup" as a crash. Why is that wrong?**
-**A:** Because the sentinel survives low-memory kills, `am force-stop`, swipe-away from Recents, reboots, app updates, cached-process reclamation, and the freezer — none of which are crashes. There is also no reliable clean-shutdown callback on Android: `onDestroy()` is not guaranteed and `Application.onTerminate()` is never called on a device. So the sentinel can only prove "we did not observe a clean exit". The correct design is to treat sentinel-present as **unknown** and resolve it with `ApplicationExitInfo`: `REASON_USER_REQUESTED` and `REASON_FREEZER` are normal, `REASON_ANR`/`REASON_CRASH`/`REASON_CRASH_NATIVE` are real, and anything else stays unknown.
+**A:** Because the sentinel survives low-memory kills, `am force-stop`, swipe-away from Recents, reboots, app updates, cached-process reclamation, and the freezer — none of which are crashes. There is also no reliable clean-shutdown callback on Android: `onDestroy()` is not guaranteed and `Application.onTerminate()` is never called on a device. So the sentinel can only prove "we did not observe a clean exit". Use it only as a session marker, then correlate process name/time with `ApplicationExitInfo`: user-requested exits and system/freezer kills are non-crashes; `REASON_ANR`, `REASON_CRASH`, and `REASON_CRASH_NATIVE` are failures; unmatched records stay unknown.
 
 **Q: Why can't WorkManager instantiate a `Worker` with injected constructor parameters, and what are the two ways to fix it?**
 **A:** WorkManager recreates workers by reflection after process death, from a class name persisted in its database. Its default factory only knows the `(Context, WorkerParameters)` constructor, so any extra parameter makes instantiation fail and the work is marked `FAILED`. Fix one: `@HiltWorker` with `@AssistedInject` on the constructor and `@Assisted` on the two known parameters, then a `HiltWorkerFactory` supplied through `Configuration.Provider` — and you must remove `WorkManagerInitializer` from `androidx.startup` in the manifest, or the default configuration wins. Fix two: implement `WorkerFactory.createWorker` yourself and pass it to the same `Configuration.Builder`.
@@ -3153,7 +3153,7 @@ flowchart TD
 - 🔴 **Never classify a surviving sentinel file as a crash.** Correlate with `ApplicationExitInfo` or your crash rate is fiction.
 - 🔴 **Release the wake lock in a `finally`, and always pass a timeout to `acquire()`.** Vitals' stuck-wake-lock threshold is cumulative over a 24-hour session.
 - 🟠 Enable `StrictMode` `penaltyLog()` in every debug build from day one; introduce `penaltyDeath()` one detector at a time, and never use `detectAll()`.
-- 🟠 Collect `ApplicationExitInfo` at every startup with a persisted timestamp watermark, and handle both `REASON_MEMORY_LIMITER` and `REASON_OTHER` + a `MemoryLimiter:` description prefix.
+- 🟠 Collect `ApplicationExitInfo` at startup and handle both `REASON_MEMORY_LIMITER` and `REASON_OTHER` with a description containing `MemoryLimiter:`; do not parse the rest of that unstable string.
 - 🟠 Plant `Timber.DebugTree()` only in debug — its stack-capturing tag derivation is expensive and yields obfuscated tags in release.
 - 🟠 Strip `Log.v`/`Log.d` with `-assumenosideeffects`, keep `w`/`e`, and prefer format-arg overloads so the message is not built when nothing consumes it.
 - 🟠 Put event variation in **parameters**, not in event names — GA4's 500 developer-defined names are capped per app user, and historical schema mistakes cannot be renamed retroactively.
@@ -3161,11 +3161,11 @@ flowchart TD
 - 🟠 Use a separate Firebase project for debug builds so test data never enters production analytics.
 - 🟠 Disable Firebase Performance's build-time instrumentation for debug variants; keep runtime collection settings separate from it.
 - 🟠 Always `stop()` a `Trace` in a `finally` — an abandoned trace is discarded, which biases the metric towards successes.
-- 🟠 Reserve `recordException` for handled errors you would actually act on; use `crashlytics.log()` for breadcrumbs. Non-fatals are full report uploads.
+- 🟠 Reserve `recordException` for handled errors you would act on; use `crashlytics.log()` for breadcrumbs. Non-fatals are queued report events, only eight are retained per session, and they normally send on a later launch/fatal.
 - 🟠 Set internal SLOs well below Play's thresholds (1.09 % crash / 0.47 % ANR per DAU) and gate staged rollouts on SDK-side signal, because Vitals lags 1–2 days.
 - 🟠 Write halt criteria **before** the release, include one business metric alongside crash and ANR rates, and plan the forward hotfix at the same time — Play rollouts cannot be reversed.
 - 🟠 Filter every dashboard by version code during a rollout; blended-version data will mislead you.
-- 🟠 If you run an in-app ANR watchdog, gate it on foreground process state, require several consecutive missed probes, suppress it under a debugger, rate-limit it, and capture only the main thread's stack.
+- 🟠 If you run an in-app ANR watchdog, gate it on visible UI rather than foreground-service process importance, require consecutive misses, suppress it under a debugger, rate-limit it, and sample only the main thread.
 - 🟠 Check the per-device-model Vitals view first when a metric moves with no code change.
 
 ---

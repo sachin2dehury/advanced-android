@@ -122,7 +122,7 @@ class PerfReporter(
 | Converts "feels slow" into a number with a denominator | Field data arrives days late; useless in a hotfix window |
 | Per-model buckets surface OEM-specific defects invisible in aggregate | Only covers opted-in users; small apps see noisy buckets |
 | Thresholds are tied to Play visibility, so the business cares | Encourages metric-gaming (see the splash anti-pattern) |
-| Free — no instrumentation cost, no binary-size cost | No stack traces: Vitals tells you *that*, never *why* |
+| No app instrumentation or binary-size cost | Aggregate performance metrics rarely contain a causal trace; crash/ANR reports are separate and can include stacks |
 
 ### 9 · 🎯 When to use / avoid
 | Use | Avoid / use instead |
@@ -156,7 +156,7 @@ A cold start is everything from `ActivityManagerService` asking Zygote to fork, 
 Early Android apps did all initialisation in `Application.onCreate` because there was nowhere else to put it, and third-party SDKs standardised on a `ContentProvider` trick to self-initialise without asking the host app to call anything. Both choices are on the launch critical path. A ten-SDK app could easily spend a second in code the app author never wrote and cannot see in a code review. The startup APIs exist to make that cost visible and movable.
 
 ### 3 · Why it was designed this way
-The constraint is that the system must show *something* immediately, so it draws a blank starting window from the manifest theme while the process boots. That decouples "the app appears" from "the app works" — and once decoupled, the platform needs two metrics, not one. TTID is measured by the system (it owns the first frame); TTFD cannot be, because only the app knows when its content is meaningful. Hence `reportFullyDrawn()` is an app-supplied signal, with all the honesty problems that implies.
+The constraint is that the system must show *something* immediately, so it presents a starting window/system splash derived from the manifest theme while the process boots. That decouples "the app appears" from "the app works" — and once decoupled, the platform needs two metrics, not one. TTID is measured by the system; TTFD requires an app declaration because only the app knows when content is meaningful.
 
 ### 4 · 🏗️ How it works internally
 
@@ -207,7 +207,7 @@ WaitTime: 2406
 | `LoggingProvider.onCreate` | 190 ms | synchronous `SharedPreferences` read |
 | `ImageLoaderProvider.onCreate` | 95 ms | decodes a config bitmap from `assets/` |
 
-`Application.onCreate` itself is 84 ms. **The providers cost 905 ms — before a single line of app code ran.**
+`Application.onCreate` itself is 84 ms. **The providers cost 905 ms before the host application's `onCreate()` began.**
 
 **Step 3 — move the work.** Replace the SDK providers with `androidx.startup` in *manual* mode, and schedule non-critical work from an `IdleHandler`. Queue-idle timing is best-effort, so the work must also be safe if it runs earlier or much later than expected.
 
@@ -2310,7 +2310,7 @@ OW -- retained? --> Shark[Shark heap analysis]
 - 🔴 Remove avoidable churn from `onDraw`, `onBindViewHolder`, and per-frame callbacks; hoist reusable `Paint`, `Rect`, formatter, and matrix state where ownership and thread safety permit.
 - 🟠 Instrument user-visible boundaries with constant `androidx.tracing` labels so `TraceSectionMetric` can aggregate them in CI.
 - 🟠 Use sampled profiling or system traces; treat instrumented method-trace *timings* as unusable, and read only its call counts.
-- 🔴 Size every cache as a fraction of `ActivityManager.getMemoryClass()`, never as a fixed byte count.
+- 🔴 Give every in-memory cache a measured, device-relative budget; `ActivityManager.getMemoryClass()` is a useful sizing input.
 - 🔴 Handle modern `onTrimMemory` signals: `UI_HIDDEN` and `BACKGROUND`. The five legacy pressure levels stopped being dispatched from API 34.
 - 🔺 Do not set `largeHeap="true"` without a measured working-set justification; it does not increase Android 17's Memory Limiter budget.
 - 🔴 Instrument `ApplicationExitInfo` for both `REASON_LOW_MEMORY` and the Memory Limiter (`REASON_OTHER` + `MemoryLimiter:AnonSwap`, **and** `REASON_MEMORY_LIMITER`).
