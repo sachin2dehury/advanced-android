@@ -249,7 +249,11 @@ class PushReceiver : BroadcastReceiver() {
         WorkManager.getInstance(context).enqueue(
             OneTimeWorkRequestBuilder<IngestMessageWorker>()
                 .setInputData(workDataOf("payload" to payload))   // Data has a ~10 KB cap
-                .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED))
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build()
+                )
                 .build()
         )
     }

@@ -83,7 +83,7 @@ EXACTLY     = 1 << 30   (0b01)
 AT_MOST     = 2 << 30   (0b10)
 ```
 
-In AOSP, `MODE_SHIFT = 30` and `MODE_MASK = 0x3 shl MODE_SHIFT` (`0xC0000000`). `makeMeasureSpec(size, mode)` packs; `getMode(spec)` applies that mask, and `getSize(spec)` keeps the low 30 bits. One `Int` replaces an allocated object.
+In AOSP, `MODE_SHIFT = 30` and `MODE_MASK = 0x3 << MODE_SHIFT` (`0xC0000000`). `makeMeasureSpec(size, mode)` packs; `getMode(spec)` applies that mask, and `getSize(spec)` keeps the low 30 bits. One `Int` replaces an allocated object.
 
 **Scheduling.** `requestLayout()` sets `PFLAG_FORCE_LAYOUT | PFLAG_INVALIDATED` on the view and walks `mParent.requestLayout()` up to `ViewRootImpl`, which calls `scheduleTraversals()`. That posts a `CALLBACK_TRAVERSAL` on `Choreographer` and sets a barrier on the main `Looper` so ordinary messages cannot delay the frame. On the next vsync, `Choreographer.doFrame` runs its callback queues in fixed order: **input → animation → insets animation → traversal → commit**.
 

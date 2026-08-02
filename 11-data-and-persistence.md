@@ -2285,7 +2285,7 @@ class SyncNotesWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(
 
 ### 11 · 📚 References
 - Offline-first data layer guide: <https://developer.android.com/topic/architecture/data-layer/offline-first>
-- `WorkManager` overview: <https://developer.android.com/topic/libraries/architecture/workmanager> · Defining work and constraints: <https://developer.android.com/workmanager/how-to/define-work>
+- `WorkManager` overview: <https://developer.android.com/topic/libraries/architecture/workmanager> · Defining work and constraints: <https://developer.android.com/develop/background-work/background-tasks/persistent/getting-started/define-work>
 - Now in Android (reference implementation): <https://github.com/android/nowinandroid>
 - Room async queries (the read path): <https://developer.android.com/training/data-storage/room/async-queries>
 - Scheduling and process-death behaviour: [13 · Concurrency & Background Work](13-concurrency-and-background-work.md)
