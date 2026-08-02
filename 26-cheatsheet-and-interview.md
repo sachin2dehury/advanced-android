@@ -361,10 +361,10 @@ Structure every answer as: **requirements → data model → architecture → fa
 Where the GoF and architectural patterns actually live inside Android. Full participant
 mappings are in each chapter's own `🧩 Design patterns in play` section; this is the index.
 Pattern explanations live in the sibling guide:
-[creational](../android-design-patterns/03-creational-patterns.md) ·
-[structural](../android-design-patterns/04-structural-patterns.md) ·
-[behavioral](../android-design-patterns/05-behavioral-patterns.md) ·
-[architectural](../android-design-patterns/06-architectural-patterns.md).
+[creational](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md) ·
+[structural](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md) ·
+[behavioral](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md) ·
+[architectural](https://github.com/sachin2dehury/android-design-patterns/blob/main/06-architectural-patterns.md).
 
 | Pattern | Where it shows up in the platform | Chapter |
 |---|---|---|

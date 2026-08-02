@@ -1,7 +1,7 @@
 # 🤖 Advanced Android — The Deep Guide (Kotlin · Compose · Platform)
 
 A **reference-grade, internals-first** guide to Android engineering. This is the advanced
-sibling of [`android-design-patterns`](../android-design-patterns/README.md): where that
+sibling of [`android-design-patterns`](https://github.com/sachin2dehury/android-design-patterns/blob/main/README.md): where that
 guide teaches *how to structure code*, this one teaches **how the platform actually works,
 why every API is shaped the way it is, and what breaks at scale**.
 
@@ -252,4 +252,4 @@ trade-offs are durable. When they conflict, trust
 [AndroidX release notes](https://developer.android.com/jetpack/androidx/versions/all-channel),
 and [kotlinlang.org](https://kotlinlang.org/docs/home.html).
 
-**Related guide:** [Design Patterns for Android Developers](../android-design-patterns/README.md) — OOP, SOLID, and the full GoF catalogue with Android examples.
+**Related guide:** [Design Patterns for Android Developers](https://github.com/sachin2dehury/android-design-patterns/blob/main/README.md) — OOP, SOLID, and the full GoF catalogue with Android examples.

@@ -1,4 +1,4 @@
-﻿# 03 · Coroutines & Flow
+# 03 · Coroutines & Flow
 
 > Coroutines are Android's modern answer to the oldest mobile problem: doing work without freezing the only thread that can draw the UI, leaking work across lifecycles, or losing correctness when cancellation and process death arrive at the worst possible time.
 
@@ -2104,7 +2104,7 @@ private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 64)
 Coroutines are not a direct implementation of one GoF pattern.
 They are a runtime made of several small pattern-shaped pieces.
 Use these labels as a learning aid, not as a claim that the library was designed from a pattern catalog.
-For the broader pattern vocabulary, cross-read [Creational patterns](../android-design-patterns/03-creational-patterns.md), [Structural patterns](../android-design-patterns/04-structural-patterns.md), and [Behavioral patterns](../android-design-patterns/05-behavioral-patterns.md).
+For the broader pattern vocabulary, cross-read [Creational patterns](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md), [Structural patterns](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md), and [Behavioral patterns](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md).
 
 | Coroutine machinery | Pattern | Honesty | Participants | How components are linked |
 |---|---|---|---|---|

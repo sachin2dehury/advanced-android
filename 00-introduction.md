@@ -144,7 +144,7 @@ And every **chapter** additionally ends with three consolidating sections:
 
 | Section | What it gives you |
 |---|---|
-| 🧩 **Design patterns in play** | Which GoF/architectural pattern each piece of machinery implements, **how the participants map**, and how the components are wired together — cross-linked to the sibling [design patterns guide](../android-design-patterns/README.md) |
+| 🧩 **Design patterns in play** | Which GoF/architectural pattern each piece of machinery implements, **how the participants map**, and how the components are wired together — cross-linked to the sibling [design patterns guide](https://github.com/sachin2dehury/android-design-patterns/blob/main/README.md) |
 | 🎤 **Senior-level questions** | 8–15 interview-grade questions with model answers at senior/staff depth, including design-rationale and production-diagnosis questions |
 | ✅ **Best practices checklist** | 10–25 imperative, verifiable do's and don'ts for that domain |
 

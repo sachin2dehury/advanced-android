@@ -3122,7 +3122,7 @@ val session = client.createSession(PaymentRequest(Money.cents(1_299, CurrencyCod
 ```
 
 **Requirements:** minSdk 23 · Kotlin 2.4 · AGP 9.x · compileSdk 37
-**Support:** stable API within 1.x · security fixes on the latest major · [CHANGELOG](CHANGELOG.md) · [MIGRATION](MIGRATION.md)
+**Support:** stable API within 1.x · security fixes on the latest major · `CHANGELOG.md` · `MIGRATION.md`
 ````
 
 ```kotlin
