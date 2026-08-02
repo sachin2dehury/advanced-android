@@ -1,1871 +1,3003 @@
 # 09 · App Architecture & Modularization
 
-> Architecture is not a diagram you draw after the code works. On Android it is the mechanism that keeps state reconstructible after process death, keeps work off the frame deadline, and keeps a large team from turning one app into one accidental singleton.
+> Architecture on Android is not a diagram drawn after the code works. It is the mechanism that keeps state reconstructible after the OS kills your process, keeps work off the 16.6 ms frame deadline, and keeps twenty engineers from turning one app into one accidental singleton. Every rule below exists because one of those three things broke for somebody.
 
-**In this chapter:** [Architecture north star](#architecture-north-star) · [Google's recommended architecture](#googles-recommended-architecture) · [UI state modelling](#ui-state-modelling) · [State holders](#state-holders) · [Events](#events) · [MVVM vs MVI in practice](#mvvm-vs-mvi-in-practice) · [Repository pattern at scale](#repository-pattern-at-scale) · [Domain layer and use cases](#domain-layer-and-use-cases) · [Data mapping](#data-mapping) · [Dependency direction and enforcement](#dependency-direction-and-enforcement) · [Modularization](#modularization) · [Dynamic feature modules / Play Feature Delivery](#dynamic-feature-modules--play-feature-delivery) · [Testing architecture](#testing-architecture) · [Anti-patterns](#anti-patterns)
+**In this chapter:**
+[Precise definitions](#precise-definitions) · [North star](#architecture-north-star) · [Google's recommended architecture](#googles-recommended-architecture) · [UI state modelling](#ui-state-modelling) · [State holders](#state-holders) · [One-off events](#one-off-events) · [MVVM vs MVI at scale](#mvvm-vs-mvi-at-scale) · [Repository at scale](#the-repository-pattern-at-scale) · [Domain layer](#the-domain-layer-and-use-cases) · [Data mapping](#data-mapping) · [Dependency direction](#dependency-direction-and-layering-rules) · [Why modularize](#why-modularize) · [Module topologies](#module-topologies) · [`api` vs `implementation`](#api-vs-implementation) · [Cross-feature navigation](#cross-feature-navigation-without-cycles) · [Convention plugins](#convention-plugins-and-build-logic) · [Dynamic features](#dynamic-feature-modules-and-play-feature-delivery) · [Measuring modularization](#measuring-modularizations-effect) · [Testing architecture](#testing-architecture) · [Anti-patterns](#architecture-anti-patterns) · [Migration playbook](#migration-playbook-monolith-to-modules) · [Patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+
+> **Scope note.** The sibling guide's [architectural patterns chapter](https://github.com/sachin2dehury/android-design-patterns/blob/main/06-architectural-patterns.md) introduces MVC/MVP/MVVM/MVI/Repository/UseCase/Clean with UML and beginner examples. This chapter does not repeat that. It covers what those patterns cost at scale: which failure modes they actually prevent, what they do to your Gradle graph and build time, and who on the team ends up owning the boundary.
+
+---
+
+## Precise definitions
+
+Most architecture arguments are vocabulary arguments. These are the definitions this chapter uses, and they are narrower than casual usage.
+
+| Term | Precise definition | The distinction people get wrong |
+|---|---|---|
+| **Unidirectional data flow (UDF)** | A dataflow *constraint*: state moves in exactly one direction (owner → UI) and events move in exactly one direction (UI → owner). The UI never writes the state it renders. | UDF is not a pattern with named participants and it is not MVI. It is an invariant. MVVM, MVI, and even MVP with immutable view models can all satisfy it — or violate it. |
+| **MVVM** | A presentation pattern: the View observes a ViewModel that exposes observable state; the ViewModel holds **no reference to the View**. | MVVM alone does not imply UDF. A ViewModel exposing five independently mutable `MutableStateFlow`s that the UI writes back into is still MVVM — and not UDF. |
+| **MVI** | UDF plus two extra constraints: (a) a screen has **exactly one** state value, and (b) every transition goes through a single function `(State, Intent) → State` that is pure. Side effects are values (`Effect`/`Command`) produced by that function, executed elsewhere. | "We use a sealed `UiState`" is not MVI. Without the single pure reducer you have MVVM with a sum type. |
+| **State** | A value that is correct to render at any moment and correct to deliver *more than once*. Re-delivery is idempotent. | "Is the user logged in" is state. "Show a toast" is not. |
+| **Event (one-off / effect)** | A transition that is correct to handle **exactly once**. Re-delivery is a bug; non-delivery may also be a bug. Both failure directions must be chosen deliberately. | An event is not "a state with a boolean flag" unless you also model the acknowledgement, which turns it back into state. |
+| **Single source of truth (SSoT)** | For one datum, exactly one component owns writes; every other component derives its view from it. | SSoT is **per data type**, not per app. Room can be the SSoT for articles while a `SavedStateHandle` is the SSoT for the current search query. |
+| **Offline-first** | Reads are served from local storage unconditionally; the network is a *writer into* local storage, never a read path the UI waits on. | An app that calls the network and falls back to cache on failure is cache-fallback, not offline-first — the first frame still depends on the radio. |
+| **ABI (of a Gradle module)** | Everything a downstream compiler needs: public/protected signatures, supertypes, generic bounds, annotations retained in class files, `const val` values, and the bodies of `inline` functions. | Method *bodies* of non-inline functions are not ABI. This is the whole reason incremental multi-module builds can be fast. |
+| **Non-ABI change** | A change confined to non-inline bodies, private members, or `internal` declarations not exposed through inline code. Downstream compile classpath is byte-identical, so Gradle skips consumers. | Adding a parameter with a default value **is** an ABI change (new synthetic `$default` signature). |
+| **Binary compatibility** | Already-compiled consumers link and run against the new artifact without recompiling. | Distinct from source compatibility (consumers still *compile*). Renaming a parameter is source-compatible for positional callers but breaks named-argument callers; changing a return type breaks both. |
+| **Composition root** | The single place that knows every concrete implementation and wires the object graph. On Android this is `:app` plus the DI component it installs. | A feature module that constructs its own dependencies has become a second composition root and can no longer be reconfigured by the app. |
+| **Layer** vs **module** | A *layer* is a dependency-direction rule (UI may depend on data, never the reverse). A *module* is a Gradle compilation and ownership unit. | Layers can exist inside one module; modules can span layers. Conflating them produces `:core:common` junk drawers. |
 
 ---
 
 ## Architecture north star
 
-**In one line:** 🟢 Android architecture makes UI a disposable projection of durable state.
+Five platform forces decide every architectural rule on Android. If a rule cannot be traced back to one of them, it is a preference, not architecture.
 
-| Five force | Architectural consequence | Failure when ignored |
-|---|---|---|
-| Memory pressure | Bound lifetimes; avoid ambient caches | Return from background shows duplicated/missing state |
-| Frame deadline | Render immutable prepared snapshots | Mapping/network work blocks a frame |
-| Process lifecycle | Reconstruct from disk + saved args | Process kill loses checkout/search |
-| Security sandbox | Explicit dependencies and contracts | Context/permissions leak inward |
-| Fragmentation | Hide platform branches at edges | SDK checks scattered through features |
+| Force | Hard number | Architectural consequence | Failure when ignored |
+|---|---|---|---|
+| Frame deadline | 16.6 ms @60 Hz, 11.1 ms @90 Hz, 8.3 ms @120 Hz | UI renders an already-prepared immutable snapshot; mapping/IO happens upstream | Jank; frozen frames ≈700 ms |
+| Process lifecycle | Process can be killed with **no callback** | Durable state lives on disk or in `SavedStateHandle`, not in a ViewModel field | Checkout draft vanishes from Recents |
+| Memory pressure | Binder ~1 MB per process, `CursorWindow` 2 MB | Bounded lifetimes, paged reads, no ambient caches | `TransactionTooLargeException`; OOM on return from background |
+| Security sandbox | Permissions, scoped storage, per-process UID | `Context` and permissions stay at the edges | Domain code cannot run on JVM tests or on KMP |
+| Fragmentation | API 21 → API 37 in one binary | Platform branching hidden behind module boundaries | `Build.VERSION` checks smeared across features |
 
 ```mermaid
 flowchart LR
   User[User input] --> Event[Event / intent]
   Event --> VM[State holder]
-  VM --> Domain[Domain optional]
-  Domain --> Repo[Repository / SSoT owner]
-  Repo --> Local[(Room/DataStore)]
+  VM --> Domain[Domain layer - optional]
+  Domain --> Repo[Repository - SSoT owner]
+  Repo --> Local[(Room / DataStore)]
   Repo --> Network[Network refresh]
-  Local --> Repo --> VM --> State[Immutable UiState] --> UI[Compose/View] --> User
+  Local --> Repo --> VM --> State[Immutable UiState] --> UI[Compose / View] --> User
 ```
 
-| Beginner question | Advanced question |
+The seniority gap is visible in which question gets asked first:
+
+| Junior framing | Senior framing |
 |---|---|
-| What is MVVM? | Which lifetime owns this state? |
-| Should we use Clean? | Which dependency edge causes recompilation? |
-| Should repositories exist? | Who owns conflicts/offline/refresh? |
-| Should screens have ViewModels? | Does state outlive a Composable call site? |
-| How do features navigate? | Can they do so without cycles? |
-
-### ⚠️ Caveats & gotchas
-
-- The diagrams above show the happy path; every arrow is a failure mode when the wrong lifetime owns the data — process kill breaks any state stored only in memory.
-- Calling something a "repository" or "use case" satisfies no architectural constraint; the class must enforce the contract both at runtime and in tests.
-- Architecture diagrams rot under delivery pressure; without Gradle dependency enforcement, `internal`, or lint, illegal edges are added silently.
-- Domain-layer objects are not automatically "pure"; they leak if they hold a `Context`, a `ViewModel`, or a `LiveData` reference.
-
-### 🧠 Misconceptions
-
-- Everyone believes architecture is choosing MVVM vs Clean Architecture; actually the invariants are UDF, reconstructable state after process death, and a single observable source of truth — the pattern name is secondary.
-- A layered architecture automatically gives you testability; actually testability comes from explicit constructor dependencies, not from having a `domain` package.
-- Google's recommended architecture defines a required rigid structure; actually it defines invariants and leaves module count, naming, and layer granularity to teams.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| State reconstructible after process kill | Requires tooling and team discipline to enforce |
-| Main thread stays free for rendering | Layer crossings add allocation in hot mapping paths |
-| Team and module ownership becomes explicit | Wrong boundaries add ceremony without benefit |
-| Testability increases when deps are constructor-explicit | Abstraction hides product semantics unless named well |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| App must survive background/process kill | Ephemeral prototype with no state | Single ViewModel, no persistence layer |
-| Multiple developers or feature teams | One screen with no process-death risk | `remember` + in-memory holder |
-| Offline / sync / conflict resolution required | Purely local visual state | Hoisted Compose state |
-| Long-lived product with stable team | Throwaway script or one-shot form | Plain function returning result |
+| Which pattern — MVVM or MVI? | Which *lifetime* owns this value, and what kills it? |
+| Should we adopt Clean Architecture? | Which dependency edge is forcing 40 modules to recompile? |
+| Should every screen have a repository? | Who owns the conflict-resolution policy when two devices write? |
+| Should every screen have a ViewModel? | Does this state outlive the Composable call site? If not, why is it in a ViewModel? |
+| How do features navigate to each other? | Can they, without creating a Gradle cycle or a shared mega-module? |
 
 ---
 
 ## Google's recommended architecture
 
-**In one line:** ✅ UI layer → optional domain → data layer, with UDF, immutable state, and a single source of truth.
+### 1 · In one line
+✅ UI layer → optional domain layer → data layer, with unidirectional data flow, a single source of truth per data type, and UI driven exclusively from immutable state — each rule traceable to process death or the frame deadline.
 
-### The problem it solves
+### 2 · The problem it solves
+Activities, Fragments, `Service`s and Composables are **OS-controlled entry points**. The system creates and destroys them on its own schedule: configuration change, multi-window resize, `targetSdk 36` ignoring orientation locks at `sw≥600dp`, and — the one that actually loses user data — background process kill with no callback at all.
 
-Activities and Composables are OS-controlled entry points; storing business state in them loses data on rotation, process death, and multi-window changes.
+Before AAC (2017), the dominant model was "state lives in the Activity". The failure sequence was mechanical:
 
-### Why it was designed this way
+1. User fills a 6-field form in `CheckoutActivity`; the values are `var`s on the Activity.
+2. User takes a call. The app goes to background.
+3. The OS reclaims the process. `onDestroy()` is **not** guaranteed; `onSaveInstanceState()` was called, but the developer only saved a scroll position.
+4. User returns from Recents. The system recreates the task from the saved `Bundle`. The form is empty.
 
-The rule exists because the process can die, the main thread has an 8-16 ms frame budget, and persistent models survive longer than UI objects.
+`onSaveInstanceState` alone was not a fix, because the `Bundle` crosses a Binder transaction (~1 MB per process, shared) and so cannot hold a cart, a bitmap, or a paged list.
 
-### 🏗️ How it works internally
+### 3 · Why it was designed this way
+Three constraints forced the shape:
 
-Repositories expose immutable streams; state holders combine them into hot StateFlow snapshots; events travel back to the owner; Room/DataStore often act as readable SSoT.
+- **Process death has no destructor.** Therefore *durability must be a property of where the data lives* (disk), not of a cleanup callback. Hence: data layer owns persistence, and the UI is disposable.
+- **One thread draws.** Therefore the render path must not compute. A layer that produces a fully-prepared immutable `UiState` upstream lets the UI thread do nothing but read fields. Hence: "drive UI from immutable state".
+- **Two writers to one datum always eventually disagree.** Therefore one owner per datum. Hence: single source of truth.
 
-### Example
+UDF falls out of the first two: if state flows down and only events flow up, then the *only* mutation point is the owner, which makes both "what do I persist" and "what recomposes" answerable by inspection.
+
+> 🟠 Google explicitly frames these as **recommendations with priority tiers** ("strongly recommended" / "recommended" / "optional"), not as a mandatory package. Module count, layer granularity and naming are left to teams.
+
+### 4 · 🏗️ How it works internally
+Walk one datum end-to-end — a bookmark toggle in an offline-first news app:
+
+1. **Composable** calls `onBookmarkClick(id)`. It captures nothing but the id; it holds no repository reference.
+2. **ViewModel** launches on `viewModelScope`, a `CoroutineScope` cancelled in `onCleared()`. The scope's lifetime is the `ViewModelStoreOwner`, which survives configuration change because `ViewModelStore` is retained by `ComponentActivity` across recreation (via `onRetainNonConfigurationInstance`) — but **not** across process death.
+3. **Repository** performs the local write inside a Room `@Transaction`. This is the SSoT write.
+4. Room's `InvalidationTracker` marks the affected tables dirty at transaction commit and posts to its query executor.
+5. Every DAO `Flow` observing those tables re-runs its query and emits. This is why the UI updates without anyone telling it to — invalidation, not callback.
+6. Repository maps entities → domain models. One allocation per row, on the IO dispatcher, **not** during composition.
+7. ViewModel's `stateIn` publishes the new immutable `UiState` into a `StateFlow`, which conflates and deduplicates by `equals`.
+8. `collectAsStateWithLifecycle` writes into a Compose `MutableState`, invalidating exactly the recomposition scopes that read it.
+
+The unidirectional claim is now checkable: there is no path from step 8 back to step 3 except through step 1.
+
+### 5 · Example
 
 ```kotlin
-// 🔴 Wrong
-class BadActivity: Activity(){ var profile: Profile? = null /* lost on kill */ }
-```
+// 🔴 Wrong — state owned by an OS-controlled object.
+class CheckoutActivity : ComponentActivity() {
+    private var cart: Cart? = null          // gone after process death
+    private var promoCode: String? = null   // gone after process death
 
-```kotlin
-// 🟢 Right
-class ProfileViewModel(private val repo: ProfileRepository): ViewModel(){
-  val uiState = repo.profileStream().map(::ProfileUiState)
-    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ProfileUiState.Loading)
-  fun refresh() = viewModelScope.launch { repo.refresh() }
+    fun onApplyPromo(code: String) {
+        promoCode = code
+        cart = cart?.withPromo(code)        // recomputed on the main thread
+        render()
+    }
 }
 ```
 
-### ⚠️ Caveats & gotchas
+```kotlin
+// 🟢 Right — the Activity renders; a state holder owns lifetime; the data layer owns durability.
+@HiltViewModel
+class CheckoutViewModel @Inject constructor(
+    private val cartRepository: CartRepository,   // owns the SSoT (Room)
+    savedState: SavedStateHandle,                 // survives process death, small values only
+) : ViewModel() {
 
-- Measure the trade-off on a low-end release build, not only on an emulator.
-- The right boundary changes when process death, offline mode, ownership, or build time becomes the dominant force.
-- Avoid generic abstractions that hide product language, lifecycle semantics, cache policy, or conflict policy.
-- Document the failure mode you choose; Android will eventually exercise it.
+    private val cartId: CartId = CartId(checkNotNull(savedState["cartId"]))
 
-### 🧠 Misconceptions
+    val uiState: StateFlow<CheckoutUiState> =
+        cartRepository.observeCart(cartId)                  // cold Flow from Room
+            .map(CheckoutUiState::from)                     // mapping happens upstream of the frame
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000),
+                initialValue = CheckoutUiState.Loading,
+            )
 
-- Everyone believes **Google's recommended architecture** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- More layers do not automatically mean better architecture; each layer must prevent a concrete failure.
-- A framework can enforce only the rules it models; it cannot replace design review.
+    // Event travels up; state comes back down. Nothing returns a value to the caller.
+    fun onApplyPromo(code: PromoCode) = viewModelScope.launch {
+        cartRepository.applyPromo(cartId, code)             // writes to SSoT; Flow re-emits
+    }
+}
+```
 
-### ✅❌ Pros & cons
+The `promoCode` is now durable because `applyPromo` wrote it to Room, and `cartId` is durable because it is a small primitive in `SavedStateHandle`. Neither survives because the ViewModel survived.
 
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Makes ownership explicit | Adds ceremony when applied blindly |
-| Improves test seams | Can hide simple code |
-| Scales across teams/modules | Requires mechanical enforcement |
-| Improves observability | Needs conventions |
+### 6 · ⚠️ Caveats & gotchas
+- **`ViewModel` is not persistence.** It survives configuration change only. `onCleared()` is *not* called on process death, so it cannot be your only cleanup point. Verify with `adb shell am kill <package>`, never with rotation alone.
+- **A "domain layer" is optional and Google says so.** Adding it because a diagram had it produces one file per repository method with zero behaviour.
+- **`SavedStateHandle` writes go through the same `Bundle` → Binder path.** Storing a large list there converts a data-loss bug into a `TransactionTooLargeException` crash.
+- **UDF is violated silently by two-way binding.** A `TextField` that writes directly into a repository-backed value, and a `LiveData` used with `android:text="@={vm.name}"` (View Data Binding), both create a cycle the compiler will not flag.
+- **"Immutable state" means the object graph, not the reference.** `data class UiState(val items: MutableList<Item>)` is a `val` holding a mutable object; Compose will not see mutations and will not recompose.
 
-### 🎯 When to use / when to avoid
+### 7 · 🧠 Misconceptions
+- **"Google's architecture requires Clean Architecture."** It does not. It requires a dependency *direction* (UI → domain → data) and layer responsibilities. It says nothing about entities/boundaries/interactor rings.
+- **"UDF requires MVI."** No — UDF is the constraint; MVI is one enforcement mechanism. A `StateFlow`-based ViewModel with a single `_state.update { }` mutation point is fully UDF.
+- **"SSoT means one database for the whole app."** It means one owner per datum. Search query in `SavedStateHandle`, session in DataStore, articles in Room, and in-flight scroll offset in `rememberLazyListState` are four correct sources of truth coexisting.
+- **"The ViewModel is the source of truth."** The ViewModel is a *cache of derived state* scoped to a screen. If it is the only place a value exists, that value dies with the process.
 
-| Use when | Avoid when | Use something else instead |
+### 8 · ✅❌ Pros & cons
+
+| Dimension | ✅ Benefit | ❌ Cost |
 |---|---|---|
-| State crosses lifetimes | Tiny prototype | Plain Kotlin |
-| Multiple modules touch it | Boundary changes daily | One package |
-| Process death/offline matters | Local visual state only | `remember` or plain holder |
-| Build/test ownership matters | One caller and no policy | Inline it |
+| Correctness | State survives process kill by construction | Requires a real persistence layer even for small features |
+| Frame time | Render path reads pre-computed fields; zero mapping in composition | One extra allocation per row per emission at the mapping boundary |
+| Memory | Bounded scopes; no ambient statics | `stateIn` retains the latest snapshot per screen for the ViewModel's lifetime |
+| Build time | Layer split enables module split, which enables parallel compilation | Nothing, until you modularize — layering alone costs no build time |
+| Testability | Constructor-injected deps are trivially fakeable | Only true if deps are *constructor* params, not service-locator lookups |
+| Team scale | Ownership follows layer/module boundaries | Cross-layer features need coordination on the contract |
 
-### Topic-specific advanced notes
+### 9 · 🎯 When to use / avoid
 
-- SSoT is per data type, not one database table for the whole app.
-- UDF is compatible with MVVM; it does not require an MVI framework.
-- Drive UI from immutable state so recomposition and recreation are repeatable.
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| Any app that ships to Play and can be backgrounded | A single-screen internal tool with no durable state | One Composable + `rememberSaveable` |
+| Data is read on more than one screen | One-shot form that posts and finishes | `suspend fun` called from a ViewModel, no repository |
+| Offline reads or sync are product requirements | Strictly online, fail-fast kiosk app | Network call in a state holder, error state in UI |
+| More than one engineer owns the feature | Prototype whose boundaries change weekly | Single package, refactor later |
 
-### 🔍 How to observe it
+### 10 · 🔍 How to observe it
+- **Process death:** `adb shell am kill <package>` while the app is backgrounded, then relaunch from Recents. This is the only honest test; rotation exercises a different path.
+- **Force it on every background:** Developer options → *Don't keep activities*, plus `adb shell settings put global background_process_limit 1` (revert after testing).
+- **See the invalidation path:** enable Room query logging via `RoomDatabase.Builder.setQueryCallback(...)` and log in `Flow.onEach` inside the repository — you should see the DAO query re-run *after* the write transaction commits, not before.
+- **Confirm nothing maps during composition:** Compose Layout Inspector's recomposition counts, or a `Trace.beginSection("map")` around the mapper; it must never appear inside a `Compose:recompose` slice in a Perfetto trace.
 
-- Kill the process with `adb shell am kill <package>` and relaunch from Recents.
-- Use Gradle Build Scan or `--profile` when modules/build time are affected.
-- Add debug logs around state transitions, constructors, subscriptions, and sync operation IDs.
-- Write table-driven tests for the state/error/lifetime matrix.
-
-### 📚 References
-
-- Android architecture: <https://developer.android.com/topic/architecture>
-- Recommendations: <https://developer.android.com/topic/architecture/recommendations>
+### 11 · 📚 References
+- Guide to app architecture: <https://developer.android.com/topic/architecture>
+- Architecture recommendations (with priority tiers): <https://developer.android.com/topic/architecture/recommendations>
+- UI layer: <https://developer.android.com/topic/architecture/ui-layer>
+- Data layer: <https://developer.android.com/topic/architecture/data-layer>
+- Now in Android sample: <https://github.com/android/nowinandroid>
 
 ---
 
 ## UI state modelling
 
-**In one line:** 🟠 Choose data class, sealed hierarchy, wrappers, or multiple flows based on which states must be impossible.
+### 1 · In one line
+🟠 Pick between one immutable `data class`, a sealed hierarchy, and multiple flows by asking which *illegal* state you need the compiler to reject — each choice makes a different bug impossible and a different bug easy.
 
-### The problem it solves
-
-Boolean soup creates states nobody designed: loading plus error plus empty plus stale content.
-
-### Why it was designed this way
-
-Kotlin types can encode mutually exclusive phases; Android rendering wants one coherent snapshot per frame.
-
-### 🏗️ How it works internally
-
-A data class is a product type; sealed classes are sum types; wrappers model repeated LCE; multiple flows need combining to avoid inconsistent snapshots.
-
-### Example
+### 2 · The problem it solves
+The default failure is **boolean soup**:
 
 ```kotlin
-// 🔴 Wrong
-data class UiState(val loading:Boolean,val items:List<Item>,val error:String?)
+data class SearchUiState(
+    val isLoading: Boolean,
+    val results: List<Article>,
+    val error: String?,
+)
 ```
+
+Three fields = 2 × 2 × 2 = 8 combinations. The product designed four. The remaining four render as bugs: `isLoading=true, error!=null` (spinner over an error), `isLoading=false, results=[], error=null` (a permanently blank screen with no empty-state copy), and so on. Nobody writes a test for a state nobody named.
+
+The second failure is subtler and only appears in production: **stale data disappearing during refresh**. A naive `Loading` state replaces content, so pull-to-refresh blanks the screen the user was reading.
+
+### 3 · Why it was designed this way
+Kotlin gives you both algebra:
+
+- A `data class` is a **product type**: the state space is the *product* of its fields. Cheap to add a field; every addition doubles (or worse) the illegal space.
+- A `sealed interface` is a **sum type**: the state space is the *sum* of its variants. Illegal combinations are unrepresentable, and `when` is exhaustive without `else` — so adding a variant produces a **compile error** at every render site, which is the mechanism that stops untested branches from shipping.
+
+Compose adds a third pressure: recomposition should read **one coherent snapshot**. Two independent `StateFlow`s can be read in the same composition after only one of them has updated, producing a frame that shows a filter that does not match its results.
+
+### 4 · 🏗️ How it works internally
+`StateFlow` conflates and **deduplicates by `equals`**. This is why the container shape matters mechanically, not just aesthetically:
+
+- One `data class`: any field change produces a new instance whose `equals` differs → one emission → one `MutableState` write → recomposition of every scope reading *any* field of it. With Compose strong skipping (default since Kotlin 2.0.20), composables whose own parameters are unchanged still skip, so this is usually fine — but a `List` parameter is only stable if the compiler can prove it, which for `kotlin.collections.List` it does by treating it as stable-with-caveats. Prefer `ImmutableList` (kotlinx-collections-immutable) when profiling shows unnecessary recomposition.
+- Multiple flows: each has its own conflation, so **there is no atomic snapshot**. `combine` restores atomicity but adds one emission's latency and allocates a new tuple per upstream emission.
+- Sealed hierarchy: switching variant changes the runtime class, so `equals` differs; within a variant, normal `data class` rules apply.
+
+### 5 · Example — the same search screen, three ways
 
 ```kotlin
-// 🟢 Right
-sealed interface SearchUiState{ data object Loading:SearchUiState; data class Content(val items:List<Item>, val refresh:RefreshStatus):SearchUiState; data class Failed(val message:String):SearchUiState }
+// Option A — one immutable data class. Orthogonal fields, atomic snapshot.
+data class SearchUiState(
+    val query: String = "",
+    val results: List<ArticleUiModel> = emptyList(),
+    val firstLoad: FirstLoad = FirstLoad.InProgress,   // sum type for the phase
+    val refresh: Refresh = Refresh.Idle,               // sum type for the overlay
+) {
+    enum class FirstLoad { InProgress, Done, Failed }
+    sealed interface Refresh {
+        data object Idle : Refresh
+        data object Running : Refresh
+        data class Failed(val reason: String) : Refresh
+    }
+}
 ```
+**Prevents:** stale content vanishing on refresh — `results` is independent of `refresh`, so the list stays rendered while `Refresh.Running` drives a small indicator.
+**Still allows:** `firstLoad = Failed` together with a non-empty `results`, which is nonsense. Fields are orthogonal by construction.
 
-### 🧠 Misconceptions
+```kotlin
+// Option B — sealed hierarchy. Mutually exclusive phases.
+sealed interface SearchUiState {
+    val query: String
 
-- Everyone believes **UI state modelling** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- `UiState` classes should mirror the screen layout fields; actually they model a state machine — loading/empty/success/error are distinct states, not boolean flags on the same class.
-- A sealed interface is overengineering for simple screens; actually it makes `when` exhaustive and removes untested `else` branches that hide real state-machine gaps.
+    data class FirstLoading(override val query: String) : SearchUiState
+    data class Empty(override val query: String) : SearchUiState
+    data class Failed(override val query: String, val reason: String) : SearchUiState
+    data class Content(
+        override val query: String,
+        val results: List<ArticleUiModel>,
+        val refresh: SearchUiState.Refresh,     // refresh is only meaningful *inside* Content
+    ) : SearchUiState
 
-### ⚠️ Caveats & gotchas
+    sealed interface Refresh { /* Idle / Running / Failed(reason) */ }
+}
+```
+**Prevents:** impossible states — you cannot construct "first-load failed **and** has results", and `refresh` literally does not exist outside `Content`.
+**Still allows:** variant explosion. Adding "offline" and "permission denied" as siblings duplicates `query` five times; nested value objects scale better than a wide sealed tree.
 
-- Combining `loading: Boolean` and `error: String?` produces four states of which three are undesirable; sealed types make illegal states unrepresentable at the Kotlin type level.
-- A `data class` carrying a nullable error alongside a non-null list permits "loaded-successfully-with-an-error-shown" which is typically a bug.
-- `WhileSubscribed(5_000)` in `stateIn` stops the upstream 5 s after the last collector — forgetting the timeout leaks network polling across every screen in the back stack.
-- `Result<T>` loses retry-button state, stale-content-during-refresh, and partial-failure metadata; prefer a domain-specific sealed interface.
+```kotlin
+// Option C — multiple flows. Independent widgets only.
+class SearchViewModel(...) : ViewModel() {
+    val query: StateFlow<String> = ...
+    val results: StateFlow<List<ArticleUiModel>> = ...
+    val filters: StateFlow<FilterUiState> = ...
+}
+```
+**Prevents:** re-emitting a large state object when only a filter chip changed — each collector recomposes only for its own flow.
+**Still allows — and this is the bug that ships:** a frame where `query = "kotlin"` has already updated but `results` still holds the previous query's rows. The user sees results attributed to the wrong query. If the screen has *any* invariant tying two flows together, Option C is wrong.
 
-### ✅❌ Pros & cons
+| Failure | Option A (data class) | Option B (sealed) | Option C (multiple flows) |
+|---|---|---|---|
+| Partial state (`loading` + `error` together) | Possible unless phases are sum types | **Impossible** | Possible |
+| Impossible state (`Failed` with results) | Possible | **Impossible** | Possible |
+| Stale data vanishes during refresh | **Prevented** (refresh is a separate field) | Prevented only if `refresh` lives inside `Content` | Prevented |
+| Mismatched snapshot across widgets | **Prevented** (one object) | **Prevented** | **Not prevented** |
+| Adding a phase forces every render site to update | No (silent `else`) | **Yes** (exhaustive `when`) | No |
 
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Illegal UI states become compile errors | Mapping from network/DB adds code |
-| `when` exhaustiveness removes untested branches | Deep sealed hierarchies become noisy |
-| One atomic snapshot prevents inconsistent renders | Multiple flows risk mid-render inconsistency |
-| State machine is unit-testable end to end | Requires discipline naming distinct phases |
+> 🟢 **The practical answer for most screens:** Option A *with sum types for the phases* — a `data class` at the top so content survives refresh, sealed types for anything mutually exclusive. That is what the failure table above shows: it is the only column with no "possible" in the impossible-state rows once phases are sum types.
 
-### 🎯 When to use / when to avoid
+### 6 · ⚠️ Caveats & gotchas
+- **`Result<T>` is almost always wrong for long-lived UI state.** It has exactly two cases and no room for "stale content + retry-able error", "partial page failure", or "offline but showing cache". Use a domain-specific sealed type.
+- **A nullable error next to a non-null list is a trap.** `data class(val items: List<X>, val error: String?)` permits "loaded successfully, also here is an error".
+- **Sealed hierarchies leak into tests as `as` casts.** `(state as Content).results` in a hundred tests means one variant rename breaks them all; expose `state.contentOrNull()` helpers.
+- **`data object` (Kotlin 1.9+) not `object`** for state singletons — `object` prints `SearchUiState$Loading@4f2b` in assertion failures and logs; `data object` prints `Loading`.
+- **Compose stability:** a state class in a module without the Compose compiler applied is treated as unstable, defeating skipping. Put UI models in a module that applies the Compose plugin, or annotate with `@Immutable`/`@Stable` honestly.
 
-| Use when | Avoid when | Use something else instead |
+### 7 · 🧠 Misconceptions
+- **"Sealed states are over-engineering for a simple screen."** The cost is ~6 lines. The benefit is that adding a state next quarter produces compile errors at every render site instead of an untested `else`.
+- **"The `UiState` should mirror the layout."** It should mirror the **state machine**. Layout is a rendering concern; if the layout changes, the state class should not.
+- **"One `UiState` per screen means one giant class."** Nest. `data class ProfileUiState(val header: HeaderUiState, val posts: PostsUiState)` is one atomic snapshot with independent sub-states, and Compose skipping works per sub-object.
+- **"`StateFlow` deduplication means I get free performance."** It deduplicates by `equals`. A state holding a `List` compares element-by-element on every emission — cheap for 20 rows, measurable for 5,000.
+
+### 8 · ✅❌ Pros & cons
+
+| Dimension | `data class` | Sealed hierarchy | Multiple flows |
+|---|---|---|---|
+| Illegal states | Product space grows exponentially | Sum space; illegal states unrepresentable | Worst — no shared invariant at all |
+| Atomic frame | ✅ guaranteed | ✅ guaranteed | ❌ requires `combine` |
+| Adding a case | Silent; no compile pressure | ✅ Compile error at every `when` | Silent |
+| Recomposition cost | One emission invalidates all readers (mitigated by strong skipping) | Same | ✅ Finest-grained |
+| Boilerplate | `copy()` per update | Variant classes + shared field duplication | Least per-flow, most wiring |
+| Test surface | One object to assert | Casts or helpers needed | N assertions, N timing races |
+
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
 |---|---|---|
-| States are mutually exclusive | Single boolean toggle | Boolean field in ViewModel |
-| Multiple async phases needed | Read-only display, no loading | Direct value in `StateFlow<T>` |
-| Error vs stale-content distinction matters | No process death / no async | `remember` in Composable |
-| Screen tested with a fake ViewModel | Micro-widget with no business logic | Inline `var` in local state holder |
+| Fields are orthogonal (filters, tab, refresh) → `data class` | Phases are mutually exclusive | Sealed hierarchy |
+| Phases are mutually exclusive (loading/empty/error/content) → sealed | Fields are mostly independent | `data class` with nested sum types |
+| Panels are genuinely independent and perf-sensitive → multiple flows | Any cross-widget invariant exists | One state object, or `combine` |
+| The screen has one async source | Five sources with different cadences | Nested sub-states inside one snapshot |
 
-### Topic-specific advanced notes
+### 10 · 🔍 How to observe it
+- **Count the illegal states:** multiply the cardinalities of every field. If the product exceeds the number of states your designer drew, the excess is your untested surface.
+- **Log every transition:** `uiState.onEach { Log.d("state", it::class.simpleName + " " + it) }.launchIn(viewModelScope)` — a state machine that emits `Loading` after `Content` on every refresh is the "content vanishes" bug, visible in one log.
+- **Screenshot-test each named state** (Paparazzi/Roborazzi are community projects, not official) — a state you cannot render in isolation is a state you cannot reason about.
+- **Compose Layout Inspector recomposition counts** show whether one big state object is actually costing you anything before you split it into flows.
 
-- First load, empty success, refresh over stale content, refresh failure, and first-load failure are separate UX states.
-- `Result<T>` rarely contains enough metadata for long-lived UI because stale content and retry state matter.
-- Multiple flows are fine for independent widgets but risky when a screen needs an atomic snapshot.
-
-### 📚 References
-
-- UI state docs: <https://developer.android.com/topic/architecture/ui-layer/stateholders>
-- Kotlin sealed classes: <https://kotlinlang.org/docs/sealed-classes.html>
+### 11 · 📚 References
+- UI state and state production: <https://developer.android.com/topic/architecture/ui-layer/state-production>
+- UI layer overview: <https://developer.android.com/topic/architecture/ui-layer>
+- Kotlin sealed classes and interfaces: <https://kotlinlang.org/docs/sealed-classes.html>
+- Cross-link: [04 · Compose Internals & State](04-compose-internals-and-state.md) for stability and skipping
 
 ---
 
 ## State holders
 
-**In one line:** ✅ Own state at exactly the lifetime where it is meaningful.
+### 1 · In one line
+✅ Put state at the shortest lifetime where it is still correct — `remember` for UI logic, a plain state-holder class for reusable UI logic, a `ViewModel` only when state must outlive the Composable call site or the screen owns business logic.
 
-### The problem it solves
+### 2 · The problem it solves
+Two symmetric failures. **Too short:** state in `remember` is lost when the Composable leaves composition — a scroll position resets when the user navigates back. **Too long:** every toggle in a `ViewModel` means a screen-scoped object accumulates a hundred fields, becomes untestable, and keeps flows alive for state that should have died with a dialog.
 
-Without holders, business rules leak into Composables; with wrong holders, state dies too early or lives too long.
+The `ViewModel` itself exists because the pre-2017 answer to "survive rotation" was `onRetainNonConfigurationInstance()` (public API, one object, easy to leak the Activity) or a retained headless `Fragment` with `setRetainInstance(true)`. Both leaked `Context` constantly.
 
-### Why it was designed this way
+### 3 · Why it was designed this way
+`ViewModel` is deliberately **not** a lifecycle-aware object. It is stored in a `ViewModelStore`, and the *owner* decides the store's lifetime:
 
-ViewModel matches screen/back-stack business state; plain/remembered holders match UI logic; process death still needs persistence.
+- `ComponentActivity` retains its `ViewModelStore` across configuration change via the non-configuration-instance mechanism, then clears it in `onDestroy()` only when `isChangingConfigurations` is false.
+- `NavBackStackEntry` is a `ViewModelStoreOwner`, so a ViewModel scoped to it dies exactly when that destination is popped.
 
-### 🏗️ How it works internally
+This is why `viewModelScope` cancellation is precise: it is tied to store clearing, not to `onStop`.
 
-`stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), initial)` keeps a latest value and avoids restarting upstream across brief lifecycle gaps; see [03](03-coroutines-and-flow.md).
+### 4 · 🏗️ How it works internally — `stateIn(WhileSubscribed(5_000))`
+This one line is the canonical screen pattern; every part earns its place.
 
-### Example
+`SharingStarted` is a **Strategy**. `WhileSubscribed(stopTimeoutMillis)` returns a `Flow<SharingCommand>` that emits `START` when the subscriber count goes 0→1 and, after the count returns to 0, waits `stopTimeoutMillis` before emitting `STOP`. The internal `SharingStarted.WhileSubscribed` implementation does exactly this via `subscriptionCount.transformLatest { … delay(stopTimeout) … }` and `dropWhile`/`distinctUntilChanged`.
+
+Why a timeout is needed at all: `collectAsStateWithLifecycle` uses `repeatOnLifecycle(STARTED)`, which **cancels** collection at `ON_STOP`. On a configuration change the sequence is:
+
+```text
+ON_STOP (old Activity)  → subscriberCount 1 → 0
+   … Activity destroyed, recreated, composition restarts …
+ON_START (new Activity) → subscriberCount 0 → 1
+```
+
+With `SharingStarted.Lazily` the upstream would never stop (battery). With `WhileSubscribed(0)` the upstream is cancelled and **restarted** in that gap — meaning a fresh Room query, and for a network-backed flow, a fresh request on every rotation.
+
+**Why 5 s specifically?** 🟠 It is a convention, not a derived constant. It must exceed the worst realistic Activity-recreation gap (tens of ms on a flagship, hundreds on a low-end device under memory pressure, worse when the Activity's `onCreate` does heavy work) with a wide safety margin, while staying far below the point where holding an idle upstream wastes battery. Google's samples standardise on `5_000` — Now in Android uses `SharingStarted.WhileSubscribed(5_000)` in `BookmarksViewModel`, `MainActivityViewModel`, `NiaAppState` and `TimeZoneMonitor`. Treat it as a default to tune, not a magic number: a GPS or camera upstream may want 0, an expensive paged query may want more.
+
+There is a second, less-known effect: `WhileSubscribed` also has a `replayExpirationMillis` (default `Long.MAX_VALUE`), which controls how long the cached value is *kept* after stopping. `stateIn` always keeps the last value, so for `StateFlow` the practical knob is the stop timeout.
+
+### 5 · Example
 
 ```kotlin
-// 🔴 Wrong
-@Composable fun Screen(repo: Repo){ val s by repo.flow.collectAsState(emptyList()) }
+// 🔴 Wrong — three different lifetime mistakes in eight lines.
+@Composable
+fun FeedScreen(repository: FeedRepository) {
+    // 1. Collecting a cold repository Flow directly in composition:
+    //    a new upstream (and a new Room query / network call) starts on every
+    //    recomposition that re-invokes this call site, and dies on every ON_STOP.
+    val items by repository.observeFeed().collectAsState(emptyList())
+
+    // 2. Business state in `remember`: lost when the destination leaves the back stack.
+    var appliedFilter by remember { mutableStateOf(Filter.None) }
+
+    // 3. A ViewModel-worthy operation launched from the composition scope.
+    val scope = rememberCoroutineScope()
+    Button(onClick = { scope.launch { repository.refresh() } }) { Text("Refresh") }
+}
 ```
 
 ```kotlin
-// 🟢 Right
-class FeedViewModel(repo: Repo): ViewModel(){ val uiState = repo.feed().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FeedUiState.Loading) }
+// 🟢 Right — three lifetimes, each explicit.
+
+// (a) Screen-scoped business state → ViewModel.
+@HiltViewModel
+class FeedViewModel @Inject constructor(
+    private val repository: FeedRepository,
+    private val savedState: SavedStateHandle,
+) : ViewModel() {
+
+    private val filter = savedState.getStateFlow(KEY_FILTER, Filter.None)   // survives process death
+
+    val uiState: StateFlow<FeedUiState> =
+        filter.flatMapLatest(repository::observeFeed)
+            .map(FeedUiState::Content)
+            .onStart { emit(FeedUiState.Loading) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FeedUiState.Loading)
+
+    fun onFilterChange(next: Filter) { savedState[KEY_FILTER] = next }
+    fun onRefresh() = viewModelScope.launch { repository.refresh() }
+
+    private companion object { const val KEY_FILTER = "filter" }
+}
+
+// (b) Reusable UI logic with no business meaning → plain state holder, remembered.
+@Stable
+class FeedListState(private val listState: LazyListState) {
+    val showScrollToTop: Boolean get() = listState.firstVisibleItemIndex > 5
+    suspend fun scrollToTop() = listState.animateScrollToItem(0)
+}
+
+@Composable
+fun rememberFeedListState(listState: LazyListState = rememberLazyListState()) =
+    remember(listState) { FeedListState(listState) }
+
+// (c) Trivial, screen-local, disposable → plain remember.
+@Composable
+fun FeedScreen(viewModel: FeedViewModel = hiltViewModel()) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()   // NOT collectAsState
+    var menuExpanded by remember { mutableStateOf(false) }
+    // …
+}
 ```
 
-### 🧠 Misconceptions
+**The decision rule:** does this value need to be correct after the Composable leaves composition? If no → `remember`. If yes, but it is pure UI logic → a remembered plain holder. If it involves business rules, coroutines outliving the composition, or must be restored after process death → `ViewModel` (+ `SavedStateHandle`).
 
-- Everyone believes **State holders** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- ViewModel is the only correct state holder; actually small UI logic (toggle, animation, text field focus) belongs in a plain remembered holder — it does not need screen-wide scope or `SavedStateHandle`.
-- `ViewModel.onCleared()` is a reliable destructor; actually it is NOT called when the OS kills the process, so it cannot be the only place to release resources that require explicit cleanup.
+### 6 · ⚠️ Caveats & gotchas
+- **`collectAsState()` does not stop at `ON_STOP`.** It collects for as long as the Composable is in composition, so a backgrounded screen keeps its upstream alive. Use `collectAsStateWithLifecycle()` (`androidx.lifecycle:lifecycle-runtime-compose`) — otherwise `WhileSubscribed` never fires and the whole pattern is inert.
+- **`SharingStarted.Eagerly` starts the upstream at ViewModel construction**, before anything is on screen, and never stops it. It is correct only for an upstream you deliberately want warm (e.g. a connectivity monitor in an app-scoped object).
+- **`onCleared()` is not called on process death.** Anything requiring explicit release (a `MediaPlayer`, a native handle) also needs a lifecycle observer or an OS-level release path.
+- **Never inject `viewModelScope`.** It comes from the superclass and is cancelled by `onCleared()`. For testability inject a `CoroutineDispatcher` (or a `@Dispatcher(IO)` qualified one) instead.
+- **`SavedStateHandle` is `Bundle`-backed.** It goes through Binder on save. Keep it to IDs, query strings, enum ordinals, scroll indices — never a cart, never a bitmap, never a decoded list.
+- **A ViewModel scoped to `NavBackStackEntry` is a different instance per destination.** Sharing state between two destinations by "just using `hiltViewModel()`" silently gives you two ViewModels; scope to the parent nav graph entry deliberately.
 
-### ⚠️ Caveats & gotchas
+### 7 · 🧠 Misconceptions
+- **"ViewModel survives process death."** It does not. It survives *configuration change*. This single misconception is responsible for most "our users lose their draft" bugs.
+- **"Every screen needs a ViewModel."** A static settings screen rendering a `DataStore` flow with no business logic can collect through a plain state holder; the ViewModel adds a `ViewModelStore` entry and a DI binding for nothing. (Conversely: if you need `SavedStateHandle`, you need a ViewModel.)
+- **"`stateIn` makes the flow hot forever."** It makes it hot *while the sharing strategy says so*. `WhileSubscribed` is precisely the mechanism that keeps it from being forever.
+- **"Plain state holders are for small apps."** Google's own guidance names them as a first-class category: a state holder is any class that owns UI-logic state; `ViewModel` is the subtype that also has a business-logic lifetime.
 
-- ViewModel survives configuration change but NOT process death; `onSaveInstanceState` and `SavedStateHandle` are required for state that must survive a kill.
-- `SharingStarted.Eagerly` in `stateIn` starts the upstream on ViewModel creation regardless of whether any UI collects — it keeps network connections alive even when the screen is not visible; prefer `WhileSubscribed(5_000)`.
-- Injecting `viewModelScope` as a constructor parameter is wrong in production; it comes from the `ViewModel` superclass and is cancelled on `onCleared()` — pass a `CoroutineDispatcher` instead for testing.
-- `SavedStateHandle` is for small reconstructive primitives (IDs, query strings), not caches, images, or full domain models.
+### 8 · ✅❌ Pros & cons
 
-### ✅❌ Pros & cons
+| Dimension | `remember` | Plain state holder | `ViewModel` |
+|---|---|---|---|
+| Lifetime | Composition | Composition (or hoisted) | `ViewModelStoreOwner` |
+| Survives config change | Only with `rememberSaveable` | Only if hoisted to a ViewModel | ✅ |
+| Survives process death | `rememberSaveable` (Bundle-sized) | No | Only via `SavedStateHandle` |
+| Coroutine scope | `rememberCoroutineScope()` (dies with composition) | Caller-provided | `viewModelScope` |
+| Memory | Slot-table entry | One object | `ViewModelStore` entry + retained flows |
+| Testable without Compose | ❌ needs `createComposeRule` | ✅ plain JVM test | ✅ plain JVM test |
+| DI-injectable | ❌ | Constructor, manually | ✅ via Hilt |
 
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Survives rotation without re-fetching | Doesn't survive process kill without SavedStateHandle |
-| `stateIn` produces a hot snapshot across brief lifecycle gaps | `WhileSubscribed` timeout must be measured, not guessed |
-| Testable with a fake repository and `TestCoroutineScheduler` | Coroutine scope complicates testing without a test dispatcher |
-| `SavedStateHandle` bridges death/recreation for small values | Only for small reconstructive values, not large objects |
+### 9 · 🎯 When to use / avoid
 
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
+| Use when | Avoid when | Use instead |
 |---|---|---|
-| State must outlive a Composable call site | Local UI toggle, animation flag | `remember` in Composable |
-| Screen-wide async operations | Per-widget independent state | Plain remembered state holder |
-| ViewModel.Factory params needed | Stateless data class from route | Hoisted Compose state |
-| Tested with a fake ViewModel | Micro-component tested via Compose preview | Compose preview + in-preview data |
+| `ViewModel` — state outlives the call site, needs DI, needs `SavedStateHandle` | A dropdown's expanded flag | `remember { mutableStateOf(false) }` |
+| Plain holder — reusable UI logic across screens (scroll-to-top, form validation display) | Logic that touches repositories | `ViewModel` |
+| `remember` — visual, disposable, screen-local | Anything a user would be annoyed to lose | `rememberSaveable` or `SavedStateHandle` |
+| `rememberSaveable` — small value that must survive rotation but not sync | Values >~50 KB or non-`Parcelable` graphs | Persist in the data layer |
 
-### Topic-specific advanced notes
+### 10 · 🔍 How to observe it
+- **Prove `WhileSubscribed` works:** add `.onStart { Log.d("flow", "upstream START") }.onCompletion { Log.d("flow", "upstream STOP") }` above `stateIn`, then rotate. You should see **no** START/STOP pair. Background the app for >5 s and you should see STOP.
+- **Prove the ViewModel is retained:** log in `init {}` and `onCleared()`. Rotate → neither fires. Press back → `onCleared()` fires. `adb shell am kill` → neither fires (that is the point).
+- **Find leaked scopes:** LeakCanary flags a retained `ViewModel` whose `viewModelScope` is still running; a coroutine that outlives `onCleared` means you launched on the wrong scope.
+- **Inspect the store:** `adb shell dumpsys activity <package>` shows the Activity/Fragment tree; combined with the `init`/`onCleared` logs it tells you which owner your ViewModel is actually scoped to.
 
-- A ViewModel survives configuration change, not process death.
-- Plain remembered holders are correct for reusable UI logic.
-- `SavedStateHandle` is for small reconstructive values, not caches/images.
-
-### 📚 References
-
-- State holders: <https://developer.android.com/topic/architecture/ui-layer/stateholders>
-- ViewModel: <https://developer.android.com/topic/libraries/architecture/viewmodel>
+### 11 · 📚 References
+- State holders and UI state: <https://developer.android.com/topic/architecture/ui-layer/stateholders>
+- ViewModel overview: <https://developer.android.com/topic/libraries/architecture/viewmodel>
+- Saved state module for ViewModel: <https://developer.android.com/topic/libraries/architecture/viewmodel/viewmodel-savedstate>
+- StateFlow and SharedFlow: <https://developer.android.com/kotlin/flow/stateflow-and-sharedflow>
+- Cross-link: [03 · Coroutines & Flow](03-coroutines-and-flow.md) for `SharingStarted`, `shareIn`/`stateIn` internals · [07 · Lifecycle, ViewModel & Navigation](07-lifecycle-viewmodel-navigation.md)
 
 ---
 
-## Events
+## One-off events
 
-**In one line:** 🟠 One-off events are lifecycle trade-offs; choose Channel, SharedFlow, or state deliberately.
+### 1 · In one line
+🟠 There is no lossless one-off event mechanism on Android — `Channel`, `SharedFlow` and consumable state each choose a *different* thing to lose, and the senior decision is naming which loss your product can survive.
 
-### The problem it solves
+### 2 · The problem it solves
+"Show a snackbar", "navigate to the receipt screen", "play the success sound" are transitions, not state. Modelled as state (`UiState(navigateHome = true)`) they replay after every configuration change, so the user navigates twice. Modelled as a naive broadcast they vanish if the UI is not currently collecting, so the receipt screen never opens.
 
-Snackbars and navigation can repeat after rotation or disappear when no collector is active.
+The historical arc matters: `SingleLiveEvent` (a community `LiveData` subclass posting to exactly one observer) was the 2018 workaround. It broke with multiple observers and had no ordering guarantees. `Event<T>` wrappers with a `hasBeenHandled` flag replaced it — that is "consumable state", rediscovered.
 
-### Why it was designed this way
+### 3 · Why it was designed this way
+The trade-off is forced by lifecycle, not by API design. Between `ON_STOP` and the next `ON_START` there is a window with **no collector**. Any producer emitting into that window must choose: buffer it (memory + possible staleness), drop it (loss), or persist it (durability + acknowledgement complexity). No fourth option exists, which is why Google's guidance stops short of prescribing one mechanism.
 
-Events are shaped by lifecycle: some may be dropped, some must be durable, some are derived from state.
+`Channel` is a *rendezvous/queue* primitive: at-most-one consumer per element, with backpressure. `SharedFlow` is a *broadcast* primitive: N consumers, replay and buffer are explicit knobs. They are not competing implementations of one idea; they are different data structures.
 
-### 🏗️ How it works internally
+### 4 · 🏗️ How it works internally
+- **`Channel(BUFFERED)`** — capacity 64 by default (`Channel.BUFFERED` resolves to the `kotlinx.coroutines.channels.defaultBuffer` system property, 64 unless overridden). `receiveAsFlow()` produces a cold flow where **each element goes to exactly one collector**; two simultaneous collectors split the stream, they do not each get a copy. On overflow with `BUFFERED`, `send` *suspends* — which is what creates back-pressure and surfaces a runaway producer instead of hiding it.
+- **`MutableSharedFlow(replay, extraBufferCapacity, onBufferOverflow)`** — every active collector receives every element. `tryEmit` returns `false` (dropping) when there is no buffer space and overflow is `SUSPEND`; this silent `false` is the single most common bug in event pipelines. `replay = 1` stores the last value and hands it to **late** collectors — which is exactly the re-navigation bug on rotation.
+- **Consumable state** — the event is a field in `UiState` holding a token. The UI handles it, then calls back (`onSnackbarShown(id)`) and the holder clears it. This makes delivery *at-least-once with explicit acknowledgement*, which is the only variant that composes with process death (if you persist the token).
 
-Channel queues one consumer; SharedFlow broadcasts with replay/buffer knobs; events-as-state stores a token and clears on acknowledgement.
-
-### Example
+### 5 · Example — all three, on the same screen
 
 ```kotlin
-// 🔴 Wrong
-data class LoginState(val navigateHome:Boolean) // repeats after rotation
+sealed interface CheckoutEffect {
+    data class Snackbar(val message: String) : CheckoutEffect
+    data class NavigateToReceipt(val orderId: OrderId) : CheckoutEffect
+}
+
+// (A) Channel — at-most-once, single consumer, buffered across the lifecycle gap.
+private val _effects = Channel<CheckoutEffect>(Channel.BUFFERED)
+val effects: Flow<CheckoutEffect> = _effects.receiveAsFlow()
+fun onPaid(orderId: OrderId) = viewModelScope.launch {
+    _effects.send(CheckoutEffect.NavigateToReceipt(orderId))   // suspends if 64 unread
+}
+
+// (B) SharedFlow — broadcast; replay is a deliberate choice, not a default.
+private val _effects = MutableSharedFlow<CheckoutEffect>(replay = 0, extraBufferCapacity = 1)
+val effects: SharedFlow<CheckoutEffect> = _effects.asSharedFlow()
+fun onPaid(orderId: OrderId) {
+    val delivered = _effects.tryEmit(CheckoutEffect.NavigateToReceipt(orderId))
+    check(delivered) { "effect dropped" }    // do NOT ignore this boolean
+}
+
+// (C) Consumable state — survives anything the state survives; requires acknowledgement.
+data class CheckoutUiState(
+    val order: OrderUiModel? = null,
+    val pendingEffect: PendingEffect? = null,
+)
+data class PendingEffect(val id: Long, val effect: CheckoutEffect)
+
+fun onPaid(orderId: OrderId) = _state.update {
+    it.copy(pendingEffect = PendingEffect(nextId(), CheckoutEffect.NavigateToReceipt(orderId)))
+}
+fun onEffectHandled(id: Long) = _state.update {
+    if (it.pendingEffect?.id == id) it.copy(pendingEffect = null) else it
+}
 ```
+
+Collecting (A) or (B) correctly on the UI side:
 
 ```kotlin
-// 🟢 Right
-sealed interface LoginEffect{ data object NavigateHome:LoginEffect; data class Snackbar(val msg:String):LoginEffect }
-private val effects = Channel<LoginEffect>(Channel.BUFFERED)
+@Composable
+fun CheckoutRoute(viewModel: CheckoutViewModel = hiltViewModel(), navigate: (OrderId) -> Unit) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(viewModel, lifecycleOwner) {              // keys are stable objects, not `true`
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            viewModel.effects.collect { effect ->
+                when (effect) {
+                    is CheckoutEffect.NavigateToReceipt -> navigate(effect.orderId)
+                    is CheckoutEffect.Snackbar -> snackbarHostState.showSnackbar(effect.message)
+                }
+            }
+        }
+    }
+}
 ```
 
-### 🧠 Misconceptions
+**The loss matrix — the honest comparison 🟠**
 
-- Everyone believes **Events** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- Every ViewModel output is an event; actually most UI changes should be state in `StateFlow` — events are for one-time side effects like navigation and snackbars that must not repeat.
-- One-shot events cannot be modeled with state; actually acknowledging an event via a consumed-flag or deriving navigation from session/auth state is often more robust than a Channel.
+| Scenario | `Channel(BUFFERED)` | `SharedFlow(replay=0)` | `SharedFlow(replay=1)` | Consumable state |
+|---|---|---|---|---|
+| **Config change** (collector gap ~50–500 ms) | ✅ Buffered; delivered to the new collector | ❌ **Lost** | 🟠 Re-delivered — **duplicate navigation** | ✅ Survives; cleared on ack |
+| **Lifecycle gap** (app backgrounded, `repeatOnLifecycle` cancelled) | ✅ Buffered up to 64, then producer suspends | ❌ Lost | 🟠 Only the newest survives | ✅ Survives |
+| **Multiple collectors** (phone + tablet pane, or a test also collecting) | ❌ **Split** — each element to one collector only | ✅ All receive | ✅ All receive, incl. late ones | ✅ All read the same state |
+| **Process death** | ❌ Lost | ❌ Lost | ❌ Lost | ❌ Lost — unless the token is in `SavedStateHandle`/DataStore |
+| **Producer emits before any collector exists** | ✅ Buffered | ❌ Lost | ✅ Retained | ✅ Retained |
+| **Same effect fired twice by a retry** | Delivered twice | Delivered twice | Latest only | ✅ Dedupable by token id |
 
-### ⚠️ Caveats & gotchas
+> 🟠 **The debate, honestly stated.** One camp (Google's UI-events guidance, and Manuel Vivo's widely-cited article) argues that `Channel`-based effects are usually a symptom: navigation should be derived from state (`if (state.order.isPaid) navigate(...)`), because that is the only formulation that survives process death. The other camp points out that "derive navigation from state" requires the state to be *durable and unambiguous*, which for a snackbar is absurd overhead. Both are right about different effects. The usable rule: **if losing the effect loses money or data, it is not an effect — it is state that must be persisted.** If losing it costs the user a re-read of a message, a `Channel` is fine.
 
-- `SharedFlow(replay=0)` drops events silently when no collector is active — navigation events sent before the Composable starts collecting are lost.
-- `SharedFlow(replay=1)` re-delivers the last event after configuration change — the user may navigate twice to the same screen.
-- `Channel.UNLIMITED` accumulates events without bound and masks bugs where the producer fires multiple times; prefer `Channel.BUFFERED` (capacity=64) to create back-pressure.
-- `LaunchedEffect(true)` consuming a `Channel` restarts if the key recomposites; use `LaunchedEffect(Unit)` or a dedicated side-effects wrapper.
+### 6 · ⚠️ Caveats & gotchas
+- **`tryEmit` returning `false` is silent.** With `replay = 0, extraBufferCapacity = 0` it *always* returns `false` when no collector is active. Either check it or use `emit` from a coroutine.
+- **`Channel` + two collectors is a data-loss bug, not an error.** A `LaunchedEffect` that re-launches while the old one is still cancelling can transiently produce two collectors and swallow an event.
+- **`LaunchedEffect(true)`** is the classic mistake: `true` is a stable key so it does not restart — but people write it meaning "run once", then add a key that *does* change and re-run navigation. Key on stable identities (`viewModel`, `lifecycleOwner`).
+- **`Channel.UNLIMITED` hides runaway producers.** Memory grows without bound and the double-tap bug that sends 400 navigation events is invisible until an OOM. `BUFFERED` suspends the producer and surfaces it.
+- **Snackbars are not navigation.** Applying the same mechanism to both means you pick one failure mode for two problems with opposite requirements.
+- **Effects collected outside `repeatOnLifecycle(STARTED)`** can fire a `navigate()` while the destination is not resumed, producing `IllegalStateException` or a lost transaction in Fragment-based navigation.
 
-### ✅❌ Pros & cons
+### 7 · 🧠 Misconceptions
+- **"`SharedFlow` is the modern replacement for `Channel` for events."** They solve different problems. `SharedFlow` broadcasts; `Channel` hands off. If exactly one consumer must get exactly one delivery, `SharedFlow` is the wrong shape.
+- **"`replay = 1` fixes the lifecycle gap."** It converts loss into duplication. On rotation the new collector immediately receives the already-handled event.
+- **"Events can't be state."** They can — with an acknowledgement protocol. That is what `Event<T>` wrappers, `SingleLiveEvent`, and consumable state all are. The complexity does not disappear; it moves into the ack.
+- **"A `Channel` guarantees delivery."** It guarantees *at most once* and buffered ordering. It guarantees nothing across process death.
 
-| ✅ Pros | ❌ Cons |
-|---|---|
-| `Channel` guarantees at-most-once delivery | Only one collector can receive each item |
-| `SharedFlow` broadcasts to multiple collectors | Replay semantics require careful tuning per use case |
-| Named effects decouple side effects from state | Adds ViewModel complexity vs. plain StateFlow |
-| Lifecycle-aware collection prevents stale actions | Consumer must be active to receive; drop is the default |
+### 8 · ✅❌ Pros & cons
 
-### 🎯 When to use / when to avoid
+| Dimension | `Channel` | `SharedFlow` | Consumable state |
+|---|---|---|---|
+| Delivery semantics | At-most-once, ordered, one consumer | Broadcast, best-effort or replayed | At-least-once with ack |
+| Lifecycle gap | ✅ Buffered | ❌ Lost (or 🟠 duplicated with replay) | ✅ Survives |
+| Process death | ❌ | ❌ | ✅ **if** token is persisted |
+| Multiple collectors | ❌ Splits the stream | ✅ | ✅ |
+| Back-pressure signal | ✅ `send` suspends | 🟠 `tryEmit` returns `false` | n/a |
+| Complexity | Low | Low | Highest — ack plumbing in every effect |
+| Testability | Turbine on `receiveAsFlow()` | Turbine, but must collect before emitting | Plain state assertions ✅ |
 
-| Use when | Avoid when | Use something else instead |
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
 |---|---|---|
-| Side effect must not repeat (e.g., payment) | Repeated navigation is correct behavior | State flag in StateFlow |
-| No permanent state change | Snackbar can be safely dropped | `SharedFlow(replay=0)` + allow-drop |
-| Ordered delivery between producer and UI | Navigation driven by auth/session state | Derive from StateFlow directly |
-| Destructive one-shot action | Simple UI feedback with no ordering need | `emit()` to `StateFlow` |
+| `Channel` — one UI consumer, effect must survive rotation, loss on process death acceptable | Two panes/collectors observe the same effects | `SharedFlow` |
+| `SharedFlow(replay=0)` — analytics/telemetry fan-out where loss is acceptable | Navigation that must not be missed | `Channel` or state |
+| `SharedFlow(replay=1)` — a "latest banner" that is *idempotent to re-show* | Anything that navigates or charges money | Consumable/persisted state |
+| Consumable state — payment success, order placed, irreversible actions | A toast | `Channel` |
+| **Derive from state** — "logged out → go to login" | Ephemeral feedback with no durable cause | An effect channel |
 
-### Topic-specific advanced notes
+### 10 · 🔍 How to observe it
+- **Turbine test for the rotation duplicate:** collect `effects`, cancel the collector, re-collect, assert `expectNoEvents()`. A `replay = 1` flow fails this immediately.
+- **Assert `tryEmit`:** in debug builds wrap emission in `check(_effects.tryEmit(e)) { "dropped $e" }` — this converts the silent failure into a crash you will actually see in QA.
+- **Log with correlation ids:** every effect carries an `id`; log at emit and at handle. Two "handle" lines for one "emit" line is the duplicate-navigation bug, visible in logcat without a debugger.
+- **Manual repro:** trigger the effect, then immediately `adb shell input keyevent KEYCODE_APP_SWITCH`, wait 6 s, return. That exercises both the collector gap and the `WhileSubscribed` timeout at once.
 
-- Snackbar loss may be acceptable; payment success loss is not.
-- `SharedFlow(replay=1)` can replay stale navigation unless keyed/reset.
-- Derived navigation from auth/session state can be more robust than event navigation.
-
-### 📚 References
-
-- StateFlow/SharedFlow: <https://developer.android.com/kotlin/flow/stateflow-and-sharedflow>
-- Compose side effects: <https://developer.android.com/develop/ui/compose/side-effects>
+### 11 · 📚 References
+- UI events guidance: <https://developer.android.com/topic/architecture/ui-layer/events>
+- StateFlow and SharedFlow on Android: <https://developer.android.com/kotlin/flow/stateflow-and-sharedflow>
+- Compose side-effects (`LaunchedEffect`, `repeatOnLifecycle` usage): <https://developer.android.com/develop/ui/compose/side-effects>
+- Cross-link: [03 · Coroutines & Flow](03-coroutines-and-flow.md) for `Channel` capacity and buffer overflow semantics
 
 ---
 
-## MVVM vs MVI in practice
+## MVVM vs MVI at scale
 
-**In one line:** 🟠 MVVM and MVI differ most in how strictly they centralize transitions.
+### 1 · In one line
+🟠 MVVM and MVI both implement UDF; MVI additionally buys **replayable, centrally-ordered transitions** at the cost of one class per action and one indirection per side effect — pay it only when concurrent-update ordering bugs are actually costing you.
 
-### The problem it solves
+### 2 · The problem it solves
+A ViewModel that grows past ~6 concurrent operations develops a specific bug class: two coroutines updating related fields interleave and produce a state nobody wrote. Example — a search screen where a debounced query result and a pull-to-refresh result both write `results` and `isLoading`; the slow one lands last and shows stale rows with `isLoading = false`.
 
-Scattered mutations hide ordering bugs; strict reducers make transitions replayable but add boilerplate.
+`_state.update { }` (a CAS loop on `MutableStateFlow`) makes each individual update atomic, but does not order *which* update wins. MVI's answer is to funnel everything through one function so ordering is a property of a single queue.
 
-### Why it was designed this way
+### 3 · Why it was designed this way
+MVI descends from Redux/Elm: `(State, Action) → State` as a **pure** function makes the entire screen a deterministic state machine. Purity is what enables the two features people actually adopt MVI for:
 
-MVI pays ceremony for determinism; MVVM with StateFlow can still be UDF when disciplined.
+- **Replay/time-travel** — a list of actions plus the initial state reproduces any observed state exactly. Impossible if `reduce` calls `analytics.track()`.
+- **Property testing** — feed an arbitrary action sequence and assert invariants.
 
-### 🏗️ How it works internally
+The cost is that side effects must become *values*: `reduce` returns `(State, List<Effect>)` and a separate executor runs them. That indirection is the ceremony.
 
-Reducers are pure functions; side effects feed results back. Orbit, Mobius, MVIKotlin, Circuit, and Molecule encode different store/presenter/runtime choices.
+### 4 · 🏗️ How it works internally
+The libraries differ in where the loop lives:
 
-### Example
-
-```kotlin
-// 🔴 Wrong
-state = state.copy(loading=true); state = state.copy(error=e.message)
-```
-
-```kotlin
-// 🟢 Right
-fun reduce(s: FeedState, a: FeedAction)=when(a){ is Loaded -> s.copy(items=a.items, loading=false); is Failed -> s.copy(error=a.msg, loading=false) }
-```
-
-### 🧠 Misconceptions
-
-- Everyone believes **MVVM vs MVI in practice** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- MVVM and MVI are incompatible approaches; actually both can implement UDF — the difference is how strictly transitions are centralized; disciplined `StateFlow`-based MVVM IS a form of UDF.
-- MVI frameworks add correctness; actually they add discipline — correctness still requires the reducer to be free of side effects and the effects pipeline to handle failures correctly.
-
-### ⚠️ Caveats & gotchas
-
-- MVVM with multiple `MutableStateFlow` fields produces race conditions if two coroutines update related fields concurrently — combine them into one atomic `data class` state.
-- Pure reducers require ALL side effects to be modeled as commands/effects; any hidden side effect (e.g., `analytics.track()` inside `reduce()`) breaks replay and test determinism.
-- MVI ceremony is real overhead; if ordering bugs are rare, a single `StateFlow` ViewModel with disciplined `update {}` calls is often simpler and sufficient.
-- Molecule uses the Compose runtime to produce a `Flow` — full recomposition overhead runs on every state change; avoid in tight loops.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Reducer makes every state transition testable in isolation | Ceremony: IntentS/Actions/Effects/State classes per feature |
-| Single atomic state snapshot prevents partial renders | All side effects must be modeled as effects |
-| Time-travel debug possible when reducers are truly pure | Only viable when reducers have zero hidden side effects |
-| Consistent pattern across team and features | Framework lock-in; DSL learning curve |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
+| Library | Runtime model | Notable mechanic |
 |---|---|---|
-| Complex multi-step transitions with many concurrent events | Simple screen with one async operation | `StateFlow` + MVVM |
-| Debugging ordering bugs frequently | Straightforward CRUD with no race conditions | ViewModel + `update {}` |
-| Team has agreed on and adopted a framework | Solo project or rapid prototype | Plain ViewModel |
-| Existing MVI library already in the repo | Greenfield screen — evaluate first | Start with ViewModel, migrate if needed |
+| **Orbit MVI** | Coroutine-based container with `intent { reduce { } }` blocks | Intents are serialised through a container; `reduce` runs under a mutex, so ordering is by intent arrival |
+| **MVIKotlin** | Store with `Executor` + `Reducer` + `Bootstrapper` | Explicitly separates "what triggers work" (bootstrapper) from "what changes state" (reducer); has time-travel tooling |
+| **Mobius** (Spotify) | `Update` function returns `Next<Model, Effect>`; effect handlers are separate | The purest of the three — the update function *cannot* perform IO because it returns effects as data |
+| **Circuit** (Slack) | Compose-runtime presenters: `@Composable fun present(): UiState` | State production is a composition; `rememberRetained` handles config change; screens are navigable values |
+| **Molecule** (Cash App) | Runs the Compose runtime off-screen to turn `@Composable` state logic into a `StateFlow` | You write state production in Compose idioms (`remember`, `LaunchedEffect`) and consume a `Flow` |
 
-### Topic-specific advanced notes
+Circuit and Molecule are the interesting outliers: they replace the reducer with the **Compose runtime's** own recomposition as the state machine. That is genuinely elegant, but it means every state change runs a composition — measure before using it in a high-frequency loop.
 
-- You probably do not need an MVI framework unless reducers/effects already solve real debugging pain.
-- Circuit is a Compose-first screen/presenter model; Molecule uses the Compose runtime to produce Flow/StateFlow.
-- Time-travel only works when reducers are pure and effects are isolated.
+### 5 · Example
 
-### 📚 References
+```kotlin
+// 🔴 Wrong — MVVM with independently mutable fields. This is not UDF.
+class SearchViewModel(private val repo: SearchRepository) : ViewModel() {
+    val query = MutableStateFlow("")            // public + mutable: the UI writes state
+    val results = MutableStateFlow(emptyList<Article>())
+    val isLoading = MutableStateFlow(false)
 
-- Orbit: <https://orbit-mvi.org/>
-- Mobius: <https://github.com/spotify/mobius>
+    fun search(q: String) = viewModelScope.launch {
+        isLoading.value = true
+        results.value = repo.search(q)          // slow response overwrites a newer one
+        isLoading.value = false                 // three separate emissions, three frames
+    }
+}
+```
+
+```kotlin
+// 🟢 Right (a) — MVVM done properly: one atomic state, one mutation point, cancellation ordering.
+class SearchViewModel(private val repo: SearchRepository) : ViewModel() {
+    private val _state = MutableStateFlow(SearchUiState())
+    val state: StateFlow<SearchUiState> = _state.asStateFlow()      // read-only to the UI
+
+    private val queries = MutableStateFlow("")
+
+    init {
+        queries
+            .debounce(300)
+            .flatMapLatest { q ->                                   // cancels the in-flight search
+                repo.search(q).map { SearchUiState.Refresh.Idle to it }
+                    .onStart { emit(SearchUiState.Refresh.Running to emptyList()) }
+            }
+            .onEach { (refresh, rows) -> _state.update { it.copy(refresh = refresh, results = rows) } }
+            .launchIn(viewModelScope)
+    }
+
+    fun onQueryChange(q: String) {
+        queries.value = q
+        _state.update { it.copy(query = q) }
+    }
+}
+```
+
+`flatMapLatest` is doing the work that MVI's single queue would do: it makes "newest wins" a structural property rather than a race. **This is the key insight — most ordering bugs blamed on MVVM are missing `flatMapLatest`/`mapLatest`, not missing a reducer.**
+
+```kotlin
+// 🟢 Right (b) — MVI when you genuinely need replayable transitions.
+sealed interface SearchAction {
+    data class QueryChanged(val q: String) : SearchAction
+    data class ResultsLoaded(val q: String, val rows: List<Article>) : SearchAction
+    data class LoadFailed(val q: String, val reason: String) : SearchAction
+}
+
+// Pure: no IO, no clock, no analytics. Effects are returned as data.
+fun reduce(state: SearchUiState, action: SearchAction): Pair<SearchUiState, List<SearchEffect>> =
+    when (action) {
+        is SearchAction.QueryChanged ->
+            state.copy(query = action.q, refresh = Refresh.Running) to listOf(SearchEffect.Search(action.q))
+        is SearchAction.ResultsLoaded ->
+            // Stale-response guard is now explicit and unit-testable.
+            if (action.q != state.query) state to emptyList()
+            else state.copy(results = action.rows, refresh = Refresh.Idle) to emptyList()
+        is SearchAction.LoadFailed ->
+            state.copy(refresh = Refresh.Failed(action.reason)) to listOf(SearchEffect.LogFailure(action.reason))
+    }
+```
+
+The stale-response guard (`action.q != state.query`) is the concrete thing MVI buys: it is a *testable line* rather than an emergent property of operator choice.
+
+### 6 · ⚠️ Caveats & gotchas
+- **A reducer with any hidden side effect is not a reducer.** `analytics.track()`, `System.currentTimeMillis()`, `UUID.randomUUID()` inside `reduce` all break replay and make tests order-dependent. Pass the clock/id as part of the action.
+- **MVI does not remove races; it relocates them.** Two effects completing out of order still produce two actions in arbitrary order. You still need the stale-guard.
+- **Framework lock-in is real.** Orbit/MVIKotlin/Mobius each impose their own testing DSL; migrating 60 screens off one is a quarter of work.
+- **Molecule runs the Compose runtime.** Every state change is a composition pass. Fine for a screen; measure before using it for a 60 Hz sensor stream.
+- **Circuit changes your navigation model** (screens are serializable values held by the presenter layer). Adopting it is an architecture decision, not a state-management one.
+- **`_state.update { }` is a CAS loop.** Its lambda can run more than once under contention — never put side effects inside it.
+
+### 7 · 🧠 Misconceptions
+- **"MVI is more testable."** Both are testable. MVI makes the *transition function* testable in isolation without coroutines; MVVM tests need a `TestDispatcher`. That is a convenience difference, not a capability difference.
+- **"MVVM can't do UDF."** It can, and the "Right (a)" example above does: private mutable state, public read-only `StateFlow`, one mutation point.
+- **"Sealed `UiState` means we're doing MVI."** No. MVI is defined by the single pure transition function, not by the state type.
+- **"Time-travel debugging is a standard MVI benefit."** It requires purity you probably do not have, plus tooling most teams never wire up. Do not justify adoption with a feature you will not use.
+
+### 8 · ✅❌ Pros & cons
+
+| Dimension | MVVM + `StateFlow` | MVI (reducer + effects) |
+|---|---|---|
+| Files per screen | 2–3 (ViewModel, UiState, Route) | 5–7 (+ Action, Effect, Reducer, Store/Container) |
+| Ordering guarantees | From operator choice (`flatMapLatest`) — implicit | From a single queue — explicit and testable |
+| Replayability | No | ✅ if reducers are genuinely pure |
+| Onboarding cost | Near zero for Android devs | Days; the effect indirection is the confusing part |
+| Runtime cost | One `StateFlow` | Action allocation per interaction + effect dispatch |
+| Refactor friction | Add a field | Add an action, a reducer branch, and possibly an effect |
+| Best fit | 90% of screens | Screens with many concurrent, order-sensitive inputs |
+
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| MVVM + one atomic state + `flatMapLatest` | You have measured ordering bugs that operators can't fix | MVI reducer |
+| MVI — many concurrent inputs (real-time collab, multiplayer, complex forms) | A CRUD list screen | MVVM |
+| Circuit — you want screens-as-values and Compose-native presenters | You're not ready to change navigation | Nav3 + MVVM |
+| Molecule — you like Compose idioms for state, need a `Flow` out | Very high emission frequency | Plain flow operators |
+| A framework the team already uses everywhere | Greenfield, no measured pain | Start MVVM; migrate a screen if it hurts |
+
+### 10 · 🔍 How to observe it
+- **Prove you have an ordering bug before adopting MVI:** log `(action, stateBefore, stateAfter, timestamp)` for a week and look for a state whose `after` is older data than its `before`. If you cannot find one, MVI is solving a problem you do not have.
+- **Property-test the reducer:** generate random action sequences, assert invariants (e.g. `refresh == Running` implies a pending effect exists).
+- **Detect impure reducers mechanically:** a Konsist/ArchUnit rule that files matching `*Reducer.kt` may not import `android.*`, `java.time.Clock`, `kotlin.random`, or your analytics package.
+- **Measure Molecule/Circuit overhead** with Compose's `RecompositionCountObserver` in a Macrobenchmark before rolling out.
+
+### 11 · 📚 References
+- Orbit MVI: <https://orbit-mvi.org/>
 - MVIKotlin: <https://arkivanov.github.io/MVIKotlin/>
-- Circuit: <https://slackhq.github.io/circuit/>
-- Molecule: <https://github.com/cashapp/molecule>
+- Mobius (Spotify): <https://github.com/spotify/mobius>
+- Circuit (Slack): <https://slackhq.github.io/circuit/>
+- Molecule (Cash App): <https://github.com/cashapp/molecule>
+- Introductory treatment of these patterns: [sibling guide · 06 Architectural patterns](https://github.com/sachin2dehury/android-design-patterns/blob/main/06-architectural-patterns.md#mvi-model-view-intent)
 
 ---
 
-## Repository pattern at scale
+## The repository pattern at scale
 
-**In one line:** ✅ A repository owns data policy; it is not a Retrofit wrapper.
+### 1 · In one line
+✅ A repository owns **data policy** — freshness, conflict resolution, offline reads, optimistic writes, sync scheduling. A class that only maps DTOs and calls Retrofit is a network client with a misleading name.
 
-### The problem it solves
+### 2 · The problem it solves
+At small scale, "call the API" is the whole data layer. At scale, four questions have no natural home and end up duplicated across ViewModels:
 
-At scale someone must own cache invalidation, conflict resolution, offline reads, optimistic writes, sync and telemetry.
+1. **Freshness** — is a 40-minute-old article list good enough, and who decides?
+2. **Offline reads** — what renders on a train with no signal?
+3. **Write conflicts** — the user bookmarked on their phone while their tablet un-bookmarked. Which wins?
+4. **Sync scheduling** — a failed write must retry, but not in a `viewModelScope` that dies with the screen.
 
-### Why it was designed this way
+Each of these is a *product policy*. Scattering them across screens means a bug fixed in one place recurs in five.
 
-Offline-first follows process lifecycle and network unreliability: UI reads local data; network refreshes local SSoT.
+### 3 · Why it was designed this way
+Offline-first inverts the naive read path. Instead of `UI ← network (← cache on failure)`, it is:
 
-### 🏗️ How it works internally
+```text
+UI ← Room (SSoT)  ←  network refresh (a writer, not a read path)
+```
 
-Modern Flow repositories expose Room/DataStore streams and refresh separately; `NetworkBoundResource` is 🔵 historical but useful as a mental model.
+The reason is exactly the platform forces: the process can die (so the durable copy must be on disk), the radio is unreliable (so the first frame must not depend on it), and Room's `InvalidationTracker` gives you push-based updates for free (so the UI does not poll).
 
-### Example
+The consequence people miss: **the network response object never reaches the UI.** It reaches Room. The UI only ever sees what Room emits. That is what makes the state after process death identical to the state before it.
+
+### 4 · 🏗️ How it works internally
+🔵 **`NetworkBoundResource`** (from the 2018 Architecture Components guide, `Resource<T>` + `LiveData`) encoded the algorithm: `loadFromDb()` → `shouldFetch()` → `createCall()` → `saveCallResult()` → re-observe db. It is still the right *mental model*, but as a generic base class it fails at scale because:
+
+- It couples observation and refresh into one call, so you cannot refresh without an observer.
+- `Resource.Loading/Success/Error` cannot express "stale content visible while a refresh failed".
+- `shouldFetch` is one boolean where real freshness policy needs per-entity timestamps and force flags.
+
+The modern shape separates the two concerns:
+
+```text
+observeX(): Flow<List<X>>     — pure Room query, never touches the network
+suspend refreshX(force)       — network → Room, called from init / pull-to-refresh / WorkManager
+```
+
+For optimistic writes, the mechanism that makes it safe is that the **local write and the pending-sync record go into the same Room transaction**. If the process dies between them, neither happened. If the transaction commits, the sync record guarantees the write is eventually attempted.
+
+### 5 · Example — offline-first bookmark with optimistic update and rollback
 
 ```kotlin
-// 🔴 Wrong
-class Repo(val api:Api){ suspend fun items()=api.items() }
+// 🔴 Wrong — a Retrofit wrapper pretending to be a repository.
+class ArticlesRepository(private val api: ArticlesApi) {
+    suspend fun getArticles(): List<Article> = api.articles()   // no offline, no observation,
+    suspend fun bookmark(id: String) = api.bookmark(id)         // no optimism, no retry
+}
 ```
 
 ```kotlin
-// 🟢 Right
-class OfflineRepo(val dao:Dao,val api:Api){ fun items()=dao.observe().map{it.map(Entity::asModel)}; suspend fun refresh(){ dao.upsert(api.items().map(Dto::asEntity)) } }
+// 🟢 Right — Room is the SSoT; the network is a writer; the write is optimistic and reversible.
+class OfflineFirstArticlesRepository @Inject constructor(
+    private val articleDao: ArticleDao,
+    private val outboxDao: OutboxDao,
+    private val api: ArticlesApi,
+    private val workManager: WorkManager,
+    private val clock: Clock,
+    @Dispatcher(IO) private val io: CoroutineDispatcher,
+) : ArticlesRepository {
+
+    // Read path: never touches the network. Emits on every commit to the articles table.
+    override fun observeArticles(): Flow<List<Article>> =
+        articleDao.observeArticles()
+            .map { rows -> rows.map(ArticleEntity::asDomainModel) }
+            .flowOn(io)                       // mapping off the caller's dispatcher
+
+    // Write path: optimistic local write + durable intent, atomically.
+    override suspend fun setBookmarked(id: ArticleId, bookmarked: Boolean) = withContext(io) {
+        articleDao.withTransaction {
+            val previous = articleDao.bookmarkState(id.value)          // for rollback
+            articleDao.setBookmarked(id.value, bookmarked, SyncState.PENDING, clock.now())
+            outboxDao.upsert(
+                OutboxEntry(
+                    entityId = id.value,
+                    op = OutboxOp.BOOKMARK,
+                    desired = bookmarked,
+                    previous = previous,                               // rollback value lives on disk
+                    idempotencyKey = "bookmark:${id.value}:${clock.now().toEpochMilliseconds()}",
+                ),
+            )
+        }
+        workManager.enqueueUniqueWork(
+            SYNC_WORK, ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<OutboxWorker>()
+                .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED))
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+                .build(),
+        )
+    }
+
+    // Called by OutboxWorker. Rollback is a *local* operation — the UI updates via Room invalidation.
+    override suspend fun confirmOrRollback(entry: OutboxEntry, outcome: SyncOutcome) = withContext(io) {
+        articleDao.withTransaction {
+            when (outcome) {
+                SyncOutcome.Accepted ->
+                    articleDao.setSyncState(entry.entityId, SyncState.SYNCED)
+                is SyncOutcome.Rejected -> {
+                    // Server said no. Restore the pre-optimistic value and surface it.
+                    articleDao.setBookmarked(entry.entityId, entry.previous, SyncState.FAILED, clock.now())
+                }
+                SyncOutcome.Retryable -> Unit          // leave PENDING; WorkManager backoff retries
+            }
+            outboxDao.delete(entry.id)
+        }
+    }
+}
 ```
 
-### 🧠 Misconceptions
+The `idempotencyKey` is not decoration: WorkManager retries and process death both mean the same PATCH can be sent twice. Without a server-honoured key, a "toggle" endpoint would flip twice.
 
-- Everyone believes **Repository pattern at scale** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- A repository is a thin Retrofit wrapper that maps DTOs; actually it owns cache invalidation, conflict resolution, offline reads, optimistic writes, and sync coordination.
-- Repositories should expose the same model as the API; actually the data layer must isolate the app from backend contract changes by mapping at the repository boundary.
+**Conflict resolution — pick one deliberately:**
 
-### ⚠️ Caveats & gotchas
+| Strategy | Mechanics | Right for | What it costs you |
+|---|---|---|---|
+| **Last-write-wins** | Compare `updatedAt`; newest replaces | Preferences, read/unread flags, theme | Silent lost edits; wrong under clock skew — use *server* timestamps, never device ones |
+| **Server-authoritative** | Server response always overwrites local | Payments, inventory, entitlements, permissions | The UI must be able to explain a rejected optimistic update to the user |
+| **Version / vector** | Each write carries the version it was based on; server rejects stale writes (HTTP 409) | Collaborative documents, offline editing | Storage + protocol + a real merge UI |
+| **Field-level merge** | Non-overlapping fields merge; overlapping ones prompt | Profiles, settings forms | Merge rules are product-specific and untestable in general |
 
-- A repository that calls the network on every `get()` is not offline-first — it returns an error rather than stale data when offline, which breaks the UX on flaky connections.
-- `suspend fun getItems(): List<Item>` cannot be observed; callers must re-fetch on every screen start; use `Flow<List<Item>>` so Room/DataStore push updates reactively.
-- Optimistic updates without a `pending` / `rollingBack` state field cause the UI to flash between the optimistic and server-confirmed values on slow networks.
-- `networkBoundResource` from the Architecture Components sample is a valid mental model but not required; modern repositories use Room `Flow` + a separate `refresh()` coroutine.
+### 6 · ⚠️ Caveats & gotchas
+- **`suspend fun getItems(): List<Item>` is not observable.** Every consumer must poll or re-fetch on resume. Return `Flow` for anything that can change.
+- **A `Flow` from Room re-emits on *any* write to the queried tables**, including writes that do not change your rows. Add `.distinctUntilChanged()` after mapping, or make the query narrower.
+- **Optimistic UI without a `pending` marker flickers.** The user sees their change, then the server value, then possibly a rollback. Model `SyncState` in the entity and render it (a dimmed icon, a subtle spinner).
+- **Rollback must be durable.** Keeping the "previous" value in memory means process death during sync leaves the optimistic value permanently. Store it in the outbox row.
+- **`WorkManager` `Data` is capped at ~10 KB** — pass the outbox row id, never the payload.
+- **Repository-per-screen is an anti-pattern.** Two repositories writing the same table are two sources of truth. Repositories are per *data type*.
+- **`withTransaction` is suspending in Room-KTX** and must wrap *both* the entity write and the outbox write, or a crash between them loses the sync intent.
 
-### ✅❌ Pros & cons
+### 7 · 🧠 Misconceptions
+- **"Offline-first means adding a cache."** It means inverting the read path. If any UI code path awaits the network before the first frame, it is not offline-first.
+- **"The repository should expose the API's model."** The repository exists precisely so a backend rename does not reach the UI. DTOs stay `internal` to the data module.
+- **"`NetworkBoundResource` is the recommended pattern."** It was a 2018 sample. 🔵 Its algorithm is still correct; its `LiveData`-based generic implementation is not what current guidance shows.
+- **"Optimistic updates need a special library."** They need a transaction, a pending flag, and a durable rollback value. All three are plain Room.
+- **"Room being the SSoT means the server isn't authoritative."** Room is the SSoT for **reads**. The server is usually authoritative for **writes**. These are different questions and conflating them produces the "why did my change come back" bug.
 
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Owns all data policy: cache, conflict, sync | Adds a layer even for simple read-only screens |
-| Observable `Flow` enables reactive UI with no polling | Interface grows to model every product data contract |
-| Testable with fake network and in-memory Room | Freshness and staleness logic can grow complex |
-| Offline reads separate from network refreshes | WorkManager sync plumbing is non-trivial to set up |
+### 8 · ✅❌ Pros & cons
 
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
+| Dimension | ✅ Benefit | ❌ Cost |
 |---|---|---|
-| App requires offline reads | Stateless one-off API call, no caching | `suspend fun` in ViewModel |
-| Data shared across multiple screens | Single-use transient local data | Local ViewModel state |
-| Complex sync / conflict / optimistic update needed | Read-only display, no persistence | Simple `suspend fun` in ViewModel |
-| Module owned by a data team | Ephemeral search results with no persistence | Plain `suspend fun` to API |
+| First-frame latency | Renders from disk in ~ms, no radio wait | Requires a schema and migrations from day one |
+| Correctness | One writer per datum; conflicts handled once | Conflict policy must actually be chosen, not defaulted |
+| Battery/data | Refresh is scheduled, deduplicated, constraint-aware | WorkManager plumbing, backoff tuning, unique-work naming |
+| Testability | Fake API + in-memory Room = real behaviour tests | Two test doubles instead of one mock |
+| Memory | Paged reads stay bounded | An unpaged `Flow<List<T>>` of 10k rows allocates the whole list per emission |
+| Complexity | Policy lives in one reviewable place | Real code: outbox table, sync worker, sync states, idempotency keys |
 
-### Topic-specific advanced notes
+### 9 · 🎯 When to use / avoid
 
-- Pull, push, delta tokens, and WorkManager queues are sync strategies with different failure modes.
-- Optimistic updates need pending state, rollback, or reconciliation UI.
-- Cache freshness is product policy, not a timestamp sprinkled everywhere.
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| Data is read on >1 screen or survives the screen | A one-shot POST (feedback form, OTP verify) | `suspend fun` on an API interface, called from the ViewModel |
+| Offline reads matter | Strictly-online realtime (live auction ticker) | A `Flow` from a WebSocket straight into the state holder |
+| Writes must survive a killed process | Ephemeral search-as-you-type results | In-memory cache in the ViewModel |
+| Multiple teams consume the same data | A single screen owns the data completely | Keep it in that feature module |
 
-### 📚 References
+### 10 · 🔍 How to observe it
+- **Airplane-mode test:** enable airplane mode, cold-start the app. Everything previously loaded must render. If a spinner appears, you are cache-fallback, not offline-first.
+- **Room query logging:** `RoomDatabase.Builder.setQueryCallback { sql, args -> Log.d("room", sql) }` shows whether a screen's refresh triggers one query or N.
+- **Force sync failure:** `adb shell cmd jobscheduler run -f <package> <jobId>` with the API stubbed to 409, and confirm the UI shows the rolled-back value and a `FAILED` sync state.
+- **Kill during sync:** `adb shell am kill <package>` while the outbox worker is mid-flight; on relaunch the pending row must still be there and the work must re-enqueue.
+- **`adb shell dumpsys jobscheduler | grep <package>`** to confirm the sync job is scheduled with the constraints you think it has.
 
-- Offline-first: <https://developer.android.com/topic/architecture/data-layer/offline-first>
-- Room: <https://developer.android.com/training/data-storage/room>
-- Cross-link: [11 · Data & Persistence](11-data-and-persistence.md)
+### 11 · 📚 References
+- Data layer: <https://developer.android.com/topic/architecture/data-layer>
+- Offline-first guidance (including conflict resolution): <https://developer.android.com/topic/architecture/data-layer/offline-first>
+- Now in Android data layer: <https://github.com/android/nowinandroid/blob/main/docs/ArchitectureLearningJourney.md>
+- Cross-link: [11 · Data & Persistence](11-data-and-persistence.md) for Room internals · [13 · Concurrency & Background Work](13-concurrency-and-background-work.md) for WorkManager
 
 ---
 
-## Domain layer and use cases
+## The domain layer and use cases
 
-**In one line:** 🟠 Use cases earn their keep when they name reusable business operations; pass-through use cases are 🔺 ceremony.
+### 1 · In one line
+🟠 A use case earns its keep when it **composes more than one source**, encodes a rule that outlives any one screen, or is called from more than one caller — a class that forwards `repository.user(id)` is 🔺 ceremony with a test file attached.
 
-### The problem it solves
+### 2 · The problem it solves
+Two real problems, both about duplication:
 
-Teams copy Clean diagrams and create one class per repository method, increasing files without adding policy.
+- **Rule duplication.** "A user can start checkout if the cart is non-empty, the account is verified, and no payment is in flight" gets copy-pasted into a ViewModel, a Wear tile, and a widget. Three copies drift.
+- **God ViewModel.** A ViewModel that orchestrates five repositories has five reasons to change and needs five fakes in every test.
 
-### Why it was designed this way
+Google's guidance is explicit that this layer is **optional** and should be added when you have these problems, not before.
 
-The optional domain layer protects reusable business rules from UI/data details and keeps pure Kotlin tests fast.
+### 3 · Why it was designed this way
+The domain layer is defined by a *dependency* rule, not a folder: it may depend on the data layer, nothing may depend on it except the UI layer, and it must be **pure Kotlin** — no `Context`, no `android.*`, no Compose types.
 
-### 🏗️ How it works internally
+Purity is the point, and it has three concrete payoffs: JVM unit tests run in milliseconds with no Robolectric; the same module can be shared with KMP targets; and a rule cannot accidentally depend on a lifecycle.
 
-Good use cases compose repositories, validate input, and expose Flow/suspend domain results; `operator fun invoke` is ergonomic but not mandatory.
+### 4 · 🏗️ How it works internally
+There is no framework here — a use case is a class with a constructor and an `operator fun invoke`. What matters is three conventions:
 
-### Example
+- **`operator fun invoke`** makes call sites read like a function: `canStartCheckout(cartId)`. It is ergonomic, not required. Its cost: the class name no longer appears at the call site, so stack traces and "find usages" are slightly worse, and IDE navigation lands on `invoke` rather than a named method.
+- **Naming is a product decision.** `CanStartCheckoutUseCase` states a rule. `UserUseCase` states nothing and will accumulate ten methods, becoming a second repository.
+- **Threading ownership must be explicit.** Either the use case is main-safe (it applies `flowOn`/`withContext` itself) or it documents that its dependencies are. An undocumented assumption here is how "main-safe" repositories quietly become main-thread disk reads. The common convention: **repositories are main-safe; use cases inherit that and add no dispatcher of their own** unless they do CPU work themselves.
+
+### 5 · Example
 
 ```kotlin
-// 🔴 Wrong
-class GetUserUseCase(val repo:Repo){ operator fun invoke(id:Id)=repo.user(id) }
+// 🔺 Rarely correct — a pass-through. It adds a class, a DI binding, a test file, and no behaviour.
+class GetUserUseCase @Inject constructor(private val repo: UserRepository) {
+    operator fun invoke(id: UserId): Flow<User> = repo.observeUser(id)
+}
 ```
 
 ```kotlin
-// 🟢 Right
-class CanStartCheckoutUseCase(val cart:CartRepo,val account:AccountRepo){ operator fun invoke(id:CartId)=combine(cart.cart(id),account.status(),::evaluate) }
+// 🟢 Right — composes three sources and encodes a rule that three callers share.
+class CanStartCheckoutUseCase @Inject constructor(
+    private val cartRepository: CartRepository,
+    private val accountRepository: AccountRepository,
+    private val paymentRepository: PaymentRepository,
+) {
+    operator fun invoke(cartId: CartId): Flow<CheckoutEligibility> =
+        combine(
+            cartRepository.observeCart(cartId),
+            accountRepository.observeAccount(),
+            paymentRepository.observeInFlight(cartId),
+        ) { cart, account, inFlight ->
+            when {
+                cart.lines.isEmpty()          -> CheckoutEligibility.Blocked(Reason.EmptyCart)
+                !account.isVerified           -> CheckoutEligibility.Blocked(Reason.Unverified)
+                inFlight != null              -> CheckoutEligibility.Blocked(Reason.PaymentInFlight)
+                cart.total > account.limit    -> CheckoutEligibility.Blocked(Reason.OverLimit(account.limit))
+                else                          -> CheckoutEligibility.Allowed
+            }
+        }.distinctUntilChanged()
+}
 ```
 
-### 🧠 Misconceptions
+This is testable with three fakes and no Android runtime, and the rule exists once for the phone app, the Wear app, and the checkout widget.
 
-- Everyone believes **Domain layer and use cases** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- Every screen must have a use case; actually use cases earn their keep when they compose multiple repositories, validate input, or centralize business rules — a single-repository delegation is a file with zero benefit.
-- Use cases improve testability automatically; actually they improve testability only when they contain real business logic — delegating `repo.user(id)` adds no testable surface.
+```kotlin
+// 🟢 Right — a use case that owns CPU work therefore owns its dispatcher.
+class BuildAnnualReportUseCase @Inject constructor(
+    private val transactions: TransactionRepository,
+    @Dispatcher(Default) private val default: CoroutineDispatcher,
+) {
+    suspend operator fun invoke(year: Year): AnnualReport = withContext(default) {
+        transactions.forYear(year).fold(AnnualReport.empty(), AnnualReport::accumulate)
+    }
+}
+```
 
-### ⚠️ Caveats & gotchas
+### 6 · ⚠️ Caveats & gotchas
+- **One interface per use case is almost always wrong.** Interfaces exist for substitution; a use case with one implementation and a fake in tests is better served by making the *repository* the seam and using the real use case in tests.
+- **Use cases must not hold state.** A `var` in a use case that is `@Singleton`-scoped becomes shared mutable state across screens — one of the hardest bugs to find because nothing in the type says "shared".
+- **`operator fun invoke` returning `Flow` hides the dispatcher.** `flowOn` must be applied where the expensive work is, and `flowOn` only affects *upstream* operators — placing it at the end of a chain does nothing for downstream collectors.
+- **Do not put `Context` in the domain layer** to "just read a string resource". Return a typed reason (`Reason.OverLimit(limit)`) and let the UI layer resolve strings — this is also what makes the rule reusable on Wear and in tests.
+- **A domain layer that only forwards** makes ViewModels *harder* to read, because tracing a value now requires two extra file hops.
 
-- A use case that only calls `repo.user(id)` and returns the result adds a class, an interface, a test file, and a DI binding with no architectural value — omit it.
-- Threading responsibility must be explicit: if the use case is main-safe it must `flowOn` or dispatch internally; relying on the repository silently being main-safe is an undocumented contract.
-- One interface per use case multiplies file count dramatically; skip the interface unless there is a real substitution or test-injection need.
-- Use cases returning `Flow` must not perform heavy computation on the collector's dispatcher; they should `flowOn(ioDispatcher)` or delegate to a repository that already does so.
+### 7 · 🧠 Misconceptions
+- **"Clean Architecture requires use cases for everything."** Google's guidance calls the domain layer optional and describes it as beneficial for complex or repeated business logic. One-to-one wrapping is explicitly not the goal.
+- **"Use cases improve testability."** They improve testability *of logic they contain*. Wrapping a repository call moves the same test one file over.
+- **"Use cases enforce the dependency rule."** The Gradle module boundary enforces it. A `domain` *package* inside `:app` enforces nothing — see [Dependency direction](#dependency-direction-and-layering-rules).
+- **"The domain layer should define the repository interfaces."** That is a Clean-Architecture convention (dependency inversion at the data boundary), not Google's. Google's guidance has the domain layer depend on the data layer directly. Both work; pick one and be consistent, because mixing them produces two interface hierarchies for the same repository.
 
-### ✅❌ Pros & cons
+### 8 · ✅❌ Pros & cons
 
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Reusable business logic isolated in pure Kotlin | Adds classes/files even for simple pass-through cases |
-| `operator fun invoke` is ergonomic | Looks like magic to developers unfamiliar with the pattern |
-| Combining repositories is safe here | Threading contract still needs explicit documentation |
-| Main-safe abstraction possible for easy testing | Overhead vs. calling the repository directly from ViewModel |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
+| Dimension | ✅ Benefit | ❌ Cost |
 |---|---|---|
-| Operation composes two or more repositories | Single-repository read with no transformation | Call repository from ViewModel directly |
-| Business rule shared across multiple features | Per-screen unique logic with no reuse | ViewModel |
-| Input validation or conditional branching | Read-only data fetch with no logic | Repository `Flow` or `suspend fun` |
-| Operation has multiple distinct failure modes | Display-only, no business rules | Repository method exposed to ViewModel |
+| Reuse | One rule, N callers (phone/Wear/widget/worker) | Zero benefit at N = 1 |
+| Test speed | Pure JVM, no Robolectric, no Android runtime | Only if you keep it Android-free |
+| ViewModel size | Orchestration moves out; VM becomes state production only | Two extra hops when reading unfamiliar code |
+| Build time | A pure-Kotlin `:core:domain` compiles fast and in parallel | Another module: configuration + DI wiring |
+| KMP readiness | Pure Kotlin moves to `commonMain` unchanged | Requires discipline about `java.time`, `java.util` |
+| DI | One `@Inject constructor`, no module needed | One binding per use case; hundreds of them add up in KSP time |
 
-### Topic-specific advanced notes
+### 9 · 🎯 When to use / avoid
 
-- Use cases should name product operations like `CanStartCheckout`, not generic `UserUseCase`.
-- Threading responsibility must be documented: use case main-safe or repository main-safe.
-- Do not create one interface per use case unless variation exists.
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| The operation combines ≥2 repositories | Single repository read with no transformation | Call the repository from the ViewModel |
+| The rule has ≥2 callers (screen + worker + widget) | One screen owns it entirely | A private function in the ViewModel |
+| The rule has multiple named failure reasons | The only outcome is success or an exception | Repository returning a domain model |
+| The logic is CPU-heavy and needs its own dispatcher | It is pure mapping | An extension function in the data module |
+| You want it shared with a KMP target | The team has no KMP plans | Keep it in the feature module |
 
-### 📚 References
+### 10 · 🔍 How to observe it
+- **Count the forwarders:** `rg -l "class \w+UseCase" --glob '*.kt' | xargs rg -c "repository\.\w+\(.*\)$"` — a use case whose body is a single delegation line is a candidate for deletion.
+- **Prove purity mechanically:** an architecture test asserting no file under `domain` imports `android.` or `androidx.compose.` (see the Konsist example in [Dependency direction](#dependency-direction-and-layering-rules)).
+- **Measure the test suite:** domain tests should run at JVM speed. If `:core:domain`'s test task pulls in Robolectric, purity has already leaked.
+- **Watch DI processing time:** `./gradlew :app:kspDebugKotlin --scan` — a few hundred trivial use cases show up as measurable annotation-processing time.
 
+### 11 · 📚 References
 - Domain layer: <https://developer.android.com/topic/architecture/domain-layer>
+- Architecture recommendations (domain layer is "optional"): <https://developer.android.com/topic/architecture/recommendations>
+- Introductory treatment: [sibling guide · Use Case (Interactor)](https://github.com/sachin2dehury/android-design-patterns/blob/main/06-architectural-patterns.md#use-case-interactor)
 
 ---
 
 ## Data mapping
 
-**In one line:** ✅ DTO ↔ domain ↔ UI models are often right because contracts evolve independently.
+### 1 · In one line
+✅ Network DTO, domain model, and UI model are three types because they change for three different reasons and on three different schedules — collapse them only when you genuinely own all three ends.
 
-### The problem it solves
+### 2 · The problem it solves
+Sharing one class across all layers means every change ripples everywhere:
 
-Server contracts, database schemas, and presentation needs change at different speeds.
+- The backend renames `user_name` → `displayName`. Without a boundary, the rename reaches a Composable, a Room `@ColumnInfo`, and a test fixture.
+- Room needs `@Entity` + a no-arg-constructible shape; `kotlinx.serialization` needs `@Serializable` with nullable fields for a tolerant parser; Compose wants non-null, pre-formatted, stable values. One class satisfying all three is annotated four ways and nullable everywhere, pushing `?:` fallbacks into the UI.
+- A DTO leaking through a module's public API turns a backend field addition into an ABI change (see [`api` vs `implementation`](#api-vs-implementation)).
 
-### Why it was designed this way
+### 3 · Why it was designed this way
+The three models correspond to three **contracts with different owners**:
 
-Mapping absorbs fragmentation and backend/schema changes without leaking `@SerialName`, Room annotations, or formatted text across layers.
+| Model | Owner | Changes when | Shape requirement |
+|---|---|---|---|
+| **DTO** | The backend team | The API version changes | Tolerant: nullable fields, unknown-key tolerance, wire names |
+| **Entity** | Your data team | The local schema changes (needs a migration) | Room-compatible, indexed, normalised |
+| **Domain model** | Product logic | The business rule changes | Non-null, value classes, no framework annotations |
+| **UI model** | The screen | The design changes | Pre-formatted strings, resolved colours/icons, Compose-stable |
 
-### 🏗️ How it works internally
+Nullability is the clearest example: `NetworkUser.name: String?` is honest about the wire. `User.displayName: String` is honest about the domain — the mapper is where the decision "what do we show for a user with no name" is made **once**.
 
-Keep network/local models internal; map at boundaries; avoid reflective generic mappers in hot paths.
+### 4 · 🏗️ How it works internally
+Mappers are ordinary extension functions; there is no framework and there should not be one.
 
-### Example
+- **Direction matters for visibility.** `internal fun NetworkUser.asEntity()` lives in the data module and is invisible outside it. `fun ArticleEntity.asDomainModel()` is public because the domain model is public. This is what keeps the DTO out of the ABI.
+- **Where mapping runs is a performance decision.** Mapping N rows allocates N objects. Do it once per emission on the IO dispatcher (`.map { }.flowOn(io)`), never inside a `LazyColumn` item lambda — that puts allocation on the frame path.
+- **Reflection-based generic mappers (`ModelMapper`-style) are a real cost** on Android: reflection is slow, R8 cannot see through it (so you need keep rules, growing the APK), and errors move from compile time to runtime. Extension functions cost nothing at runtime and are checked by the compiler.
+
+### 5 · Example
 
 ```kotlin
-// 🔴 Wrong
-@Composable fun UserCard(dto: NetworkUser){ Text(dto.user_name ?: "") }
+// 🔴 Wrong — one class, four responsibilities, nullable everywhere.
+@Serializable
+@Entity(tableName = "users")
+data class User(
+    @PrimaryKey @SerialName("id") val id: String,
+    @SerialName("user_name") val userName: String? = null,
+    @SerialName("avatar_url") val avatarUrl: String? = null,
+    @SerialName("created_at") val createdAt: String? = null,   // ISO string, parsed in the UI
+)
+
+@Composable
+fun UserCard(user: User) {
+    Text(user.userName ?: "")                                   // wire nullability reached the UI
+    Text(user.createdAt?.let(::formatDate) ?: "")               // parsing on the frame path
+}
 ```
 
 ```kotlin
-// 🟢 Right
-internal fun NetworkUser.asEntity()=UserEntity(id=id, name=name.orEmpty())
-fun UserEntity.asExternalModel()=User(id=UserId(id), displayName=name)
+// 🟢 Right — three types, three boundaries, one place per decision.
+
+// :core:network — internal to the module. Tolerant of the wire.
+@Serializable
+internal data class NetworkUser(
+    val id: String,
+    @SerialName("user_name") val userName: String? = null,
+    @SerialName("avatar_url") val avatarUrl: String? = null,
+    @SerialName("created_at") val createdAt: Instant? = null,
+)
+
+// :core:database — internal. Shaped for storage and indexing.
+@Entity(tableName = "users", indices = [Index("display_name")])
+internal data class UserEntity(
+    @PrimaryKey val id: String,
+    @ColumnInfo(name = "display_name") val displayName: String,
+    @ColumnInfo(name = "avatar_url") val avatarUrl: String?,
+    @ColumnInfo(name = "created_at") val createdAt: Instant,
+)
+
+// The "unknown name" decision is made exactly once, here.
+internal fun NetworkUser.asEntity(fallbackName: String): UserEntity = UserEntity(
+    id = id,
+    displayName = userName?.takeIf(String::isNotBlank) ?: fallbackName,
+    avatarUrl = avatarUrl,
+    createdAt = createdAt ?: Instant.DISTANT_PAST,
+)
+
+// :core:model — public, pure Kotlin, non-null, value classes.
+data class User(val id: UserId, val displayName: String, val avatar: AvatarUrl?, val joined: Instant)
+
+fun UserEntity.asDomainModel(): User =
+    User(UserId(id), displayName, avatarUrl?.let(::AvatarUrl), createdAt)
+
+// :feature:profile — UI model. Pre-formatted; nothing to compute during composition.
+@Immutable
+data class UserUiModel(val id: UserId, val displayName: String, val avatar: AvatarUrl?, val joinedLabel: String)
+
+fun User.asUiModel(formatter: DateFormatter): UserUiModel =
+    UserUiModel(id, displayName, avatar, formatter.relative(joined))
 ```
 
-### 🧠 Misconceptions
+**When three is over-engineering:** if the DTO, the entity and the UI model would be *field-for-field identical* and you control the backend, two is fine (DTO ↔ domain, UI reads domain). Adding a UI model whose mapper is `copy()` is pure ceremony. The trigger for splitting is a *divergence you can name*: a formatted string, a resolved icon, a nullability decision, or an annotation that does not belong.
 
-- Everyone believes **Data mapping** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
+### 6 · ⚠️ Caveats & gotchas
+- **A DTO leaking through a public signature is an ABI leak.** `fun feed(): Flow<List<NetworkArticle>>` makes every backend field addition recompile every consumer. Keep DTOs `internal`.
+- **`internal` is *module*-scoped.** In a 200-file `:app` module it protects nothing. It becomes a real boundary only once the module is small (this is one of the underrated reasons to modularize).
+- **Mapping in the UI layer defeats the purpose.** `articles.map { it.asUiModel() }` inside a Composable body re-allocates the whole list on every recomposition. Map in the ViewModel, above `stateIn`.
+- **`Instant`/`LocalDate` in domain models:** `java.time` requires desugaring below API 26 and is not KMP-portable. `kotlinx-datetime` avoids both.
+- **Bidirectional mappers are usually a smell.** You rarely need `UiModel → DTO`; if you do, the write path should take a domain command, not a reversed UI model.
+- **Do not test mappers exhaustively.** A mapper test that asserts field-by-field equality duplicates the mapper. Test the *decisions* (the fallback, the nullability collapse, the formatting).
 
-### Topic-specific advanced notes
+### 7 · 🧠 Misconceptions
+- **"Three models means three times the code."** It means three small data classes and two ~10-line functions. The alternative is `?:` fallbacks scattered across every screen.
+- **"Value classes make mapping free."** `@JvmInline value class UserId(val value: String)` is unboxed **only** when it is not used as a generic type argument, nullable, or in a `when` over a supertype. `List<UserId>` boxes every element.
+- **"A mapping library saves time."** Reflection-based mappers cost runtime performance, R8 keep rules, and compile-time safety. Extension functions are checked by the compiler and free at runtime.
+- **"The UI model must exist for every screen."** It must exist where the UI needs something the domain model should not carry — a formatted date, a resolved drawable, a computed accessibility label.
 
-- Three models are overkill only when contracts truly evolve together.
-- DTO and entity types should usually be `internal` to data modules.
-- Mapping allocation matters in hot paths; page and map at boundaries.
+### 8 · ✅❌ Pros & cons
 
-### 📚 References
+| Dimension | ✅ Benefit | ❌ Cost |
+|---|---|---|
+| Change isolation | Backend rename stops at one function | Two extra files per entity |
+| Nullability | Wire-nullability collapses once, at a named place | The fallback decision must actually be made |
+| ABI stability | DTOs stay `internal`; consumers don't recompile on wire changes | Only true if the module is small enough for `internal` to matter |
+| Frame time | UI reads pre-formatted fields | One allocation per row per emission upstream |
+| Compose | UI models can be `@Immutable` and stable | Domain models with `List` fields may not be |
+| KMP | Domain model moves to `commonMain` | Requires kotlinx-datetime instead of `java.time` |
 
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| Backend is owned by another team / versioned | You own both ends and shapes are identical | DTO ↔ domain only (two models) |
+| The UI needs formatted or resolved values | The UI renders raw domain fields | Read the domain model directly in the UI |
+| The module publishes a public API | It's a single-module app | Package boundaries, `internal` where possible |
+| Room entity needs indices/normalisation the domain doesn't | The entity *is* the domain shape | One entity doubling as the domain model, documented |
+
+### 10 · 🔍 How to observe it
+- **Find leaks:** `rg "fun .*: .*(Dto|NetworkResponse|Entity)" --glob '*.kt' --glob '!**/internal/**'` — any public signature returning a DTO or entity is an ABI leak.
+- **Confirm `internal` is doing work:** delete a DTO's `internal` modifier and run `./gradlew assembleDebug`; if nothing outside the module breaks, the boundary was fine — if something does, you found a leak.
+- **Allocation cost:** Android Studio Memory Profiler, record an allocation trace while scrolling. Mapper allocations should appear on a background thread, never inside `Compose:recompose`.
+- **Frame-path check:** Perfetto trace — search for your mapper's class in the main-thread slices. It should not appear.
+
+### 11 · 📚 References
 - Offline-first model guidance: <https://developer.android.com/topic/architecture/data-layer/offline-first>
-- Room entities: <https://developer.android.com/training/data-storage/room/defining-data>
+- Data layer overview: <https://developer.android.com/topic/architecture/data-layer>
+- Kotlin visibility modifiers (`internal` is module-scoped): <https://kotlinlang.org/docs/visibility-modifiers.html>
+- Cross-link: [12 · Networking, Serialization & Images](12-networking-serialization-images.md) · [11 · Data & Persistence](11-data-and-persistence.md)
 
 ---
 
-## Dependency direction and enforcement
+## Dependency direction and layering rules
 
-**In one line:** ✅ Architecture is real only when the build or CI rejects illegal edges.
+### 1 · In one line
+✅ A layering rule that only exists in a diagram is a suggestion; make it a **build failure** using Gradle module boundaries, Kotlin `internal`, custom lint, and Konsist/ArchUnit-style tests — in that order of strength.
 
-### The problem it solves
+### 2 · The problem it solves
+Every codebase has an architecture document that stopped being true. The mechanism is always the same: a deadline, a "temporary" import, a code review that focused on the feature. Six months later `:core:database` imports a Composable and nobody can say when.
 
-Folders and diagrams decay under delivery pressure.
+Package-level layering (`com.app.ui`, `com.app.domain`, `com.app.data` inside one module) provides **zero** enforcement — Kotlin has no package-private and `internal` is module-wide, so any class can import any other.
 
-### Why it was designed this way
+### 3 · Why it was designed this way
+The four mechanisms differ in *when* they fail and *how hard*:
 
-Gradle dependencies, Kotlin `internal`, custom lint, Konsist, and ArchUnit-style tests turn architecture into a mechanical rule.
+| Mechanism | Fails at | Strength | Cost |
+|---|---|---|---|
+| Gradle module graph | Configuration/compile time | 🔒 Absolute — an undeclared dependency simply does not compile | Requires actually splitting modules |
+| Kotlin `internal` | Compile time | Strong within a module boundary | Useless in a large module |
+| Custom lint rule | Compile time (or CI with `lintRelease`) | Strong; can be `FATAL` | Writing a UAST detector is real work |
+| Konsist / ArchUnit test | Test time | Medium — a skipped test skips the rule | Cheapest to write; runs in `:app:test` |
 
-### 🏗️ How it works internally
+Gradle's is strongest because it is not a *check* at all — it is a consequence of the compile classpath. `:core:database` cannot import a Composable because Compose is not on its classpath.
 
-`api` exposes ABI to consumers; `implementation` hides it and reduces compile classpaths. ABI changes trigger broader recompilation.
+### 4 · 🏗️ How it works internally
+- **`implementation` vs `api`** decides what lands on a consumer's *compile* classpath. `implementation(project(":core:network"))` puts `:core:network` on the runtime classpath but **not** on consumers' compile classpaths, so a feature module physically cannot type the name `NetworkArticle`. This is the enforcement mechanism, not a convention. (Details in [`api` vs `implementation`](#api-vs-implementation).)
+- **`internal`** is compiled to `public` JVM bytecode with a name-mangled suffix (`foo$module_name`), so it is enforced by the *Kotlin compiler* using module metadata, not by the JVM. Java code in the same compilation can still see it, and reflection can always reach it.
+- **Custom lint** operates on UAST after parsing; a `Detector` with `getApplicableUastTypes()` can flag an import or a call. Registered via an `IssueRegistry` in a separate `com.android.lint` module and consumed with `lintChecks(project(":lint"))`. Now in Android ships exactly this (`:lint` with `DesignSystemDetector` and `TestMethodNameDetector`).
+- **Konsist/ArchUnit** parse sources (Konsist) or bytecode (ArchUnit) inside a JUnit test and assert structural predicates.
 
-### Example
+### 5 · Example — one rule, four ways
 
-```kotlin
-// 🔴 Wrong
-dependencies { implementation(project(":feature:profile")) } // feature cycle risk
-```
-
-```kotlin
-// 🟢 Right
-dependencies { implementation(project(":core:navigation-api")) } // shared contract, app wires implementations
-```
-
-### 🧠 Misconceptions
-
-- Everyone believes **Dependency direction and enforcement** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-
-### Topic-specific advanced notes
-
-- Use `implementation` by default; every `api` is an architecture decision.
-- Kotlin `internal` is module-scoped; huge modules make it weak.
-- Custom lint catches issues earlier; architecture tests are easier to start.
-
-### 📚 References
-
-- Modularization: <https://developer.android.com/topic/modularization>
-- Gradle Java Library: <https://docs.gradle.org/current/userguide/java_library_plugin.html>
-- Konsist: <https://github.com/LemonAppDev/konsist>
-
----
-
-## Modularization
-
-**In one line:** ✅ Modularization is a build, ownership, and delivery tool, not folder organization.
-
-### The problem it solves
-
-Monoliths slow builds, reviews, ownership, feature isolation, and optional delivery.
-
-### Why it was designed this way
-
-Gradle can compile/cache/test modules independently; teams can own APIs; Play can deliver feature splits.
-
-### 🏗️ How it works internally
-
-A multi-module app is a DAG; too many modules add configuration tax; convention plugins live in `build-logic` (details in [16](16-gradle-build-r8-delivery.md)).
-
-### Example
+**The rule:** *the domain layer must not depend on Android.*
 
 ```kotlin
-// 🔴 Wrong
-// :feature:checkout -> :feature:profile -> :feature:checkout
+// (1) 🔒 Strongest — make it impossible. :core:domain is a JVM library, not an Android library.
+// core/domain/build.gradle.kts
+plugins { alias(libs.plugins.nowinandroid.jvm.library) }   // NOT com.android.library
+dependencies {
+    api(projects.core.model)
+    implementation(projects.core.data)
+}
+// There is no android.jar on this module's compile classpath.
+// `import android.content.Context` is a compile error, not a review comment.
 ```
 
 ```kotlin
-// 🟢 Right
-// :app -> :feature:* ; :feature:* -> :core:* ; :build-logic provides convention plugins
-```
+// (2) Konsist test — cheap, covers rules Gradle can't express (e.g. "ViewModels must not be public").
+class ArchitectureTest {
 
-### 🧠 Misconceptions
+    @Test fun `domain layer has no android dependencies`() {
+        Konsist.scopeFromProject()
+            .files
+            .filter { "/core/domain/" in it.path }
+            .assertFalse { file ->
+                file.imports.any {
+                    it.name.startsWith("android.") || it.name.startsWith("androidx.compose.")
+                }
+            }
+    }
 
-- Everyone believes **Modularization** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
+    @Test fun `repositories never return Android types`() {
+        Konsist.scopeFromProject()
+            .interfaces()
+            .withNameEndingWith("Repository")
+            .functions()
+            .assertFalse { fn ->
+                fn.returnType?.name.orEmpty().let {
+                    it.startsWith("Cursor") || it.startsWith("Uri") || it.startsWith("LiveData")
+                }
+            }
+    }
 
-### Topic-specific advanced notes
-
-- NowInAndroid-style `app`, `feature:*`, `core:*`, `build-logic` is a strong default.
-- Modularization costs include Gradle configuration, navigation indirection, DI plumbing, duplicated abstractions, and refactoring friction.
-- Measure with `--scan`, `--profile`, dependency graph tools, and gradle-doctor.
-
-### 🔬 Cross-feature navigation cycle: problem and three fixes
-
-**The broken graph** — `:feature:search` needs to open the detail screen owned by `:feature:item`:
-
-```
-// 🔴 Broken: cycle
-:feature:search  ──depends on──►  :feature:item
-:feature:item    ──depends on──►  :feature:search   ← Gradle rejects this
-```
-
-The build fails: `Circular dependency between the following tasks`. Even a one-way dependency (`:feature:search → :feature:item`) is wrong for large teams because it prevents independent delivery and testing.
-
-**Fix 1 — Navigation contract in a core module (recommended for most cases)**
-
-Extract a route contract that both features depend on:
-
-```
-// Module graph after Fix 1
-:app
- ├── :feature:search   ──► :core:navigation
- └── :feature:item     ──► :core:navigation
-
-// :core:navigation contains only:
-sealed class AppDestination(val route: String) {
-    data class ItemDetail(val itemId: String) :
-        AppDestination("item/{itemId}")
+    @Test fun `no feature module depends on another feature implementation`() {
+        Konsist.scopeFromProject()
+            .files
+            .filter { "/feature/" in it.path && "/impl/" in it.path }
+            .assertFalse { file ->
+                val ownFeature = file.path.substringAfter("/feature/").substringBefore('/')
+                file.imports.any { import ->
+                    import.name.contains(".feature.") &&
+                        import.name.contains(".impl.") &&
+                        !import.name.contains(".feature.$ownFeature.")
+                }
+            }
+    }
 }
 ```
 
-`:feature:search` navigates via `navController.navigate(AppDestination.ItemDetail(id).route)`.  
-`:feature:item` registers its NavGraph entry from its own composable.  
-Neither feature imports the other — the contract lives in `:core:navigation`.
-
-**Fix 2 — DI multibindings (for plugin-style feature registration)**
-
-Each feature contributes a `NavigationDestination` into a `Set` multibinding. The `:app` module collects all contributions and builds the `NavHost`:
-
 ```kotlin
-// :feature:item
-@Module @InstallIn(SingletonComponent::class)
-abstract class ItemNavModule {
-    @Binds @IntoSet
-    abstract fun bindItemNav(impl: ItemNavigationDestination): NavigationDestination
-}
-
-// :app — collects all destinations
-class MainActivity @Inject constructor(
-    private val destinations: Set<@JvmSuppressWildcards NavigationDestination>
+// (3) A lint rule for something no test can see — e.g. a public MutableStateFlow.
+// :lint module, registered via IssueRegistry and applied with lintChecks(project(":lint")).
+val PublicMutableStateFlowIssue: Issue = Issue.create(
+    id = "PublicMutableStateFlow",
+    briefDescription = "MutableStateFlow must not be exposed publicly",
+    explanation = "Expose StateFlow via asStateFlow(); a public MutableStateFlow lets any caller write screen state.",
+    category = Category.CORRECTNESS,
+    priority = 8,
+    severity = Severity.ERROR,          // set FATAL to fail release builds
+    implementation = Implementation(MutableStateFlowDetector::class.java, Scope.JAVA_FILE_SCOPE),
 )
 ```
+> 🟡 *Lint's `Detector` API changes between AGP versions; verify the `Implementation`/`Scope` constructor against the AGP 9.3 lint API before copying.*
 
-Module graph: every `:feature:*` → `:core:navigation`; `:app` depends on all `:feature:*` and assembles the graph.
-
-**Fix 3 — Shared key module (for deep-link strings / route constants only)**
-
-If the only coupling is a string route constant, extract a tiny `:core:navigation-keys` module with no logic, only `const val` route strings. Both features depend on this module. Avoid this for anything more than constants; it degrades into an untyped stringly-typed API.
-
-**Before / after module graph (Fix 1)**
-
-```
-Before (broken):
-:app → :feature:search → :feature:item → :feature:search  ← CYCLE
-
-After:
-:app
- ├── :feature:search → :core:navigation
- ├── :feature:item   → :core:navigation
- └── :core:navigation (no feature dependencies)
+```kotlin
+// (4) Weakest but instant — a CI grep. Use only as a stopgap while writing the real rule.
+// ./gradlew :app:konsistTest  is better; this catches the same thing in 200 ms.
+// rg -n "import android\." core/domain/src && exit 1
 ```
 
-Rule: features may only depend on `core:*` modules. Any time two features need to communicate, the contract moves down to a core module.
+**Choosing:** if the rule can be expressed as "these two modules must not see each other", use Gradle. If it is "this *kind* of declaration is banned", use lint or Konsist. Never write a rule you cannot fail a build on.
 
-### 📚 References
+### 6 · ⚠️ Caveats & gotchas
+- **`internal` does not cross the `test` source set boundary in the way people expect** — Kotlin treats a module's test compilation as a "friend", so tests *can* see `internal`. That is intended, but it means a test passing is not evidence that a boundary holds for production consumers.
+- **`api` silently undoes Gradle enforcement.** One `api(project(":core:network"))` in a convention plugin puts network types on every feature's compile classpath — and nobody will notice, because everything still compiles.
+- **Konsist/ArchUnit tests must actually run in CI.** A rule in `:app:test` that CI skips because it only runs `:app:testDebugUnitTest` on changed modules is a rule that does not exist.
+- **Custom lint checks are version-fragile.** They compile against the lint API, which is not stable across AGP majors; budget for maintenance.
+- **Enforcement without a documented rationale gets deleted.** Every rule needs a one-line comment saying which failure it prevents, or the next engineer will `@Suppress` it.
+- **Java sources in a Kotlin module bypass `internal`** entirely (the mangled name is `public` on the JVM).
 
-- Android modularization: <https://developer.android.com/topic/modularization>
-- Now in Android: <https://github.com/android/nowinandroid>
-- Cross-link: [16 · Gradle, Build, R8 & App Delivery](16-gradle-build-r8-delivery.md)
+### 7 · 🧠 Misconceptions
+- **"Package structure enforces layering."** Kotlin has no package-private. `com.app.data.internal.NetworkArticle` is importable from anywhere in the module.
+- **"Clean Architecture's dependency rule requires interfaces in the domain layer."** That is one way to invert a dependency. Gradle module direction achieves the same thing without an interface, and Google's guidance takes that route.
+- **"ArchUnit is for Java only."** ArchUnit analyses bytecode, so it works on Kotlin — but Kotlin-specific concepts (`internal`, extension functions, `data class`) are clearer in Konsist, which parses Kotlin sources.
+- **"If the module graph is acyclic, the architecture is fine."** Acyclic says nothing about *direction*. `:core:database → :feature:profile` is acyclic and catastrophic.
+
+### 8 · ✅❌ Pros & cons
+
+| Dimension | Gradle boundaries | `internal` | Custom lint | Konsist/ArchUnit |
+|---|---|---|---|---|
+| Enforcement strength | 🔒 Absolute | Strong in small modules | Strong (can be FATAL) | Medium (skippable) |
+| Setup cost | High (module split) | Zero | High (UAST detector + tests) | Low (one test file) |
+| Build-time cost | ✅ Negative (parallelism) | Zero | Adds a lint task | Adds a test task (seconds) |
+| Feedback latency | Compile | Compile | Compile / CI | Test run |
+| Expressiveness | Only "who may see whom" | Only "visible outside module" | Anything in the AST | Anything in the source structure |
+| Maintenance | Low | Low | 🟠 Breaks on AGP upgrades | Low |
+
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| Gradle boundaries — the rule is "X must not see Y" | You have one module and cannot split yet | Konsist test on package paths |
+| `internal` — hiding DTOs/entities inside a data module | The module has 300 files | Split the module first |
+| Custom lint — banning an API or a declaration shape, repo-wide | The team has no lint ownership | Konsist test |
+| Konsist/ArchUnit — naming, structure, import rules | The rule is expressible as a module boundary | Gradle |
+| CI grep — 🔺 emergency stopgap only | Anything permanent | Any of the above |
+
+### 10 · 🔍 How to observe it
+- **See the real compile classpath:** `./gradlew :feature:search:impl:dependencies --configuration debugCompileClasspath` — anything listed here is something that module can import. Surprises here are `api` leaks.
+- **Find who pulled a dependency in:** `./gradlew :app:dependencyInsight --configuration debugRuntimeClasspath --dependency okhttp`.
+- **Confirm the module type:** if `:core:domain` has an `android { }` block, `android.jar` is on its classpath and rule (1) above is not in force.
+- **Run the rules:** `./gradlew konsistTest lintDebug` in CI, on every PR, on the whole project — not only on changed modules.
+
+### 11 · 📚 References
+- Gradle Java Library plugin (`api` vs `implementation` semantics): <https://docs.gradle.org/current/userguide/java_library_plugin.html>
+- Android dependency configurations: <https://developer.android.com/build/dependencies>
+- Custom lint checks: <https://developer.android.com/studio/write/lint>
+- Konsist: <https://github.com/LemonAppDev/konsist>
+- ArchUnit: <https://www.archunit.org/>
+- Kotlin visibility modifiers: <https://kotlinlang.org/docs/visibility-modifiers.html>
 
 ---
 
-## Dynamic feature modules / Play Feature Delivery
+## Why modularize
 
-**In one line:** 🟠 Dynamic features reduce initial download for specific apps but add runtime and testing complexity.
+### 1 · In one line
+🟠 Modularization buys **parallel + incremental compilation, ownership boundaries, and optional delivery** — and charges you Gradle configuration time, navigation indirection, DI plumbing, and refactoring friction. It is a build-and-team decision, not a code-cleanliness decision.
 
-### The problem it solves
+### 2 · The problem it solves
+A single-module app has a specific, measurable pathology: **every source change recompiles the whole module.** Kotlin's incremental compiler helps within a module, but the compilation task itself is one unit of work on one worker, so a 4,000-file `:app` cannot use more than one CPU core for `compileDebugKotlin`. On a 10-core machine that is 90% idle silicon.
 
-Large rare features inflate initial install and conversion cost.
+Three non-build problems arrive with team size:
 
-### Why it was designed this way
+- **Ownership.** With one module, `CODEOWNERS` is per-directory and nothing stops a cross-team import.
+- **Isolation.** A crash in the settings screen is indistinguishable, at build level, from a crash in checkout — the same artifact, the same test task.
+- **Delivery.** Play Feature Delivery operates on modules; you cannot conditionally ship a package.
 
-App Bundles and Play delivery serve split APKs conditionally/on-demand while keeping base install smaller.
+### 3 · Why it was designed this way — the three build-time mechanisms
+This is the part most explanations skip. Modularization speeds builds through **three distinct mechanisms**, and they can each be defeated independently:
 
-### 🏗️ How it works internally
+1. **Parallel execution.** Gradle runs independent tasks concurrently (`org.gradle.parallel=true`, default in recent versions for multi-project builds). Two sibling modules with no dependency between them compile at the same time. **Defeated by** a deep chain: `:app → :feature:a → :feature:b → :core:x` serialises completely. Width beats depth.
+2. **Incremental compilation at module granularity.** Only modules whose inputs changed re-run their compile task. **Defeated by** a change in a widely-depended-upon module.
+3. **ABI-based recompilation avoidance** — the important one. Gradle compares the *compile classpath ABI*, not file timestamps. When `:core:data` recompiles but its public signatures are unchanged, the compile classpath of `:feature:foryou` is byte-identical, so its `compileKotlin` task is `UP-TO-DATE` and skipped entirely. This is why editing a function *body* in a core module can rebuild in seconds while editing its *signature* rebuilds half the app.
 
-Dynamic modules use `com.android.dynamic-feature`, depend on base app, and may be installed via `SplitInstallManager`; code/resources may not exist until delivered.
+Mechanism 3 is what makes modularization pay off in day-to-day editing, and it is entirely destroyed by careless `api` dependencies and by exposing DTOs in public signatures.
 
-### Example
+### 4 · 🏗️ How it works internally
+Gradle's compile avoidance works in two stages:
 
-```kotlin
-// 🔴 Wrong
-Class.forName("com.example.ar.ArActivity") // assumes installed
+- **Classpath normalisation / ABI extraction.** For each jar on the compile classpath, Gradle computes a hash that ignores non-ABI content: private members, method bodies, debug info, resource ordering. Two jars differing only in a method body hash identically.
+- **Up-to-date check.** If the ABI hash of every classpath entry and the source hashes are unchanged, the task is skipped. If the classpath changed but only in "non-ABI" ways, Kotlin's incremental compiler can still do a *partial* recompile rather than a full one.
+
+Kotlin adds a wrinkle: `inline` functions and `const val` are inlined into consumers' bytecode, so changing an inline function body **is** an ABI change. So is adding a default parameter value (it generates a new `$default` bridge). This is why "I only changed a body" sometimes still triggers a wide rebuild.
+
+Configuration cost is the counterweight: every module adds a `build.gradle.kts` to evaluate, a set of configurations to resolve, and variant objects to create. A build with 250 tiny modules can spend more time configuring than compiling — which is exactly what convention plugins and the configuration cache exist to reduce.
+
+### 5 · Example — the same edit, three graph shapes
+
+```text
+Shape A — monolith
+:app  (4,000 files)
+Edit one Composable → compileDebugKotlin recompiles the module. 1 task, 1 core.
+
+Shape B — deep chain (a common bad first attempt)
+:app → :feature:checkout → :feature:cart → :core:data → :core:network
+Edit :core:network's public API → 4 sequential compile tasks. No parallelism at all.
+
+Shape C — wide graph (what you want)
+:app ──┬─ :feature:foryou   ─┐
+       ├─ :feature:search    ├─→ :core:data ─┬─→ :core:database
+       ├─ :feature:bookmarks ┤               └─→ :core:network
+       └─ :feature:settings ─┘        all four features depend on :core:data, not on each other
+Edit :feature:search        → 1 module recompiles; the other 3 are UP-TO-DATE.
+Edit :core:data BODY only   → :core:data recompiles; features are UP-TO-DATE (ABI unchanged).
+Edit :core:data PUBLIC API  → :core:data + 4 features recompile, but the 4 run in PARALLEL.
 ```
 
 ```kotlin
-// 🟢 Right
-SplitInstallRequest.newBuilder().addModule("ar_try_on").build() // observe session, handle failure
+// Making mechanism 3 work: keep the ABI narrow.
+// :core:data/build.gradle.kts
+dependencies {
+    api(projects.core.model)        // ✅ deliberate: domain models ARE this module's vocabulary
+    implementation(projects.core.network)   // ✅ DTOs must not become feature ABI
+    implementation(projects.core.database)  // ✅ entities must not become feature ABI
+}
 ```
 
-### 🧠 Misconceptions
+Now in Android's `settings.gradle.kts` shows the wide shape at production scale: `:app`, six `:feature:*` groups each split into `:api`/`:impl`, ~18 `:core:*` modules, plus `:sync:work`, `:lint`, `:benchmarks` and an included `build-logic` build.
 
-- Everyone believes **Dynamic feature modules / Play Feature Delivery** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
+### 6 · ⚠️ Caveats & gotchas
+- **Modularizing a monolith usually makes the *first* build slower.** More configuration, more tasks, more up-to-date checks. The win is in incremental builds; measure the incremental case, not `clean assembleDebug`.
+- **A deep dependency chain gives you the costs and none of the parallelism.** Depth is the enemy. Aim for `:app → :feature:* → :core:*` (three levels), not seven.
+- **Every module needs a DI setup, a manifest, a namespace, ProGuard consumer rules, and test dependencies.** Without convention plugins this multiplies boilerplate by module count — see [Convention plugins](#convention-plugins-and-build-logic).
+- **Cross-module refactoring is genuinely harder.** "Move this class up a layer" becomes a multi-module change with a `settings.gradle.kts` edit; the IDE helps less.
+- **`internal` becomes stronger, which surfaces latent coupling** — expect a wave of "this was accidentally public" work during the split.
+- **Duplicated abstractions.** Two features that both need a `Money` type will each define one unless someone owns `:core:model`. This is the most common source of `:core:common` junk drawers.
+- **Non-transitive R classes** (default since AGP 8) mean a module can no longer see another module's resources implicitly — good for build speed, but a migration cost on legacy code.
 
-### Topic-specific advanced notes
+### 7 · 🧠 Misconceptions
+- **"More modules = faster builds."** Only if the graph is wide and ABIs are narrow. 150 modules in a chain is slower than one module.
+- **"Modularization is about clean code."** It is about compilation units, ownership units, and delivery units. Clean code is achievable in one module; parallel compilation is not.
+- **"Feature modules must be dynamic feature modules."** No — a `com.android.library` feature module is the normal case. Dynamic delivery is a separate, much heavier decision.
+- **"The build cache makes modularization unnecessary."** The remote build cache helps CI and fresh clones enormously, but a local edit still invalidates its own module; you still want that module to be small.
+- **"You should modularize from day one."** You should modularize when you can name the pressure (build time, ownership, delivery). Splitting before boundaries are known produces modules you will merge back.
 
-- Install-time, on-demand, conditional, and fast-follow delivery solve different product problems.
-- Testing, Context/resource splitting, and SplitCompat are the real-world pain.
-- Verdict: use when install-size win justifies operational tax; otherwise use normal modules plus R8/resource shrinking.
+### 8 · ✅❌ Pros & cons
 
-### 📚 References
+| Dimension | ✅ Benefit | ❌ Cost |
+|---|---|---|
+| Incremental build | Only changed modules + ABI-affected consumers recompile | Clean builds get *slower* (more tasks, more overhead) |
+| Parallelism | N independent modules on N cores | Zero benefit if the graph is a chain |
+| Configuration time | — | ~tens of ms per module per configuration; hundreds of modules is seconds |
+| Ownership | `CODEOWNERS` per module; PRs route automatically | Cross-cutting changes need multiple approvals |
+| Encapsulation | `internal` finally means something | A wave of visibility fixes during the split |
+| Testing | Per-module test tasks; run only what changed | Test fixtures/fakes need their own shared module |
+| Delivery | Prerequisite for Play Feature Delivery | Not free — see dynamic features |
+| Refactoring | Boundaries are explicit | Moving code across modules is a bigger change |
+| Binary size | Neutral (R8 sees everything at assembly) | Slight risk of duplicated utilities |
 
-- Play Feature Delivery: <https://developer.android.com/guide/playcore/feature-delivery>
-- App Bundles: <https://developer.android.com/guide/app-bundle>
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| Incremental build times are measurably hurting the team | A 2-person app that builds in 20 s | Stay monolithic; revisit at pain |
+| Multiple teams own different features | One team, one product area | Package structure + Konsist rules |
+| You need Play Feature Delivery or an SDK artifact | No delivery requirement | Regular library modules |
+| A `:core:*` layer is genuinely reused (design system, network) | The "shared" code is used once | Keep it where it is used |
+| You want `internal` to be a real boundary | The module would still be huge | Split by feature first |
+
+### 10 · 🔍 How to observe it
+- **Baseline honestly:** `./gradlew --profile assembleDebug` gives a task-time HTML report; `./gradlew assembleDebug --scan` (Develocity Build Scan) gives the **critical path**, which is the number that matters for parallelism.
+- **Measure the *incremental* case:** touch one file in a feature module, rebuild, and compare. `clean` builds tell you almost nothing about daily developer experience.
+- **Prove ABI avoidance works:** change a private function body in `:core:data`, rebuild, and confirm the feature modules report `UP-TO-DATE`. If they recompile, you have an `api` leak or an inline function.
+- **Configuration time:** `./gradlew help --scan` isolates configuration from execution. If configuration is >20% of a typical build, you need convention plugins and the configuration cache.
+- **`gradle-doctor`** flags common misconfigurations (dagger/KAPT on the critical path, slow build cache, JVM misconfiguration).
+
+### 11 · 📚 References
+- Guide to Android app modularization: <https://developer.android.com/topic/modularization>
+- Optimize your build speed: <https://developer.android.com/build/optimize-your-build>
+- Gradle performance guide: <https://docs.gradle.org/current/userguide/performance.html>
+- Now in Android modularization journey: <https://github.com/android/nowinandroid/blob/main/docs/ModularizationLearningJourney.md>
+- Cross-link: [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md)
+
+---
+
+## Module topologies
+
+### 1 · In one line
+🟠 By-layer is easy and scales badly; by-feature scales but needs a core layer to avoid duplication; the **Now in Android** convention (`:app` / `:feature:*` / `:core:*` / `build-logic`, with features split into `:api` and `:impl`) is the current production-grade default.
+
+### 2 · The problem it solves
+The first modularization attempt is almost always **by layer**: `:ui`, `:domain`, `:data`. It looks like the architecture diagram and it fails for a specific reason — *every feature change touches every module*. Adding a field to the profile screen edits `:data`, `:domain`, and `:ui`, so three modules recompile and three teams' code is in one PR. You get the costs of modularization with none of the isolation.
+
+**By feature** (`:profile`, `:checkout`, `:search`) fixes that: a profile change touches one module. But without a shared layer, every feature reimplements networking, theming, and models — and features start depending on each other for shared types, which produces cycles.
+
+### 3 · Why it was designed this way
+The NIA convention is by-feature **plus** a horizontal core layer, with one extra idea that solves the cross-feature problem: **each feature is two modules**.
+
+```text
+:feature:topic:api   — navigation keys and the minimum public contract. Tiny. Stable. Serializable.
+:feature:topic:impl  — screens, ViewModels, DI. Depends on :core:*, and on OTHER features' :api only.
+```
+
+The reason this works: `:feature:bookmarks:impl` needs to navigate to a topic, so it depends on `:feature:topic:api` — a module containing (in NIA) a single `@Serializable object`/`data class` implementing `NavKey`. It never sees `:feature:topic:impl`. There is no cycle, and a change to the topic *screen* does not recompile bookmarks.
+
+The `:core:*` layer is deliberately **many small modules**, not one `:core`, because a single core module would be on everyone's critical path and its ABI would change constantly.
+
+### 4 · 🏗️ How it works internally — the real NIA graph
+
+```mermaid
+flowchart TD
+  app[":app"]
+
+  subgraph features["feature modules"]
+    fyi[":feature:foryou:impl"]
+    fyia[":feature:foryou:api"]
+    bmi[":feature:bookmarks:impl"]
+    bma[":feature:bookmarks:api"]
+    tpi[":feature:topic:impl"]
+    tpa[":feature:topic:api"]
+  end
+
+  subgraph cores["core modules"]
+    data[":core:data"]
+    domain[":core:domain"]
+    model[":core:model"]
+    db[":core:database"]
+    net[":core:network"]
+    ds[":core:designsystem"]
+    ui[":core:ui"]
+    nav[":core:navigation"]
+  end
+
+  app --> fyi & bmi & tpi
+  app --> fyia & bma & tpa
+  bmi -->|"navigates to topics"| tpa
+  fyi --> tpa
+  fyi & bmi & tpi --> data
+  fyi & bmi & tpi --> ui
+  fyia & bma & tpa -->|"api(): NavKey is their ABI"| nav
+  ui --> ds
+  ui --> model
+  data --> db & net & model
+  domain --> data & model
+  bl["build-logic (included build)"] -. "convention plugins" .-> app
+  bl -. "convention plugins" .-> features
+  bl -. "convention plugins" .-> cores
+```
+
+Key structural facts, read from the repository:
+
+- `settings.gradle.kts` includes `:app`, `:app-nia-catalog`, `:benchmarks`, ~18 `:core:*` modules, six features each as `:api`/`:impl` (`settings` has only `:impl`), `:lint`, `:sync:work`, `:sync:sync-test`, `:ui-test-hilt-manifest`, and `pluginManagement { includeBuild("build-logic") }`.
+- `AndroidFeatureApiConventionPlugin` applies the library plugin + `kotlinx.serialization` and adds exactly one dependency: `"api"(project(":core:navigation"))`. That `api` is deliberate — a `NavKey` type from `:core:navigation` appears in the api module's public signatures, so it *must* be on consumers' compile classpaths.
+- `AndroidFeatureImplConventionPlugin` applies Hilt and adds `implementation` dependencies on `:core:ui`, `:core:designsystem`, lifecycle-compose, and `androidx.navigation3.runtime`. Nothing is `api`.
+- `feature/bookmarks/impl/build.gradle.kts` declares `implementation(projects.core.data)`, `implementation(projects.feature.bookmarks.api)` and `implementation(projects.feature.topic.api)` — cross-feature, api-only, acyclic.
+
+### 5 · Example — the three topologies compared on one change
+
+**Change:** add a "reading time" field shown on the article card in the For You feed.
+
+```text
+BY LAYER
+:app → :ui → :domain → :data
+Files touched: 3 modules (dto+entity+mapper in :data, model in :domain, card in :ui)
+Modules recompiled: :data, :domain, :ui, :app  — the whole chain, serially.
+PR reviewers: the data owner, the domain owner, the UI owner.
+
+BY FEATURE (no core layer)
+:app → :foryou, :bookmarks, :search
+Files touched: 1 module — but :bookmarks and :search each have their own copy of ArticleCard.
+Modules recompiled: 1. Bug fixed in 1 of 3 copies. Drift.
+
+BY FEATURE + CORE (NowInAndroid)
+:app → :feature:foryou:impl → :core:data, :core:ui
+Files touched: :core:network (dto), :core:database (entity), :core:model (field), :core:ui (card)
+Modules recompiled: those four + every module whose ABI changed (:core:model's did)
+                    …but the feature modules recompile IN PARALLEL.
+PR reviewers: :core owners + the feature owner. Ownership is explicit.
+```
+
+```kotlin
+// The mechanism that keeps features acyclic — a feature's api module is almost empty.
+// feature/bookmarks/api/src/main/kotlin/.../navigation/BookmarksNavKey.kt  (Now in Android)
+@Serializable
+object BookmarksNavKey : NavKey
+```
+
+```kotlin
+// feature/bookmarks/impl — depends on ANOTHER feature's api module, never its impl.
+dependencies {
+    implementation(projects.core.data)
+    implementation(projects.feature.bookmarks.api)
+    implementation(projects.feature.topic.api)     // ← cross-feature navigation, no cycle
+    testImplementation(projects.core.testing)
+}
+```
+
+| Topology | Change locality | Parallelism | Duplication risk | Best for |
+|---|---|---|---|---|
+| **By layer** (`:ui`/`:domain`/`:data`) | ❌ Worst — every change is cross-module | ❌ Chain | Low | Libraries with genuinely layered consumers; small apps |
+| **By feature** only | ✅ Best | ✅ Wide | 🔴 High — no shared home | Small apps, or apps with genuinely independent features |
+| **Feature + core** | ✅ Good | ✅ Wide | Low | The default for production apps |
+| **Feature `:api`/`:impl` + core** | ✅ Good, plus cross-feature isolation | ✅ Widest | Low | Large apps with many cross-feature links |
+
+### 6 · ⚠️ Caveats & gotchas
+- **`:core:common` becomes a junk drawer.** Everything lands there, everything depends on it, and it changes daily — putting it on the critical path of every build. Split by *capability* (`:core:datetime`, `:core:result`) and be willing to delete.
+- **The `:api`/`:impl` split doubles the module count.** Only worth it when cross-feature navigation is common. NIA does it because it has six features that all link to each other.
+- **A feature `:api` module that grows beyond contracts defeats the purpose.** If `:feature:topic:api` gains a repository interface and models, it becomes a second implementation module and its ABI churns.
+- **`:core:ui` vs `:core:designsystem` confusion.** NIA separates them: `designsystem` is theme/atoms with no app knowledge; `ui` has composite components that know about app models. Merging them makes the design system depend on `:core:model`.
+- **Type-safe project accessors (`projects.core.data`)** require `enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")`; they are nicer but generate accessors for every project, so very large builds see a configuration cost.
+- **Do not mirror your architecture diagram in modules.** `:presentation`/`:domain`/`:data` per feature is 3N modules with 3N build files, and every feature change still touches three of them.
+
+### 7 · 🧠 Misconceptions
+- **"By-layer modules enforce Clean Architecture."** They enforce a direction, at the cost of making every change cross-module. The same direction is enforceable inside a feature module with `internal` + Konsist.
+- **"NIA is over-engineered for my app."** Its *shape* (`app`/`feature`/`core` + convention plugins) is appropriate at 10 modules. Its *depth* (18 core modules, `:api`/`:impl` everywhere) is a function of its size. Copy the shape, not the count.
+- **"Each feature needs its own data module."** Data is usually shared across features; that is why `:core:data` exists. A feature-private data module is right only when nothing else reads that data.
+- **"Module count is a quality metric."** It is a cost. The metric is incremental build time and PR review scope.
+
+### 8 · ✅❌ Pros & cons
+
+| Dimension | ✅ Benefit | ❌ Cost |
+|---|---|---|
+| Change locality | Feature edits stay in one module | Cross-cutting model changes touch `:core:model` and everything downstream |
+| Parallelism | Sibling features compile concurrently | Requires `:core:*` to be stable, or everything rebuilds |
+| Ownership | One `CODEOWNERS` line per module | `:core:*` needs an owning team or it rots |
+| Reuse | `:core:designsystem` is used by all features | The temptation to put everything in core |
+| Cross-feature links | `:api` modules make them acyclic | 2× module count for features |
+| Onboarding | The graph documents the app | 40 modules is intimidating on day one |
+
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| Feature + core — most production apps | <5 screens | One module |
+| `:api`/`:impl` per feature — many cross-feature links | Features never navigate to each other | Feature modules + one `:core:navigation` |
+| By-layer — you publish a layered SDK | It's an app | Feature + core |
+| Feature-private data module — data is truly feature-local | Two features read the same data | `:core:data` |
+| A `:core:testing` module with shared fakes | Only one module has tests | `testFixtures` |
+
+### 10 · 🔍 How to observe it
+- **Generate the graph:** the `com.vanniktech.dependency.graph.generator` and `dev.iurysouza.modulegraph` Gradle plugins emit Graphviz/Mermaid graphs. NIA's `build-logic` includes a `Graph.kt` helper that produces its module diagrams.
+- **Read the graph for depth, not size:** the longest path from `:app` to a leaf is your worst-case serial compile. Three is good; seven is a problem.
+- **Find over-central modules:** any module with >70% of all modules depending on it is on everyone's critical path. Its ABI must be frozen or it must be split.
+- **`./gradlew projects`** lists the tree; `./gradlew :app:dependencies --configuration debugCompileClasspath` shows the effective graph including transitive `api` leaks.
+
+### 11 · 📚 References
+- Android modularization patterns (by-layer vs by-feature): <https://developer.android.com/topic/modularization>
+- Now in Android — modularization journey: <https://github.com/android/nowinandroid/blob/main/docs/ModularizationLearningJourney.md>
+- Now in Android — `settings.gradle.kts` (the real module list): <https://github.com/android/nowinandroid/blob/main/settings.gradle.kts>
+- Now in Android — feature api convention plugin: <https://github.com/android/nowinandroid/blob/main/build-logic/convention/src/main/kotlin/AndroidFeatureApiConventionPlugin.kt>
+
+---
+
+## `api` vs `implementation`
+
+### 1 · In one line
+🔴 **Hard rule:** default to `implementation`. Every `api` is a deliberate decision to put another module's types on your consumers' compile classpath — and it is the single biggest lever on multi-module incremental build time.
+
+### 2 · The problem it solves
+Before Gradle 3.4 there was only `compile`, which was transitively visible. Every dependency of every dependency was on your compile classpath. Two consequences:
+
+- **Accidental coupling.** A feature module could `import okhttp3.Interceptor` because something four levels down depended on OkHttp. Nobody declared it; nobody could remove it.
+- **Recompilation storms.** Any ABI change anywhere in the transitive graph invalidated the compile classpath of everything above it. Gradle could not avoid recompiling because it could not know what you used.
+
+`api`/`implementation` (the `java-library` plugin, 2017) split "what I use" from "what I expose".
+
+### 3 · Why it was designed this way
+Gradle's compile avoidance needs to answer one question: *did this consumer's compile classpath change in a way that matters?* That is only answerable if the classpath is **the declared API**, not the whole transitive closure.
+
+With `implementation`, the dependency appears on the **runtime** classpath but not on consumers' **compile** classpath. So:
+
+- A consumer physically cannot reference the type (enforcement, for free).
+- An ABI change in that dependency does not change the consumer's compile classpath, so the consumer's compile task stays `UP-TO-DATE` (speed).
+
+`compileOnly` is the third case: on the compile classpath, **not packaged**. It exists for things the runtime provides — annotation-only artifacts (`javax.annotation`, `@Nullable`), APIs supplied by a container, and platform stubs. Getting it wrong produces `NoClassDefFoundError` at runtime, not a compile error.
+
+### 4 · 🏗️ How it works internally
+Each configuration maps to different Gradle variant attributes:
+
+| Configuration | On consumer's compile classpath | Packaged in the APK/AAR | ABI change invalidates consumers |
+|---|---|---|---|
+| `api` | ✅ Yes (transitively) | ✅ Yes | ✅ Yes — **wide rebuild** |
+| `implementation` | ❌ No | ✅ Yes | ❌ No |
+| `compileOnly` | ✅ Yes (for this module only, non-transitive) | ❌ No | n/a for consumers |
+| `runtimeOnly` | ❌ No | ✅ Yes | n/a |
+
+The Kotlin/Java compiler needs a type on the classpath in exactly three situations, and these are the *only* legitimate reasons for `api`:
+
+1. The type appears in a **public or protected signature** (parameter, return type, property type).
+2. The type is a **supertype** of one of your public types (a consumer must see it to call inherited members).
+3. The type is used in a **public `inline` function body** or a `const val` (it is copied into consumer bytecode).
+
+Everything else — internal fields, private helpers, function bodies — is `implementation`.
+
+### 5 · Example — a worked ABI leak and its fix
+
+```kotlin
+// 🔴 The leak. :core:data exposes a network DTO through a public signature.
+// core/data/build.gradle.kts
+dependencies {
+    api(projects.core.network)          // ← the leak: needed because of the signature below
+}
+
+// core/data/src/main/kotlin/.../ArticlesRepository.kt
+interface ArticlesRepository {
+    fun observeArticles(): Flow<List<NetworkArticle>>    // ← a DTO in a public signature
+}
+```
+
+Now trace the consequence. `:core:network`'s `NetworkArticle` gains one field because the backend added `readingTimeMinutes`:
+
+```text
+NetworkArticle changes (ABI change)
+  → :core:network's ABI hash changes
+  → :core:data's compile classpath changes → :core:data recompiles
+  → because of `api`, :core:network is ALSO on every feature's compile classpath
+  → :feature:foryou:impl, :feature:bookmarks:impl, :feature:search:impl,
+    :feature:topic:impl, :feature:interests:impl, :feature:settings:impl,
+    :app  … all recompile.
+Result: a backend field addition rebuilds the entire app.
+```
+
+```kotlin
+// 🟢 The fix — two changes, and the leak closes.
+// core/data/build.gradle.kts
+dependencies {
+    api(projects.core.model)                 // ✅ deliberate: Article IS this module's vocabulary
+    implementation(projects.core.network)    // ✅ DTOs stay internal to the data layer
+    implementation(projects.core.database)
+}
+
+// core/network — the DTO is now internal to its module.
+@Serializable
+internal data class NetworkArticle(
+    val id: String,
+    val title: String,
+    @SerialName("reading_time_minutes") val readingTimeMinutes: Int? = null,
+)
+
+// core/data — the public signature uses a :core:model type.
+interface ArticlesRepository {
+    fun observeArticles(): Flow<List<Article>>          // ← domain model, stable
+}
+internal fun NetworkArticle.asEntity(): ArticleEntity = /* … */
+```
+
+```text
+NetworkArticle changes again
+  → :core:network recompiles
+  → :core:data recompiles (it depends on it via `implementation`)
+  → :core:data's OWN ABI is unchanged (Article didn't change)
+  → every :feature:* module: UP-TO-DATE. Nothing else compiles.
+Result: two modules instead of eight.
+```
+
+**A legitimate `api`, for contrast** — from Now in Android's feature-api convention plugin:
+
+```kotlin
+class AndroidFeatureApiConventionPlugin : Plugin<Project> {
+    override fun apply(target: Project) = with(target) {
+        apply(plugin = "nowinandroid.android.library")
+        apply(plugin = "org.jetbrains.kotlin.plugin.serialization")
+        dependencies {
+            "api"(project(":core:navigation"))   // ✅ correct: NavKey is a SUPERTYPE of the
+        }                                        //    public keys this module declares.
+    }
+}
+```
+
+`BookmarksNavKey : NavKey` — a consumer that receives a `BookmarksNavKey` must be able to see `NavKey`. Rule 2 above. This is what a justified `api` looks like: one dependency, on a tiny module, with a written reason.
+
+### 6 · ⚠️ Caveats & gotchas
+- **`api` in a convention plugin is invisible and multiplies.** One `api` in a plugin applied to 30 modules is 30 leaks. Review convention plugins as carefully as public APIs.
+- **`compileOnly` failures are runtime failures.** Using `compileOnly` for something actually needed at runtime gives `NoClassDefFoundError` — often only on a code path QA does not hit.
+- **Kotlin `inline` functions leak their bodies.** A public `inline fun` that touches an `implementation` dependency's type **will not compile** for consumers (Kotlin errors with "public-API inline function cannot access non-public-API"). Either make it non-inline or promote the dependency to `api`.
+- **`const val` is inlined into consumers.** Changing its *value* is an ABI change that recompiles consumers even though the signature is identical.
+- **Adding a parameter with a default value is an ABI change.** It emits a new `$default` synthetic. "I only added an optional parameter" still rebuilds consumers.
+- **`api` on an AAR affects your published POM.** For a library, `api` dependencies become `compile`-scope in the POM and are forced on your users; `implementation` becomes `runtime`.
+- **Non-transitive R classes** (AGP 8+ default) mean resources are *not* inherited via `api` either — a module must declare a dependency to use another's resources.
+
+### 7 · 🧠 Misconceptions
+- **"`api` is needed for transitive dependencies to work at runtime."** No. `implementation` dependencies are on the runtime classpath and are packaged. `api` only affects *compile* visibility.
+- **"`implementation` makes the APK smaller."** It does not. Both are packaged; R8 decides what survives. `implementation` affects build time and coupling, not size.
+- **"Changing a function body never recompiles consumers."** True except for `inline` functions, `const val`, and default parameter values.
+- **"If it compiles with `implementation`, the dependency is correctly declared."** Not necessarily — you may be getting the type from a *different* `api` dependency's transitive closure. `dependencies --configuration debugCompileClasspath` tells you the truth.
+- **"`compileOnly` is for optional dependencies."** It is for dependencies *provided by the runtime*. "Optional" usually needs `compileOnly` **plus** a runtime check plus documented behaviour when absent.
+
+### 8 · ✅❌ Pros & cons
+
+| Dimension | `api` | `implementation` | `compileOnly` |
+|---|---|---|---|
+| Consumer compile classpath | Exposed transitively | Hidden | This module only |
+| Incremental build | 🔴 ABI changes cascade | ✅ Cascade stops here | n/a |
+| Enforcement | ❌ Consumers can import anything you expose | ✅ Type is unreachable | n/a |
+| Packaged | ✅ | ✅ | ❌ |
+| Published POM scope (AAR) | `compile` — forced on users | `runtime` | Not published |
+| Correct use | Supertypes, public signatures, inline bodies | Everything else (the default) | Annotations, provided APIs |
+| Failure mode when wrong | Slow builds, hidden coupling | Compile error (loud, cheap to fix) | 🔴 `NoClassDefFoundError` at runtime |
+
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| `api` — the type is in your public signature or is a supertype of your public type | You "might need it later" | `implementation`; promote when the compiler demands it |
+| `api` — a `:core:model` module whose types *are* the vocabulary | A `:core:network` module full of DTOs | `implementation` + map at the boundary |
+| `implementation` — the default for everything | The compiler tells you consumers can't see a type | Reconsider the signature first, then `api` |
+| `compileOnly` — annotation-only artifacts, provided APIs | Anything needed at runtime | `implementation` |
+| `runtimeOnly` — a driver/backend chosen at runtime (e.g. a logging backend) | You reference the type | `implementation` |
+
+### 10 · 🔍 How to observe it
+- **List every `api` in the repo:** `rg -n "^\s*api\(" --glob '*.gradle.kts'`. Each hit needs a comment justifying it. This is a 30-second audit with a large payoff.
+- **See what a module can actually import:** `./gradlew :feature:search:impl:dependencies --configuration debugCompileClasspath`. Anything unexpected in that tree is an `api` leak somewhere below.
+- **Prove the fix:** touch a DTO in `:core:network`, run `./gradlew :app:assembleDebug --console=plain`, and count non-`UP-TO-DATE` `compileDebugKotlin` tasks before and after switching `api` → `implementation`.
+- **Build Scan timeline** (`--scan`) visualises which tasks ran and what the critical path was; an ABI leak shows as a wide band of feature compiles after a core edit.
+- **`./gradlew :app:dependencyInsight --configuration debugCompileClasspath --dependency :core:network`** names the exact module that exposed it.
+
+### 11 · 📚 References
+- Gradle `java-library` plugin — `api` vs `implementation` semantics: <https://docs.gradle.org/current/userguide/java_library_plugin.html>
+- Android dependency configurations: <https://developer.android.com/build/dependencies>
+- Gradle performance / compile avoidance: <https://docs.gradle.org/current/userguide/performance.html>
+- Now in Android's justified `api` usage: <https://github.com/android/nowinandroid/blob/main/build-logic/convention/src/main/kotlin/AndroidFeatureApiConventionPlugin.kt>
+
+---
+
+## Cross-feature navigation without cycles
+
+### 1 · In one line
+✅ `:feature:a` must never depend on `:feature:b` — extract the *destination contract* (a route key) into something both can see, and let the composition root wire the implementations.
+
+### 2 · The problem it solves
+Search results open an item detail screen. The naive implementation:
+
+```kotlin
+// :feature:search
+onResultClick = { navController.navigate(ItemDetailRoute(it.id)) }   // ItemDetailRoute is in :feature:item
+```
+
+That requires `implementation(projects.feature.item)`. Then item detail shows "related searches", which needs `:feature:search`. Gradle fails:
+
+```text
+FAILURE: Build failed with an exception.
+* What went wrong:
+Circular dependency between the following tasks:
+:feature:item:compileDebugKotlin
++--- :feature:search:compileDebugKotlin
+|    \--- :feature:item:compileDebugKotlin (*)
+```
+
+Crucially, **even the one-way version is wrong**: `:feature:search → :feature:item` means the search team cannot build or test without the item team's code, item's ABI changes recompile search, and neither can be delivered independently.
+
+### 3 · Why it was designed this way
+The dependency you actually need is on the **contract** ("there exists a destination identified by an item id"), not on the **implementation** (the Composable, the ViewModel, its repositories). Every solution below is the same move — dependency inversion — differing only in where the contract lives and who resolves it.
+
+The composition root (`:app`) is the one place that legitimately knows every feature, so it is the only place that can wire a contract to an implementation without creating a cycle.
+
+### 4 · 🏗️ How it works internally
+Three shapes, in increasing order of decoupling:
+
+| Fix | Contract lives in | Resolution happens | Feature must know |
+|---|---|---|---|
+| **1. Core navigation contract** | `:core:navigation` (shared by all) | Compile time — the key type is directly referenced | The key type only |
+| **2. DI multibindings** | An interface in `:core:navigation`; features `@IntoSet` their entry providers | Runtime — the DI graph assembles the set | Nothing about other features at all |
+| **3. Feature `:api` module** | `:feature:item:api` (owned by the item team) | Compile time — caller depends on the api module | That feature's api module |
+
+Fix 3 is what Now in Android does, and it is the most scalable: the contract is *owned by the feature that implements it*, so the item team can evolve their own key, and there is still no path to `:impl`.
+
+### 5 · Example — the cycle and all three fixes
+
+```text
+🔴 BEFORE — the rejected graph
+:app
+ ├─► :feature:search ──────► :feature:item
+ └─► :feature:item   ──────► :feature:search      ✗ Gradle: circular dependency
+```
+
+**Fix 1 — a shared navigation contract module.** Simplest; right when routes are few and stable.
+
+```kotlin
+// :core:navigation  (no feature dependencies, ever)
+@Serializable data class ItemDetailKey(val itemId: String) : NavKey
+@Serializable data class SearchKey(val query: String = "") : NavKey
+
+// :feature:search  →  implementation(projects.core.navigation)
+onResultClick = { navigator.navigate(ItemDetailKey(it.id)) }
+
+// :feature:item    →  implementation(projects.core.navigation)
+fun EntryProviderScope<NavKey>.itemEntry(navigator: Navigator) {
+    entry<ItemDetailKey> { key -> ItemDetailScreen(itemId = key.itemId, onBack = navigator::goBack) }
+}
+```
+```text
+🟢 AFTER (Fix 1)
+:app ──► :feature:search ──┐
+     └─► :feature:item ────┴──► :core:navigation      (acyclic; core knows no features)
+```
+**Cost:** `:core:navigation` accumulates every route in the app, so it changes whenever any feature adds a screen — and it is on everyone's compile classpath. Fine at 8 features, painful at 40.
+
+**Fix 2 — DI multibindings.** Right when features are plugin-like and `:app` must not enumerate them.
+
+```kotlin
+// :core:navigation — the contract is an interface, not a key list.
+interface FeatureEntries { fun EntryProviderScope<NavKey>.register(navigator: Navigator) }
+
+// :feature:item — contributes itself.
+@Module @InstallIn(SingletonComponent::class)
+abstract class ItemNavModule {
+    @Binds @IntoSet abstract fun bind(impl: ItemFeatureEntries): FeatureEntries
+}
+
+// :app — assembles without naming any feature.
+@Composable
+fun NiaNavDisplay(entries: Set<@JvmSuppressWildcards FeatureEntries>, navigator: Navigator) {
+    NavDisplay(
+        backStack = navigator.state.backStack,
+        entryProvider = entryProvider { entries.forEach { with(it) { register(navigator) } } },
+    )
+}
+```
+> 🟡 *`NavDisplay`/`entryProvider` parameter shapes are Navigation 3 APIs; verify signatures against the current `androidx.navigation3` release notes before copying.*
+
+**Cost:** navigation becomes a runtime graph. A missing `@IntoSet` binding is a blank screen at runtime, not a compile error. Debugging "why is my destination missing" is materially harder.
+
+**Fix 3 — a feature-owned `:api` module (Now in Android's approach).** Best for large apps.
+
+```kotlin
+// :feature:topic:api — the whole module, essentially.
+@Serializable data class TopicNavKey(val topicId: String) : NavKey
+fun Navigator.navigateToTopic(topicId: String) = navigate(TopicNavKey(topicId))
+
+// :feature:bookmarks:impl/build.gradle.kts
+dependencies {
+    implementation(projects.core.data)
+    implementation(projects.feature.bookmarks.api)
+    implementation(projects.feature.topic.api)      // ← the ONLY cross-feature edge
+}
+
+// :feature:bookmarks:impl — uses the contract, never the screen.
+fun EntryProviderScope<NavKey>.bookmarksEntry(navigator: Navigator) {
+    entry<BookmarksNavKey> {
+        BookmarksScreen(onTopicClick = navigator::navigateToTopic)
+    }
+}
+```
+```text
+🟢 AFTER (Fix 3) — the Now in Android shape
+:app ──► :feature:bookmarks:impl ──► :feature:topic:api ──► :core:navigation
+     ├─► :feature:topic:impl ──────► :feature:topic:api
+     └─► (app depends on every :impl to install their entries)
+
+Editing :feature:topic:impl recompiles ONLY :feature:topic:impl and :app.
+:feature:bookmarks:impl is UP-TO-DATE — it never saw the screen.
+```
+
+**Cost:** double the module count for features, and the `:api` module must stay disciplined — the moment a repository interface lands in it, it becomes a second implementation module.
+
+### 6 · ⚠️ Caveats & gotchas
+- **A one-way feature dependency is still wrong**, even though Gradle accepts it. It couples release cadence, test scope, and rebuild scope.
+- **`:core:navigation` becomes a bottleneck under Fix 1.** Every route addition changes its ABI and recompiles every feature. This is the reason NIA moved to per-feature `:api` modules.
+- **Multibindings hide missing registrations until runtime.** Mitigate with a startup assertion: `check(entries.size == expectedFeatureCount)` in debug builds.
+- **Deep links must be owned somewhere.** With Fix 3 the `:api` module is the natural home for the URI pattern *and* the key, so they cannot drift.
+- **Passing complex objects through routes is a mistake regardless of fix.** Pass an id; let the destination load. Route arguments end up in a `Bundle`/`SavedStateHandle` and hit Binder limits.
+- **A "shared constants" module of raw route strings** (a naive Fix 3) degrades into a stringly-typed API with no compile-time argument checking. Use typed `@Serializable` keys.
+- **Circular *runtime* navigation is fine** — search → item → related search → item. It is only the compile-time module edge that must be acyclic.
+
+### 7 · 🧠 Misconceptions
+- **"You need a navigation library to solve this."** You need dependency inversion. A `sealed interface Destination` in a shared module plus a `when` in `:app` solves it with no library.
+- **"The app module having all features is a smell."** `:app` is the composition root; knowing every feature is its job. The smell is a *feature* knowing another feature.
+- **"Nav3 removed this problem."** Nav3's `NavKey`s are serializable values, which makes contracts nicer, but a key defined in `:feature:item` is still a `:feature:item` type. The module discipline is unchanged.
+- **"Multibindings are always better than a shared contract module."** They trade a compile-time error for a runtime absence. For an app with 8 features, Fix 1 or Fix 3 is simpler and safer.
+
+### 8 · ✅❌ Pros & cons
+
+| Dimension | Fix 1 · core contract | Fix 2 · multibindings | Fix 3 · feature `:api` |
+|---|---|---|---|
+| Compile-time safety | ✅ Full | ❌ Missing binding = runtime blank | ✅ Full |
+| Module count | +1 | +0 | +1 per feature |
+| Contract ownership | Central team | Each feature | ✅ Each feature |
+| Rebuild scope on route change | 🔴 All features | ✅ One feature | ✅ Consumers of that one `:api` |
+| `:app` must enumerate features | Yes | ✅ No | Yes (to install entries) |
+| Debuggability | ✅ Easiest | 🟠 Hardest | ✅ Easy |
+| Best at | <10 features | Plugin/whitelabel architectures | Large multi-team apps |
+
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| Fix 1 — small app, few stable routes, one team | Route churn recompiles everything | Fix 3 |
+| Fix 2 — features are installed/enabled dynamically or per-brand | You value compile-time completeness | Fix 1 or 3 |
+| Fix 3 — many features, multiple teams, frequent cross-links | 3 features that never link | Fix 1 |
+| Direct feature→feature dependency | 🔴 Never in a multi-team codebase | Any of the above |
+
+### 10 · 🔍 How to observe it
+- **Detect the edge before it merges:** a Konsist test asserting no file under `feature/<x>/impl` imports `...feature.<y>.impl` (the third test in [Dependency direction](#dependency-direction-and-layering-rules)).
+- **Ask Gradle for the cycle:** `./gradlew :feature:search:impl:dependencies` prints the tree; a cycle fails at configuration with the task list shown above.
+- **Prove the isolation:** touch a file in `:feature:topic:impl` and confirm `:feature:bookmarks:impl:compileDebugKotlin` reports `UP-TO-DATE`.
+- **Runtime completeness check** (for Fix 2): log `entries.map { it::class.simpleName }` at startup in debug builds and compare against the expected feature list.
+
+### 11 · 📚 References
+- Encapsulating navigation (official guidance on hiding destinations behind contracts): <https://developer.android.com/guide/navigation/design/encapsulate>
+- Modularization guidance: <https://developer.android.com/topic/modularization>
+- Now in Android — feature `:api`/`:impl` split in `settings.gradle.kts`: <https://github.com/android/nowinandroid/blob/main/settings.gradle.kts>
+- Now in Android — modularization journey: <https://github.com/android/nowinandroid/blob/main/docs/ModularizationLearningJourney.md>
+
+---
+
+## Convention plugins and build-logic
+
+### 1 · In one line
+✅ Convention plugins turn "every module repeats the same 60 lines of Gradle" into "every module applies one plugin" — they are the thing that makes a 40-module graph maintainable, and they live in a separate **included build** so editing them does not invalidate the main build's configuration cache.
+
+> This section is deliberately brief. The full treatment — plugin authoring, version catalogs, configuration cache, build caching, R8 — is in **[16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md)**.
+
+### 2 · The problem it solves
+Without them, every new module copies `compileSdk`, `minSdk`, JVM target, Kotlin compiler options, lint config, test dependencies, and Compose setup. Forty modules means forty places to update when `compileSdk` moves to 37. The old workaround — `subprojects { }` / `allprojects { }` in the root build file — is worse: it is incompatible with the configuration cache and with project isolation, and it makes every module's configuration depend on the root.
+
+### 3 · Why it was designed this way
+`includeBuild("build-logic")` makes the plugins a **composite build**: it compiles separately, has its own dependency resolution, and — critically — a change to a convention plugin invalidates only the plugin build plus the modules that apply it, rather than every project's configuration.
+
+Convention plugins are a **Template Method**: the plugin defines the skeleton (apply plugins, set SDK levels, add common dependencies) and the consuming module supplies the variable parts (namespace, extra dependencies).
+
+### 4 · 🏗️ How it works internally
+`pluginManagement { includeBuild("build-logic") }` in `settings.gradle.kts` substitutes the plugin coordinates declared by `build-logic`'s `gradlePlugin { plugins { … } }` block. Plugins are ordinary `Plugin<Project>` classes; `apply(plugin = "…")` composes them, so `nowinandroid.android.feature.impl` can apply `nowinandroid.android.library` and `nowinandroid.hilt` and then add its own dependencies.
+
+### 5 · Example
+
+```kotlin
+// build-logic/convention/src/main/kotlin/AndroidFeatureImplConventionPlugin.kt  (Now in Android)
+class AndroidFeatureImplConventionPlugin : Plugin<Project> {
+    override fun apply(target: Project) = with(target) {
+        apply(plugin = "nowinandroid.android.library")   // compose the base library convention
+        apply(plugin = "nowinandroid.hilt")
+
+        extensions.configure<LibraryExtension> {
+            testOptions.animationsDisabled = true
+            configureGradleManagedDevices(this)
+        }
+
+        dependencies {
+            "implementation"(project(":core:ui"))
+            "implementation"(project(":core:designsystem"))
+            "implementation"(libs.findLibrary("androidx.lifecycle.runtimeCompose").get())
+            "implementation"(libs.findLibrary("androidx.navigation3.runtime").get())
+        }
+    }
+}
+```
+
+```kotlin
+// A feature module's entire build file is then four lines.
+plugins {
+    alias(libs.plugins.nowinandroid.android.feature.impl)
+    alias(libs.plugins.nowinandroid.android.library.compose)
+}
+android { namespace = "com.google.samples.apps.nowinandroid.feature.bookmarks.impl" }
+```
+
+Note what this does for the architecture, not just the build: the `api`/`implementation` policy is now enforced in *one file*. Changing `"implementation"` to `"api"` there would leak types into 30 modules — which is exactly why convention plugins deserve API-level review.
+
+### 6 · ⚠️ Caveats & gotchas
+- **`build-logic` is a separate build with its own JDK/Kotlin settings.** A mismatch produces confusing "unsupported class file version" errors at configuration time.
+- **A convention plugin is a public API for your build.** An `api` dependency added there silently leaks into every consumer (see [`api` vs `implementation`](#api-vs-implementation)).
+- **Do not put variant-specific logic in a convention plugin** unless it is genuinely universal — module-specific escape hatches make the plugin a `when` over module names.
+- **`buildSrc` is the older mechanism and is worse**: any change to `buildSrc` invalidates the *entire* build's configuration. Prefer `includeBuild("build-logic")`.
+- **Version catalog access from a plugin** requires the `libs` extension lookup (`project.extensions.getByType<VersionCatalogsExtension>().named("libs")`); NIA wraps this in a `Project.libs` extension property.
+
+### 7 · 🧠 Misconceptions
+- **"Convention plugins speed up builds."** They mainly remove duplication and make policy enforceable. The build-speed win is indirect — they enable the configuration cache and project isolation by removing cross-project configuration.
+- **"`buildSrc` and `build-logic` are the same."** They are not: `buildSrc` is implicitly on every project's classpath and invalidates everything on change; an included build does not.
+- **"Only large projects need them."** The break-even is around 5–6 modules.
+
+### 8 · ✅❌ Pros & cons
+
+| Dimension | ✅ Benefit | ❌ Cost |
+|---|---|---|
+| Duplication | One place per policy | An indirection when reading a module's build |
+| Configuration cache | Compatible (unlike `subprojects {}`) | Requires avoiding cross-project access |
+| Policy enforcement | `api`/`implementation` decided centrally | A mistake there affects every module |
+| Onboarding | New module = 4 lines | You must learn the plugin names |
+| Build time | Plugin build is cached and incremental | First build compiles `build-logic` |
+
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| ≥5 modules with shared config | 1–2 modules | Plain build files |
+| You need configuration-cache compatibility | — | — |
+| Multiple module *kinds* (library, feature, app, jvm) | All modules are identical | One shared plugin |
+| Publishing a build policy across repos | Single repo, few modules | `build-logic` in-repo |
+
+### 10 · 🔍 How to observe it
+- `./gradlew :feature:bookmarks:impl:dependencies --configuration debugCompileClasspath` reveals everything the convention plugin injected.
+- `./gradlew help --scan` separates configuration time from execution time; convention plugins should keep configuration flat as module count grows.
+- `./gradlew --configuration-cache assembleDebug` twice — the second run should report "Reusing configuration cache". Cross-project configuration breaks this.
+
+### 11 · 📚 References
+- Now in Android `build-logic` (feature api plugin): <https://github.com/android/nowinandroid/blob/main/build-logic/convention/src/main/kotlin/AndroidFeatureApiConventionPlugin.kt>
+- Gradle performance guide: <https://docs.gradle.org/current/userguide/performance.html>
+- Deep dive: [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md)
+
+---
+
+## Dynamic feature modules and Play Feature Delivery
+
+### 1 · In one line
+🟠 Dynamic features cut the initial download by deferring rarely-used code — and charge you a runtime install API, `SplitCompat`, a testing story that does not work locally, and a whole class of "the class isn't there yet" bugs. For most apps the honest verdict is **no**.
+
+### 2 · The problem it solves
+A camera-based AR try-on feature, a tax-filing wizard used once a year, or a country-specific payment flow can be tens of MB. Every user pays that download cost even though a small minority use it. Install size measurably affects install conversion, so for large apps this is a real business number, not a vanity metric.
+
+Before App Bundles (2018), the only lever was one APK per ABI/density via splits, which addressed device variation but not *feature* variation.
+
+### 3 · Why it was designed this way
+The Android App Bundle moved APK generation to Play. Play generates a **base APK** plus **split APKs** and installs only the ones a given device/session needs. Feature splits reuse the same `PackageManager` split mechanism as ABI and density splits, which is why they can be installed into a running app without a full reinstall.
+
+Delivery modes exist because "when is this needed" has different answers:
+
+| Mode | `dist:` declaration | Installed | Use for |
+|---|---|---|---|
+| **Install-time** (default) | `<dist:install-time/>` | With the app; can be `removable` later | Code you want split for build/ownership reasons but not download deferral |
+| **On-demand** | `<dist:on-demand/>` | When your code requests it | Rare, large features |
+| **Conditional** | `<dist:conditions>` (min-sdk, device feature, country) | At install, if conditions match | Hardware-gated (AR/camera) or region-specific features |
+| **Instant** | `<dist:instant/>` | For Google Play Instant | Try-before-install experiences |
+
+Fast-follow (install immediately after the app, without blocking first launch) is available on some distribution paths; 🟡 *verify current availability against the Play Console documentation before relying on it.*
+
+### 4 · 🏗️ How it works internally
+A dynamic feature module applies `com.android.dynamic-feature` and **depends on the base app in reverse**: the `:app` module declares `dynamicFeatures = setOf(":feature:ar")`, and the feature module declares `implementation(project(":app"))`. This inversion is why dynamic features cannot be consumed by library modules and why they cannot be shared between two apps.
+
+At runtime:
+
+1. `SplitInstallManager.startInstall(request)` returns a session id; you observe a `SplitInstallStateUpdatedListener` for `PENDING → DOWNLOADING → INSTALLING → INSTALLED`, plus `REQUIRES_USER_CONFIRMATION` for large downloads on mobile data.
+2. Play downloads the split and `PackageManager` adds it to the app's split list.
+3. **The already-running process does not automatically see the new code or resources.** `ClassLoader` and `Resources` were created at process start. `SplitCompat.install(context)` patches the running `ClassLoader`'s dex path and the `AssetManager` so newly-installed splits become visible without a restart. `SplitCompatApplication` (or calling `SplitCompat.installActivity(this)` in `attachBaseContext`) is what makes this work for `Activity`/`Service` contexts.
+4. Only after that can you reflectively/indirectly reach the feature's entry point.
+
+The `Context` split problem is the sharp edge: an `Activity` in a dynamically-installed module gets resources through a `Context` that must have been patched. Miss it and you get `Resources.NotFoundException` on a device that "definitely has the module installed".
+
+### 5 · Example
+
+```kotlin
+// 🔴 Wrong — assumes the module is present, and reaches it by name.
+fun openArTryOn(context: Context) {
+    val intent = Intent().setClassName(context, "com.example.ar.ArActivity")
+    context.startActivity(intent)     // ActivityNotFoundException until installed;
+}                                     // ClassNotFoundException even after, without SplitCompat
+```
+
+```kotlin
+// 🟢 Right — request, observe, handle every terminal state, then navigate.
+class ArFeatureLauncher @Inject constructor(
+    private val splitInstallManager: SplitInstallManager,
+) {
+    fun launch(activity: Activity, onState: (ArInstallState) -> Unit) {
+        if (MODULE in splitInstallManager.installedModules) {
+            onState(ArInstallState.Ready); return
+        }
+        val request = SplitInstallRequest.newBuilder().addModule(MODULE).build()
+        lateinit var listener: SplitInstallStateUpdatedListener
+        listener = SplitInstallStateUpdatedListener { state ->
+            when (state.status()) {
+                SplitInstallSessionStatus.DOWNLOADING ->
+                    onState(ArInstallState.Downloading(state.bytesDownloaded(), state.totalBytesToDownload()))
+                SplitInstallSessionStatus.REQUIRES_USER_CONFIRMATION ->
+                    splitInstallManager.startConfirmationDialogForResult(state, activity, REQUEST_CODE)
+                SplitInstallSessionStatus.INSTALLED -> {
+                    splitInstallManager.unregisterListener(listener)
+                    onState(ArInstallState.Ready)
+                }
+                SplitInstallSessionStatus.FAILED -> {
+                    splitInstallManager.unregisterListener(listener)
+                    onState(ArInstallState.Failed(state.errorCode()))   // NETWORK_ERROR, INSUFFICIENT_STORAGE…
+                }
+                SplitInstallSessionStatus.CANCELED -> {
+                    splitInstallManager.unregisterListener(listener)
+                    onState(ArInstallState.Cancelled)
+                }
+                else -> Unit
+            }
+        }
+        splitInstallManager.registerListener(listener)
+        splitInstallManager.startInstall(request)
+            .addOnFailureListener { onState(ArInstallState.Failed(-1)) }
+    }
+    private companion object { const val MODULE = "ar_try_on"; const val REQUEST_CODE = 9001 }
+}
+```
+
+```kotlin
+// 🟢 Required in the module's entry points, or resources/classes are invisible to the running process.
+class ArActivity : AppCompatActivity() {
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        SplitCompat.installActivity(this)
+    }
+}
+```
+> 🟡 *Play Core APIs moved to `com.google.android.play:feature-delivery` (with a Kotlin/`ktx` variant offering suspend/Flow wrappers). Verify the exact artifact coordinates and any deprecated `com.google.android.play:core` usage against the current Play Feature Delivery documentation.*
+
+**Architecture consequence:** the calling feature must depend only on a *contract* (`ArFeatureLauncher` + an interface for the entry point), never on the dynamic module's classes — the same dependency-inversion move as [cross-feature navigation](#cross-feature-navigation-without-cycles), now with a runtime-absence case added.
+
+### 6 · ⚠️ Caveats & gotchas
+- **You cannot test on-demand installs from a debug APK.** You need an internal-test-track or internal-app-sharing build. This alone slows every iteration on the feature.
+- **`SplitCompat` must be installed in every entry point** of the dynamic module — `Application`, each `Activity` (`attachBaseContext`), and each `Service`/`ContentProvider`.
+- **Resources are the most common failure.** A layout inflating a drawable from the split, from a `Context` that was not patched, throws at runtime on a device where the module *is* installed.
+- **Dependency inversion is mandatory, not optional.** The base cannot reference the module's classes at compile time, so entry must go through reflection, an intent, or a DI-provided interface implemented by the split.
+- **Deferred installs are silent.** `deferredInstall` schedules for a later idle moment with no progress and no completion signal you can await.
+- **Uninstall is deferred too.** `deferredUninstall` does not free space immediately.
+- **Instant apps and dynamic features interact awkwardly** with `minSdk`, manifest merging, and permissions; each split's manifest is merged into the base.
+- **Crash reporting and ANR attribution get harder** — stack traces reference classes not present in the base build's mapping unless you upload mappings for every split.
+
+### 7 · 🧠 Misconceptions
+- **"Dynamic features reduce APK size."** They reduce the **initial download**. Total installed size is the same or larger. Measure with the Play Console's size report, not the AAB file size.
+- **"Modularization requires dynamic features."** Completely separate. A `com.android.library` feature module gives you all the build and ownership benefits with none of the runtime tax.
+- **"Install-time delivery is pointless."** It is the safe default and still allows `removable="true"` for later removal, and it lets you *start* with the module structure and switch to on-demand once the runtime path is proven.
+- **"Once installed, the module just works."** Not in the already-running process, without `SplitCompat`.
+- **"R8 handles splits automatically."** Shrinking runs across the bundle, but keep rules and mapping files need attention per split, and reflective entry points need explicit keeps.
+
+### 8 · ✅❌ Pros & cons
+
+| Dimension | ✅ Benefit | ❌ Cost |
+|---|---|---|
+| Initial download | Genuinely smaller — the entire point | Total installed size unchanged or larger |
+| Install conversion | Measurable for large apps | Irrelevant for a 15 MB app |
+| Build | Same as any module | 🟠 Reverse dependency (`:feature → :app`) blocks library reuse |
+| Runtime | Conditional delivery gates hardware features cleanly | Install API, listeners, error codes, user confirmation flow |
+| Testing | — | 🔴 Cannot test locally with a debug APK; needs a Play track |
+| Code structure | Forces clean entry-point contracts | Reflection or DI indirection at every boundary |
+| Observability | — | Crash symbolication and mapping per split |
+
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| A feature is >10 MB and used by a minority | App is small; the win is <5% of download | R8 + resource shrinking + WebP/AVIF assets |
+| Hardware-gated (AR, ML models) → conditional delivery | Every user needs the feature | Install-time delivery or a plain library module |
+| Region/locale-specific flows | You cannot run a Play internal test track | Regular modules |
+| Instant-app experiences | Team cannot absorb the testing overhead | Regular modules + on-demand *asset* packs for large media |
+| Large ML models / media | It's code you could shrink instead | Play Asset Delivery for assets specifically |
+
+### 10 · 🔍 How to observe it
+- **See real split sizes:** Play Console → App bundle explorer → download size per device configuration. `bundletool build-apks --connected-device` + `get-size total` reproduces it locally.
+- **List installed splits at runtime:** `splitInstallManager.installedModules`, or `adb shell pm dump <package> | grep -i split`.
+- **Verify `SplitCompat`:** deliberately load a drawable from the split in a non-patched `Context` in a debug build; it should throw, proving your patched path is what makes it work.
+- **Test the failure paths:** `SplitInstallManager`'s fake/`FakeSplitInstallManagerFactory` (testing artifact) can simulate `NETWORK_ERROR`, `INSUFFICIENT_STORAGE`, and user cancellation without a real download.
+- **`adb shell dumpsys package <package>`** shows `splits=[base, config.xxhdpi, ar_try_on]`.
+
+### 11 · 📚 References
+- Play Feature Delivery overview: <https://developer.android.com/guide/playcore/feature-delivery>
+- On-demand delivery (`SplitInstallManager` flow): <https://developer.android.com/guide/playcore/feature-delivery/on-demand>
+- Install-time delivery: <https://developer.android.com/guide/playcore/feature-delivery/install-time>
+- Conditional delivery: <https://developer.android.com/guide/playcore/feature-delivery/conditional>
+- `SplitInstallManager` reference: <https://developer.android.com/reference/com/google/android/play/core/splitinstall/SplitInstallManager>
+- `SplitCompat` reference: <https://developer.android.com/reference/com/google/android/play/core/splitcompat/SplitCompat>
+- Android App Bundle: <https://developer.android.com/guide/app-bundle>
+
+---
+
+## Measuring modularization's effect
+
+### 1 · In one line
+✅ Modularization decisions must be justified with the **incremental** build's critical path, not with clean-build wall time or module count — and the tools that show it are Build Scans, `--profile`, module-graph plugins, and `gradle-doctor`.
+
+### 2 · The problem it solves
+Teams spend a quarter splitting modules and cannot answer "did it help". The usual reason is measuring the wrong thing: `clean assembleDebug` gets *slower* after modularization (more tasks, more overhead), so the naive measurement says the project regressed while daily developer experience improved substantially.
+
+The second failure is measuring total task time instead of the **critical path**. With parallel execution, total CPU-seconds can rise while wall-clock time falls.
+
+### 3 · Why it was designed this way
+Gradle exposes three different views because they answer different questions:
+
+- **`--profile`** — a local HTML report: configuration time, dependency resolution, and task execution sorted by duration. Free, offline, no account.
+- **`--scan`** (Develocity Build Scan) — uploads a build report and shows the **timeline with parallelism** and the critical path. This is the only view that tells you whether your graph is wide enough.
+- **Build cache / up-to-date reporting** — `--console=plain` output tells you which tasks were `UP-TO-DATE`, `FROM-CACHE`, or executed. This is how you verify ABI avoidance.
+
+### 4 · 🏗️ How it works internally
+The **critical path** is the longest chain of dependent tasks; no amount of extra cores shortens it. If `:core:model → :core:data → :feature:x → :app` are each 20 s, the floor is 80 s regardless of machine.
+
+Build Scans compute this from the task execution graph plus start/end timestamps. `--profile` does not — it reports totals, which is why two builds with identical `--profile` numbers can differ 2× in wall time.
+
+Gradle's **build cache** adds a second axis: a task can be `FROM-CACHE` (someone, possibly CI, already produced this output for these inputs). A remote cache makes fresh clones and CI dramatically faster but does nothing for the module you just edited.
+
+### 5 · Example — a measurement protocol that actually answers the question
+
+```bash
+# 0. Warm up: run once, discard. JIT, daemon, and caches must be warm.
+./gradlew assembleDebug
+
+# 1. THE metric: incremental build after a realistic edit in a LEAF module.
+#    (append a no-op line rather than touching mtime only — Kotlin hashes content)
+echo "// bench $(date +%s)" >> feature/bookmarks/impl/src/main/kotlin/.../BookmarksScreen.kt
+./gradlew :app:assembleDebug --scan --console=plain
+
+# 2. The ABI test: edit a BODY in a widely-used core module. Features must stay UP-TO-DATE.
+echo "// bench $(date +%s)" >> core/data/src/main/kotlin/.../OfflineFirstArticlesRepository.kt
+./gradlew :app:assembleDebug --console=plain | grep compileDebugKotlin
+#    Expect: :core:data executed, every :feature:* UP-TO-DATE.
+#    If features recompile → you have an `api` leak or an inline function in the ABI.
+
+# 3. The ABI-change test: edit a public SIGNATURE in the same module.
+#    Expect: features DO recompile — but in parallel (check the scan timeline).
+
+# 4. Configuration cost only (no compilation at all):
+./gradlew help --profile
+
+# 5. Misconfiguration sweep:
+./gradlew assembleDebug   # with the gradle-doctor plugin applied
+```
+
+The one thing no external tool reports for free is **how much ABI surface each module exposes** — the quantity that decides how far a change cascades. A twenty-line convention plugin gives you that number per module, and it is the number to watch over time:
+
+```kotlin
+// build-logic/convention/src/main/kotlin/ModuleGraphReportPlugin.kt
+// ./gradlew moduleGraphReport  → one line per module, plus every project-to-project `api` edge.
+class ModuleGraphReportPlugin : Plugin<Project> {
+    override fun apply(target: Project) = with(target) {
+        tasks.register("moduleGraphReport") {
+            group = "reporting"
+            description = "Reports each module's project dependencies, flagging `api` edges."
+
+            // Capture plain values at configuration time: a task action must never
+            // touch `Project`, or the configuration cache is silently disabled.
+            val modulePath = path
+            fun projectDepsOf(configuration: String): List<String> =
+                configurations.findByName(configuration)
+                    ?.dependencies
+                    ?.filterIsInstance<ProjectDependency>()
+                    ?.map { it.path }   // ProjectDependency.path — Gradle 8.11+; the old
+                    ?.sorted()          // dependencyProject accessor was removed in Gradle 9.
+                    ?: emptyList()
+
+            val apiDeps = projectDepsOf("api")
+            val implDeps = projectDepsOf("implementation")
+
+            doLast {
+                println("$modulePath  api=${apiDeps.size}  implementation=${implDeps.size}")
+                apiDeps.forEach {
+                    // Every entry here is on the compile classpath of *every* consumer,
+                    // transitively. Each one is a potential rebuild cascade.
+                    println("    ⚠️  api edge → $it")
+                }
+            }
+        }
+    }
+}
+```
+
+Run it before and after a refactor. The useful signal is not the absolute count — it is that `api` edges trend to zero everywhere except the two or three modules that genuinely publish types (`:core:model`, `:core:navigation`, feature `:api` modules). Any `api` edge from a module named `network`, `database` or `datastore` is a bug waiting to cost you a full rebuild.
+
+| What you measured | What it tells you | What it does NOT tell you |
+|---|---|---|
+| `clean assembleDebug` wall time | CI cold-build cost | Anything about daily developer experience |
+| Incremental leaf-module edit | 🟢 The number that matters most | Whether core edits are cheap |
+| Incremental core-body edit | Whether ABI avoidance works | Whether the graph is wide |
+| Build Scan critical path | Whether more cores would help | Whether tasks are individually slow |
+| Sum of task durations | Total CPU work | Wall-clock time under parallelism |
+| Configuration time (`help`) | Whether you have too many modules / bad plugins | Compilation cost |
+
+### 6 · ⚠️ Caveats & gotchas
+- **Never benchmark with a cold daemon.** The first build after a daemon start includes JVM warm-up; discard it.
+- **`touch` is not enough for Kotlin.** Gradle uses content hashing, so a timestamp change is a no-op. Actually modify the file.
+- **Build Scans upload build data.** Check your organisation's policy before enabling `--scan` on a proprietary codebase; Develocity can be self-hosted.
+- **Machine variance is huge.** Compare medians of ≥5 runs on the same machine and thermal state, not a single before/after.
+- **`--offline` changes results** by skipping dependency resolution — useful for isolating compile time, misleading as a headline number.
+- **The build cache can mask a bad graph.** A `FROM-CACHE` build looks fast until you edit the module the cache entry came from.
+- **Gradle Enterprise/Develocity is a paid product** for teams; `--profile` and `--console=plain` are free and sufficient for most decisions.
+
+### 7 · 🧠 Misconceptions
+- **"Module count correlates with build speed."** It correlates with configuration time. The correlation with *compile* time depends entirely on graph width and ABI narrowness.
+- **"Total task time is build time."** Under parallel execution they diverge; the critical path is the ceiling.
+- **"The build cache removes the need to measure."** It changes what you should measure (cache hit rate becomes a metric of its own) but does not remove it.
+- **"`--profile` shows the critical path."** It does not. It shows sorted task durations.
+- **"A faster CI build means a faster local build."** CI usually runs clean with a remote cache; local is incremental with a warm daemon. They are different workloads.
+
+### 8 · ✅❌ Pros & cons
+
+| Tool | ✅ Gives you | ❌ Limitation |
+|---|---|---|
+| `--profile` | Free, offline, configuration + task times | No critical path, no parallelism view |
+| `--scan` / Develocity | Critical path, timeline, cache hits, comparison between builds | Uploads data; full features are paid |
+| `--console=plain` grep | Exact `UP-TO-DATE`/`FROM-CACHE` per task — the ABI proof | Manual; no timing |
+| Module-graph plugins | Visual depth/width; finds over-central modules | Static — no build-time data |
+| `gradle-doctor` | Flags known misconfigurations (KAPT, JVM args, cache) | Heuristic, not project-specific |
+| `--configuration-cache` reporting | Names what breaks cacheability | Can require build changes to adopt |
+
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| `--scan` — deciding whether to split or merge modules | Data-export policy forbids it | `--profile` + `--console=plain` |
+| `--profile` — a quick local check | You need parallelism insight | `--scan` |
+| `--console=plain` — verifying an `api` → `implementation` fix | You need timings | `--profile` |
+| Module graph plugin — reviewing a proposed split | Judging build speed | Real measurements |
+| `gradle-doctor` — onboarding a legacy build | You've already tuned everything | Targeted profiling |
+
+### 10 · 🔍 How to observe it
+- `./gradlew :app:assembleDebug --scan` → open the scan → **Timeline → group by project**, and read the critical path length.
+- `./gradlew :app:assembleDebug --profile` → `build/reports/profile/*.html`.
+- `./gradlew :app:assembleDebug --console=plain | Select-String -Pattern "UP-TO-DATE|FROM-CACHE|Task :.*compile"` (PowerShell) to audit avoidance.
+- `./gradlew buildEnvironment` and `./gradlew projects` for plugin and module inventory.
+- Track the metric over time: record the incremental-edit build time weekly. A modularization effort with no time series is an opinion.
+
+### 11 · 📚 References
+- Optimize your build speed: <https://developer.android.com/build/optimize-your-build>
+- Gradle performance guide: <https://docs.gradle.org/current/userguide/performance.html>
+- Build Scans: <https://docs.gradle.org/current/userguide/build_scans.html>
+- gradle-doctor: <https://github.com/runningcode/gradle-doctor>
+- Cross-link: [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md)
 
 ---
 
 ## Testing architecture
 
-**In one line:** ✅ Each layer should be testable with realistic fakes at its boundary.
+### 1 · In one line
+✅ Each layer is tested at its own boundary with **fakes that implement the real contract** — Google's samples take an explicit position against mocking your own types, because a mock asserts implementation calls while a fake asserts behaviour.
 
-### The problem it solves
+> Test frameworks, runners, Robolectric, Compose testing APIs and CI strategy are covered in **[17 · Testing](17-testing.md)**. This section is about what *architecture* makes testable, and where the seams belong.
 
-Mocks of every call couple tests to implementation and miss behavior.
+### 2 · The problem it solves
+Mock-heavy tests fail for the wrong reasons. `verify(repository).setBookmarked(id, true)` passes when the repository is called and fails when you rename the method — but it *cannot* tell you whether the UI actually shows a bookmarked article, because a mock returns `null`/`Unit` and never emits anything. The moment your repository is `Flow`-based, mocking it means stubbing every emission by hand, and the test becomes a transcription of the implementation.
 
-### Why it was designed this way
+The second problem is a missing seam. If a ViewModel constructs its own `Retrofit` instance, there is no boundary at which to substitute anything, and every test needs a web server.
 
-Fakes model contracts; module boundaries define replacement points; Hilt/manual DI swap dependencies.
+### 3 · Why it was designed this way
+A **fake** is a working implementation with a simplified backing store. The key property is that it satisfies the same *contract*: `setBookmarked(id, true)` followed by `observeArticles()` emits an article with `isBookmarked = true`. That single property is what lets a ViewModel test assert on `uiState` rather than on method calls.
 
-### 🏗️ How it works internally
+Architecture provides the seams: constructor injection means every dependency is a parameter, and module boundaries mean a fake can live in `:core:data-test` and be swapped by DI without touching production code. Now in Android ships `:core:data-test`, `:core:datastore-test`, `:core:testing` and `:sync:sync-test` for exactly this.
 
-UI tests render UiState; ViewModel tests assert Flow emissions/effects; repositories use fake network plus real/in-memory storage where useful.
+### 4 · 🏗️ How it works internally — what each layer's test looks like
 
-### Example
-
-```kotlin
-// 🔴 Wrong
-verify(repo).bookmark(id)
-```
-
-```kotlin
-// 🟢 Right
-val repo=TestBookmarksRepository(); vm.onBookmarkClick(id); assertThat(vm.uiState.value.bookmarked).isTrue()
-```
-
-### 🧠 Misconceptions
-
-- Everyone believes **Testing architecture** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-
-### Topic-specific advanced notes
-
-- Google samples favor fakes/test doubles over mocks because behavior tests are less brittle.
-- Run architecture tests for forbidden imports and module cycles.
-- Use screenshot tests for loading/empty/error/content/adaptive state regressions.
-
-### 📚 References
-
-- Testing: <https://developer.android.com/training/testing>
-- Now in Android testing: <https://github.com/android/nowinandroid>
-- Cross-link: [17 · Testing](17-testing.md)
-
----
-
-## Anti-patterns
-
-**In one line:** 🔴 Architecture anti-patterns are lifetime, ownership, or dependency-direction bugs disguised as convenience.
-
-| Anti-pattern | Why it fails | Replace with |
-|---|---|---|
-| God ViewModel | Too many reasons to change | State holder + use cases + repositories |
-| Business logic in Composables/Activities | Lifecycle/recomposition makes behavior hard to test | ViewModel/domain/data |
-| Context in domain | Android lifetime leaks inward | Pass values/abstractions |
-| Repositories returning Android types | Data/domain need Android runtime | Domain models/Flow/suspend |
-| One-impl interfaces everywhere | DI/file churn with no substitution | Concrete injection |
-| EventBus 🔴 | Hidden producers and lifecycle leaks | Explicit events/effects/flows |
-| Ambient singleton state | Dies on process death, pollutes tests | Repository + persistent SSoT |
-| Public MutableStateFlow | Anyone mutates state | private mutable + public StateFlow |
-| feature→feature dependency | Cycles and ownership coupling | App wiring/navigation contracts |
-| core:common junk drawer | New monolith | Small owned core modules |
-
----
-
-## Module graph and build-speed reference
-
-```mermaid
-flowchart TD
-  app[:app] --> f1[:feature:for-you]
-  app --> f2[:feature:bookmarks]
-  app --> f3[:feature:settings]
-  f1 --> data[:core:data]
-  f2 --> data
-  f3 --> data
-  f1 --> ui[:core:ui]
-  data --> db[:core:database]
-  data --> net[:core:network]
-  ui --> design[:core:designsystem]
-  build[:build-logic] -. convention plugins .-> app
-  build -. convention plugins .-> f1
-```
-
-| Configuration | Exposes dependency to consumers? | Use for | Build effect |
-|---|---|---|---|
-| implementation | No | Default | smaller compile classpath |
-| api | Yes | public signatures only | broader ABI recompilation |
-| compileOnly | Compile only | provided annotations/APIs | not packaged |
-| runtimeOnly | Runtime only | engines/backends | not compile-visible |
-
----
-
-## Architecture review bank
-
-| # | Review question | Good evidence |
-|---|---|---|
-| 1 | Who owns writes? | Test, trace, module graph, or code owner documented |
-| 2 | What survives process death? | Test, trace, module graph, or code owner documented |
-| 3 | Can stale content render while refreshing? | Test, trace, module graph, or code owner documented |
-| 4 | What is impossible by type? | Test, trace, module graph, or code owner documented |
-| 5 | What is an event vs state? | Test, trace, module graph, or code owner documented |
-| 6 | Where is conflict policy? | Test, trace, module graph, or code owner documented |
-| 7 | Which module owns API? | Test, trace, module graph, or code owner documented |
-| 8 | Can feature navigate without cycle? | Test, trace, module graph, or code owner documented |
-| 9 | What recompiles on ABI change? | Test, trace, module graph, or code owner documented |
-| 10 | What fake proves behavior? | Test, trace, module graph, or code owner documented |
-| 11 | Where are DTOs hidden? | Test, trace, module graph, or code owner documented |
-| 12 | How is offline observed? | Test, trace, module graph, or code owner documented |
-| 13 | What build scan improved? | Test, trace, module graph, or code owner documented |
-| 14 | What did you choose not to modularize? | Test, trace, module graph, or code owner documented |
-| 15 | What anti-pattern search is in CI? | Test, trace, module graph, or code owner documented |
-| 16 | Who owns writes? | Test, trace, module graph, or code owner documented |
-| 17 | What survives process death? | Test, trace, module graph, or code owner documented |
-| 18 | Can stale content render while refreshing? | Test, trace, module graph, or code owner documented |
-| 19 | What is impossible by type? | Test, trace, module graph, or code owner documented |
-| 20 | What is an event vs state? | Test, trace, module graph, or code owner documented |
-| 21 | Where is conflict policy? | Test, trace, module graph, or code owner documented |
-| 22 | Which module owns API? | Test, trace, module graph, or code owner documented |
-| 23 | Can feature navigate without cycle? | Test, trace, module graph, or code owner documented |
-| 24 | What recompiles on ABI change? | Test, trace, module graph, or code owner documented |
-| 25 | What fake proves behavior? | Test, trace, module graph, or code owner documented |
-| 26 | Where are DTOs hidden? | Test, trace, module graph, or code owner documented |
-| 27 | How is offline observed? | Test, trace, module graph, or code owner documented |
-| 28 | What build scan improved? | Test, trace, module graph, or code owner documented |
-| 29 | What did you choose not to modularize? | Test, trace, module graph, or code owner documented |
-| 30 | What anti-pattern search is in CI? | Test, trace, module graph, or code owner documented |
-| 31 | Who owns writes? | Test, trace, module graph, or code owner documented |
-| 32 | What survives process death? | Test, trace, module graph, or code owner documented |
-| 33 | Can stale content render while refreshing? | Test, trace, module graph, or code owner documented |
-| 34 | What is impossible by type? | Test, trace, module graph, or code owner documented |
-| 35 | What is an event vs state? | Test, trace, module graph, or code owner documented |
-| 36 | Where is conflict policy? | Test, trace, module graph, or code owner documented |
-| 37 | Which module owns API? | Test, trace, module graph, or code owner documented |
-| 38 | Can feature navigate without cycle? | Test, trace, module graph, or code owner documented |
-| 39 | What recompiles on ABI change? | Test, trace, module graph, or code owner documented |
-| 40 | What fake proves behavior? | Test, trace, module graph, or code owner documented |
-| 41 | Where are DTOs hidden? | Test, trace, module graph, or code owner documented |
-| 42 | How is offline observed? | Test, trace, module graph, or code owner documented |
-| 43 | What build scan improved? | Test, trace, module graph, or code owner documented |
-| 44 | What did you choose not to modularize? | Test, trace, module graph, or code owner documented |
-| 45 | What anti-pattern search is in CI? | Test, trace, module graph, or code owner documented |
-| 46 | Who owns writes? | Test, trace, module graph, or code owner documented |
-| 47 | What survives process death? | Test, trace, module graph, or code owner documented |
-| 48 | Can stale content render while refreshing? | Test, trace, module graph, or code owner documented |
-| 49 | What is impossible by type? | Test, trace, module graph, or code owner documented |
-| 50 | What is an event vs state? | Test, trace, module graph, or code owner documented |
-| 51 | Where is conflict policy? | Test, trace, module graph, or code owner documented |
-| 52 | Which module owns API? | Test, trace, module graph, or code owner documented |
-| 53 | Can feature navigate without cycle? | Test, trace, module graph, or code owner documented |
-| 54 | What recompiles on ABI change? | Test, trace, module graph, or code owner documented |
-| 55 | What fake proves behavior? | Test, trace, module graph, or code owner documented |
-| 56 | Where are DTOs hidden? | Test, trace, module graph, or code owner documented |
-| 57 | How is offline observed? | Test, trace, module graph, or code owner documented |
-| 58 | What build scan improved? | Test, trace, module graph, or code owner documented |
-| 59 | What did you choose not to modularize? | Test, trace, module graph, or code owner documented |
-| 60 | What anti-pattern search is in CI? | Test, trace, module graph, or code owner documented |
-| 61 | Who owns writes? | Test, trace, module graph, or code owner documented |
-| 62 | What survives process death? | Test, trace, module graph, or code owner documented |
-| 63 | Can stale content render while refreshing? | Test, trace, module graph, or code owner documented |
-| 64 | What is impossible by type? | Test, trace, module graph, or code owner documented |
-| 65 | What is an event vs state? | Test, trace, module graph, or code owner documented |
-| 66 | Where is conflict policy? | Test, trace, module graph, or code owner documented |
-| 67 | Which module owns API? | Test, trace, module graph, or code owner documented |
-| 68 | Can feature navigate without cycle? | Test, trace, module graph, or code owner documented |
-| 69 | What recompiles on ABI change? | Test, trace, module graph, or code owner documented |
-| 70 | What fake proves behavior? | Test, trace, module graph, or code owner documented |
-| 71 | Where are DTOs hidden? | Test, trace, module graph, or code owner documented |
-| 72 | How is offline observed? | Test, trace, module graph, or code owner documented |
-| 73 | What build scan improved? | Test, trace, module graph, or code owner documented |
-| 74 | What did you choose not to modularize? | Test, trace, module graph, or code owner documented |
-| 75 | What anti-pattern search is in CI? | Test, trace, module graph, or code owner documented |
-| 76 | Who owns writes? | Test, trace, module graph, or code owner documented |
-| 77 | What survives process death? | Test, trace, module graph, or code owner documented |
-| 78 | Can stale content render while refreshing? | Test, trace, module graph, or code owner documented |
-| 79 | What is impossible by type? | Test, trace, module graph, or code owner documented |
-| 80 | What is an event vs state? | Test, trace, module graph, or code owner documented |
-| 81 | Where is conflict policy? | Test, trace, module graph, or code owner documented |
-| 82 | Which module owns API? | Test, trace, module graph, or code owner documented |
-| 83 | Can feature navigate without cycle? | Test, trace, module graph, or code owner documented |
-| 84 | What recompiles on ABI change? | Test, trace, module graph, or code owner documented |
-| 85 | What fake proves behavior? | Test, trace, module graph, or code owner documented |
-| 86 | Where are DTOs hidden? | Test, trace, module graph, or code owner documented |
-| 87 | How is offline observed? | Test, trace, module graph, or code owner documented |
-| 88 | What build scan improved? | Test, trace, module graph, or code owner documented |
-| 89 | What did you choose not to modularize? | Test, trace, module graph, or code owner documented |
-| 90 | What anti-pattern search is in CI? | Test, trace, module graph, or code owner documented |
-| 91 | Who owns writes? | Test, trace, module graph, or code owner documented |
-| 92 | What survives process death? | Test, trace, module graph, or code owner documented |
-| 93 | Can stale content render while refreshing? | Test, trace, module graph, or code owner documented |
-| 94 | What is impossible by type? | Test, trace, module graph, or code owner documented |
-| 95 | What is an event vs state? | Test, trace, module graph, or code owner documented |
-| 96 | Where is conflict policy? | Test, trace, module graph, or code owner documented |
-| 97 | Which module owns API? | Test, trace, module graph, or code owner documented |
-| 98 | Can feature navigate without cycle? | Test, trace, module graph, or code owner documented |
-| 99 | What recompiles on ABI change? | Test, trace, module graph, or code owner documented |
-| 100 | What fake proves behavior? | Test, trace, module graph, or code owner documented |
-| 101 | Where are DTOs hidden? | Test, trace, module graph, or code owner documented |
-| 102 | How is offline observed? | Test, trace, module graph, or code owner documented |
-| 103 | What build scan improved? | Test, trace, module graph, or code owner documented |
-| 104 | What did you choose not to modularize? | Test, trace, module graph, or code owner documented |
-| 105 | What anti-pattern search is in CI? | Test, trace, module graph, or code owner documented |
-| 106 | Who owns writes? | Test, trace, module graph, or code owner documented |
-| 107 | What survives process death? | Test, trace, module graph, or code owner documented |
-| 108 | Can stale content render while refreshing? | Test, trace, module graph, or code owner documented |
-| 109 | What is impossible by type? | Test, trace, module graph, or code owner documented |
-| 110 | What is an event vs state? | Test, trace, module graph, or code owner documented |
----
-
-## Architecture quick-reference appendix
-
-| # | Signal | Action | Tool |
-|---|---|---|---|
-| 1 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 2 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 3 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 4 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 5 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 6 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 7 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 8 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 9 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 10 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 11 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 12 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 13 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 14 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 15 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 16 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 17 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 18 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 19 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 20 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 21 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 22 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 23 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 24 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 25 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 26 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 27 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 28 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 29 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 30 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 31 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 32 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 33 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 34 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 35 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 36 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 37 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 38 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 39 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 40 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 41 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 42 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 43 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 44 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 45 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 46 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 47 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 48 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 49 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 50 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 51 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 52 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 53 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 54 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 55 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 56 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 57 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 58 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 59 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 60 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 61 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 62 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 63 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 64 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 65 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 66 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 67 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 68 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 69 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 70 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 71 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 72 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 73 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 74 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 75 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 76 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 77 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 78 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 79 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 80 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 81 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 82 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 83 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 84 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 85 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 86 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 87 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 88 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 89 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 90 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 91 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 92 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 93 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 94 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 95 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 96 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 97 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 98 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 99 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 100 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 101 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 102 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 103 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 104 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 105 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 106 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 107 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 108 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 109 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 110 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 111 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 112 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 113 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 114 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 115 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 116 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 117 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 118 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 119 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 120 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 121 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 122 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 123 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 124 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 125 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 126 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 127 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 128 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 129 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 130 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 131 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 132 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 133 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 134 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 135 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 136 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 137 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 138 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 139 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 140 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 141 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 142 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 143 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 144 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 145 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 146 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 147 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 148 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 149 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 150 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 151 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 152 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 153 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 154 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 155 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 156 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 157 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 158 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 159 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 160 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 161 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 162 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 163 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 164 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 165 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 166 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 167 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 168 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 169 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 170 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 171 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 172 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 173 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 174 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 175 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 176 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 177 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 178 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 179 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 180 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 181 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 182 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 183 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 184 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 185 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 186 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 187 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 188 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 189 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 190 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 191 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 192 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 193 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 194 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 195 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 196 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 197 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 198 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 199 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 200 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 201 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 202 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 203 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 204 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 205 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 206 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 207 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 208 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 209 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 210 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 211 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 212 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 213 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 214 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 215 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 216 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 217 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 218 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 219 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 220 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 221 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 222 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 223 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 224 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 225 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 226 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 227 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 228 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 229 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 230 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 231 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 232 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 233 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 234 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 235 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 236 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 237 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 238 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 239 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 240 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 241 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 242 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 243 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 244 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 245 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 246 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 247 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 248 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 249 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 250 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 251 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 252 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 253 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 254 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 255 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 256 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 257 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 258 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 259 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 260 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 261 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 262 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 263 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 264 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 265 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 266 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 267 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 268 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 269 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 270 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 271 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 272 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 273 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 274 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 275 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 276 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 277 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 278 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 279 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 280 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 281 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 282 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 283 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 284 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 285 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 286 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 287 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 288 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 289 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 290 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 291 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 292 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 293 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 294 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 295 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 296 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 297 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 298 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 299 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 300 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 301 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 302 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 303 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 304 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 305 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 306 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 307 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 308 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 309 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 310 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 311 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 312 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 313 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 314 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 315 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 316 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 317 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 318 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 319 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 320 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 321 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 322 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 323 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 324 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 325 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 326 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 327 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 328 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 329 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 330 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 331 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 332 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 333 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 334 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 335 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 336 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 337 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 338 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 339 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 340 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 341 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 342 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 343 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 344 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 345 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 346 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 347 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 348 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 349 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 350 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 351 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 352 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 353 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 354 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 355 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 356 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 357 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 358 | startup cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 359 | processor cost | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 360 | process death | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 361 | frame deadline | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 362 | module ABI | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 363 | offline conflict | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 364 | event replay | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 365 | state modelling | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 366 | scope mismatch | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-| 367 | context leak | Verify the chosen boundary and document the trade-off | Test / trace / build scan |
-
----
-
-**Previous:** [08 · The Classic View System & RecyclerView →](08-view-system-and-recyclerview.md)
-
-
----
-
----
-
-## Worked vertical slice: bookmarks feature
-
-**In one line:** ✅ A vertical slice proves architecture by showing exactly what crosses each boundary and what each boundary buys you.
-
-### Feature goal
-
-A feed item can be bookmarked while offline. The UI should update immediately, persist across process death, sync later, and roll back only when the server rejects the change authoritatively.
-
-```mermaid
-sequenceDiagram
-    participant UI as ArticleCard Composable
-    participant VM as FeedViewModel
-    participant UC as ToggleBookmarkUseCase
-    participant Repo as ArticlesRepository
-    participant DB as Room ArticleDao
-    participant Work as WorkManager SyncWorker
-    participant API as ArticlesApi
-    UI->>VM: onBookmarkClick(articleId)
-    VM->>UC: invoke(articleId)
-    UC->>Repo: toggleBookmark(articleId)
-    Repo->>DB: transaction: optimistic local write + pending op
-    DB-->>Repo: invalidation
-    Repo-->>VM: Flow emits new Article
-    VM-->>UI: UiState(bookmarked=true, sync=pending)
-    Repo->>Work: enqueue bookmark sync
-    Work->>API: PATCH bookmark
-    API-->>Work: success / conflict / auth error
-    Work->>DB: mark synced or rollback / conflict state
-```
-
-### Boundary-by-boundary code
-
-```kotlin
-@Composable
-fun ArticleCard(
-    article: ArticleUiModel,
-    onBookmarkClick: (ArticleId) -> Unit,
-) {
-    IconToggleButton(
-        checked = article.isBookmarked,
-        onCheckedChange = { onBookmarkClick(article.id) },
-    ) {
-        Icon(
-            imageVector = if (article.isBookmarked) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
-            contentDescription = "Bookmark",
-        )
-    }
-}
-```
-
-**Boundary gain:** the Composable knows only render state and a callback. It does not know Room, WorkManager, auth, retry, or conflict policy.
-
-```kotlin
-data class FeedUiState(
-    val articles: List<ArticleUiModel> = emptyList(),
-    val refresh: RefreshStatus = RefreshStatus.Idle,
-    val snackbar: String? = null,
-)
-
-class FeedViewModel(
-    observeFeed: ObserveFeedUseCase,
-    private val toggleBookmark: ToggleBookmarkUseCase,
-) : ViewModel() {
-    val uiState: StateFlow<FeedUiState> = observeFeed()
-        .map { articles -> FeedUiState(articles = articles.map(Article::asUiModel)) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FeedUiState(refresh = RefreshStatus.Loading))
-
-    fun onBookmarkClick(id: ArticleId) = viewModelScope.launch {
-        toggleBookmark(id)
-    }
-}
-```
-
-**Boundary gain:** the ViewModel owns screen state production and coroutine lifetime, but delegates business policy. It can be tested with fake use cases and virtual time.
-
-```kotlin
-class ToggleBookmarkUseCase(
-    private val repository: ArticlesRepository,
-) {
-    suspend operator fun invoke(id: ArticleId) {
-        repository.toggleBookmark(id)
-    }
-}
-```
-
-**Boundary gain:** this use case is thin today, but earns its keep if multiple screens, widgets, or workers share the same bookmark policy. If only one ViewModel ever calls it, inline it and avoid ceremony.
-
-```kotlin
-class OfflineFirstArticlesRepository(
-    private val dao: ArticleDao,
-    private val syncDao: SyncOperationDao,
-    private val workManager: WorkManager,
-    private val clock: Clock,
-) : ArticlesRepository {
-    override fun observeFeed(): Flow<List<Article>> = dao.observeFeed()
-        .map { rows -> rows.map(ArticleEntity::asExternalModel) }
-
-    override suspend fun toggleBookmark(id: ArticleId) {
-        dao.withTransaction {
-            val current = dao.getBookmarkState(id.value)
-            val next = !current.isBookmarked
-            dao.setBookmarked(
-                id = id.value,
-                bookmarked = next,
-                syncState = SyncState.Pending,
-                updatedAt = clock.now(),
-            )
-            syncDao.upsert(
-                SyncOperationEntity.bookmark(
-                    id = id.value,
-                    desiredState = next,
-                    idempotencyKey = "bookmark-${id.value}-${clock.now().toEpochMilliseconds()}",
-                ),
-            )
-        }
-        workManager.enqueueUniqueWork(
-            "sync-bookmarks",
-            ExistingWorkPolicy.KEEP,
-            OneTimeWorkRequestBuilder<BookmarkSyncWorker>().build(),
-        )
-    }
-}
-```
-
-**Boundary gain:** the repository makes the optimistic update atomic with the pending sync record. The UI updates from Room invalidation, not from a guessed in-memory flag.
-
-### Same screen, three UI-state models
-
-```kotlin
-// Option A: one immutable data class.
-data class SearchUiState(
-    val query: String = "",
-    val results: List<ArticleUiModel> = emptyList(),
-    val refresh: RefreshStatus = RefreshStatus.Idle,
-    val firstLoad: FirstLoadStatus = FirstLoadStatus.Loading,
-)
-```
-
-| Avoids | Still risks | Best when |
-|---|---|---|
-| Partial updates when emitted as one object | Orthogonal flags can still combine badly | Screen has content plus independent controls |
-| Stale data disappearing during refresh | `firstLoad` and `refresh` meanings can blur | Product wants content + refresh indicators |
-
-```kotlin
-// Option B: sealed hierarchy.
-sealed interface SearchUiState {
-    data object FirstLoading : SearchUiState
-    data class Empty(val query: String) : SearchUiState
-    data class Content(val query: String, val results: List<ArticleUiModel>, val refresh: RefreshStatus) : SearchUiState
-    data class Failed(val query: String, val message: String) : SearchUiState
-}
-```
-
-| Avoids | Still risks | Best when |
-|---|---|---|
-| Impossible states like loading + first-load error + content | Variant explosion | Phases are mutually exclusive |
-| Ambiguous empty/error/loading rendering | Duplication of common fields | Interview-clear LCE modelling |
-
-```kotlin
-// Option C: multiple flows. Useful only when widgets are truly independent.
-val query: StateFlow<String>
-val results: StateFlow<List<ArticleUiModel>>
-val refresh: StateFlow<RefreshStatus>
-val selectedFilter: StateFlow<FeedFilter>
-```
-
-| Avoids | Still risks | Best when |
-|---|---|---|
-| Re-emitting a giant state for independent widgets | UI can observe inconsistent combinations between emissions | Independent panels with no atomic screen invariant |
-| Boilerplate `copy` calls | Harder screenshot/state tests | Performance-sensitive independent controls |
-
-### Events debate: loss matrix
-
-```kotlin
-// Channel: good for one collector and ephemeral effects.
-private val _effects = Channel<FeedEffect>(Channel.BUFFERED)
-val effects = _effects.receiveAsFlow()
-```
-
-```kotlin
-// SharedFlow: useful for broadcast-style effects, but replay must be intentional.
-private val _effects = MutableSharedFlow<FeedEffect>(extraBufferCapacity = 1, replay = 0)
-val effects = _effects.asSharedFlow()
-```
-
-```kotlin
-// Consumable state: durable enough to survive recreation, but must be acknowledged.
-data class FeedUiState(val pendingSnackbar: ConsumableMessage? = null)
-```
-
-| Scenario | Channel | SharedFlow(replay=0) | SharedFlow(replay=1) | Consumable state |
+| Layer | Unit under test | Test doubles | Assertion shape | Runtime |
 |---|---|---|---|---|
-| Config change during effect | Buffered event may survive if not consumed | Usually lost | Replayed, maybe duplicated | Survives until acknowledged |
-| No active collector | Buffered until capacity, then suspend/drop by policy | Lost | Latest retained | Retained as state |
-| Multiple collectors | One receives from Channel flow | All active collectors receive | All active and late collectors may receive | All see state unless acknowledgement is centralized |
-| Process death | Lost | Lost | Lost | Lost unless persisted/saved |
-| Navigation after payment | Risky unless idempotent | Risky | Duplicate risk | Better as durable transaction/session state |
+| **UI (Composable)** | One stateless Composable | None — pass `UiState` directly | Semantics tree / screenshot per named state | Compose test rule or Robolectric |
+| **State holder** | `ViewModel` | Fake repositories/use cases + `TestDispatcher` | `Turbine` on `uiState`: assert the *sequence* of states | Pure JVM |
+| **Domain** | Use case | Fake repositories | Returned domain value / `Flow` emissions | Pure JVM, fastest |
+| **Data** | Repository | Fake API (or `MockWebServer`) + **in-memory Room** | Write, then assert the observing `Flow` emits | Robolectric / instrumented |
+| **Module boundary** | The public contract | The real implementation on one side | Behaviour, not calls | Whatever the module needs |
+| **Architecture rules** | The graph itself | None | Konsist/ArchUnit predicates | Pure JVM |
 
-### Flow-based offline sync without `RemoteMediator`
+Two mechanics matter for state-holder tests:
+
+- **`stateIn(WhileSubscribed)` produces nothing until collected.** A test that reads `viewModel.uiState.value` without collecting sees only the initial value forever. Either collect (Turbine's `test { }`) or start a collector on a `backgroundScope`.
+- **`Dispatchers.setMain(StandardTestDispatcher())`** (a JUnit rule) is required because `viewModelScope` uses `Dispatchers.Main.immediate`.
+
+### 5 · Example
 
 ```kotlin
-class FeedRefreshPolicy(private val clock: Clock) {
-    fun shouldRefresh(lastSyncedAt: Instant?, force: Boolean): Boolean {
-        if (force) return true
-        if (lastSyncedAt == null) return true
-        return clock.now() - lastSyncedAt > 30.minutes
+// 🔴 Wrong — asserts an implementation call, proves nothing about behaviour.
+@Test fun bookmarkClick_callsRepository() = runTest {
+    val repo = mock<ArticlesRepository>()
+    val viewModel = FeedViewModel(repo)
+    viewModel.onBookmarkClick(ArticleId("1"))
+    verify(repo).setBookmarked(ArticleId("1"), true)     // renaming the method breaks this
+}                                                        // and the UI could still be wrong
+```
+
+```kotlin
+// 🟢 Right — a fake that honours the contract, then assert the observable outcome.
+class FakeArticlesRepository : ArticlesRepository {
+    private val articles = MutableStateFlow(emptyList<Article>())
+
+    override fun observeArticles(): Flow<List<Article>> = articles
+
+    override suspend fun setBookmarked(id: ArticleId, bookmarked: Boolean) {
+        articles.update { list -> list.map { if (it.id == id) it.copy(isBookmarked = bookmarked) else it } }
     }
+
+    // Test-only seeding and failure injection — part of the fake's own API, not the contract.
+    fun seed(vararg items: Article) { articles.value = items.toList() }
+    var failNextWrite: Boolean = false
 }
 
-class RefreshFeedUseCase(
-    private val repository: ArticlesRepository,
-    private val policy: FeedRefreshPolicy,
-) {
-    suspend operator fun invoke(force: Boolean) {
-        val metadata = repository.syncMetadata()
-        if (policy.shouldRefresh(metadata.lastFeedSync, force)) {
-            repository.refreshFeed()
+class FeedViewModelTest {
+    @get:Rule val dispatcherRule = MainDispatcherRule()      // Dispatchers.setMain(...)
+
+    @Test fun `bookmarking an article updates ui state`() = runTest {
+        val repository = FakeArticlesRepository().apply { seed(article(id = "1", bookmarked = false)) }
+        val viewModel = FeedViewModel(repository)
+
+        viewModel.uiState.test {                             // Turbine — starts collection,
+            assertThat(awaitItem()).isEqualTo(FeedUiState.Loading)   // so WhileSubscribed starts
+            assertThat(awaitItem().articles.single().isBookmarked).isFalse()
+
+            viewModel.onBookmarkClick(ArticleId("1"))
+
+            assertThat(awaitItem().articles.single().isBookmarked).isTrue()
+            cancelAndIgnoreRemainingEvents()
         }
     }
 }
 ```
 
-| Conflict strategy | Mechanics | Use when | Caveat |
-|---|---|---|---|
-| Last-write-wins | Highest timestamp/version replaces old value | Low-value preferences | Clock skew and lost edits |
-| Server-authoritative | Server response always decides final state | Payments, permissions, inventory | UI must explain rejected optimistic updates |
-| Version vector | Each actor/device tracks version; conflicts become explicit | Collaborative/offline editing | More storage, protocol, and UX complexity |
-| Merge-by-field | Independent fields merge, conflicting fields prompt/choose | Profile/settings forms | Requires product-specific merge rules |
-
-### Gradle ABI rebuild example
-
 ```kotlin
-// :core:network public API leak
-api(project(":core:network"))
-public data class FeedUiModel(val dto: NetworkArticleDto)
+// 🟢 Data layer — fake the network, use REAL (in-memory) Room. This tests the SSoT behaviour.
+@Test fun `refresh writes to room and the observing flow emits`() = runTest {
+    val db = Room.inMemoryDatabaseBuilder(context, NiaDatabase::class.java)
+        .setQueryExecutor(StandardTestDispatcher(testScheduler).asExecutor())
+        .build()
+    val repository = OfflineFirstArticlesRepository(
+        articleDao = db.articleDao(), outboxDao = db.outboxDao(),
+        api = FakeArticlesApi(articles = listOf(networkArticle("1"))),
+        workManager = FakeWorkManager(), clock = TestClock(), io = StandardTestDispatcher(testScheduler),
+    )
+
+    repository.observeArticles().test {
+        assertThat(awaitItem()).isEmpty()
+        repository.refresh()
+        assertThat(awaitItem()).hasSize(1)      // proves the Room invalidation path end to end
+    }
+}
 ```
 
-A change to `NetworkArticleDto` is now a public ABI change for the module exposing `FeedUiModel`. Downstream feature modules must recompile because their compile classpath changed.
-
 ```kotlin
-// Boundary-preserving version
-implementation(project(":core:network"))
-public data class FeedUiModel(val id: ArticleId, val title: String)
-internal fun NetworkArticleDto.asFeedUiModel(): FeedUiModel = FeedUiModel(id = ArticleId(id), title = title)
+// 🟢 UI — the Composable is stateless, so every named state is one line to render.
+@Test fun emptyState_showsCallToAction() {
+    composeRule.setContent { FeedScreen(uiState = FeedUiState.Empty, onBookmarkClick = {}) }
+    composeRule.onNodeWithText("Nothing saved yet").assertIsDisplayed()
+}
 ```
 
-Now `NetworkArticleDto` can change without becoming feature ABI. The data module recompiles; consumers avoid a wide rebuild unless `FeedUiModel` changes.
+### 6 · ⚠️ Caveats & gotchas
+- **Fakes drift.** A fake that never fails cannot catch the "server rejected the optimistic write" path. Give fakes explicit failure switches (`failNextWrite`) and *test the failure*.
+- **`stateIn(WhileSubscribed)` needs a collector in tests.** Reading `.value` without one gives you the initial value and a green test that proves nothing.
+- **`runTest` + `Dispatchers.IO` inside the code under test breaks virtual time.** Inject dispatchers; a hard-coded `withContext(Dispatchers.IO)` makes tests real-time and flaky.
+- **`MockWebServer` tests the HTTP layer, not the repository policy.** Use it for serialization and error mapping; use a fake API interface for repository behaviour.
+- **Screenshot tests (Paparazzi, Roborazzi — community projects, not official Google tools)** are excellent for the state matrix but need a stable font/rendering environment or they fail across machines.
+- **A shared `:core:testing` module can create a dependency cycle** if it depends on feature modules. Keep it depending only on `:core:*`.
+- **Don't test the mapper field-by-field.** Test the *decisions* (fallbacks, nullability collapse), not the copy.
 
-### Cross-feature navigation solutions
+### 7 · 🧠 Misconceptions
+- **"Fakes are less rigorous than mocks."** A fake tests more: it exercises the real contract including sequencing. A mock tests that a method was called.
+- **"Mocks are always wrong."** They are appropriate for third-party interfaces you do not own and cannot reasonably fake (an analytics SDK, a payment SDK), and for asserting that a *side effect* happened where there is no observable state.
+- **"In-memory Room isn't a real test."** It is the real SQLite engine and the real `InvalidationTracker`. It is a genuine integration test of the SSoT mechanism.
+- **"100% ViewModel coverage means the screen works."** It means the state machine works. The UI can still render the wrong thing; that is what screenshot/semantics tests are for.
+- **"Architecture tests are optional."** They are the cheapest test in the suite and the only one that prevents the architecture from silently decaying.
 
-| Solution | How it is wired | Dependency direction | Best fit |
+### 8 · ✅❌ Pros & cons
+
+| Dimension | Fakes | Mocks |
+|---|---|---|
+| What is asserted | Observable behaviour | Interaction with a collaborator |
+| Refactor resilience | ✅ Survives renames and restructuring | ❌ Breaks on signature changes |
+| `Flow`-based APIs | ✅ Natural (`MutableStateFlow` backing) | 🟠 Every emission stubbed by hand |
+| Setup cost | One class per contract, reused everywhere | Per-test stubbing |
+| Failure paths | Explicit switches you must add | Trivially stubbed |
+| Risk | 🟠 Drift from the real implementation | 🔴 Green tests over broken behaviour |
+| Right for | Your own interfaces | Third-party SDKs, pure side effects |
+
+### 9 · 🎯 When to use / avoid
+
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| Fake — you own the interface and it has behaviour | The dependency is a fire-and-forget side effect | A mock or a recording spy |
+| Real in-memory Room — testing repository/SSoT behaviour | Testing a pure mapper | A plain unit test |
+| `MockWebServer` — serialization, HTTP error mapping, retries | Testing repository policy | A fake API interface |
+| Screenshot test — the named-state matrix | Logic assertions | ViewModel unit tests |
+| Konsist/ArchUnit — layering and naming rules | Behaviour | Normal tests |
+
+### 10 · 🔍 How to observe it
+- **Turbine (`app.cash.turbine`)** for `Flow` assertions — `awaitItem()`/`expectNoEvents()` makes emission *sequences* assertable, which is the whole point of state-machine testing.
+- **`./gradlew :feature:bookmarks:impl:testDebugUnitTest --tests '*ViewModelTest'`** — a state-holder suite should run in seconds; if it needs Robolectric, a boundary leaked.
+- **Coverage per layer, not per project:** JaCoCo per module tells you whether the domain layer is actually covered or whether coverage is coming from generated code.
+- **Mutation testing** (e.g. PIT) on the domain module reveals assertions that pass regardless of behaviour — the classic symptom of over-mocking.
+
+### 11 · 📚 References
+- Testing fundamentals: <https://developer.android.com/training/testing/fundamentals>
+- Now in Android architecture (test doubles and `*-test` modules): <https://github.com/android/nowinandroid/blob/main/docs/ArchitectureLearningJourney.md>
+- Now in Android repository: <https://github.com/android/nowinandroid>
+- Deep dive: [17 · Testing](17-testing.md)
+
+---
+
+## Architecture anti-patterns
+
+### 1 · In one line
+🔴 Every architecture anti-pattern below is the same underlying bug in a different costume: **something owns state at the wrong lifetime, or a dependency points the wrong way.**
+
+### 2 · The problem it solves
+Naming them matters because each one is locally reasonable. Putting a network call in a Composable is the shortest path to a working screen. A `Context` in a use case is one line. These decisions are cheap individually and compound into a codebase where nothing can be tested and every change breaks something distant.
+
+### 3 · Why it was designed this way
+There is no design here — these are the local optima you reach by optimising for "make this screen work today". The diagnostic question that catches all of them: **"what is the lifetime of this object, and which direction does this dependency point?"**
+
+### 4 · 🏗️ How it works internally — the catalogue
+
+| Anti-pattern | The actual mechanism that bites | Symptom in production | Fix |
 |---|---|---|---|
-| Core navigation contracts | `:core:navigation` owns route keys/interfaces | Features depend on core; app wires implementations | Simple apps with stable routes |
-| DI multibindings | Each feature contributes `DestinationFactory` into a map | Feature contributes upward; app consumes registry | Plugin-like feature sets |
-| Shared key module | `:feature:profile:api` exposes Nav3 keys; implementation stays hidden | Callers depend on API-only module | Large apps needing feature-owned contracts |
+| **God ViewModel** (15 deps, 900 lines) | Every dependency is a reason to change; tests need 15 fakes | Merge conflicts on every PR; nobody dares touch it | Split by *screen section* into sub-state-holders; extract multi-repo rules into use cases |
+| **Business logic in a Composable** | Composable bodies run on every recomposition, in unspecified order, possibly skipped, possibly restarted | Duplicate network calls; logic that runs 4× per frame | Move to the state holder; Composables read state and emit events only |
+| **Business logic in an Activity** | The Activity is destroyed on rotation and gone on process death | State loss; leaked coroutines started in `onCreate` | ViewModel + repository |
+| **`Context` in the domain layer** | `Context` is Android-only and lifecycle-bound; it defeats JVM tests and KMP, and holding an `Activity` context leaks the window | Slow Robolectric tests; leaks flagged by LeakCanary | Return typed values (`Reason.OverLimit(limit)`); resolve strings in the UI |
+| **Repository returning `Cursor`/`Uri`/`LiveData`** | Forces every consumer onto the Android runtime and couples them to a cursor's lifetime | Cannot unit-test; cursor leaks | Return `Flow<DomainModel>` |
+| **Interface for every class with one impl** | One extra file, one DI binding, one KSP round per class; "go to declaration" lands on the interface | Navigation friction; slow annotation processing | Inject the concrete class; extract an interface when a *second* implementation appears |
+| **`EventBus` / global `SharedFlow` bus** 🔴 | Producers and consumers are invisible to each other; there is no compile-time graph and no lifecycle | "Who sent this event?" is unanswerable; subscriptions leak | Explicit dependencies; navigation contracts; scoped effect flows |
+| **Singleton as ambient state** (`object AppState`) | Dies with the process (so it is not durable) but lives forever within it (so it pollutes test ordering) | State survives logout; tests pass alone and fail in a suite | Repository + real persistence; `@Singleton` with injected, resettable scope |
+| **Public `MutableStateFlow`** | Any caller can `.value = …`, so there is no single mutation point and UDF is gone | State changes with no traceable origin | `private val _s = MutableStateFlow(...)`; `val s = _s.asStateFlow()` |
+| **`:feature:a → :feature:b`** | Gradle cycles; coupled rebuild and release scope | Build failure or 20-module rebuilds | [Navigation contracts](#cross-feature-navigation-without-cycles) |
+| **`:core:common` junk drawer** | Everything depends on it and it changes daily → permanently on the critical path | Every build recompiles everything | Split by capability; delete aggressively |
+| **`GlobalScope.launch`** | Not cancelled by any lifecycle; survives the screen and often the user's intent | Work continues after logout; leaks | `viewModelScope`, or an injected app-scope with a documented owner |
+| **Mapping inside `LazyColumn` items** | Allocation on the frame path, re-run on every recomposition | Jank while scrolling | Map in the state holder, above `stateIn` |
 
-### Mechanical enforcement example
+### 5 · Example — the two most expensive ones, with fixes
 
 ```kotlin
-// Konsist-style architecture test: domain must remain Android-free.
-@Test
-fun domainDoesNotDependOnAndroid() {
+// 🔴 Public MutableStateFlow — UDF is gone; any caller is now a writer.
+class ProfileViewModel : ViewModel() {
+    val uiState = MutableStateFlow(ProfileUiState())      // public and mutable
+}
+// Somewhere else, six months later:
+profileViewModel.uiState.value = profileViewModel.uiState.value.copy(isPremium = true)
+// Now "who set isPremium" has no answer, and the change is lost on the next repository emission.
+```
+
+```kotlin
+// 🟢 One mutation point. The type system enforces it.
+class ProfileViewModel @Inject constructor(
+    private val repository: ProfileRepository,
+) : ViewModel() {
+    private val _uiState = MutableStateFlow(ProfileUiState())
+    val uiState: StateFlow<ProfileUiState> = _uiState.asStateFlow()
+
+    fun onPremiumUpgraded() = viewModelScope.launch {
+        repository.upgradeToPremium()          // writes to the SSoT; the flow below re-emits
+    }
+
+    init {
+        repository.observeProfile()
+            .onEach { profile -> _uiState.update { it.copy(profile = profile) } }
+            .launchIn(viewModelScope)
+    }
+}
+```
+
+```kotlin
+// 🔴 Context in the domain layer — kills JVM tests, KMP portability, and leaks if it's an Activity.
+class GetCheckoutErrorUseCase(private val context: Context) {
+    operator fun invoke(cart: Cart): String =
+        if (cart.isEmpty()) context.getString(R.string.cart_empty) else ""
+}
+```
+
+```kotlin
+// 🟢 Return a typed reason; the UI owns strings, plurals, and locale.
+sealed interface CheckoutBlock {
+    data object EmptyCart : CheckoutBlock
+    data class OverLimit(val limit: Money) : CheckoutBlock
+}
+
+class GetCheckoutBlockUseCase {
+    operator fun invoke(cart: Cart, account: Account): CheckoutBlock? = when {
+        cart.isEmpty()            -> CheckoutBlock.EmptyCart
+        cart.total > account.limit -> CheckoutBlock.OverLimit(account.limit)
+        else                      -> null
+    }
+}
+
+// In the UI layer only:
+@Composable
+fun CheckoutBlock.message(): String = when (this) {
+    CheckoutBlock.EmptyCart -> stringResource(R.string.cart_empty)
+    is CheckoutBlock.OverLimit -> stringResource(R.string.over_limit, limit.format())
+}
+```
+
+### 6 · ⚠️ Caveats & gotchas
+- **"Anti-pattern" is contextual.** A singleton holding an immutable config loaded at startup is fine. The anti-pattern is a *mutable* ambient singleton.
+- **`compositionLocalOf` is an intentional ambient mechanism** and is correct for cross-cutting UI concerns (theme, density). Using it to pass business data is the same bug as an EventBus, in Compose clothing.
+- **Splitting a God ViewModel wrongly makes it worse.** Five state holders that all mutate one shared state object is the same problem with more files. Split so each holder owns a disjoint slice.
+- **Not every one-impl interface is wrong.** A repository interface with one production implementation and one fake in `:core:data-test` has a real second implementation.
+- **Removing an EventBus is a big refactor** — it usually reveals that nobody knows the full producer/consumer set. Instrument first (log every post/subscribe), then replace incrementally.
+
+### 7 · 🧠 Misconceptions
+- **"A ViewModel with many dependencies is fine if they're all repositories."** Ten repositories means the screen orchestrates ten data domains; that orchestration is domain logic sitting in the UI layer.
+- **"Interfaces everywhere is 'good SOLID practice'."** DIP is about depending on abstractions *across an architectural boundary*, not about wrapping every class. See the sibling guide's [DIP section](https://github.com/sachin2dehury/android-design-patterns/blob/main/02-solid-principles.md#d--dependency-inversion-principle-dip).
+- **"EventBus is fine if it's a Kotlin `SharedFlow` singleton."** The mechanism changed; the problem (invisible producers, no compile-time graph, no scope) did not.
+- **"`Application` is a singleton, so ambient state is idiomatic."** `Application` is a framework-instantiated object, not an instance of the Singleton *pattern*, and its lifetime is the process — which is exactly the lifetime that does not survive.
+
+### 8 · ✅❌ Pros & cons — why each anti-pattern is *tempting*
+
+| Anti-pattern | ✅ What it genuinely buys you | ❌ What it costs later |
+|---|---|---|
+| God ViewModel | One file to open; no wiring | Untestable; every PR conflicts |
+| Logic in Composable | Fewest files; fastest to write | Runs on recomposition; unpredictable |
+| `Context` in domain | One line instead of a sealed type | Robolectric everywhere; no KMP |
+| EventBus | Zero wiring between distant components | Unknowable dataflow; leaks |
+| Ambient singleton | Available everywhere with no DI | Test pollution; logout doesn't clear it |
+| Public `MutableStateFlow` | No `_`-prefixed backing field | Untraceable mutations |
+| One-impl interfaces | "Ready for a second implementation" | File count, KSP time, navigation friction |
+| `:core:common` | A home for anything, immediately | Everything on the critical path |
+
+### 9 · 🎯 When to use / avoid
+
+| It is actually fine when | It is an anti-pattern when | Replace with |
+|---|---|---|
+| A singleton holds immutable startup config | It holds mutable session/user state | Repository + DataStore |
+| A Composable computes a derived display value | It calls a repository or launches work | State holder |
+| An interface has a real second implementation (incl. a shipped fake) | It exists "for testability" with a mock | The concrete class |
+| A ViewModel has 3–5 focused dependencies | It has 10+ | Use cases + sub-state-holders |
+| `GlobalScope` in a `main()` of a CLI tool | Anywhere in an Android app | `viewModelScope` / injected app scope |
+| A `compositionLocal` for theme/density | For business data | Explicit parameters |
+
+### 10 · 🔍 How to observe it
+- **Public mutable state:** `rg -n "val \w+\s*[:=].*MutableStateFlow" --glob '*.kt' | rg -v "private"` — every hit is a UDF violation. Promote it to a lint rule once the list is empty.
+- **God ViewModels:** `rg -c "" --glob '**/*ViewModel.kt' | Sort-Object` by line count; anything over ~250 lines deserves a look. Also count constructor parameters.
+- **`Context` in domain:** the Konsist test in [Dependency direction](#dependency-direction-and-layering-rules).
+- **Feature cycles:** `./gradlew :app:dependencies` plus the Konsist cross-feature import test.
+- **Ambient singletons:** run the test suite in a randomised order (`testOptions { unitTests.all { it.jvmArgs("-Djunit.jupiter.execution.order.random.seed=…") } }` or JUnit's random orderer). Order-dependent failures mean shared mutable state.
+- **`GlobalScope`:** it is flagged by the `GlobalCoroutineUsage` detekt rule and is trivially greppable — ban it in CI.
+
+### 11 · 📚 References
+- Architecture recommendations (states the positive form of most of these rules): <https://developer.android.com/topic/architecture/recommendations>
+- UI layer / state holders: <https://developer.android.com/topic/architecture/ui-layer/stateholders>
+- Domain layer: <https://developer.android.com/topic/architecture/domain-layer>
+- SOLID background: [sibling guide · 02 SOLID principles](https://github.com/sachin2dehury/android-design-patterns/blob/main/02-solid-principles.md)
+
+---
+
+## Migration playbook: monolith to modules
+
+### 1 · In one line
+✅ Modularize **bottom-up and incrementally** — extract stable leaf dependencies first, ship each step, and never open a branch called "modularization" that lives longer than a week.
+
+### 2 · The problem it solves
+The big-bang rewrite fails predictably: a long-lived branch diverges from a codebase that ships weekly, merge conflicts grow superlinearly, and the branch is abandoned at 70%. The incremental approach trades a slightly worse end state for the property that **every step is independently shippable and revertable**.
+
+The second problem is ordering. Extracting a feature module first fails because the feature depends on everything; you end up dragging half the app with it.
+
+### 3 · Why it was designed this way
+Extraction order follows the dependency graph **bottom-up**: a module can only be extracted when everything it depends on is already extractable. Leaf dependencies (pure model types, pure utilities) have no dependencies, so they go first. Features depend on everything, so they go last.
+
+The second principle is **convention plugins before modules**. Extracting five modules first means five hand-written build files that all need retrofitting later.
+
+### 4 · 🏗️ How it works internally — the ordered playbook
+
+| Step | Move | Why this order | Validation gate |
+|---|---|---|---|
+| **0** | Measure. Record incremental build time for a leaf edit and a core edit. Draw the current package dependency graph. | Without a baseline you cannot claim success, and you will extract the wrong things | A number written down, and a graph |
+| **1** | Add `build-logic` with `android.library`, `android.application`, `jvm.library`, `hilt` convention plugins. Apply them to the existing `:app`. | Every later module gets a 4-line build file | `:app` builds and ships unchanged |
+| **2** | Extract `:core:model` — pure Kotlin data classes and value classes, **no Android, no annotations** | It is a leaf; everything else will depend on it | It is a `jvm.library`; `android.jar` is not on its classpath |
+| **3** | Extract `:core:common` *narrowly* — dispatcher qualifiers, `Result` helpers, the app-scope annotation. Resist adding anything else. | Needed by every later module | <15 files. If it grows, split it. |
+| **4** | Extract `:core:database` and `:core:network` **with entities/DTOs `internal`** | They are leaves above `:core:model` and the biggest ABI-leak risk | Nothing outside them can name an entity or DTO |
+| **5** | Extract `:core:datastore`, `:core:designsystem` | Independent leaves; designsystem must not depend on `:core:model` | Design system compiles with zero app knowledge |
+| **6** | Extract `:core:data` — repositories, the SSoT owners. `api(projects.core.model)`, `implementation` everything else. | This is where the ABI discipline pays off | Touch a DTO → only `:core:network` and `:core:data` recompile |
+| **7** | Extract `:core:ui` (composite components that know app models) and `:core:navigation` (the `Navigator`/route contract) | Features need both | `:core:ui` depends on `:core:designsystem`, not vice versa |
+| **8** | Extract **one low-risk feature** end-to-end (settings is usually ideal). Wire its destination from `:app`. | Proves the whole pattern — DI, navigation, tests — on something that cannot break revenue | The feature's tests pass in its own module; `:app` still assembles |
+| **9** | Add architecture tests: no Android in `:core:model`/`:core:domain`, no feature→feature imports, no public `MutableStateFlow` | Locks in what you just built before the next feature regresses it | CI fails on a deliberate violation |
+| **10** | Repeat step 8 per feature, highest-churn first (they benefit most from isolated rebuilds) | Compounding build-time returns | Incremental build time improves or you stop and investigate |
+| **11** | Delete the old packages from `:app` — `:app` should end as manifest, `Application`, DI root, and navigation host | An `:app` that still contains features is a monolith with extra steps | `:app`'s source set is small |
+| **12** | Re-measure against step 0. Publish the numbers. | Justifies the cost; guides the next round | A before/after table |
+
+### 5 · Example — the step-4 extraction, concretely
+
+```kotlin
+// BEFORE — inside :app, everything is public because everything is in one module.
+// app/src/main/java/com/example/data/ArticleDto.kt
+@Serializable data class ArticleDto(val id: String, val title: String)          // used by 40 files
+
+// AFTER — :core:network, DTO now internal. This is the step that breaks the most code,
+// which is exactly why it is valuable: every break is a boundary violation you were unaware of.
+// core/network/src/main/kotlin/.../ArticleDto.kt
+@Serializable internal data class ArticleDto(val id: String, val title: String)
+internal fun ArticleDto.asEntity() = ArticleEntity(id = id, title = title)
+```
+
+```kotlin
+// The bridge that keeps step 4 shippable: :app keeps compiling because :core:data
+// exposes a domain model, and :app's remaining code was updated to use it.
+// core/data/build.gradle.kts
+dependencies {
+    api(projects.core.model)                 // Article is the vocabulary — deliberate
+    implementation(projects.core.network)    // ArticleDto stops here
+    implementation(projects.core.database)   // ArticleEntity stops here
+}
+```
+
+```kotlin
+// Step 9 — the test that stops step 4 from regressing next quarter.
+@Test fun `no module outside core-network references network DTOs`() {
     Konsist.scopeFromProject()
         .files
-        .filter { it.path.contains("/domain/") }
-        .assertFalse { file ->
-            file.imports.any { it.name.startsWith("android.") || it.name.startsWith("androidx.compose.") }
-        }
+        .filterNot { "/core/network/" in it.path }
+        .assertFalse { file -> file.imports.any { it.name.endsWith("Dto") } }
 }
 ```
 
-### Monolith-to-modules migration playbook
+**A useful intermediate state:** if a class is needed by both `:app` and a new module and you cannot yet decide where it belongs, **duplicate it temporarily** with a `// TODO(modularization): converge with X` comment and a tracking issue. Two copies for two weeks is cheaper than a stalled branch. Do not let it become permanent — the Konsist test in step 9 can assert the TODO count is decreasing.
 
-| Step | Move | Validation |
+### 6 · ⚠️ Caveats & gotchas
+- **Build time will get worse before it gets better.** Steps 1–5 add modules without removing much from `:app`. Communicate this or the effort loses support at exactly the wrong moment.
+- **Do not extract a feature first.** It depends on everything and will drag the whole app with it.
+- **Hilt across modules needs planning.** `@InstallIn(SingletonComponent::class)` modules can live anywhere, but `@HiltViewModel` requires the Hilt plugin in each feature module — put it in the convention plugin at step 1. See [10 · Dependency Injection](10-dependency-injection.md).
+- **Resources are a hidden blocker.** Non-transitive R classes (AGP 8+ default) mean a module cannot see another's resources implicitly; expect a wave of "cannot resolve symbol R.string.x". Migrate resources with the feature that owns them.
+- **Manifest merging surprises.** Permissions and `<queries>` declared in a library module merge into the app. Audit after each extraction.
+- **`internal` will break tests** that reached into implementation details. That is the boundary working; fix the tests to go through the public contract.
+- **Feature flags complicate step 8.** Extract the flag *reader* into `:core:data` before extracting a feature that reads flags.
+
+### 7 · 🧠 Misconceptions
+- **"We should design the final module graph first."** Design the first three levels. The rest emerges from real dependency pressure; a graph designed up front encodes assumptions you have not tested.
+- **"Extract by architectural layer."** That reproduces the by-layer topology and its worst property: every feature change touches every module. Extract *core* by layer, *features* by feature.
+- **"Freeze feature work during migration."** Unnecessary and usually fatal to the effort. Each step here is small enough to ship inside a normal release.
+- **"Once it's modular, we're done."** Module boundaries decay exactly like layer boundaries. Step 9 is not optional.
+- **"A module per team is the goal."** A module per *cohesive unit of change* is the goal; team ownership follows from it, not the reverse.
+
+### 8 · ✅❌ Pros & cons
+
+| Dimension | Incremental (this playbook) | Big-bang rewrite |
 |---|---|---|
-| 1 | Add `build-logic` convention plugins while still monolithic | No behavior change; build scripts shrink |
-| 2 | Extract `:core:model` and `:core:common` only for stable pure Kotlin types | No Android dependencies leak inward |
-| 3 | Extract `:core:database` and `:core:network` behind internal DTO/entity models | Room/API tests still pass |
-| 4 | Extract `:core:data` repositories as SSoT owners | ViewModels still observe same flows |
-| 5 | Extract one low-risk `:feature:*` with app-level navigation wiring | Module graph remains acyclic |
-| 6 | Add architecture tests for forbidden imports and feature cycles | CI rejects regression |
-| 7 | Repeat feature-by-feature; delete old app package only after ownership stabilizes | Build scan improves or rationale documented |
+| Risk | ✅ Each step revertable | 🔴 All-or-nothing |
+| Shipping | ✅ Never blocked | 🔴 Feature freeze or permanent conflicts |
+| Time to first benefit | Weeks (after step 6) | Months (or never) |
+| End-state cleanliness | 🟠 Some compromises persist | ✅ Theoretically cleaner |
+| Team morale | ✅ Visible progress each sprint | 🔴 Long silence, then abandonment |
+| Learning | ✅ The graph is informed by real pressure | Designed from assumptions |
 
-## 🔬 Precise definitions and internal walkthroughs
+### 9 · 🎯 When to use / avoid
 
-**In one line:** ✅ Senior architecture work starts by defining the word being argued about, then tracing the runtime path that proves the definition.
+| Use when | Avoid when | Use instead |
+|---|---|---|
+| An existing app with users and a release cadence | Greenfield | Start with `app`/`feature`/`core` on day one |
+| Build time or ownership is a measured problem | "It feels messy" | Fix the mess in place first |
+| You can dedicate ~20% capacity for a quarter | You need it done in two weeks | Extract only `:core:model` + `:core:designsystem` |
+| The team agrees on the target shape | There's no agreement | Get agreement; a half-modularized app is the worst state |
 
-### Definitions people use loosely
+### 10 · 🔍 How to observe it
+- **The gate for every step:** `./gradlew :app:assembleDebug` still succeeds *and* the app still ships. If a step cannot ship, it is too big — split it.
+- **Track the metric weekly:** incremental build time after a leaf edit, and after a `:core:data` body edit. Both should trend down; if the second does not, you have an `api` leak.
+- **Watch `:app`'s source count shrink:** `(Get-ChildItem app/src -Recurse -Filter *.kt).Count` per step. Flat means you are adding modules without removing monolith.
+- **Check the graph's depth after each extraction** with a module-graph plugin; if the longest path from `:app` grows past ~4, you are building a chain.
+- **Confirm the boundary held:** after step 4, `./gradlew :app:dependencies --configuration debugCompileClasspath` must not list anything that lets `:app` name a DTO.
 
-| Term | Precise definition | Informal gloss | Common misuse |
-|---|---|---|---|
-| **Cold Flow** | A `Flow` whose upstream block starts separately for each collector | Recipe | Treating it like stored state |
-| **Hot Flow** | A stream that exists independently of a particular collector, such as `StateFlow` or `SharedFlow` | Running broadcaster | Assuming late collectors receive all history |
-| **Backpressure** | A producer/consumer coordination problem where producer speed exceeds consumer capacity | Too much data too fast | Believing every Flow operator buffers safely |
-| **Idempotence** | Repeating an operation has the same externally visible result as doing it once | Safe retry | Retrying payments/bookmarks without request IDs |
-| **Binary compatibility** | Already-compiled consumers can link against the changed artifact | Old APK/module still loads | Confusing with source compatibility |
-| **Source compatibility** | Consumer source still compiles after the change | Recompile succeeds | Ignoring binary callers in published/internal APIs |
-| **Stable ABI** | Public signatures and inline-visible constants/types remain compatible | Downstream modules need not recompile broadly | Exposing DTO/entity types through `api` |
-| **Thread-safe** | Correct under concurrent access by multiple threads | Safe to share | Assuming it is also atomic at business-operation level |
-| **Reentrant** | Can be safely called again before an earlier call finishes | Safe nested call | Confusing with thread-safe |
-| **Atomic** | Observers cannot see a partial operation | All-or-nothing | Updating multiple flows separately |
-| **Stable (Compose)** | Compose can assume reads are predictable for skip/recompose decisions | Change tracking contract | Equating with immutable |
-| **Immutable** | Object state cannot change after construction through any reference | Cannot mutate | Using a `val MutableList` |
-| **Memory leak** | Object remains strongly reachable after its intended lifetime | Should be collectible but is retained | Calling every large cache a leak |
-| **Retention** | Object intentionally remains reachable longer | Deliberate holding | Ignoring whether lifetime is correct |
-| **Churn** | Excess allocation/collection turnover | GC pressure | Mistaking for leak |
-| **ANR** | Main thread or broadcast/service path fails platform responsiveness timeout | OS dialog / trace | Calling every slow frame an ANR |
-| **Jank** | A frame misses its deadline | Visible stutter | Treating it like a crash |
-| **Frozen frame** | A very long frame, often hundreds of ms | UI appears stuck | Ignoring because no ANR occurred |
-| **Blocking** | Occupies a thread until completion | Thread cannot do other work | Using inside main/UI path |
-| **Suspending** | Coroutine parks continuation without blocking the thread | Logical wait | Assuming underlying work is automatically non-blocking |
-
-### End-to-end: Room SSoT → repository → ViewModel → Compose
-
-1. A network refresh completes in a repository and writes entities inside a Room transaction.
-2. Room commits the transaction, then its `InvalidationTracker` marks affected tables invalid.
-3. A DAO `Flow` query is re-executed on Room's query executor and emits new entity rows.
-4. The repository maps entities to external domain models. This is a boundary allocation, not per-frame drawing work.
-5. The ViewModel combines repository flows, maps to immutable `UiState`, and stores the latest snapshot in `StateFlow` via `stateIn`.
-6. `SharingStarted.WhileSubscribed(5_000)` keeps upstream active through short lifecycle gaps, then cancels collection to save CPU/battery.
-7. Compose collects with `collectAsStateWithLifecycle`; lifecycle stops collection below the active state and restarts it when active again.
-8. Compose reads the latest state during composition. If state objects are stable/immutable enough, recomposition can skip unaffected branches.
-
-### End-to-end: feature navigation without feature cycles
-
-1. `:core:navigation-api` defines a stable route key, for example `ProfileRoute(userId)`.
-2. `:feature:profile` owns the implementation that renders that key and contributes it via app wiring or DI multibinding.
-3. `:feature:checkout` emits `ProfileRoute(userId)` or calls a contract, but never imports profile implementation classes.
-4. `:app` is the composition root that installs all feature destinations into the navigation graph.
-5. The dependency direction is therefore `feature → core contract`, while runtime wiring flows through `app`.
-6. A profile implementation change no longer forces checkout to compile unless the shared contract ABI changes.
-
-### Internal failure diagnostics
-
-| Symptom | Mechanism to inspect | Likely root cause | Fix |
-|---|---|---|---|
-| Refresh spinner restarts on rotation | `Flow.onStart` logs around `stateIn` | Sharing timeout too small or collection in Composable | Move to ViewModel and tune `WhileSubscribed` |
-| Content disappears on refresh failure | UiState transition log | Loading state replaced content instead of modelling stale data | Use `Content(refresh = Failed(...))` |
-| Small feature edit recompiles many modules | Gradle compile classpath / Build Scan | `api` leaked dependency ABI | Change to `implementation` or hide public type |
-| Navigation module cycle | Module graph | Feature imported another feature implementation | Move keys/contracts to core or app wiring |
-| Process death loses draft | `adb shell am kill` | Draft lived only in ViewModel/singleton | Persist draft or save minimal reconstruction key |
+### 11 · 📚 References
+- Android modularization guidance: <https://developer.android.com/topic/modularization>
+- Now in Android modularization journey (the target shape, documented step by step): <https://github.com/android/nowinandroid/blob/main/docs/ModularizationLearningJourney.md>
+- Now in Android architecture journey: <https://github.com/android/nowinandroid/blob/main/docs/ArchitectureLearningJourney.md>
+- Optimize your build speed: <https://developer.android.com/build/optimize-your-build>
 
 ---
 
 ## 🧩 Design patterns in play
 
-**In one line:** ✅ Android architecture is a composition of patterns; the useful part is naming the participants and dependency direction, not reciting the pattern label.
+Android architecture is a composition of patterns. The useful exercise is not reciting labels — it is naming **which class plays which role** and **which way the dependency points**, because that is what tells you where a change will propagate.
 
-| Component | Pattern | Why it qualifies | Participants |
+| Component | Pattern | Why it qualifies | Participants & wiring |
 |---|---|---|---|
-| UDF screen loop | [Observer](../android-design-patterns/05-behavioral-patterns.md#observer) 🟡 + [Command](../android-design-patterns/05-behavioral-patterns.md#command) 🟡 | UI observes immutable state; user actions are commands/events sent back to the owner. It is Observer-like, but lifecycle-aware collection means observers appear/disappear. | Subject = `StateFlow<UiState>` owned by ViewModel; Observer = Composable collector; Command = click/event function; dependency points UI → holder API, state flows holder → UI. |
-| ViewModel state holder | [Facade](../android-design-patterns/04-structural-patterns.md#facade) 🟡 + [Observer](../android-design-patterns/05-behavioral-patterns.md#observer) 🟡 | It hides repositories/use cases behind one screen API and exposes observable state. It is not a persistence owner. | Facade = `ProfileViewModel`; subsystems = repositories/use cases; observers = UI collectors; owner = `ViewModelStoreOwner`. |
-| Repository | [Facade](../android-design-patterns/04-structural-patterns.md#facade) ✅ + [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy) 🟡 | It presents one product data API while choosing local/network/sync/cache strategies internally. | Facade = repository interface/class; strategies = local data source, network data source, sync policy; clients = use cases/ViewModels. |
-| Offline-first Room SSoT | [Mediator](../android-design-patterns/05-behavioral-patterns.md#mediator) 🟡 | Repository coordinates DAO, API, sync queue, conflict policy so they do not all talk to UI directly. | Mediator = repository; colleagues = DAO/API/WorkManager queue; observers = ViewModel flows. |
-| Use case / interactor | [Command](../android-design-patterns/05-behavioral-patterns.md#command) 🟡 | A named operation object encapsulates a business action and its dependencies; `operator fun invoke` executes it. | Command = `SubmitOrderUseCase`; receiver = repositories/services; invoker = ViewModel/Worker; result = domain model/Flow. |
-| DTO/entity/domain mapping | [Adapter](../android-design-patterns/04-structural-patterns.md#adapter) 🟡 | Mapping adapts one representation contract to another. It is not usually a GoF Adapter object; extension functions are often enough. | Adaptee = DTO/entity; target = domain/UI model; adapter = mapper function; client = repository/state holder. |
-| MVI reducer | [State](../android-design-patterns/05-behavioral-patterns.md#state) 🟡 + [Reducer](../android-design-patterns/06-architectural-patterns.md#mvi) ✅ | Next state depends on current state plus action; side effects feed results back. | Context = store/ViewModel; State = `UiState`; transition = `reduce`; input = action/result; effect handler owns IO. |
-| Navigation contracts | [Dependency Inversion](../android-design-patterns/02-solid-principles.md#dependency-inversion-principle-dip) ✅ | Features depend on stable route abstractions, not each other's implementations. | High-level feature = caller; abstraction = route key/contract; low-level feature = destination implementation; app wires both. |
-| Gradle convention plugin | [Template Method](../android-design-patterns/05-behavioral-patterns.md#template-method) 🟡 | Shared build setup defines the skeleton; modules supply parameters. | Template = convention plugin; hooks = extension values; clients = Android library/app modules. |
-| `RecyclerView.Adapter` naming contrast | **Not** GoF Adapter 🔴 | Despite the name, it is closer to data source + factory for ViewHolders than structural Adapter. | Factory-ish participant = `onCreateViewHolder`; binder = `onBindViewHolder`; product = `ViewHolder`; owner = `RecyclerView`. |
+| The UDF screen loop | [Observer](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#observer) 🟡 | UI subscribes to a state stream it does not own. 🟡 because the classic Observer has a stable observer registry, while lifecycle-aware collection means observers appear and disappear on their own schedule and the subject is unaware. | **Subject** = `StateFlow<UiState>` owned by the state holder · **Observers** = `collectAsStateWithLifecycle` call sites · **Attach/detach** = `repeatOnLifecycle(STARTED)` · Dependency points UI → holder; data flows holder → UI. |
+| `SharingStarted` (`Eagerly` / `Lazily` / `WhileSubscribed`) | [Strategy](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#strategy) ✅ | A pluggable algorithm object selected at the call site that changes *when* sharing starts and stops, with an identical interface. | **Strategy interface** = `SharingStarted` (`command(subscriptionCount): Flow<SharingCommand>`) · **Concrete strategies** = `Eagerly`, `Lazily`, `WhileSubscribed(t)` · **Context** = the sharing coroutine created by `stateIn`/`shareIn`. |
+| ViewModel as a screen's entry point | [Facade](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#facade) 🟡 | It presents one small screen-shaped API over repositories, use cases and dispatchers. 🟡 because a pure Facade is stateless delegation, and a ViewModel also owns lifetime and state production. | **Facade** = `FeedViewModel` · **Subsystems** = repositories, use cases · **Clients** = Composables · **Owner** = `ViewModelStoreOwner` (Activity or `NavBackStackEntry`). |
+| Repository | [Facade](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#facade) ✅ + [Strategy](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#strategy) 🟡 | Facade over local + remote + sync sources; Strategy in that freshness and conflict policies are swappable objects. | **Facade** = `ArticlesRepository` · **Subsystems** = `ArticleDao`, `ArticlesApi`, `WorkManager` · **Strategies** = refresh policy, conflict policy · **Clients** = use cases / state holders. |
+| Offline-first coordination | [Mediator](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#mediator) 🟡 | The repository is the only object that knows about DAO, API and the sync queue simultaneously; they never talk to each other. | **Mediator** = `OfflineFirstArticlesRepository` · **Colleagues** = DAO, API, outbox, `WorkManager` · **Notification channel** = Room's `InvalidationTracker` → DAO `Flow`. |
+| Use case / interactor | [Command](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#command) 🟡 | An operation reified as an object with its dependencies bound at construction and `invoke()` as `execute()`. 🟡 because there is usually no undo and no queueing, which are core to GoF Command. | **Command** = `ToggleBookmarkUseCase` · **Receiver** = repositories · **Invoker** = ViewModel or Worker · **Binding** = constructor injection. |
+| MVI action + reducer | [Command](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#command) ✅ + [State](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#state) 🟡 | Actions are reified requests placed on a queue — canonical Command. 🟡 State because the sealed `UiState` selects behaviour, but the *transition* lives in the reducer rather than in the state objects themselves. | **Command** = `SearchAction` · **Queue/Invoker** = the store or container · **Receiver** = `reduce` · **State** = sealed `UiState` variants · **Effects** = returned as data, executed by an effect handler. |
+| DTO ↔ entity ↔ domain ↔ UI mapping | **Not** the GoF Adapter 🟡 | GoF Adapter makes an *existing incompatible interface* usable through a target interface, via an object holding the adaptee. A Kotlin mapping extension function is a pure transformation between two data types — closer to a translator/converter than a structural Adapter. Call it a *Mapper*. | **Source** = `NetworkArticle` · **Target** = `ArticleEntity`/`Article`/`ArticleUiModel` · **Mapper** = `internal fun NetworkArticle.asEntity()` · **Client** = the repository. |
+| Navigation contracts (`:core:navigation`, feature `:api` modules) | [Dependency Inversion](https://github.com/sachin2dehury/android-design-patterns/blob/main/02-solid-principles.md#d--dependency-inversion-principle-dip) ✅ | Both the caller and the implementer depend on an abstraction owned by neither (or by the implementer, in the `:api` split); the concrete wiring happens at the composition root. | **Abstraction** = `NavKey` subtypes (`TopicNavKey`) · **High-level module** = `:feature:bookmarks:impl` · **Low-level module** = `:feature:topic:impl` · **Composition root** = `:app` installing every `EntryProvider`. |
+| DI multibindings for feature registration | [Abstract Factory](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md#abstract-factory) 🟡 + Registry | Each feature contributes a factory for its destinations; the app consumes a `Set` of them without naming any. | **Factories** = `FeatureEntries` implementations · **Registry** = the `Set<FeatureEntries>` multibinding · **Client** = `:app`'s `NavDisplay`. |
+| Gradle convention plugin | [Template Method](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#template-method) 🟡 | The plugin fixes the configuration skeleton; the module supplies the variable parts. 🟡 because the "hooks" are DSL properties rather than overridden methods. | **Template** = `AndroidFeatureImplConventionPlugin.apply()` · **Fixed steps** = apply library + Hilt, set test options, add core deps · **Hooks** = `namespace`, extra `dependencies { }` · **Clients** = every `:feature:*:impl`. |
+| `Channel` / `SharedFlow` effect pipeline | [Producer–Consumer](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#observer) 🟡 | Not a GoF pattern. `Channel` is a bounded queue with hand-off semantics; `SharedFlow` is a multicast subject. Naming it "Observer" hides the difference that matters (one consumer vs N). | **Producer** = state holder · **Buffer** = `Channel`'s 64-element buffer or `SharedFlow`'s replay+extra capacity · **Consumer(s)** = lifecycle-scoped collectors. |
+| `RecyclerView.Adapter` (name contrast) | **Not** the GoF Adapter 🔴 | Despite the name, nothing is being adapted to a client-expected interface. It is a data source plus a **Factory Method** for `ViewHolder`s. Included here because the misnaming shows up in interviews. | **Factory method** = `onCreateViewHolder` · **Product** = `ViewHolder` · **Binder** = `onBindViewHolder` · **Client** = `RecyclerView`/`LayoutManager`. See [08 · The View System & RecyclerView](08-view-system-and-recyclerview.md). |
 
 ```mermaid
 flowchart LR
-  UI[Composable Observer] -->|event command| VM[ViewModel Facade]
-  VM -->|invoke| UC[UseCase Command]
-  UC --> Repo[Repository Facade/Mediator]
-  Repo --> DAO[DAO]
-  Repo --> API[Network API]
-  DAO -->|Flow emission| Repo -->|StateFlow| VM -->|UiState| UI
+  UI["Composable<br/>(Observer)"] -->|"event = Command"| VM["ViewModel<br/>(Facade + state production)"]
+  VM -->|invoke| UC["UseCase<br/>(Command)"]
+  UC --> Repo["Repository<br/>(Facade + Mediator)"]
+  Repo --> DAO["Room DAO"]
+  Repo --> API["Network API"]
+  Repo --> WM["WorkManager outbox"]
+  DAO -->|"InvalidationTracker → Flow"| Repo
+  Repo -->|"domain models"| VM
+  VM -->|"immutable UiState via StateFlow"| UI
+  SS["SharingStarted<br/>(Strategy)"] -.->|"controls stateIn"| VM
 ```
+
+Cross-links: [sibling guide · structural patterns](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md) · [behavioral patterns](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md) · [architectural patterns](https://github.com/sachin2dehury/android-design-patterns/blob/main/06-architectural-patterns.md)
 
 ---
 
 ## 🎤 Senior-level questions
 
-1. **Why does Google's architecture put the data layer below an optional domain layer instead of letting ViewModels call Retrofit directly?**  
-   The data layer owns business data policy: source of truth, freshness, conflicts, offline reads, and sync. A ViewModel calling Retrofit couples a screen lifetime to network availability and loses the ability to render from Room/DataStore after process death. The optional domain layer is for reusable business operations, not for mandatory ceremony. The caveat is that a tiny online-only screen may not need a use case, but it still benefits from a repository boundary if policy can grow.
+1. **Why does Google's architecture put the data layer *below* an optional domain layer, instead of letting a ViewModel call Retrofit directly?**
+   Because the four things that make data hard — freshness, offline reads, write conflicts, and sync scheduling — are *policies* with no natural home in a screen. A ViewModel calling Retrofit couples the screen's lifetime to network availability and makes the post-process-death state different from the pre-death state, because nothing was written to disk. The domain layer is optional precisely because *rule reuse* is a separate problem from *data policy*; you can need one without the other. The honest caveat: a genuinely online-only screen with one endpoint gains little from either, and a repository added "for consistency" is ceremony until a second consumer appears.
 
-2. **Why was `stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), initial)` designed as the canonical screen pattern?**  
-   Repository flows are often cold: each collector starts upstream work. `stateIn` converts them into a hot `StateFlow` with a latest value that Compose can read synchronously. `WhileSubscribed(5_000)` keeps the upstream alive across short lifecycle gaps such as rotation, avoiding unnecessary Room query/network restart churn. The caveat is that the timeout is policy: location, sensors, or expensive upstreams may need a different value.
+2. **Why was `stateIn(viewModelScope, WhileSubscribed(5_000), initial)` designed the way it is, and why 5 seconds?**
+   Repository flows are cold — each collector starts its own upstream. `stateIn` converts that to a hot `StateFlow` with a synchronously-readable latest value, which is what Compose needs. `WhileSubscribed(t)` exists because `collectAsStateWithLifecycle` uses `repeatOnLifecycle(STARTED)`, which cancels collection at `ON_STOP`; on a configuration change the subscriber count goes 1 → 0 → 1 with a gap in between. With timeout 0 the upstream restarts — a fresh Room query and possibly a fresh network call on every rotation. The 5 s value is 🟠 a **convention**, not a derived constant: comfortably longer than the worst realistic recreation gap on a slow device, far shorter than a battery-relevant idle period. Google's samples standardise on it (Now in Android uses it in `BookmarksViewModel`, `MainActivityViewModel` and `NiaAppState`). Tune it: a GPS upstream might want 0; an expensive paged query might want more.
 
-3. **Production bug: after rotation, a snackbar appears twice. Diagnose it.**  
-   The likely cause is modelling a one-off effect as durable state, such as `UiState(showSnackbar = true)`, and not clearing it atomically after handling. Rotation recreates the collector and re-reads the same true value. Use a `Channel`, carefully configured `SharedFlow`, or an event token with acknowledgement depending on whether loss or replay is acceptable. Test by emitting the effect, rotating, and asserting it is not handled twice.
+3. **Why is `api` vs `implementation` the single biggest build-speed lever in a modular app — what is the mechanism?**
+   Gradle's compile avoidance hashes the **ABI** of each compile-classpath entry, ignoring method bodies and private members. If a consumer's compile classpath hashes identically, its compile task is skipped entirely. `implementation` keeps a dependency off consumers' compile classpaths, so an ABI change there cannot invalidate them — the cascade stops. `api` puts it on every consumer's classpath transitively, so one field added to a DTO can recompile every feature module. The corollary interview answer: the three legitimate reasons for `api` are a type in a public signature, a supertype of a public type, and a type touched by a public `inline` function or `const val`.
 
-4. **Production bug: a small change in `:core:network` recompiles many feature modules. What do you inspect?**  
-   Inspect Gradle compile classpaths and `api` dependencies. If a module exposes Retrofit DTOs or network types through an `api` dependency or public signature, those types become ABI for consumers. Change dependencies to `implementation`, hide DTOs with `internal`, and expose stable domain models. The caveat is that true public API modules may legitimately need `api`; those should be rare and reviewed.
+4. **Production: a snackbar appears twice after every rotation. Diagnose it.**
+   Two candidates, distinguished by one experiment. If the effect is modelled as state (`UiState(showSnackbar = true)`) and never cleared, the recreated collector reads the same `true`. If it is a `MutableSharedFlow(replay = 1)`, the new collector receives the replayed value. Distinguish by logging at emit and at handle with a correlation id: one emit + two handles = replay/state; two emits = the producer is firing twice (usually a `LaunchedEffect` whose key changed, or two collectors). Fix: for a snackbar, `Channel(BUFFERED)` (survives the gap, delivered once) or consumable state with an explicit `onSnackbarShown(id)` acknowledgement. Regression test: Turbine — collect, cancel, re-collect, `expectNoEvents()`.
 
-5. **When is a sealed UI state better than one immutable data class?**  
-   Use a sealed hierarchy when phases are mutually exclusive and invalid combinations are dangerous: first loading, permission denied, failed, empty, and content. A data class is better when fields are mostly orthogonal, such as filters, selected tab, and refresh status. The internal difference is sum type versus product type: sealed classes restrict possible variants, while a data class allows every property combination. The caveat is variant explosion; nested value objects often beat a giant sealed tree.
+5. **Production: a one-line change in `:core:network` recompiles 20 modules. Walk through the investigation.**
+   Run `./gradlew :app:assembleDebug --console=plain` and note which `compileDebugKotlin` tasks executed vs `UP-TO-DATE`. Then `./gradlew :feature:x:impl:dependencies --configuration debugCompileClasspath` — if `:core:network` appears there, some module declares `api(projects.core.network)` (frequently in a convention plugin, which makes it invisible in module build files). Confirm with `dependencyInsight`. The root cause is almost always a DTO in a public signature — `fun observe(): Flow<List<NetworkArticle>>`. Fix: make DTOs `internal`, return domain models, switch to `implementation`. Verify by touching the DTO again and confirming the feature modules report `UP-TO-DATE`. Secondary suspects: a public `inline` function, or a `const val` whose value changed.
 
-6. **Why is Room-as-SSoT better than network-as-SSoT for offline-first screens?**  
-   Room persists across process death and exposes invalidation-driven `Flow`s, so UI can render immediately and react when sync writes land. Network is slow, unreliable, and unavailable during tunnels, airplane mode, and captive portals. The repository updates local storage from network, then Room's `InvalidationTracker` causes DAO flows to emit. The caveat is conflict resolution: Room being readable SSoT does not decide server truth for writes.
+6. **Production: users report losing an in-progress checkout after switching apps for a few minutes. What do you check first, and what is the fix?**
+   First establish which failure it is: rotation, `onStop`, or process death. `adb shell am kill <package>` reproduces only the third. If it reproduces there but not on rotation, the state lives in a ViewModel or a singleton — both die with the process. The fix depends on size and sensitivity: small reconstructive keys (cart id, step index) go in `SavedStateHandle`; the draft itself goes in Room or DataStore. What you must **not** do is put the whole cart in `SavedStateHandle` — it is `Bundle`-backed and crosses Binder, so you would trade data loss for `TransactionTooLargeException`.
 
-7. **Production bug: users lose an in-progress checkout after returning from Recents. What architecture question do you ask first?**  
-   Ask which state was durable and which was only retained. ViewModel state survives configuration change but not process death; singletons also die with the process. Persist the draft or enough reconstruction keys in Room/DataStore/SavedStateHandle depending on size and sensitivity. Verify with `adb shell am kill <package>` rather than only rotating the device.
+7. **When is a sealed `UiState` better than one immutable `data class` — and what is the failure each one still allows?**
+   Sealed when phases are mutually exclusive (first-load / empty / failed / content): it makes impossible combinations unrepresentable and makes `when` exhaustive, so adding a phase produces compile errors at every render site instead of a silent `else`. `data class` when fields are orthogonal (query, filter, selected tab, refresh status) — and critically, it is the shape that keeps stale content rendered during a refresh, because `results` and `refresh` are independent fields. Each still allows something: the `data class` allows `firstLoad = Failed` with a non-empty list; the sealed hierarchy invites variant explosion and duplicated shared fields. The practical answer is a `data class` at the top with sum types for each phase inside it.
 
-8. **Why can modularization make builds slower instead of faster?**  
-   Every Gradle module adds configuration and dependency-management overhead. If the graph is a long chain or everything leaks through `api`, Gradle cannot parallelize much and ABI changes cascade. Modularization speeds builds only when modules are cohesive, dependency edges are shallow, and public ABI is stable. Measure with Build Scan critical path and configuration time before declaring victory.
+8. **Why can modularization make builds *slower*, and how do you tell whether yours helped?**
+   Three ways it goes wrong: (a) a deep chain (`:app → :feature:a → :feature:b → :core:x`) serialises compilation so parallelism buys nothing; (b) `api` leaks mean every core change cascades anyway; (c) hundreds of tiny modules push configuration time past the compile-time saving. Measure the right thing: clean builds get *slower* after modularization almost by definition. The metrics that matter are the incremental build after a leaf-module edit and after a core-module *body* edit — the second should leave every feature `UP-TO-DATE`. Use a Build Scan for the **critical path**; `--profile` reports task totals and cannot show you whether parallelism is working.
 
-9. **How do you let `:feature:checkout` navigate to profile without depending on `:feature:profile`?**  
-   Put stable route keys or navigation contracts in a shared core module, or have features contribute destinations via DI multibindings that the app module collects. Checkout emits `ProfileRoute(userId)`; profile owns rendering that key; app wires both into the graph. The dependency direction stays feature → contract, not feature → feature implementation. With Nav3, shared serializable keys make this cleaner, but contract stability becomes important.
+9. **How does `:feature:checkout` navigate to a profile screen owned by `:feature:profile` without a Gradle cycle?**
+   Depend on a contract, not an implementation. Three shapes: (1) route keys in a shared `:core:navigation` — simplest, but that module then changes whenever any feature adds a screen and it is on everyone's classpath; (2) DI multibindings where each feature `@IntoSet`s its own entry provider and `:app` assembles the set — maximum decoupling, but a missing binding is a blank screen at runtime rather than a compile error; (3) a feature-owned `:api` module holding only the `NavKey` — what Now in Android does (`:feature:bookmarks:impl` depends on `:feature:topic:api`). Note that even a *one-way* feature→feature dependency is wrong: it couples rebuild scope, test scope and release cadence.
 
-10. **Why are fakes often better than mocks at architecture boundaries?**  
-   Fakes implement the same boundary contract and produce behavior, such as Flow emissions after a bookmark write. Mocks often assert implementation calls and break when internals change without changing behavior. Google's samples, including Now in Android, lean toward fakes/test doubles for this reason. The caveat is fake drift: important failure modes such as sync errors and conflicts must be modelled or covered by integration tests.
+10. **Why are fakes preferred over mocks at architecture boundaries, and when is a mock still right?**
+    A fake implements the contract, so a test can assert the observable outcome: "after `setBookmarked(id, true)`, the observing `Flow` emits an article with `isBookmarked = true`". A mock asserts that a method was called, which passes even when the behaviour is wrong and fails when you rename the method. With `Flow`-based repositories the difference is stark — mocking means hand-stubbing every emission, and the test becomes a transcription of the implementation. Mocks remain right for third-party SDKs you do not own and for pure side effects with no observable state (an analytics call). The real risk with fakes is drift: give them explicit failure switches and test the failure paths, or add contract tests that run against both the fake and the real implementation.
 
-11. **When is `NetworkBoundResource` still useful, and why is it tagged historical?**  
-   It is useful as a mental model for query-local, fetch-remote, save-local, observe-local. It is historical because modern Kotlin Flow repositories often separate observation from refresh and model loading/error/stale content more explicitly. The underlying mechanics still matter: local invalidation drives UI, not the network response object. Avoid copying a generic wrapper if it cannot express your product's freshness or conflict policy.
+11. **`NetworkBoundResource` — what was it, why is it 🔵 historical, and what survived?**
+    It was the 2018 Architecture Components generic base class encoding `loadFromDb → shouldFetch → createCall → saveCallResult → re-observe db`, exposing `LiveData<Resource<T>>`. The **algorithm** survived and is still exactly right: the network writes to local storage, and the UI observes local storage. What did not survive is the packaging: it fused observation and refresh into one call (so you cannot refresh without an observer), `Resource.Loading/Success/Error` cannot express "stale content visible while the refresh failed", and `shouldFetch` is a single boolean where real freshness policy needs per-entity timestamps and a force flag. Modern repositories split it into `observeX(): Flow<T>` and `suspend refreshX(force: Boolean)`.
 
-12. **What is the difference between binary compatibility and source compatibility in module APIs?**  
-   Source compatibility means consumers can recompile after your change. Binary compatibility means already-compiled consumers can still link and run. Android app modules mostly feel this as incremental build invalidation, while published AARs also care about external binary consumers. If your architecture chapter touches stable public modules that may become libraries, cross-check [24 · Library & API Design, AAR & Maven Publishing](24-library-design-and-publishing.md).
+12. **Binary vs source compatibility in a module API — why does an app developer care?**
+    Source compatibility means consumers still *compile*; binary compatibility means already-compiled consumers still *link*. For an app, the practical manifestation is incremental build invalidation: a binary-incompatible change to a module's ABI forces every consumer to recompile. For a published AAR it is more serious — a binary-incompatible change breaks apps that did not recompile. The Android-specific traps: adding a parameter with a default value generates a new `$default` bridge (an ABI change even though sources look compatible); changing a `const val`'s *value* changes consumers' bytecode because it was inlined; and changing a public `inline` function's body recompiles consumers for the same reason. See [24 · Library & API Design](24-library-design-and-publishing.md).
+
+13. **Are dynamic feature modules worth it? Give a decision, not a list.**
+    Usually no. They deliver one real benefit — a smaller *initial download*, which matters when a genuinely large, genuinely rare feature exists (AR try-on, a once-a-year tax wizard, a region-specific payment flow). The costs are structural: you cannot test on-demand installs from a debug APK, `SplitCompat` must be installed in every entry point or resources throw at runtime on devices where the module *is* installed, the base app cannot reference the module's classes so entry must go through reflection or a DI-provided interface, and the dependency direction is inverted (`:feature → :app`), which blocks reuse. Before adopting: exhaust R8, resource shrinking, and modern image formats; consider Play **Asset** Delivery if the bulk is media or ML models rather than code. Regular library modules give you the build and ownership benefits with none of this.
+
+14. **A teammate proposes an `Interface` for every class "for testability". Argue the other side.**
+    An interface with one implementation adds a file, a DI binding, a KSP round, and an indirection that makes "go to declaration" land on a signature instead of code — and it buys nothing, because the test can use the concrete class. The Dependency Inversion Principle is about depending on abstractions *across an architectural boundary*, not about wrapping every class. The genuine cases: a repository whose fake ships in `:core:data-test` has a real second implementation; a platform capability with a stub for tests (`Clock`, `ConnectivityMonitor`) does too. The heuristic: create the interface when the second implementation exists, not in anticipation of it — and note that in a modular app, the *module boundary* already gives you the substitution seam that the interface was supposed to provide.
+
+15. **Your `:core:common` module is on the critical path of every build and changes weekly. What happened, and what do you do?**
+    It became a junk drawer: it is the module with no membership criterion, so anything that does not obviously belong elsewhere lands there — and because everything depends on it, its ABI churn invalidates the whole graph. The fix is to split by *capability*, not by "commonness": `:core:datetime`, `:core:result`, `:core:dispatchers`, `:core:analytics`. Each is small, each has an owner, and most of them change rarely. Anything that turns out to have exactly one consumer moves into that consumer. Then add a rule — a Konsist test asserting the module stays under a file count, or simply a `CODEOWNERS` entry that forces review — because the drawer refills otherwise. Verify with a Build Scan: after the split, a change to `:core:datetime` should recompile a handful of modules, not all of them.
+
+---
 
 ## ✅ Best practices checklist
 
-- [ ] **Hard rule:** Drive screens from immutable `UiState`; never expose `MutableStateFlow` or mutable collections to UI callers.
-- [ ] **Hard rule:** Keep Activities, Fragments, and Composables as rendering/interaction edges, not owners of business data.
-- [ ] **Hard rule:** Make one class or layer the single source of truth for each data type; do not allow competing writers.
-- [ ] **Hard rule:** Read offline-capable app data from local storage first; treat network as refresh/sync unless the feature is explicitly online-only.
-- [ ] **Hard rule:** Keep `Context`, `Resources`, navigation controllers, Retrofit DTOs, and Room entities out of the domain layer.
-- [ ] **Hard rule:** Use `implementation` by default; use `api` only when a dependency type is deliberately part of a module's public ABI.
-- [ ] **Hard rule:** Prevent feature-to-feature dependency cycles; route through app wiring, navigation contracts, or DI multibindings.
-- [ ] **Hard rule:** Keep DTOs and entities `internal` to data modules when possible; expose stable domain/external models instead.
-- [ ] **Hard rule:** Model first load, empty success, refresh over stale content, refresh failure, and first-load failure as distinct UI states.
-- [ ] **Hard rule:** Convert cold repository flows to screen `StateFlow` with `stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), initial)` unless measurement justifies a different policy.
-- [ ] **Judgement call:** Add a domain/use-case layer only when it names reusable business policy or reduces ViewModel complexity.
-- [ ] **Judgement call:** Prefer a single immutable data-class `UiState` for mostly orthogonal fields; prefer sealed state when phases are mutually exclusive.
-- [ ] **Judgement call:** Use Channel/SharedFlow for ephemeral effects only after deciding whether loss, replay, or duplication is the acceptable failure mode.
-- [ ] **Judgement call:** Choose MVI/reducers when transition replay/debugging matters; avoid frameworks for simple screens with disciplined StateFlow MVVM.
-- [ ] **Judgement call:** Modularize around ownership, build-time evidence, reuse, or delivery needs; do not split modules only to mirror folders.
-- [ ] **Judgement call:** Use dynamic feature modules only when install-size or conditional-delivery value exceeds testing, navigation, DI, and SplitCompat tax.
-- [ ] **Hard rule:** Enforce architecture mechanically with Gradle boundaries, `internal`, custom lint, Konsist/ArchUnit-style tests, or CI module-graph checks.
-- [ ] **Hard rule:** Test ViewModels with fakes and state/effect assertions; avoid mocks that only verify repository method calls.
-- [ ] **Hard rule:** Verify architecture changes with process-death, airplane-mode, rotation, and Gradle build-impact checks before calling them complete.
+**State and lifetime**
+- [ ] 🔴 Expose `StateFlow`, never `MutableStateFlow`. Backing field private, `asStateFlow()` public, one mutation point per state object.
+- [ ] 🔴 Drive UI from immutable state. `val` fields holding mutable collections are not immutable — Compose will not see the change.
+- [ ] 🔴 Verify durable state with `adb shell am kill <package>`, not rotation. A ViewModel survives configuration change, never process death.
+- [ ] 🔴 Keep `SavedStateHandle` to IDs, queries, enum ordinals and indices. It is `Bundle`-backed and crosses Binder; large values become `TransactionTooLargeException`.
+- [ ] 🔴 Collect with `collectAsStateWithLifecycle()`, not `collectAsState()` — otherwise `WhileSubscribed` never stops the upstream.
+- [ ] 🟠 Use `stateIn(viewModelScope, WhileSubscribed(5_000), initial)` as the default and treat 5 s as a tunable convention, not a constant.
+- [ ] 🟠 Put state at the shortest lifetime where it is still correct: `remember` → plain state holder → `ViewModel`. Not every screen needs a ViewModel.
+- [ ] 🟠 Model first-load, empty-success, refresh-over-stale-content, refresh-failure and first-load-failure as five distinct states, not three booleans.
+
+**Events**
+- [ ] 🔴 Decide explicitly whether an effect may be lost, duplicated, or must be durable — *before* choosing `Channel`, `SharedFlow`, or consumable state.
+- [ ] 🔴 If losing the effect loses money or data, it is not an effect: persist it as state and derive the navigation.
+- [ ] 🟠 Prefer `Channel(BUFFERED)` over `Channel.UNLIMITED` so a runaway producer suspends and is visible instead of growing silently.
+- [ ] 🟠 Never ignore `MutableSharedFlow.tryEmit`'s return value; in debug builds, `check()` it.
+
+**Data layer**
+- [ ] 🔴 One source of truth per data type, with exactly one writer. SSoT is per datum, not per app.
+- [ ] 🔴 For offline-capable data, read from local storage unconditionally; the network writes into it. If the first frame awaits the radio, it is not offline-first.
+- [ ] 🔴 Write the optimistic local change and its pending-sync record in the **same** transaction, and store the rollback value on disk.
+- [ ] 🔴 Give every retryable write an idempotency key — WorkManager retries and process death both re-send.
+- [ ] 🟠 Choose a conflict policy by name (last-write-wins / server-authoritative / versioned / field-merge) and write it down; the default is "whatever happened to be implemented".
+- [ ] 🟠 Return `Flow` for anything observable; `suspend fun get()` forces every consumer to poll.
+
+**Layers and mapping**
+- [ ] 🔴 No `Context`, `Resources`, `Uri`, `Cursor`, `LiveData`, Retrofit DTO or Room entity in the domain layer. Make `:core:domain` a JVM library so this is a compile error.
+- [ ] 🔴 Keep DTOs and entities `internal` to their modules; expose domain models across boundaries.
+- [ ] 🟠 Add a use case when it composes ≥2 sources, has ≥2 callers, or encodes a named rule — not one per repository method.
+- [ ] 🟠 Map at boundaries and above `stateIn`, never inside a `LazyColumn` item lambda.
+- [ ] 🟠 Use three models when three contracts change independently; two is correct when you own both ends and the shapes match.
+
+**Modularization and build**
+- [ ] 🔴 Default to `implementation`. Justify every `api` in a comment — the only valid reasons are a public signature, a supertype, or an `inline`/`const` usage.
+- [ ] 🔴 No feature module may depend on another feature module, in either direction. Route through a contract module, a feature `:api` module, or DI multibindings.
+- [ ] 🔴 Review convention plugins as public API: one `api` there leaks into every module that applies it.
+- [ ] 🟠 Prefer a wide, shallow graph (`:app → :feature:* → :core:*`). Depth serialises compilation and destroys the benefit.
+- [ ] 🟠 Modularize when you can name the pressure — build time, ownership, or delivery — and measure the *incremental* build, never `clean assembleDebug`.
+- [ ] 🟠 Split `:core:common` by capability before it becomes the module everything waits on.
+- [ ] 🟠 Choose dynamic feature delivery only after R8, resource shrinking and asset formats are exhausted, and only if you can run a Play internal test track.
+
+**Enforcement and verification**
+- [ ] 🔴 Every architectural rule must be able to fail a build: Gradle boundaries first, then `internal`, then lint, then Konsist/ArchUnit tests. A rule that only exists in a document does not exist.
+- [ ] 🔴 Test state holders with fakes and assert emitted state sequences; do not `verify()` repository calls on your own interfaces.
+- [ ] 🟠 Give fakes explicit failure switches and test the failure paths, or they will drift from the real implementation.
+- [ ] 🟠 Run architecture tests on the whole project in CI, not only on changed modules.
+- [ ] 🟠 Re-verify after every architectural change with the same four checks: process kill, airplane mode, rotation, and an incremental-build measurement.
+
+---
+
+**Previous:** [← 08 · The Classic View System & RecyclerView](08-view-system-and-recyclerview.md)
 
 **Next:** [10 · Dependency Injection at Scale →](10-dependency-injection.md)
-
 
