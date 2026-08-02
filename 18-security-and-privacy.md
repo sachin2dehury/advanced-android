@@ -1925,6 +1925,7 @@ flowchart LR
 
 **Q:** Why is Play Integrity a server-side signal instead of a client-side access check?  
 **A:** The client is the attacker-controlled environment: checks in APK bytecode or native code can be patched, bypassed, or replayed. Play Integrity returns a signed token that should be sent to your backend, where nonce, package, certificate digest, app/device/account verdicts, and freshness are verified. The backend can combine it with account reputation and velocity before deciding allow, step-up, or deny. The caveat is false positives and device diversity, so observe verdict distributions before hard blocking.
+
 ---
 
 ## ✅ Best practices checklist
@@ -1953,5 +1954,6 @@ flowchart LR
 - Use OWASP MASVS/MASTG as the repeatable checklist for serious mobile reviews.
 
 **Next:** [19 · Android Platform Internals →](19-platform-internals.md)
+
 
 

@@ -1801,6 +1801,315 @@ Use `consumerProguardFiles` when reflection, JNI, generated adapters, or seriali
 
 ---
 
+## Maven publishing end to end
+
+**In one line:** `maven-publish` turns a Gradle software component into immutable coordinates plus metadata, signatures, sources, docs, checksums, and repository uploads.
+
+```kotlin
+plugins {
+    id("com.android.library")
+    id("org.jetbrains.kotlin.android")
+    id("maven-publish")
+    id("org.jetbrains.dokka")
+    signing
+}
+
+android {
+    namespace = "com.example.payments"
+    compileSdk = 37
+    defaultConfig { minSdk = 23; consumerProguardFiles("consumer-rules.pro") }
+    publishing { singleVariant("release") { withSourcesJar(); withJavadocJar() } }
+}
+
+kotlin { explicitApi() }
+
+dokka {
+    moduleName.set("Example Payments Android")
+    dokkaPublications.html { failOnWarning.set(true) }
+    dokkaSourceSets.main { includes.from("README.md") }
+}
+
+afterEvaluate {
+    publishing {
+        publications {
+            create<MavenPublication>("release") {
+                from(components["release"])
+                groupId = "com.example"
+                artifactId = "payments-android"
+                version = providers.gradleProperty("VERSION_NAME").get()
+                pom {
+                    name.set("Example Payments Android")
+                    description.set("Android SDK for Example Payments.")
+                    url.set("https://github.com/example/payments-android")
+                    licenses { license { name.set("The Apache License, Version 2.0"); url.set("https://www.apache.org/licenses/LICENSE-2.0.txt") } }
+                    developers { developer { id.set("example"); name.set("Example SDK Team"); email.set("sdk@example.com") } }
+                    scm {
+                        connection.set("scm:git:https://github.com/example/payments-android.git")
+                        developerConnection.set("scm:git:ssh://git@github.com/example/payments-android.git")
+                        url.set("https://github.com/example/payments-android")
+                    }
+                }
+            }
+        }
+    }
+}
+
+signing {
+    useInMemoryPgpKeys(System.getenv("SIGNING_KEY"), System.getenv("SIGNING_PASSWORD"))
+    sign(publishing.publications["release"])
+}
+```
+
+Choose a `groupId` you control, normally reverse-DNS of a verified domain/namespace. POM metadata must include `name`, `description`, `url`, licenses, developers, and SCM; Central requirements also include sources, Javadoc, checksums, and PGP signatures. Dokka 2 uses a top-level `dokka {}` DSL for Kotlin docs.
+
+Sonatype announced OSSRH end-of-life on 30 June 2025; use the Central Portal flow for public Maven Central releases. The Vanniktech Gradle Maven Publish Plugin documents Central Portal publishing, automatic sources/Javadoc setup, signing, snapshots, and `publishAndReleaseToMavenCentral`.
+
+| Repository | Tag | Notes |
+|---|---|---|
+| Maven Central / Central Portal | 🟢 | Namespace verification, validation, publish, immutable releases. |
+| Legacy OSSRH | 🔴 | Sunset/EOL; migrate. |
+| vanniktech plugin | 🟢 | Automates Android/Kotlin publishing and Portal release. |
+| gradle-nexus-publish-plugin | 🟠 | Verify Portal fit before new use. |
+| JitPack | 🟠 | Easy tag builds, weaker control for serious libraries. |
+| GitHub Packages | 🟠 | Private/org packages; credentials required. |
+| Artifactory/Nexus/GAR | 🟢 | Internal enterprise repos. |
+
+### Snapshot vs release workflow
+
+| Step | Snapshot | Release |
+|---|---|---|
+| Version | Ends `-SNAPSHOT` | Stable immutable version. |
+| Signing | Often optional/internal | Required for Central. |
+| Repository | snapshot/mavenLocal/internal | Central/internal release. |
+| Mutability | Mutable | Immutable. |
+| Promotion | None | Validation then publish. |
+
+```mermaid
+flowchart LR
+    Tag[Tag]-->Build[Build]
+    Build-->Test[lint/test/api/screenshot/minified sample]
+    Test-->Sign[Sign]
+    Sign-->Upload[Upload to Central Portal]
+    Upload-->Validate[Validate]
+    Validate--passed-->Publish[Publish immutable release]
+    Validate--failed-->Drop[Drop and fix]
+    Publish-->Notes[Release notes]
+    Notes-->Monitor[Monitor]
+```
+
+```yaml
+name: Release library
+on:
+  push:
+    tags: ['v*.*.*']
+permissions: { contents: write }
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/wrapper-validation@v4
+      - name: Build, test, lint, API check
+        run: ./gradlew clean apiCheck lint test assembleRelease
+      - name: Sign and publish
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+        run: ./gradlew publishAndReleaseToMavenCentral
+      - uses: softprops/action-gh-release@v2
+        with: { generate_release_notes: true }
+```
+
+---
+
+## KMP publishing
+
+**In one line:** Kotlin Multiplatform publishing is a root metadata module plus per-target modules; Gradle Module Metadata is essential.
+
+| Artifact | Purpose |
+|---|---|
+| root module | Common metadata/dependencies. |
+| `*-android` | Android AAR/JAR. |
+| `*-iosarm64` / simulator | Apple KLibs. |
+| `*-jvm` | JVM JAR. |
+| `.module` | Variant-aware Gradle metadata. |
+
+⚠️ Apple targets usually require macOS unless using host-agnostic setup; KLib ABI validation has host limitations.
+
+---
+
+## Library engineering practices
+
+**In one line:** a publishable library is a product: sample app, docs, changelog, tests, compatibility gates, security stance, license hygiene, and support model.
+
+| Practice | Real reference | Rule |
+|---|---|---|
+| Sample app | Backpack `/app` | Every component has runnable usage. |
+| README first usage | Backpack README | First five lines show install and minimal call site. |
+| CHANGELOG | Release Drafter | Keep a Changelog/conventional commits. |
+| Screenshot tests | Backpack Roborazzi variants | Gate visual contracts. |
+| Unit/instrumented matrix | Backpack + NIA | Test JVM and platform truth. |
+| Shipped lint | `lintPublish` | Guard consumers. |
+| R8 rules | AAR consumer rules | Test minified sample. |
+| minSdk policy | NIA convention plugin | State support window. |
+| Light dependencies | Gradle metadata | Avoid heavy transitives. |
+| Telemetry ethics | Opt-in policy | No silent tracking. |
+| License attribution | POM/license + OSS licenses | Document licenses. |
+
+---
+
+## Design-system libraries
+
+**In one line:** a design-system library publishes visual, accessibility, theming, and governance contracts — not just widgets.
+
+| Area | Contract | Backpack evidence |
+|---|---|---|
+| Design tokens | Generated colors/typography/spacing/elevation/radii | README token lists and token files. |
+| API consistency | Consistent names/order/modifier usage | Backpack component standards. |
+| Theming | Components read `BpkTheme`/tokens | README requires `BpkTheme`. |
+| Accessibility | TalkBack, keyboard, 48dp, contrast, 200% text | Backpack instructions. |
+| RTL/dark | Screenshot variants | CI Roborazzi `rtl`/`dm`. |
+| Compose + Views | Compose for new work, Views maintained | Backpack standards. |
+| Governance | Generator, stories, docs, screenshots | CONTRIBUTING. |
+| Experimental | Opt-in and cleanup | `ExperimentalBackpackApi` guidance. |
+
+🧠 **Misconception:** design tokens are constants. Actually they are semantic contracts; changing a token can break screenshots, contrast, and brand.
+
+---
+
+## Copy-pasteable templates
+
+The Gradle and GitHub Actions blocks above are intended to be copied, then adapted to the current Central Portal plugin flow, current Dokka version, and your real namespace/secrets.
+
+---
+
+## 🏗️ Precise definitions and internal mechanics
+
+**In one line:** compatibility and publishing are bytecode, metadata, and Gradle graph problems before they are documentation problems.
+
+### Precise definitions
+
+| Term | Precise definition | Informal gloss | Common misuse |
+|---|---|---|---|
+| **Binary compatibility** | Previously compiled client bytecode can link and execute against a newer artifact without recompilation. The JVM-visible owner/name/descriptor, fields, bridge methods, default-method layout, and class hierarchy still satisfy the old constant-pool references. | "Old APK keeps running after dependency update." | Calling a source-compatible Kotlin default-parameter change "binary compatible". |
+| **Source compatibility** | Existing client source compiles against the newer artifact with the same language/compiler assumptions. | "Callers can re-run Gradle and it still compiles." | Assuming source compatibility protects users who update a transitive dependency without recompiling all apps. |
+| **Behavioural compatibility** | Existing valid client code observes the same documented semantics: ordering, threading, persistence, exceptions, resource names, enum meaning, and side effects. | "It still means the same thing." | Treating same signatures as non-breaking even when callbacks move from main to background. |
+| **ABI** | Application Binary Interface: the JVM/DEX-level callable surface that compiled callers reference. In Kotlin this includes generated members such as `$default`, `copy`, `componentN`, property accessors, bridges, and `DefaultImpls`/default methods. | "The bytecode contract." | Equating ABI with only handwritten public functions. |
+| **API** | The human/source-level contract: symbols, docs, nullability, threading, errors, behavior, samples, Gradle metadata, and resources. | "What consumers are allowed to use." | Treating undocumented public declarations as private because "nobody should use them". |
+| **Idempotence** | Repeating the same operation with the same effective input produces the same externally visible result, or a result equivalent by contract. | "Safe to retry." | Calling an operation idempotent just because it usually succeeds twice. |
+| **Thread-safe** | Correct under concurrent access according to a stated memory model and invariant. | "Concurrent callers do not corrupt it." | Confusing with reentrant. |
+| **Reentrant** | A function/object can be safely entered again before a previous invocation completes, often from callbacks. | "It can call back into itself." | Assuming synchronized thread-safe code is reentrant at the API level. |
+| **Atomic** | An operation appears indivisible: observers never see an intermediate state. | "All or nothing." | Calling a sequence of thread-safe calls atomic. |
+
+### How Kotlin compatibility breaks internally
+
+When a Kotlin caller compiles `client.track("checkout")`, the compiler does not store a source-level idea of "call `track` somehow." It emits a constant-pool reference to an owner, method name, and descriptor. For a simple member this is roughly `AnalyticsClient.track(Ljava/lang/String;)V`. When you replace it with `track(String, Map = emptyMap())`, the compiler creates a different real method and a synthetic `$default` helper with a bit-mask parameter used to decide which defaults to apply. Existing binaries still ask for the old descriptor, so class loading/linking can fail even though source callers recompile cleanly.
+
+For `data class`, Kotlin generates `component1`, `component2`, `copy`, `copy$default`, `equals`, `hashCode`, and constructor signatures. Those methods are as public as your handwritten API. Reordering constructor parameters changes destructuring behavior; adding a parameter changes `copy$default` masks; making a constructor private changes construction and serialization expectations. That is why public library value objects often use ordinary classes with factories/builders instead of public `data class`.
+
+### AAR creation: end-to-end call walk
+
+1. You run `./gradlew :mylib:assembleRelease` or a publish task that depends on the release variant.
+2. AGP configures a `LibraryVariant`/component for `release`, compiles Kotlin/Java to `.class` files, then D8/R8-related tasks prepare bytecode inputs.
+3. AAPT2 compiles and links resources, producing resource tables, `R.txt`, and packaged resource entries.
+4. Manifest processing merges the library manifest with placeholders and writes the packaged `AndroidManifest.xml` for the AAR.
+5. AGP zips `classes.jar`, `res/`, `R.txt`, manifest, `consumer-rules.pro` as `proguard.txt`, `lint.jar` from `lintPublish`, native `jni/`, assets, and AAR metadata.
+6. `maven-publish` takes `components["release"]`, whose outgoing variants include API/runtime dependency metadata, and emits `.aar`, `.pom`, `.module`, sources jar, docs jar, checksums, and signatures.
+
+The important internal detail is that the POM alone is not the full Gradle contract. Gradle Module Metadata (`.module`) carries variant attributes and dependency scopes, so a consumer can distinguish compile/runtime dependencies and Android build variants. If you publish only a flat AAR or broken metadata, the consuming app may compile locally but fail when another variant, R8, or a transitive dependency is involved.
+
+### AAR consumption: end-to-end call walk
+
+1. The app declares `implementation("com.example:payments-android:1.2.0")`.
+2. Gradle resolves repositories in order, reads module metadata/POM, chooses an Android variant, and downloads artifacts into the dependency cache.
+3. AGP transforms the AAR: it unzips resources, manifest, classes, native libs, lint, and consumer rules into build intermediates.
+4. Manifest merger combines the app manifest, dependency manifests, placeholders, `tools:` directives, and exported/permission declarations.
+5. Resource merger/AAPT2 combines app and library resources; with non-transitive R, the app's generated `R` does not re-export dependency symbols.
+6. Java/Kotlin compilation sees dependency `classes.jar` and compile-scope `api` dependencies; runtime packaging sees runtime dependencies.
+7. Lint loads packaged `lint.jar` registries, so library-specific rules can report errors in the consumer's source.
+8. R8 consumes app rules plus library `consumerProguardFiles`, shrinks/optimizes/obfuscates bytecode, and fails or crashes later if reflection/JNI/serialization rules are missing.
+
+### Maven Central publishing: end-to-end call walk
+
+1. A release tag chooses a version; because Maven coordinates are immutable, that version must never be republished with different bytes.
+2. Gradle creates the publication files: AAR/JAR, `.pom`, `.module`, sources, Dokka/Javadoc, checksums, and `.asc` PGP signatures.
+3. The Portal/plugin uploads a deployment to Sonatype Central Portal using a generated token, not your login password.
+4. Central validates required metadata, signatures, checksums, namespace ownership, and artifact completeness.
+5. If validation passes, the deployment is published/promoted; if it fails, you drop it, fix locally, and create a new deployment.
+6. After sync, consumers resolve from Maven Central; caches and mirrors mean availability is not instantaneous.
+
+⚠️ **Caveat:** a successful upload is not the same as a good release. You still need a consuming sample, minified build, dependency graph audit, API diff review, and release notes.
+
+---
+
+## 🧩 Design patterns in play
+
+| Component | Pattern | Why it qualifies | Participants |
+|---|---|---|---|
+| `CheckoutClient` interface + `RealCheckoutClient` factory | [Factory Method / Simple Factory](../android-design-patterns/03-creational-patterns.md#factory-method) 🟡 | The factory function hides implementation selection and context normalization, but Kotlin top-level factories are usually simpler than GoF Factory Method inheritance. | Product = `CheckoutClient`, ConcreteProduct = `RealCheckoutClient`, Creator = top-level `CheckoutClient(...)`/`create(...)`; caller depends on interface, factory owns construction. |
+| `CheckoutConfig.Builder` | [Builder](../android-design-patterns/03-creational-patterns.md#builder) ✅ | Construction is split from representation so many optional values can be added without changing constructor ABI. | Builder = `CheckoutConfig.Builder`, Product = `CheckoutConfig`; caller mutates builder, `build()` creates immutable config. |
+| `MavenPublication` from `components["release"]` | [Builder](../android-design-patterns/03-creational-patterns.md#builder) 🟡 | Gradle DSL incrementally configures a publication object before tasks materialize artifacts. | Builder-like receiver = `MavenPublication`, Product = published coordinates/files; Gradle owns object lifecycle and tasks consume it. |
+| Gradle task graph for publish | [Template Method](../android-design-patterns/05-behavioral-patterns.md#template-method) 🟡 | Plugin-defined lifecycle fixes high-level steps while tasks provide specialized actions. | Template = Gradle lifecycle/task dependencies, Hooks = task actions, Concrete steps = compile, package, sign, upload. |
+| AGP variant-aware dependency resolution | [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy) 🟡 | Attribute matching selects a variant according to Gradle's resolution strategy rather than hardcoded artifact names. | Context = Gradle resolver, Strategy data = attributes/capabilities, Candidate products = publication variants. |
+| `lintPublish` packaged checks | [Visitor](../android-design-patterns/05-behavioral-patterns.md#visitor) 🟡 | Lint detectors visit UAST/resource/manifest nodes and report issues without changing visited classes. | Visitor = `Detector`, Elements = UAST/manifest/resource nodes, Object structure = lint analysis graph. |
+| API review with `.api` baseline | [Memento](../android-design-patterns/05-behavioral-patterns.md#memento) 🟡 | The committed `.api` file snapshots public ABI so CI can compare current state to a stored baseline. | Memento = `.api` dump, Originator = compiled public ABI, Caretaker = VCS/CI. |
+| `@RequiresOptIn` experimental APIs | [Proxy](../android-design-patterns/04-structural-patterns.md#proxy) 🟡 | The annotation does not wrap calls, but it acts as a compile-time access gate requiring explicit opt-in. | Gate = compiler diagnostics, Subject = experimental API, Client = caller source. |
+| `RecyclerView.Adapter` naming note | **Not** GoF Adapter despite the name 🔴 | It does not primarily adapt one interface to another; it creates/binds view holders and supplies item data. | Closer participants: Factory = `onCreateViewHolder`, Binder/Strategy = `onBindViewHolder`, Data source = adapter's list. |
+| `BitmapFactory` naming note | Static factory, not GoF Factory Method 🟡 | It exposes static creation helpers; subclasses do not override a factory method. | Creator = `BitmapFactory` static methods, Product = `Bitmap`; no polymorphic creator hierarchy. |
+
+```mermaid
+flowchart LR
+    Consumer[Consumer app] --> Interface[Public interface]
+    Interface --> Factory[Factory function]
+    Factory --> Impl[Internal implementation]
+    Impl --> Config[Config/Product]
+    Publication[MavenPublication] --> Metadata[POM + module metadata]
+    Publication --> Artifact[AAR/JAR]
+    Artifact --> Consumer
+```
+
+The dependency direction is deliberate: consumers depend on stable interfaces and metadata, not implementation classes. Gradle owns publication objects and task wiring; the library owns public contracts; CI owns the baseline snapshots that prevent accidental API drift.
+
+---
+
+## 🎤 Senior-level questions
+
+**Q:** Why does adding a Kotlin parameter with a default value break binary compatibility even though source callers still compile?  
+**A:** Kotlin default arguments are implemented with generated `$default` methods and bit masks, not with JVM-level optional parameters. Existing binaries reference the old owner/name/descriptor in their constant pool, for example `track(Ljava/lang/String;)V`. If the new artifact no longer contains that descriptor, linking fails before your source-level intent matters. The safe path is to keep the old overload and delegate to the new overload. The caveat is that different Kotlin compiler modes and `@JvmOverloads` can generate additional shapes, so review bytecode/API dumps rather than guessing.
+
+**Q:** Why are public `data class` types risky in stable library APIs?  
+**A:** A Kotlin `data class` publishes more ABI than its constructor: `componentN`, `copy`, `copy$default`, `equals`, `hashCode`, and property accessors. Consumers can destructure, call `copy`, serialize by constructor shape, or inline assumptions about parameter order. Changing constructor order or adding a required property can be binary, source, and behavioural breaking. For stable APIs, prefer an ordinary class with named factories/builders and explicitly chosen evolution points. The trade-off is more boilerplate for better long-term compatibility.
+
+**Q:** A release works in debug but crashes only in minified consumer apps. Diagnose it.  
+**A:** Suspect missing `consumerProguardFiles` or reflection/serialization/JNI assumptions. In debug, classes and names are mostly intact; in release, R8 shrinks, optimizes, and obfuscates using app rules plus library consumer rules. Inspect the stack trace, mapping file, and whether generated adapters, service loaders, native methods, or annotation-reflected members were removed or renamed. Reproduce with a separate minified sample app, then ship the keep rule in the AAR rather than asking every consumer to paste it. The caveat is not to over-keep entire packages, because that harms app size and optimization.
+
+**Q:** Why does Maven Central require signatures, sources, docs, and POM metadata?  
+**A:** Central is a public supply-chain repository, so consumers and tools need provenance, inspectability, license information, developer/SCM metadata, and reproducible coordinates. PGP signatures prove artifact integrity relative to a published key, while sources/Javadoc support IDE navigation and auditability. The POM and Gradle Module Metadata describe transitive dependencies and variant behavior. The trade-off is release complexity: key management and CI secrets become part of engineering practice. The caveat is that passing Central validation does not prove API quality or runtime correctness.
+
+**Q:** A consumer cannot access a type from one of your dependencies after you changed `api` to `implementation`. What happened?  
+**A:** Gradle's `api` dependencies are exposed on the consumer compile classpath when your public signatures mention their types; `implementation` hides them from downstream compilation. If your public API returns or accepts a dependency type, moving that dependency to `implementation` is a source compatibility break. The fix is either restore `api` or remove the third-party type from the public signature through your own abstraction. Use `dependencyInsight` and generated metadata to verify. The caveat is that overusing `api` leaks too much dependency surface and increases conflict risk.
+
+**Q:** Why is `flatDir` considered broken for testing Android library publishing?  
+**A:** `flatDir` points Gradle at files without the complete Maven/Gradle metadata contract. It does not faithfully test POM metadata, Gradle Module Metadata, variant attributes, dependency scopes, signatures, or transitive dependency resolution. A flat AAR may compile while the real Maven publication fails for consumers. Use `publishToMavenLocal()` to test the published shape or `includeBuild` for local iteration. The caveat is that `mavenLocal()` itself can hide stale artifacts, so clear or version snapshots deliberately.
+
+**Q:** Why should design-system libraries gate screenshots in dark, RTL, and themed variants?  
+**A:** Their API is visual and semantic, not just source signatures. A token or layout change can preserve binary compatibility while breaking contrast, RTL mirroring, dark-mode colors, or customer screenshots. Backpack's workflow demonstrates variant screenshot generation and reviewer inspection as a release gate. Internally this catches resource/theme regressions that unit tests cannot observe. The caveat is that screenshots can be flaky if rendering environments are not controlled, so CI images and thresholds must be stable.
+
+**Q:** A Central Portal deployment validates but users still cannot resolve the artifact immediately. Diagnose it.  
+**A:** Publication and repository availability are separate phases. After Portal validation and publish, artifacts sync to Maven Central and then propagate through caches, mirrors, and Gradle dependency caches. Verify coordinates, `.module`/POM presence, repository URL, and whether the consumer is using a cached negative result. The trade-off of immutable public repositories is reliable long-term resolution, not instant worldwide cache invalidation. The caveat is never to republish the same version; publish a new version if bytes or metadata were wrong.
+
+**Q:** Why is `lintPublish` higher leverage than documentation for many SDK rules?  
+**A:** Documentation relies on every consumer reading and remembering a constraint at the correct call site. `lintPublish` packages a lint registry inside the AAR, so Android Lint can inspect consumer source/UAST/resources/manifests and report misuse automatically. This is Visitor-like analysis over the consumer's code graph, wired through the AAR. The trade-off is that lint checks must be maintained across lint API changes. The caveat is to keep diagnostics precise; noisy library lint gets suppressed globally.
+
+**Q:** A library retains `Activity` context and leaks screens after rotation. Diagnose the mechanism.  
+**A:** An `Activity` context owns references to windows, views, resources, and lifecycle state. If a singleton SDK or long-lived client stores it, the old Activity remains reachable after configuration change, so GC cannot collect it. LeakCanary would show a retained path from the singleton/client to the destroyed Activity. The fix is to store `context.applicationContext` for non-UI work and request an Activity only for short-lived UI operations. The caveat is that application context cannot start all UI flows or access theme-specific resources correctly.
+
+---
+
 ## ✅ Best practices checklist
 
 - [ ] 🟢 Design the README call site before implementation.
@@ -1829,3 +2138,5 @@ Use `consumerProguardFiles` when reflection, JNI, generated adapters, or seriali
 - [ ] 🟢 Verify final artifacts in a real consuming app.
 
 **Next:** [25 · Best Practices & Design Process →](25-best-practices-and-design-process.md)
+
+

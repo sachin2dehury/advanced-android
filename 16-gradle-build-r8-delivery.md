@@ -1075,6 +1075,799 @@ class MyAndroidLibraryPluginTest {
 ✅ **Now in Android reference:** `D:\Repos\nowinandroid\build-logic\convention` demonstrates the recommended included-build convention plugin style, with plugin aliases in `libs.versions.toml` and AGP Variant API usage.
 
 ---
+## Expanded dependency, catalog, KSP, R8, bundle, lint, and CI playbooks
+
+### Version catalog full example and shared publication
+
+```toml
+# gradle/libs.versions.toml
+[versions]
+agp = "9.3.0"
+kotlin = "2.4.10"
+ksp = "check Kotlin/KSP compatibility"
+compose-bom = "use current BOM"
+room = "check AndroidX release notes"
+okhttp = "use BOM when available"
+
+[libraries]
+androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "compose-bom" }
+androidx-compose-ui = { group = "androidx.compose.ui", name = "ui" }
+androidx-room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
+androidx-room-compiler = { group = "androidx.room", name = "room-compiler", version.ref = "room" }
+okhttp-bom = { group = "com.squareup.okhttp3", name = "okhttp-bom", version.ref = "okhttp" }
+okhttp-core = { group = "com.squareup.okhttp3", name = "okhttp" }
+
+[bundles]
+room-runtime = ["androidx-room-runtime"]
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+android-library = { id = "com.android.library", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
+```
+
+```kotlin
+// publishing a shared catalog
+plugins { `version-catalog`; `maven-publish` }
+
+catalog {
+    versionCatalog {
+        from(files("gradle/libs.versions.toml"))
+    }
+}
+
+publishing {
+    publications { create<MavenPublication>("catalog") { from(components["versionCatalog"]) } }
+}
+```
+
+| Catalog concept | Definition | Gotcha |
+|---|---|---|
+| `[versions]` | named version strings | not constraints by themselves |
+| `[libraries]` | module coordinates | alias names become accessors |
+| `[bundles]` | dependency lists | not version alignment |
+| `[plugins]` | plugin IDs/versions | resolved through plugin management |
+| shared catalog | published `version-catalog` component | governance needed to avoid bloat |
+
+### Dependency resolution walkthrough
+
+Example output:
+```text
+> Task :app:dependencyInsight
+androidx.core:core-ktx:1.16.0
+  Variant releaseRuntimeElements:
+    | Attribute Name                 | Provided     | Requested    |
+    | org.gradle.usage               | java-runtime | java-runtime |
+    | com.android.build.api.attributes.BuildTypeAttr | release | release |
+   Selection reasons:
+      - By conflict resolution: between versions 1.15.0 and 1.16.0
+```
+
+Line by line: the first line is the selected component. The variant table shows attribute matching; if attributes do not match, Gradle may fail or use `matchingFallbacks`. The selection reason explains why this version won. If it says conflict resolution, newest-wins selected it unless constraints/platforms changed the decision. If it says "by constraint" or "forced", inspect the declaring platform or resolution strategy.
+
+```kotlin
+configurations.configureEach {
+    resolutionStrategy {
+        failOnVersionConflict() // useful in libraries or strict CI experiments
+        force("org.jetbrains.kotlin:kotlin-stdlib:2.4.10") // blunt emergency tool
+        eachDependency {
+            if (requested.group == "commons-logging") {
+                useTarget("org.slf4j:jcl-over-slf4j:2.x")
+                because("route legacy logging through SLF4J")
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation(platform(libs.androidx.compose.bom))
+    // Avoid enforcedPlatform in published libraries unless you intend to force consumers.
+}
+```
+
+### KAPT stub generation, step by step
+1. Kotlin compiler frontend parses Kotlin sources.
+2. KAPT emits Java stubs approximating Kotlin declarations.
+3. Java annotation processors run through javac APIs over those stubs.
+4. Processors write generated Java/Kotlin sources.
+5. Kotlin compilation then compiles original sources plus generated sources.
+6. Any aggregating processor can invalidate broad portions of the module.
+
+| Dimension | KAPT | KSP |
+|---|---|---|
+| API model | Java annotation processing | Kotlin symbols |
+| Kotlin nullability | approximated in stubs | first-class |
+| speed | slower due to stubs | often up to ~2× faster per Android docs |
+| incremental | processor-dependent, often broad | isolating/aggregating model |
+| current role | legacy/maintenance | standard for modern Android |
+| migration | replace `kapt` deps and plugin | verify library feature parity |
+
+### R8 keep-rule syntax reference
+
+| Syntax | Meaning | Example |
+|---|---|---|
+| `class *` | any class | `-keep class com.acme.**` |
+| `extends` / `implements` | subtype match | `-keep class * extends android.app.Service` |
+| `<fields>` | all fields | Gson DTO field preservation |
+| `<methods>` | all methods | reflective method lookup |
+| `<init>(...)` | constructors | reflective constructor |
+| `allowshrinking` | keep but allow removal if unused | narrow name preservation |
+| `allowoptimization` | keep but allow optimization | avoid blocking R8 |
+| `allowobfuscation` | keep but allow renaming | keep reachability only |
+| `includedescriptorclasses` | also keep descriptor types | reflective signatures |
+| `-whyareyoukeeping` | explain retention | diagnose kept code |
+| `-printusage` | list removed code | audit shrinking |
+
+#### Release-crash playbook
+1. Reproduce with the same minified variant, not debug.
+2. Confirm `mapping.txt` for that exact versionCode/versionName exists.
+3. Retrace stack trace.
+4. Identify whether class/member/resource was removed, renamed, or optimized.
+5. Search merged keep rules and consumer rules.
+6. Run `:app:analyzeReleaseR8Config` and inspect broad/subsumed rules.
+7. Add the narrowest rule that preserves only dynamic access.
+8. Add a release/minified regression test.
+9. Upload new mapping and verify Crashlytics/Play deobfuscation.
+
+### App Bundle local testing recipes
+```bash
+# Generate a connected-device spec.
+bundletool get-device-spec --output device.json
+
+# Build only APKs for that device.
+bundletool build-apks --bundle app-release.aab --output app-device.apks --device-spec device.json
+
+# Build universal APK for quick sideload comparison.
+bundletool build-apks --bundle app-release.aab --output app-universal.apks --mode universal
+
+# Inspect size by download/install dimensions.
+bundletool get-size total --apks app-device.apks
+```
+
+| Split | Contains | Debugging clue |
+|---|---|---|
+| base | manifest, core dex/resources | installed for everyone |
+| ABI config | native `.so` for CPU | check 16 KB page compatibility elsewhere |
+| density config | drawable density resources | screenshot differences |
+| language config | strings for locale | per-app locale gotcha |
+| feature | dynamic feature code/resources | SplitInstall state |
+| asset pack | large assets | Play Asset Delivery APIs |
+
+### SplitInstallManager flow
+```mermaid
+stateDiagram-v2
+  [*] --> Requested
+  Requested --> Pending
+  Pending --> Downloading
+  Downloading --> Installing
+  Installing --> Installed
+  Pending --> RequiresUserConfirmation
+  Downloading --> Failed
+  Pending --> Canceled
+```
+Handle every terminal and non-terminal state. If the user leaves mid-install, persist enough state to resume UX. Do not assume on-demand feature code is loadable until installed.
+
+### Android Lint custom rule skeleton
+```kotlin
+class NoThreadSleepDetector : Detector(), SourceCodeScanner {
+    override fun getApplicableMethodNames() = listOf("sleep")
+
+    override fun visitMethodCall(context: JavaContext, node: UCallExpression, method: PsiMethod) {
+        if (method.containingClass?.qualifiedName == "java.lang.Thread") {
+            context.report(
+                ISSUE,
+                node,
+                context.getLocation(node),
+                "Use IdlingResource or virtual time instead of Thread.sleep in tests."
+            )
+        }
+    }
+
+    companion object {
+        val ISSUE = Issue.create(
+            id = "NoThreadSleepInTests",
+            briefDescription = "Thread.sleep makes Android tests flaky",
+            explanation = "Sleeping wall-clock time does not synchronize Espresso, Compose, or coroutine schedulers.",
+            category = Category.CORRECTNESS,
+            priority = 6,
+            severity = Severity.ERROR,
+            implementation = Implementation(NoThreadSleepDetector::class.java, Scope.JAVA_FILE_SCOPE),
+        )
+    }
+}
+```
+
+| Packaging | Meaning | Use |
+|---|---|---|
+| `lintChecks(project(":lint"))` | use rules in current build | app-only enforcement |
+| `lintPublish(project(":lint"))` | package rules in AAR | library rules for consumers |
+| `lint.xml` | severity config | narrow policy changes |
+| baseline | suppress existing findings | migration without blocking |
+
+### Complete CI workflow with cache and tiers
+```yaml
+name: Android
+on:
+  pull_request:
+  push:
+    branches: [ main ]
+
+jobs:
+  pr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+      - name: Fast verification
+        run: ./gradlew lintDemoDebug demoDebugUnitTest assembleDemoDebug --scan
+
+  main-device:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Managed devices
+        run: ./gradlew ciGroupDemoDebugAndroidTest --scan
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build release bundle and analyze R8
+        run: ./gradlew :app:bundleRelease :app:analyzeReleaseR8Config --scan
+```
+
+---
+## Staff build-engineering field guide
+
+> These are the production cases that usually separate "knows Gradle syntax" from "can own Android build engineering".
+
+### A · Designing a cacheable code generator
+
+**In one line:** a code generator is cacheable only if generated bytes are a pure function of declared inputs.
+
+| Design question | Correct answer | Failure if wrong |
+|---|---|---|
+| Where do schemas/templates come from? | `@InputFiles` with relative path sensitivity | changes not detected or paths non-relocatable |
+| Where do options come from? | `@Input`/`@Nested` `Property<T>` values | hidden configuration state |
+| Where do generated files go? | `@OutputDirectory` under `layout.buildDirectory` | dirty source tree and stale outputs |
+| Is output ordering stable? | sort inputs and generated declarations | cache misses and noisy diffs |
+| Are timestamps included? | no, unless modeled as release input | always dirty outputs |
+| Are absolute paths included? | no | remote cache miss |
+| Does the generator read network? | no, or split download into modeled artifact | non-reproducible builds |
+| Does it support deletes? | clean output dir or incremental delete handling | stale generated files |
+
+```kotlin
+@CacheableTask
+abstract class GenerateRoutesTask : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val routeSpecs: ConfigurableFileCollection
+
+    @get:Nested
+    abstract val options: RouteGenerationOptions
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction fun generate() {
+        val dir = outputDir.get().asFile
+        dir.deleteRecursively()
+        dir.mkdirs()
+        val routes = routeSpecs.files.sortedBy { it.name }.map { parseRoute(it) }
+        dir.resolve("GeneratedRoutes.kt").writeText(renderRoutes(routes, options.packageName.get()))
+    }
+}
+
+abstract class RouteGenerationOptions @Inject constructor(objects: ObjectFactory) {
+    @get:Input abstract val packageName: Property<String>
+    @get:Input abstract val generateDeepLinks: Property<Boolean>
+}
+```
+
+### B · Configuration-cache migration checklist for plugins
+
+| Old plugin code | Why it is bad | Migration |
+|---|---|---|
+| `val env = System.getenv("FOO")` at top level | environment is read eagerly and opaquely | `providers.environmentVariable("FOO")` |
+| `task.doLast { project.copy { ... } }` | `Task.project` at execution time | inject `FileSystemOperations` service |
+| `File("relative")` | relative to process CWD, not project model | `layout.projectDirectory.file("relative")` |
+| `configurations.runtimeClasspath.get().files` in apply | resolves dependencies during configuration | artifact view/provider in task input |
+| mutable companion object cache | shared state not serialized safely | `BuildService<Params>` |
+| `afterEvaluate { android.applicationVariants... }` | late/eager legacy model | `androidComponents.onVariants` |
+| raw `List<File>` field | not tracked as Gradle property | `ConfigurableFileCollection` |
+| custom thread pool | unmanaged lifetime | Worker API or BuildService |
+
+```kotlin
+abstract class CopyReportsTask : DefaultTask() {
+    @get:InputFiles @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val reports: ConfigurableFileCollection
+    @get:OutputDirectory abstract val destination: DirectoryProperty
+    @get:Inject abstract val fs: FileSystemOperations
+
+    @TaskAction fun copyReports() {
+        fs.copy {
+            from(reports)
+            into(destination)
+        }
+    }
+}
+```
+
+### C · Variant API recipes
+
+| Need | API | Why |
+|---|---|---|
+| disable generated fixture androidTests | `beforeVariants { enableAndroidTest = false }` | prevents task creation |
+| add generated sources | `onVariants { sources.java?.addGeneratedSourceDirectory(...) }` | provider-aware artifact wiring |
+| compute version code lazily | task output provider into variant output | no dynamic config invalidation |
+| inspect artifacts | `artifacts.get(...)` / `use(...)` | AGP-supported artifact graph |
+| target only release | `selector().withBuildType("release")` | avoids configuring all variants |
+| avoid debug BuildConfig churn | static debug field | incremental install speed |
+
+```kotlin
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        val task = tasks.register<GenerateReleaseNotesTask>("generate${variant.name.cap()}Notes") {
+            gitTag.set(providers.gradleProperty("releaseTag"))
+            output.set(layout.buildDirectory.file("generated/${variant.name}/release-notes.txt"))
+        }
+        // Wire task provider to the consumer instead of reading the file now.
+    }
+}
+```
+
+### D · Reading a build scan like a staff engineer
+
+| Build scan tab | Question | Decision |
+|---|---|---|
+| Timeline | What is on critical path? | optimize the path, not total task count |
+| Performance | configuration vs execution? | choose config-cache or task-cache work |
+| Build cache | which expensive tasks miss? | fix relocatability/determinism |
+| Dependencies | resolution slow or conflicted? | lock, pin, reduce repos |
+| Tests | which tests dominate? | shard or move stage |
+| Infrastructure | CPU/IO/network bottleneck? | runner sizing/cache topology |
+| Console logs | warning spam? | fix or suppress narrowly |
+| Custom values | variant/branch/CI metadata | compare like with like |
+
+### E · Dependency-management failure drills
+
+| Production symptom | Build graph cause | Command | Fix |
+|---|---|---|---|
+| duplicate class error | two artifacts provide same class | `dependencies` | exclude one at owner |
+| runtime `NoSuchMethodError` | binary-incompatible transitive version | `dependencyInsight` | align with BOM/strict constraint |
+| consumer cannot compile library API | library used `implementation` for public type | ABI check | change to `api` or hide type |
+| app grows unexpectedly | transitive heavy dependency | APK Analyzer + dependencies | replace/exclude/split feature |
+| release crash only | consumer ProGuard missing | merged rules/R8 | add precise consumer rules |
+| slow Kotlin compile | huge compile classpath | build scan/Kotlin report | reduce `api`, modularize |
+| supply-chain alert | unexpected artifact/checksum | verification metadata | pin/verify source |
+| dynamic version changed behavior | `+` or changing module | dependency insight | static version/locking |
+
+### F · Signing and release-operation checklist
+
+| Artifact | Must retain | Why |
+|---|---|---|
+| AAB/APK | exact uploaded binary | reproducibility/audit |
+| mapping.txt | exact R8 mapping | crash deobfuscation |
+| native symbols | `.so` symbol files | native crash decoding |
+| build scan link | build provenance | later diagnosis |
+| dependency lock/verification metadata | graph provenance | supply-chain audit |
+| Play edit/release notes | rollout context | incident response |
+| keystore backup policy | key continuity | updates require identity |
+| upload key rotation doc | recovery | operational security |
+
+### G · R8 keep-rule minimization examples
+
+| Broad rule | Better rule | Reason |
+|---|---|---|
+| `-keep class com.acme.** { *; }` | keep only DTO fields or reflected ctor | unlock package optimization |
+| `-keep class **Activity { *; }` | rely on manifest roots; keep specific reflective members | components already rooted |
+| `-dontwarn **` | suppress one optional package | avoid hiding real missing classes |
+| keep all enums | keep `valueOf`/names only when reflected | allow enum unboxing |
+| keep all Retrofit interfaces | usually no keep needed for Retrofit method calls | annotations may be enough; verify |
+| keep all Gson models | use Moshi/kotlinx generated adapters or field-only keeps | avoid blocking methods/classes |
+
+### H · Build cache security model
+
+| Threat | Example | Mitigation |
+|---|---|---|
+| poisoned remote output | untrusted laptop pushes bad jar | CI-only push, authenticated cache |
+| secrets in cache | generated file includes token | never write secrets to outputs |
+| cross-branch contamination | incompatible generated ABI reused | key includes inputs/tool versions; avoid hidden inputs |
+| oversized network cache | huge outputs downloaded slowly | cache only valuable tasks, monitor hit size |
+| stale dependency artifact | mutable repository artifact | verification metadata, locking |
+
+---
+## Android build glossary: precise definitions that prevent bad decisions
+
+| Term | Precise definition | Incorrect casual use | Practical consequence |
+|---|---|---|---|
+| clean build | build after deleting task outputs/state for the project | any build after checkout | useful for CI baseline, poor proxy for daily dev |
+| no-op build | same task run twice with no input changes | build that "seems fast" | should have almost no task execution |
+| incremental build | build after a small input change | same as build cache | measures invalidation boundaries |
+| cache hit | output restored from build cache by key | task skipped for any reason | distinguish `FROM-CACHE` from `UP-TO-DATE` |
+| lifecycle task | task with no work that groups dependencies | cacheable aggregate | `assemble` itself usually not cacheable |
+| artifact transform | Gradle transform from one artifact variant to another | task in a module | cached separately from project tasks |
+| variant attribute | typed dimension used in dependency matching | flavor name only | explains ambiguous variant errors |
+| capability | alternative identity a component can provide | dependency group | explains mutually exclusive modules |
+| constraint | version recommendation/requirement in resolution | direct dependency | can select versions without adding code |
+| platform/BOM | component carrying dependency constraints | bundle | aligns versions across a family |
+| lockfile | persisted resolved dependency versions | catalog | reproducibility of resolution result |
+| verification metadata | checksums/signatures for artifacts | lockfile | supply-chain integrity, not version selection |
+| consumer keep rule | R8 rule packaged by a library for app consumers | app-only proguard file | part of library compatibility contract |
+| mapping file | original↔obfuscated symbol mapping | optional report | required for deobfuscation |
+| split APK | installable APK piece generated from AAB | dynamic feature only | includes base/config/feature splits |
+
+### Build review checklist for pull requests touching Gradle
+
+| PR change | Reviewer question | Required evidence |
+|---|---|---|
+| new plugin | configuration-cache compatible? | TestKit test + `help --configuration-cache` |
+| new task | inputs/outputs complete? | annotations and no-op run |
+| new codegen | deterministic/relocatable? | two-run diff/cache debug |
+| new dependency | `api` needed? | public ABI reasoning |
+| new processor | KSP available? | library docs/release notes |
+| new flavor | variant count impact? | CI matrix update |
+| new keep rule | narrow enough? | R8 analyzer screenshot/report |
+| new signing config | secrets safe? | env/secret manager only |
+| new screenshot tests | stable environment? | golden review process |
+| CI workflow change | cache and permissions safe? | successful run + cache policy |
+
+### Command cookbook
+
+| Goal | Command |
+|---|---|
+| see graph without actions | `./gradlew :app:assembleDebug --dry-run` |
+| profile local build | `./gradlew :app:assembleDebug --profile` |
+| create build scan | `./gradlew :app:assembleDebug --scan` |
+| debug cache key | `./gradlew :app:compileDebugKotlin -Dorg.gradle.caching.debug=true` |
+| force execution for comparison | `./gradlew :app:assembleDebug --rerun-tasks` |
+| refresh deps only | `./gradlew :app:dependencies --refresh-dependencies` |
+| inspect dependency | `./gradlew :app:dependencyInsight --dependency guava --configuration debugRuntimeClasspath` |
+| list source sets | `./gradlew :app:sourceSets` |
+| build release bundle | `./gradlew :app:bundleRelease` |
+| analyze R8 config | `./gradlew :app:analyzeReleaseR8Config` |
+| retrace crash | `retrace mapping.txt stacktrace.txt` |
+| inspect bundle size | `bundletool get-size total --apks app.apks` |
+| verify APK signing | `apksigner verify --verbose app-release.apk` |
+| stop daemon | `./gradlew --stop` |
+| show daemon status | `./gradlew --status` |
+
+### High-leverage module design for faster builds
+
+| Module smell | Build impact | Refactor |
+|---|---|---|
+| giant `:app` owns all features | every change recompiles app | split feature/core modules |
+| common module exposes all deps as `api` | huge classpaths | move impls behind interfaces |
+| annotation processors in every module | codegen everywhere | isolate DI/Room boundaries |
+| resources shared through app module | resource recompilation | design-system/resource modules |
+| variant logic copied | drift and config cost | convention plugins |
+| generated code checked in | noisy diffs/conflicts | generate under build dir |
+| release-only behavior untested | production bugs | minified staging variant |
+| flavor per customer | variant explosion | runtime config unless true artifact difference |
+
+### Build-cache value estimation
+
+| Task type | Cache value | Notes |
+|---|---|---|
+| Kotlin compile | high | CPU-heavy, classpath-sensitive |
+| Java compile | high | usually cacheable |
+| KSP codegen | high if deterministic | processor-dependent |
+| Android resource linking | medium/high | variant/resource-sensitive |
+| R8 | high but large | release cache can be valuable in CI |
+| unit tests | depends | cache only deterministic tests |
+| lint | medium/high | can be expensive; inputs broad |
+| copy/zip | low | often faster to run than download |
+| upload/publish | never | side-effecting |
+
+---
+## Failure-mode laboratory for Gradle, R8, and delivery
+
+### Lab 1 · `println` runs on every build
+- **Symptom:** developers see log spam even for `./gradlew help`.
+- **Mechanism:** the statement is in configuration, not execution.
+- **Classes/APIs:** build script body, `Project`, task registration.
+- **Diagnosis:** run `help --scan` and inspect configured projects.
+- **Fix:** move work into `tasks.register { doLast { ... } }`.
+- **Caveat:** task configuration blocks can still run when the task is realized.
+
+### Lab 2 · `tasks.create` makes sync slow
+- **Symptom:** adding a plugin creates hundreds of tasks during sync.
+- **Mechanism:** eager task realization bypasses task configuration avoidance.
+- **Classes/APIs:** `TaskContainer.create`, `TaskContainer.register`, `TaskProvider`.
+- **Diagnosis:** build scan configuration timeline.
+- **Fix:** use `tasks.register` and wire providers.
+- **Caveat:** calling `provider.get()` realizes the task.
+
+### Lab 3 · cache miss from absolute path
+- **Symptom:** CI agents never share generated-source outputs.
+- **Mechanism:** output embeds `D:\agent\_work\...` or `/home/runner/...`.
+- **Classes/APIs:** `@PathSensitive`, output renderer.
+- **Diagnosis:** compare output bytes; enable cache debug.
+- **Fix:** write relative paths or omit path.
+- **Caveat:** compiler diagnostics may legitimately need absolute paths, so cacheability depends on task type.
+
+### Lab 4 · cache miss from `BuildConfig` timestamp
+- **Symptom:** every debug install rebuilds resources/manifests.
+- **Mechanism:** dynamic scalar input changes every invocation.
+- **Classes/APIs:** AGP `BuildConfig` generation, Variant API.
+- **Diagnosis:** build scan shows changed input property.
+- **Fix:** static debug values; lazy release-only version computation.
+- **Caveat:** release artifacts may still require real version metadata.
+
+### Lab 5 · remote cache restores wrong generated file
+- **Symptom:** generated registry misses a route after cache hit.
+- **Mechanism:** generator read an undeclared source directory.
+- **Classes/APIs:** custom task inputs, file collections.
+- **Diagnosis:** disable cache with `--rerun-tasks`; compare outputs.
+- **Fix:** declare every input directory/file and include deletes.
+- **Caveat:** wrong cache hits are task bugs, not cache bugs.
+
+### Lab 6 · configuration cache reports `Task.project` usage
+- **Symptom:** `Invocation of Task.project at execution time is unsupported`.
+- **Mechanism:** task action reaches back into configuration model.
+- **Classes/APIs:** `DefaultTask.project`, `ProjectLayout`, injected services.
+- **Diagnosis:** configuration-cache HTML report.
+- **Fix:** capture `layout`, providers, and services as task properties.
+- **Caveat:** simple examples online often violate this.
+
+### Lab 7 · dependency conflict causes runtime crash
+- **Symptom:** `NoSuchMethodError` only on one flavor.
+- **Mechanism:** variant-specific dependency graph selected newer/older transitive artifact.
+- **Classes/APIs:** Gradle resolution engine, attributes, constraints.
+- **Diagnosis:** `dependencyInsight` for both flavor runtime classpaths.
+- **Fix:** BOM/platform/strict constraint or align direct dependency.
+- **Caveat:** forcing can hide deeper incompatibility.
+
+### Lab 8 · KSP becomes non-incremental
+- **Symptom:** `kspDebugKotlin` processes everything after small change.
+- **Mechanism:** processor is aggregating or reports non-incremental mode.
+- **Classes/APIs:** KSP processor incremental metadata.
+- **Diagnosis:** KSP logs and build scan task inputs.
+- **Fix:** update processor, isolate annotation usage, or accept cost.
+- **Caveat:** some processors are inherently aggregating.
+
+### Lab 9 · release-only Gson crash
+- **Symptom:** DTO fields null only in release.
+- **Mechanism:** R8 renamed fields used reflectively by Gson.
+- **Classes/APIs:** R8 graph, keep rules, Gson reflection.
+- **Diagnosis:** minified reproduction, mapping, analyzer.
+- **Fix:** generated adapter or field-only keep rule.
+- **Caveat:** keep-all DTO packages blocks optimization.
+
+### Lab 10 · `-dontwarn` hides missing class
+- **Symptom:** release passes build but crashes when optional path executes.
+- **Mechanism:** warning suppression did not provide class or keep members.
+- **Classes/APIs:** R8 missing-class diagnostics.
+- **Diagnosis:** remove suppression and inspect real warning.
+- **Fix:** add dependency, guard code path, or precise optional suppression.
+- **Caveat:** `-dontwarn` should be rare and documented.
+
+### Lab 11 · AAB language split breaks locale switch
+- **Symptom:** user switches language but strings remain English.
+- **Mechanism:** locale resources were not delivered in installed language split.
+- **Classes/APIs:** bundle config, Play splits, per-app locales.
+- **Diagnosis:** bundletool device APK set inspection.
+- **Fix:** adjust language split policy or request/install language resources.
+- **Caveat:** disabling splits increases download size.
+
+### Lab 12 · dynamic feature class not found
+- **Symptom:** `ClassNotFoundException` before feature install finishes.
+- **Mechanism:** app referenced split code before SplitInstall reached installed state.
+- **Classes/APIs:** `SplitInstallManager`, `SplitCompat`.
+- **Diagnosis:** log install state transitions.
+- **Fix:** gate navigation until installed; handle failure/cancel.
+- **Caveat:** test with bundletool/Play-like delivery.
+
+### Lab 13 · custom lint rule not reaching consumers
+- **Symptom:** app module sees rule, downstream consumers do not.
+- **Mechanism:** used `lintChecks` instead of `lintPublish` in library.
+- **Classes/APIs:** Android Lint packaging, AAR metadata.
+- **Diagnosis:** inspect published AAR/lint jar.
+- **Fix:** use `lintPublish(project(":lint"))`.
+- **Caveat:** shipped lint rules are public tooling API.
+
+### Lab 14 · CI cache is slower than no cache
+- **Symptom:** remote downloads dominate small tasks.
+- **Mechanism:** low-value outputs are larger than recomputation cost.
+- **Classes/APIs:** build cache backend, task outputs.
+- **Diagnosis:** scan cache transfer time vs execution time.
+- **Fix:** tune cacheable tasks/backend; focus on critical path.
+- **Caveat:** high hit rate is not the same as high value.
+
+### Lab 15 · signing works locally but not in CI
+- **Symptom:** release task cannot load keystore.
+- **Mechanism:** local path/password assumptions not present on runner.
+- **Classes/APIs:** `signingConfigs`, providers, CI secrets.
+- **Diagnosis:** print non-secret presence flags; inspect CI environment.
+- **Fix:** use env vars/secret files provisioned by CI.
+- **Caveat:** never echo secret values or commit keystores.
+
+### Lab 16 · Android resources invalidate too broadly
+- **Symptom:** editing a leaf module resource relinks app unexpectedly.
+- **Mechanism:** transitive R/resource dependency exposure.
+- **Classes/APIs:** AGP non-transitive R, resource merging.
+- **Diagnosis:** Build Analyzer resource tasks.
+- **Fix:** use non-transitive R, modular resources, avoid app-wide resource access.
+- **Caveat:** migrations may require code changes to reference owning module resources.
+
+### Lab 17 · plugin repository order slows resolution
+- **Symptom:** plugin resolution hits unnecessary remote repositories.
+- **Mechanism:** Gradle checks repositories in declaration order.
+- **Classes/APIs:** `pluginManagement.repositories`.
+- **Diagnosis:** build scan dependency/plugin resolution.
+- **Fix:** put `google()`/`mavenCentral()` before `gradlePluginPortal()` for Android-heavy builds.
+- **Caveat:** custom plugins may require internal repos first.
+
+### Lab 18 · artifact transform repeats
+- **Symptom:** same dependency transform appears in every build.
+- **Mechanism:** transform parameters or implementation classpath changes.
+- **Classes/APIs:** Gradle artifact transforms.
+- **Diagnosis:** build scan transforms tab.
+- **Fix:** stabilize transform params and build-logic classpath.
+- **Caveat:** some transforms are intentionally variant-specific.
+
+### Lab 19 · R8 analyzer score is low
+- **Symptom:** shrinking/optimization/obfuscation scores are poor.
+- **Mechanism:** broad keep rules constrain graph rewrites.
+- **Classes/APIs:** R8 Configuration Analyzer.
+- **Diagnosis:** inspect keep-rule impact and subsumed rules.
+- **Fix:** replace broad rules with reflective member-only keeps.
+- **Caveat:** test affected dynamic access after narrowing.
+
+### Lab 20 · build scan shows configuration cache disabled
+- **Symptom:** every invocation configures projects.
+- **Mechanism:** property not enabled or incompatible tasks/plugins fail storage.
+- **Classes/APIs:** Gradle configuration cache problem report.
+- **Diagnosis:** `--configuration-cache-problems=warn`.
+- **Fix:** migrate reported patterns and enable in `gradle.properties`.
+- **Caveat:** do not ignore warnings forever; make CI strict once clean.
+
+---
+## Release-build artifact anatomy
+
+| Artifact | Produced by | Contains | Validate with |
+|---|---|---|---|
+| `classes.jar` | Kotlin/Java compile | JVM bytecode before dex/R8 | jar listing, ABI tools |
+| generated KSP sources | KSP task | Kotlin/Java generated code | `build/generated/ksp` |
+| merged manifest | manifest merger | final permissions/components/placeholders | manifest report |
+| merged resources | AGP resource merge | resource table inputs | resource merge report |
+| linked resources | AAPT2 | compiled resource table | APK Analyzer |
+| dex files | D8/R8 | Dalvik bytecode | APK Analyzer |
+| native libs | packaging task | ABI-specific `.so` | APK Analyzer, page-size audit |
+| mapping.txt | R8 | obfuscation map | retrace |
+| seeds/usage | R8 | kept/removed code | R8 outputs |
+| AAB | bundle task | base/features/assets/metadata | bundletool |
+| APK splits | bundletool/Play | installable split set | `install-apks` |
+| lint report | lint task | static analysis findings | HTML/XML report |
+| test report | test tasks | JUnit XML/HTML | CI test UI |
+| build scan | Gradle enterprise service | timeline/cache/deps/tests | scan URL |
+
+### End-to-end release verification script
+```bash
+./gradlew :app:clean :app:bundleRelease :app:analyzeReleaseR8Config --scan
+bundletool build-apks --bundle app/build/outputs/bundle/release/app-release.aab --output app-release.apks
+bundletool get-size total --apks app-release.apks
+bundletool install-apks --apks app-release.apks
+retrace app/build/outputs/mapping/release/mapping.txt crash.txt
+```
+
+### What to inspect before rollout
+| Check | Why |
+|---|---|
+| versionCode monotonic | Play update requirement |
+| signing identity | update continuity |
+| targetSdk/compileSdk | policy and platform behavior |
+| mapping upload | crash diagnosis |
+| R8 analyzer broad rules | size/startup opportunity |
+| native symbols/page size | native crash/load safety |
+| split install smoke | AAB delivery confidence |
+| app startup benchmark | release performance |
+| dependency verification | supply-chain confidence |
+| Play pre-launch report | device smoke signal |
+
+### Staff-level heuristics
+- Optimize the critical path, not the longest individual task if it runs in parallel.
+- Treat build logic as production code: tests, reviews, ownership, changelog.
+- Prefer deleting variants and dependencies over caching unnecessary work.
+- Do not let release-only behavior be first tested by users.
+- Remote cache is an infrastructure system; monitor hit rate, transfer time, errors, and trust boundaries.
+- Build correctness beats build speed; never hide a task input just to get a cache hit.
+- If a build fix requires deleting `~/.gradle`, you have not found the cause yet.
+- If a keep rule fixes a crash but drops analyzer scores sharply, narrow it before merging.
+- If CI needs `clean` every run, investigate stale outputs or incorrect task declarations.
+- If a plugin requires `afterEvaluate`, assume it is legacy until proven otherwise.
+
+---
+## Build incident runbook: questions to answer before changing the build
+
+| # | Question | Evidence | Common action |
+|---|---|---|---|
+| 1 | Is the regression configuration or execution? | scan timeline | config cache vs task work |
+| 2 | Did Gradle/AGP/Kotlin/JDK change? | wrapper/catalog diff | compare tool versions |
+| 3 | Did build-logic change? | included-build diff | expect task implementation key changes |
+| 4 | Did a dependency graph change? | lockfile/dependencyInsight | align or roll back |
+| 5 | Did a variant dimension expand? | task count/sourceSets | disable or split CI matrix |
+| 6 | Did annotation processing expand? | KAPT/KSP task duration | migrate/isolate processors |
+| 7 | Did R8 rules broaden? | analyzer scores | narrow keep rules |
+| 8 | Did CI runner shape change? | CPU/RAM/disk metrics | right-size runner/JVM |
+| 9 | Did remote cache hit but slow? | transfer metrics | disable low-value outputs |
+| 10 | Did configuration cache stop storing? | problems report | fix incompatible code |
+| 11 | Did dependency repository order change? | resolution timing | reorder repos |
+| 12 | Did tests move stages? | CI workflow diff | retier/shard |
+| 13 | Did signing inputs change? | secret presence flags | fix CI secret provisioning |
+| 14 | Did bundle splits change? | bundletool diff | update delivery tests |
+| 15 | Did native artifacts change? | APK Analyzer | validate ABI/page size |
+
+### Minimal reproducible build bug template
+- **Requested task:** exact Gradle command.
+- **Variant:** build type/flavors and target module.
+- **Expected avoidance:** up-to-date, local cache, remote cache, or configuration cache.
+- **Actual outcome:** executed, missed, failed, or wrong output.
+- **Tool versions:** Gradle, AGP, Kotlin, JDK, Android SDK/NDK.
+- **Relevant inputs:** changed files, env vars, Gradle properties.
+- **Scan/profile:** link or report path.
+- **A/B result:** with and without `--rerun-tasks` or configuration cache.
+- **Suspected plugin/task:** task path and implementation class.
+- **Safety concern:** could this produce wrong artifacts, not merely slow builds?
+
+### Staff principle
+If a build problem cannot be explained in terms of lifecycle phase, graph edge, declared input, output determinism, dependency resolution, or tool version, keep investigating. Gradle failures look mysterious only until you locate the layer.
+
+---
+## Final build sanity matrix
+
+| Area | Green signal | Yellow signal | Red signal |
+|---|---|---|---|
+| lifecycle | configuration cache reused | warnings remain | configuration fails to store |
+| tasks | second run up-to-date | some expected misses | task always runs without reason |
+| remote cache | CI pushes, devs read | low-value hits | untrusted push or wrong outputs |
+| dependencies | locked/aligned | manual force | dynamic versions |
+| variants | minimal matrix | documented exceptions | flavor explosion |
+| KSP | isolating/incremental | aggregating accepted | KAPT everywhere by inertia |
+| R8 | precise rules | broad temporary rule | package-wide permanent keeps |
+| delivery | bundletool tested | universal APK only | Play-only bug untested |
+| signing | CI secrets | local manual step | committed secret |
+| lint | actionable baseline | noisy warnings | disabled globally |
+| CI | tiered checks | slow PRs | clean everything always |
+
+### One-page senior summary
+- Gradle performance is mostly work avoidance: avoid configuration, avoid task execution, avoid broad recompilation, avoid repeated dependency resolution.
+- Correct work avoidance depends on complete inputs, deterministic outputs, stable classpaths, and compatible plugins.
+- Android adds multiplicative pressure through variants, resources, annotation processing, dexing, R8, signing, and split delivery.
+- Convention plugins are not ceremony; they are the control plane for a large Android repo.
+- R8 rules are executable release policy. Treat them as code, review them, test them, and measure their optimization cost.
+- AAB is not "an APK with a new extension"; it is a bundle from which installable split APKs are derived.
+- The fastest CI pipeline is not the one that runs least; it is the one that spends expensive checks at the right risk tier.
+- The safest cache is one whose producer is trusted and whose task inputs are correct.
+- If you cannot explain a build result from the graph and inputs, do not merge the build change yet.
+
+---
+## Closing diagnostic mantra
+
+- Name the phase.
+- Name the task.
+- Name the input.
+- Name the output.
+- Name the tool version.
+- Then change exactly one variable and measure again.
+
+---
+
 ## Precise definitions and end-to-end internals
 
 **In one line:** build words such as "cache", "incremental", "compatible", and "optimized" are precise contracts, not vibes.
@@ -1201,6 +1994,15 @@ flowchart LR
 **Previous:** [15 · Crashes, ANRs & Observability →](15-crash-anr-and-observability.md)
 
 **Next:** [17 · Testing Strategy →](17-testing.md)
+
+
+
+
+
+
+
+
+
 
 
 

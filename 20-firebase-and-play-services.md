@@ -1799,6 +1799,133 @@ interface Analytics { fun track(event: ProductEvent) }
 | Firebase/Play verification 1799 | Re-check official docs, quotas, consent, GMS availability, and backend truth before relying on this behavior. | Product infrastructure needs evidence. |
 ---
 
+## Precise definitions that matter in Firebase and Play services work
+
+| Term | Precise definition | Informal gloss | Why senior engineers care |
+|---|---|---|---|
+| **GMS device** | A device with licensed Google Mobile Services, including Play Store and `com.google.android.gms`, passing Google certification requirements. | “Has Play services.” | Play services APIs, FCM shared socket, Play Integrity, Maps dependencies, and Play billing assumptions depend on this environment. |
+| **Non-GMS device** | Android-compatible or Android-derived device without Google Mobile Services, such as AOSP/de-Googled, many China-market, or HMS-focused devices. | “Android without Google APIs.” | Core app flows must degrade, be unsupported explicitly, or use alternate providers. |
+| **Firebase BoM** | A Gradle platform dependency that pins a compatible set of Firebase library versions without adding those libraries by itself. | “One version table.” | It prevents version drift but does not reduce dependency surface automatically. |
+| **API key in `google-services.json`** | A project/application identifier used by Google APIs, not a private authorization secret. | “Identifier, not password.” | Security must come from rules, auth, App Check, quotas, and backend verification. |
+| **Analytics event taxonomy** | The governed schema of event names, parameter names/types, ownership, retention, and deprecation. | “Analytics contract.” | Without governance, dashboards become untrustworthy and limits like event type/user-property caps are wasted. |
+| **Crash** | A process termination caused by an unhandled exception, native fatal signal, or runtime abort captured by the SDK/OS. | “App died.” | Different from non-fatal errors, ANRs, and Play Vitals signals; mapping/symbols decide usefulness. |
+| **Non-fatal** | An explicitly recorded exception/error where the app continues running. | “Important failure that did not crash.” | It should represent failed user outcomes or degraded product behavior, not routine retries. |
+| **Remote Config default** | The value used before a successful fetch/activate or when offline/throttled. | “Safe fallback.” | First run and stale config are normal states, so defaults must be production-safe. |
+| **Remote Config activate** | The operation that promotes fetched values into the active set read by the app. | “Make fetched config live.” | Separating fetch from activate prevents mid-flow surprises and supports controlled UI updates. |
+| **FCM registration token** | A routing token for an app installation on a device/app instance, subject to rotation. | “Push address.” | It is not a stable user ID and must be updated server-side. |
+| **Notification message** | FCM payload with notification keys that the system may display directly when the app is backgrounded. | “System-handled push UI.” | `onMessageReceived` is not guaranteed for background notification-only messages. |
+| **Data message** | FCM payload delivered to app code when policy allows, with a short processing window. | “App-handled push.” | Durable work must be handed to WorkManager and payloads must stay small. |
+| **Entitlement** | Server-side business state saying a user/account currently owns access to a product/subscription. | “What the user may use.” | A Billing purchase callback is evidence, not entitlement; verification/RTDN owns truth. |
+| **Acknowledgement** | Required Play Billing confirmation that the app granted the purchased item; missing it within 3 days causes refund/revocation. | “Tell Play you delivered.” | It is a lifecycle invariant for non-consumables/subscriptions and must be automated. |
+| **Integrity verdict** | A signed Play Integrity response describing app/device/account/request risk signals. | “Risk signal.” | It is not authentication; server policy decides how to respond. |
+| **Idempotence** | Repeating an operation with the same logical input has the same final effect as doing it once. | “Safe to retry.” | FCM, billing RTDN, Cloud Functions triggers, and network retries all require idempotent handlers. |
+
+---
+
+## Staff-level internal walkthroughs
+
+### Firebase initialization end-to-end
+
+1. During the Gradle build, the Google services plugin reads `google-services.json` and generates resources containing app id, project id, API key, and related identifiers.
+2. At runtime, Android installs `ContentProvider`s before `Application.onCreate`; Firebase common can contribute `FirebaseInitProvider`.
+3. `FirebaseInitProvider` builds `FirebaseOptions` from generated resources and initializes the default `FirebaseApp`.
+4. Product SDKs either initialize lazily when first used or register components through Firebase component discovery.
+5. If consent gates collection, automatic provider initialization may be too early; disable collection/auto-init where supported and call `FirebaseApp.initializeApp` or product enablement after consent.
+6. The production failure mode is cold-start regression or privacy noncompliance that is invisible if you only trace from `Application.onCreate`.
+
+### FCM delivery end-to-end
+
+1. App startup or token refresh obtains a registration token through Firebase Messaging and Play services on GMS devices.
+2. The app uploads the token to its backend, associated with the signed-in account or anonymous installation record.
+3. The app server sends a message to FCM with token/topic/condition, TTL, priority, collapse key, and payload.
+4. FCM routes to the device connection held by Play services, avoiding one socket per app.
+5. If the message is notification-only and the app is backgrounded, system UI handles display and app code may not run.
+6. If app code runs, `FirebaseMessagingService.onMessageReceived` has a short execution window; enqueue idempotent `WorkManager` work for durable processing.
+7. The backend must handle token rotation, unregistered tokens, duplicate delivery, collapse semantics, and stale TTL.
+
+### Play Billing entitlement end-to-end
+
+1. The app connects a `BillingClient`, queries `ProductDetails`, and launches the Play purchase UI.
+2. Play returns a `Purchase` token through the listener or later through `queryPurchasesAsync` after process death/reconnect.
+3. The app sends the token to the backend; the backend verifies it with the Play Developer API.
+4. The backend grants or updates entitlement in its own ledger and acknowledges or consumes the purchase as appropriate.
+5. Real-time Developer Notifications update the ledger for renewals, cancellations, grace period, account hold, refunds, and subscription replacement.
+6. The app renders entitlement from backend state, not from a local purchase callback alone.
+7. Handlers must be idempotent because client callbacks, RTDN, retries, and resume queries can describe the same purchase more than once.
+
+---
+
+## 🧩 Design patterns in play
+
+```mermaid
+flowchart LR
+    UI[App feature code] --> Port[Domain interface]
+    Port --> Adapter[Firebase/Play adapter]
+    Adapter --> SDK[Firebase or Play SDK]
+    SDK --> Remote[Google/Firebase/Play backend]
+    Remote --> Adapter
+    Adapter --> Port
+```
+
+| Component | Pattern | Why it qualifies | Participants |
+|---|---|---|---|
+| Typed analytics wrapper | [Adapter](../android-design-patterns/04-structural-patterns.md#adapter) ✅ | Domain events are converted into Firebase Analytics event names/params. Dependency points inward: ViewModel → `Analytics` port; Firebase adapter depends on SDK. | Target = `Analytics`; Adapter = `FirebaseAnalyticsAdapter`; Adaptee = `FirebaseAnalytics`; Client = feature/domain code. |
+| Remote Config flag provider | [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy) ✅ | The app can swap local defaults, Firebase Remote Config, experiment override, or test fake behind the same flag API. | Context = feature gate/use case; Strategy = `FlagProvider`; Concrete strategies = Firebase/default/fake; Client owns the abstraction. |
+| FCM → WorkManager handoff | [Command](../android-design-patterns/05-behavioral-patterns.md#command) ✅ | A push is converted into a durable `WorkRequest` command executed later under OS constraints. | Command = `WorkRequest`; Invoker = `WorkManager`; Receiver = `Worker`; Client = `FirebaseMessagingService`. |
+| Crashlytics custom keys/logs | [Observer](../android-design-patterns/05-behavioral-patterns.md#observer) 🟡 | Crashlytics observes process crash/non-fatal signals, but native/JVM handlers and upload-after-restart make it more specialized than a pure GoF observer list. | Subject-like source = runtime exception/signal; Observer = Crashlytics handler; Event = crash report; Uploader = SDK on next run. |
+| Firebase component discovery/init | [Service Locator](../android-design-patterns/06-architectural-patterns.md#service-locator) 🟡 | SDK components discover providers from metadata and retrieve registered components by type. It is framework-owned, not app DI. | Registry = Firebase component runtime; Service = product component; Client = SDK/product API; Owner = `FirebaseApp`. |
+| Firestore listeners | [Observer](../android-design-patterns/05-behavioral-patterns.md#observer) ✅ | Client registers a listener and receives updates when query/document snapshots change. | Subject = query/document watch stream; Observer = snapshot listener; Event = `QuerySnapshot`/document snapshot; Owner = Firestore client. |
+| Security rules | [Policy / Specification](../android-design-patterns/06-architectural-patterns.md#specification) 🟡 | Rules declare predicates that requests must satisfy before data access. Not GoF, but a classic policy/specification shape. | Specification = rule predicate; Candidate = request/resource/auth; Evaluator = Firebase backend; Client = SDK request. |
+| Play Billing backend ledger | [Source of Truth](../android-design-patterns/06-architectural-patterns.md#repository) 🟡 | Backend entitlement repository owns durable truth while client callbacks are inputs. It resembles Repository, not a GoF pattern. | Repository = entitlement store; Inputs = purchase token/RTDN/query; Clients = app/backend services; Authority = Play Developer API + business rules. |
+| In-App Review `ReviewManager` | [Facade](../android-design-patterns/04-structural-patterns.md#facade) ✅ | A small API hides Play Store UI, quota, and IPC details. The app cannot control the underlying dialog. | Facade = `ReviewManager`; Subsystem = Play Store/Play services; Client = app; Product = Play-controlled review flow. |
+| `GoogleApiAvailability` | [Facade](../android-design-patterns/04-structural-patterns.md#facade) ✅ | It condenses package/signature/version/resolution checks into a small availability API. | Facade = `GoogleApiAvailability`; Subsystems = PackageManager/Play services resolution UI; Client = app feature gate. |
+| `FirebaseMessagingService` naming contrast | **not** a generic Service Layer by itself 🔴 | Despite `Service`, business processing should not live there; it is an Android component callback adapter into your app boundary. | Callback adapter = `FirebaseMessagingService`; Domain receiver = message router/use case; Durable command = WorkManager request. |
+| `FirebaseApp` singleton-looking API | **not** a GoF Singleton despite global access 🔴 | The default app is process-global and registry-managed, but multiple named `FirebaseApp`s can exist and lifecycle is SDK-managed. | Registry = Firebase app store; Instance = default/named `FirebaseApp`; Client = product SDK; Owner = process runtime. |
+
+---
+
+## 🎤 Senior-level questions
+
+**Q:** Why does Google Play services exist instead of shipping all APIs in the Android framework?
+
+**A:** It is a fragmentation strategy: framework APIs require OS updates, while `com.google.android.gms` can update independently on certified devices. That lets Google ship FCM, Maps, location, integrity, auth-adjacent, and model-delivery behavior across old Android versions. The trade-off is market coverage and dependency risk: AOSP/de-Googled/HMS/China devices may not have it. Senior apps put GMS features behind capability checks and product-level fallback decisions.
+
+**Q:** Why should Firebase initialization be treated as cold-start work?
+
+**A:** Firebase commonly initializes through a `ContentProvider`, and providers are installed before `Application.onCreate`. That means generated resources, component discovery, and product SDK setup can appear before your app startup markers if you only trace `Application`. The trade-off is convenience versus startup and consent control. For consent-gated apps, disable collection/auto-init where supported and initialize deliberately after consent.
+
+**Q:** Production analytics dashboards are inconsistent after a release. Diagnose it.
+
+**A:** First check whether event names or parameter names became dynamic, exceeded limits, or diverged between versions. Firebase Analytics has event/parameter/user-property limits and console aggregation behavior, so stringly calls scattered through UI code create taxonomy drift. DebugView and BigQuery export help verify what the SDK actually uploads. The fix is a typed analytics interface with owned taxonomy, tests, and deprecation rules.
+
+**Q:** A background FCM notification does not call `onMessageReceived`. Is Firebase broken?
+
+**A:** Usually no. Notification messages are handled by the system when the app is backgrounded, so notification-only messages do not necessarily invoke app code. Data messages are the shape for app processing, but they still run under background execution limits and should enqueue WorkManager. Also check notification runtime permission on API 33+, Doze priority, TTL, collapse keys, and token validity.
+
+**Q:** Why is Play Billing server verification mandatory for serious apps?
+
+**A:** The client receives a purchase token, but the client is not a trust boundary and can be modified or replayed. The backend must verify with the Play Developer API, grant entitlement in a durable ledger, acknowledge or consume purchases, and process Real-time Developer Notifications. The trade-off is backend complexity, but it is the only reliable way to handle refunds, renewals, grace period, account hold, and process death. Missing acknowledgement within 3 days can cause automatic refund/revocation.
+
+**Q:** Remote Config caused a production outage after a flag rollout. How do you diagnose and prevent it?
+
+**A:** Inspect the template version, conditions, percentage rollout, real-time update timing, and which clients had activated values versus only fetched values. First-run and offline clients may still use defaults, while foreground real-time listeners can activate quickly if your code does so. The root cause is often untested flag combinations or using config as a security/entitlement boundary. Prevent it with safe defaults, typed flag providers, owner/expiry metadata, combination tests, and staged rollout/rollback playbooks.
+
+**Q:** Why is Play Integrity not a replacement for authentication?
+
+**A:** Play Integrity returns signed risk verdicts about app integrity, device integrity, account/licensing signals, and request binding. It does not prove which user is acting or what that user is authorized to do. The server should verify the verdict close to a protected action and combine it with auth, rate limits, fraud signals, and business policy. Hard client-side blocking is brittle because attackers control the client and legitimate devices can produce ambiguous results.
+
+**Q:** Firestore data leaked even though the app hid admin screens. Diagnose it.
+
+**A:** Hiding UI is client-side presentation, not authorization. Direct SDK calls can be made by modified clients, so Firestore/Storage security rules or backend checks must deny unauthorized reads/writes. Use the Emulator Suite to test rules against auth claims, document ownership, and edge cases. Also review broad collection listeners, custom claims refresh, and App Check; App Check reduces abuse but is not user authorization.
+
+**Q:** Crashlytics reports are unreadable after enabling R8 and adding native code. What broke?
+
+**A:** The release pipeline likely failed to upload R8 mapping files and native debug symbols. Crashlytics can capture JVM and NDK crashes, but deobfuscation/symbolication depends on matching build artifacts. Verify `mappingFileUploadEnabled`, Gradle upload tasks, ABI splits, and CI secrets/permissions. Also compare with Play Vitals because it may show different populations and signals.
+
+**Q:** Why does ML Kit offer bundled and Play-services-delivered models?
+
+**A:** It is a size-versus-availability trade-off. Bundled models increase app size but work immediately and offline after install. Play-services-delivered models reduce APK/AAB size and can receive model updates through Google Play services, but first use may fail or wait until download. Dynamic downloads exist for model families with many choices, such as translation or digital ink, where bundling everything is unreasonable.
+
 ## ✅ Best practices checklist
 
 - Use the Firebase BoM; do not pin individual Firebase artifact versions unless deliberately overriding.
@@ -1827,3 +1954,4 @@ interface Analytics { fun track(event: ProductEvent) }
 - Keep domain models vendor-neutral at SDK boundaries so Firebase/Play can be tested, mocked, or replaced.
 
 **Next:** [21 · The Library Ecosystem →](21-library-ecosystem.md)
+

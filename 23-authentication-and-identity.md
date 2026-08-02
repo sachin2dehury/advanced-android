@@ -1822,6 +1822,116 @@ fun concurrent401RefreshesOnlyOnce() = runTest {
 
 ---
 
+## 🏗️ Deeper internals and precise definitions
+
+| Term | Precise definition | Informal gloss | Why senior engineers care |
+|---|---|---|---|
+| **Authentication** | Establishing that a subject controls an accepted credential for an account or principal. | "Who are you?" | A Google profile, phone number, or decoded JWT is not enough unless verified through the right issuer and audience. |
+| **Authorization** | Deciding whether an authenticated subject may perform a specific action on a resource. | "Are you allowed?" | Google sign-in does not authorize Drive/Gmail access; scopes and resource-server policy do. |
+| **Public client** | OAuth client that cannot keep a secret confidential, such as an installed Android app. | "No client secret in APK." | PKCE exists because mobile clients are public clients. |
+| **Nonce** | A unique, unpredictable, single-use value bound to a protocol run or action. | "Replay poison." | ID token, Play Integrity, and passkey challenges must be checked server-side against stored nonce state. |
+| **Idempotence** | Repeating an operation produces the same externally visible effect as once. | "Retry-safe." | Logout, token revoke, and account-link operations must tolerate retries after network loss. |
+| **Atomic write** | A state transition that observers see entirely before or entirely after, never half-written. | "All-or-nothing save." | Refresh-token rotation must save access and refresh token together or force logout safely. |
+| **Thread-safe vs reentrant vs atomic** | Thread-safe tolerates concurrency; reentrant tolerates nested calls before return; atomic is indivisible with respect to observers. | "Different guarantees." | A token store can be thread-safe but still not atomic across two fields. |
+| **Backpressure** | A mechanism by which a producer is slowed, buffered, dropped, or failed when a consumer cannot keep up. | "Don't overwhelm the next stage." | Auth event streams, refresh queues, and analytics must not create unbounded work during outages. |
+| **Blocking vs suspending** | Blocking occupies a thread until completion; suspending parks a coroutine continuation so the thread can run other work. | "Thread wait vs coroutine wait." | OkHttp `Authenticator` is synchronous, so bridging to suspend refresh must avoid deadlocks. |
+| **Structured concurrency** | Child work is scoped to a parent lifecycle; cancellation and failure propagate predictably. | "No orphan auth jobs." | Login, token refresh, and logout cleanup should be scoped to repository/app lifecycle, not random globals. |
+
+### End-to-end call paths
+
+**Credential Manager sign-in**
+1. UI invokes a repository method that builds a `GetCredentialRequest` with password, passkey, and/or Google options.
+2. `CredentialManager.getCredential(context, request)` binds to platform/provider/Play-services components. The provider owns account enumeration, storage, and user confirmation UI.
+3. The app receives a typed `Credential` or an exception such as `NoCredentialException`. This is a protocol branch, not an exceptional product failure.
+4. For passkeys, the response is WebAuthn assertion JSON; for Google, it is an ID-token credential; for passwords, it is username/password material.
+5. The app sends the credential payload to the backend. The backend verifies password, WebAuthn signature, or Google ID token claims before issuing app session tokens.
+
+**Passkey registration and authentication**
+1. Server creates a challenge, RP ID, allowed algorithms, user handle, and policy JSON. The challenge is stored with expiry and account/session binding.
+2. Android Credential Manager asks the selected credential provider to create or retrieve a credential. The provider may use secure hardware, device credential, biometrics, and/or synced password-manager storage.
+3. Registration returns a public key credential and optional attestation; authentication returns an assertion signature over authenticator data and client data JSON.
+4. Server verifies challenge, RP ID hash, origin/app binding via Digital Asset Links, signature, credential ID, user handle, and policy. It stores only public key material and metadata.
+5. Account recovery is outside the cryptographic ceremony; senior designs include multiple credentials, recovery codes, support flows, and risk checks.
+
+**OkHttp token refresh**
+1. An application interceptor adds the current access token to outgoing requests. It should not refresh after every response because interceptors also run for normal success paths.
+2. If the server returns 401, OkHttp calls `Authenticator.authenticate(route, response)` synchronously on an OkHttp dispatcher thread.
+3. The authenticator checks response count to avoid loops, then enters a `Mutex` or other single-flight gate. Callers that lost the race re-read the token after waiting.
+4. The winner exchanges the refresh token, atomically saves the new access/refresh pair, and returns a cloned request with the new `Authorization` header.
+5. If refresh fails, return `null`, wipe local session, revoke where possible, and surface a signed-out state. Do not recursively retry or block the main thread.
+
+**Biometric + Keystore step-up**
+1. App creates a Keystore key with `setUserAuthenticationRequired(true)` and acceptable authenticators.
+2. For a sensitive operation, it initializes a `Cipher`, `Signature`, or `Mac`; Keystore returns an operation handle that requires a recent auth token.
+3. App passes `BiometricPrompt.CryptoObject` to `authenticate()`. The system prompt collects biometric/device credential and releases the crypto operation only if policy is satisfied.
+4. The app performs the cryptographic operation, such as unwrapping a local secret or signing a server challenge. The success callback alone should not be the security boundary.
+5. Enrollment changes, lockout, missing hardware, and invalidated keys are normal states; recovery must re-create or re-enroll protected material.
+
+---
+
+## 🧩 Design patterns in play
+
+| Component | Pattern | Why it qualifies | Participants |
+|---|---|---|---|
+| OkHttp token refresh path | **Chain of Responsibility** ✅ ([Chain of Responsibility](../android-design-patterns/05-behavioral-patterns.md#chain-of-responsibility)) | Interceptors and authenticators form ordered handlers that can add headers, retry, short-circuit, or delegate. | Handler = `Interceptor`/`Authenticator`; Context = `Chain`/`Response`; Request = `Request`; Client = `OkHttpClient`. `OkHttpClient` owns the ordered list; each handler depends only on the next `Chain`. |
+| `GetCredentialRequest.Builder` | **Builder** ✅ ([Builder](../android-design-patterns/03-creational-patterns.md#builder)) | Complex credential options are assembled fluently into an immutable request. | Builder = `GetCredentialRequest.Builder`; Product = `GetCredentialRequest`; Parts = `GetPasswordOption`, `GetPublicKeyCredentialOption`, `GetGoogleIdOption`; Director = sign-in repository. |
+| Credential option selection | **Strategy** ✅ ([Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy)) | Password, passkey, and federated options are interchangeable strategies for proving identity. | Strategy = credential option; Context = Credential Manager/provider UI; Client = app sign-in flow; Result = typed `Credential`. Provider chooses viable strategies based on stored credentials. |
+| Credential provider boundary | **Facade** 🟡 ([Facade](../android-design-patterns/04-structural-patterns.md#facade)) | `CredentialManager` exposes one API over password managers, platform passkeys, Google identity, and provider UI. | Facade = `CredentialManager`; Subsystems = providers/Play services/platform; Client = app repository. It is facade-like because providers still own major behavior. |
+| AppAuth `AuthState` | **State** ✅ ([State](../android-design-patterns/05-behavioral-patterns.md#state)) | Behavior depends on auth state: fresh, needs token refresh, authorized, failed. | State holder = `AuthState`; Context = auth repository; Transitions = authorization/token responses; Client = API layer. Repository owns state and persists updates. |
+| OAuth redirect handling | **Command** 🟡 ([Command](../android-design-patterns/05-behavioral-patterns.md#command)) | The redirect intent represents a deferred result that triggers token exchange when delivered. | Command-like message = redirect `Intent`; Receiver = redirect Activity/repository; Invoker = Android intent resolver/browser. Not pure GoF because the OS constructs/delivers it. |
+| `BiometricPrompt` callbacks | **Observer** 🟡 ([Observer](../android-design-patterns/05-behavioral-patterns.md#observer)) | App registers callbacks for authentication success/error/failure emitted by system UI. | Subject = system biometric prompt/session; Observer = `AuthenticationCallback`; Event = `AuthenticationResult`/error. It is callback-based, not a general observable collection. |
+| Keystore key generation | **Builder** ✅ | `KeyGenParameterSpec.Builder` captures immutable key authorization before generation. | Builder = `KeyGenParameterSpec.Builder`; Product = `KeyGenParameterSpec`; Receiver = Android Keystore/KeyMint; Client = security module. |
+| Firebase Auth provider linking | **Facade** 🟡 | Firebase Auth hides provider-specific flows behind one `FirebaseAuth`/`FirebaseUser` model. | Facade = `FirebaseAuth`; Subsystems = Google/password/phone/custom token providers; Product = Firebase ID token/user; Caveat = server/rules verification still required. |
+| Compose Autofill semantics | **Metadata / Declarative policy** 🟡, not GoF Adapter | `Modifier.semantics { contentType = ... }` annotates UI nodes so the Autofill system can match fields. | Metadata owner = semantics node; Consumer = Autofill framework/provider; Client = text field. Despite adapting UI to autofill, there is no object wrapping an incompatible interface. |
+
+```mermaid
+flowchart LR
+    Repo[AuthRepository] --> Builder[GetCredentialRequest.Builder]
+    Builder --> Req[GetCredentialRequest]
+    Repo --> CM[CredentialManager facade]
+    CM --> Provider[Credential Provider strategy]
+    Provider --> Cred[Credential]
+    Cred --> Backend[Server verifier]
+```
+
+⚠️ **Naming trap:** `Authenticator` in OkHttp is not "the authentication system"; it is a retry policy hook for authentication challenges. `CredentialManager` is a facade-like API, but your backend remains the authority.
+
+---
+
+## 🎤 Senior-level questions
+
+**Q:** Why is Authorization Code with PKCE the correct mobile OAuth flow?  
+**A:** Android apps are public clients, so any client secret in the APK can be extracted. PKCE adds a per-authorization `code_verifier` and `code_challenge`, binding the authorization code to the app instance that started the flow. The IdP/token endpoint rejects a stolen code without the verifier. The caveat is that redirect URI, `state`, and browser/App Link handling must still be correct.
+
+**Q:** Why did Google build Credential Manager instead of continuing Smart Lock, One Tap, Google Sign-In, and FIDO2 separately?  
+**A:** Those APIs fragmented the sign-in surface and forced apps to choose separate UX for passwords, passkeys, and federated identity. Credential Manager acts as a unified Jetpack entry point and provider-facing broker, with a consistent bottom sheet and typed credential results. It also separates authentication from authorization for Google APIs. The trade-off is a richer exception/result matrix and dependency on provider capability across devices.
+
+**Q:** Production bug: sign-in works in debug but fails only for the Play release. Diagnose it.  
+**A:** The OAuth/Firebase Android client is likely registered with the debug or upload key fingerprint, while the installed Play build is signed by the Play app-signing key. Google identity flows bind package name and signing certificate SHA-1/SHA-256 to the client configuration. Register debug, upload, and Play app-signing fingerprints as required, then verify the server client ID/audience. This is an app identity binding issue, not a runtime permission issue.
+
+**Q:** Production bug: after a token expires, 20 concurrent API calls cause users to be logged out. Diagnose it.  
+**A:** This is a refresh stampede, often combined with refresh-token rotation. Multiple 401 responses trigger multiple refresh calls using the same old refresh token; the first succeeds and rotates, the rest fail and may wipe the session. Put refresh in OkHttp `Authenticator`, guard it with a single-flight `Mutex`, and after waiting re-read the token to avoid duplicate refresh. Also cap response count so retries do not loop.
+
+**Q:** Why is a biometric success callback not enough for sensitive operations?  
+**A:** A callback is just app process control flow; compromised code in the process can call the same post-success method. Real local security binds the operation to Android Keystore with `setUserAuthenticationRequired(true)` and passes a `BiometricPrompt.CryptoObject`. Then the sensitive decrypt/sign operation cannot proceed unless KeyMint sees a valid recent authentication token. The caveat is recovery: keys can be invalidated by enrollment changes or device credential reset.
+
+**Q:** How do passkeys prevent phishing better than passwords?  
+**A:** A passkey is a public-key credential scoped to a relying party ID, so the private key signs challenges only for the correct RP context. The server verifies the signature, challenge, credential ID, and RP ID hash; a fake site/app cannot obtain a reusable password. On Android, Digital Asset Links bind the app package/signing cert to the web domain. The caveat is account recovery and rollout: users still need fallback and support paths.
+
+**Q:** Why should custom OAuth use Custom Tabs instead of WebView?  
+**A:** Custom Tabs preserve browser security properties: visible origin, shared SSO cookies, password manager integration, and IdP policies that block embedded user agents. WebView trains users to type credentials into an app-controlled surface and breaks many anti-phishing assumptions. AppAuth uses browser intents plus redirect handling to keep the protocol standard. The trade-off is less visual control, but that is intentional security UX.
+
+**Q:** Production bug: users report being logged out after device restore even though backup is enabled. Diagnose it.  
+**A:** Refresh tokens may be excluded from backup, encrypted with a device-bound Keystore key that cannot be restored, expired, revoked, or absent from Block Store. Decide whether sessions should restore; if yes, use a supported restore mechanism like Block Store for opaque tokens and still validate with the server. If no, store in `noBackupFilesDir` or exclude and show a clear re-auth path. Avoid blindly restoring bearer tokens without server validation.
+
+**Q:** How should logout be implemented for a serious multi-account app?  
+**A:** Logout is an idempotent state transition: revoke the server refresh token/session, atomically delete local refresh/access tokens, clear account-scoped caches, cancel WorkManager jobs, clear notifications, and remove cookies/WebView storage if used. Storage should be keyed by account ID so one account logout does not wipe another account accidentally. The UI should observe a signed-out state rather than assuming a single global singleton. The caveat is network failure: local logout should complete, while server revoke can be retried safely.
+
+**Q:** What exactly does `NoCredentialException` mean in Credential Manager?  
+**A:** It means no usable credential was available or selected for the request constraints; it is not necessarily a system failure. The app should show a manual sign-in/sign-up path or an explicit Sign in with Google button, depending on the flow. Treat it as normal control flow and avoid scary error messages. Logging should record only exception type and flow state, not credential payloads.
+
+---
+
 ## ✅ Best practices checklist
 
 - Use Authorization Code with PKCE for mobile OAuth; never use Implicit or Resource Owner Password grants.
@@ -1850,3 +1960,5 @@ fun concurrent401RefreshesOnlyOnce() = runTest {
 - Keep test accounts and staging tenants out of production analytics and fraud models.
 
 **Next:** [24 · Library & API Design, AAR & Maven Publishing →](24-library-design-and-publishing.md)
+
+

@@ -1834,6 +1834,163 @@ try {
 | 16.10 How to explore platform internals yourself | Some data requires userdebug/root. | Verify with official docs/source and a release-device trace before citing. |
 ---
 
+## Precise definitions that matter in platform work
+
+| Term | Precise definition | Informal gloss | Why senior engineers care |
+|---|---|---|---|
+| **Cold start** | A launch where no app process for the package exists, so ActivityManager must obtain a process from zygote/USAP, load package code/resources, install providers, run `Application`, then create the first component. | “The app was not already alive.” | It includes zygote specialization, class loading, provider init, Binder calls, and first frame; optimizing only `Application.onCreate` misses much of it. |
+| **Warm / hot start** | Warm: process exists but Activity must be recreated or brought forward. Hot: process and target Activity state are already mostly resident and resumed quickly. | “Some of the machine is already warm.” | Benchmark results are meaningless unless the launch state is named. |
+| **ANR** | A framework-detected responsiveness failure, such as input dispatch not completing, broadcast/service timeout, or no response from a monitored app/system thread. | “The system waited too long.” | ANR is not the same as a crash, jank, or freeze; the owning timeout and blocked thread matter. |
+| **Jank** | A frame whose actual present timing misses or violates its expected frame timeline deadline/latency target. | “A visible frame hitch.” | It can be caused by app main, RenderThread, GPU, SurfaceFlinger, scheduler, GC, Binder, or thermal throttling. |
+| **Frozen frame** | A frame delay so long the same visual content remains presented for a user-visible interval; Play Vitals treats very slow frames separately from ordinary slow frames. | “The UI visibly stops.” | Diagnose with frame timeline plus main-thread stack, not with crash tools. |
+| **AOT** | Ahead-of-time compilation of dex methods into native code before execution, usually by `dex2oat` according to install/profile policy. | “Compile before running.” | Faster execution can cost install time, storage, and battery. |
+| **JIT** | Runtime compilation of methods identified as hot while the app executes. | “Compile after observing real use.” | Improves hot paths but first runs may be interpreted and profile-dependent. |
+| **Interpreted** | ART executes dex bytecode through the interpreter without native compiled code for that method. | “Run bytecode directly.” | Cold code can be correct but slower; debug comparisons often confuse this. |
+| **Thread-safe** | Correct under concurrent calls according to the class contract. | “Safe from multiple threads.” | It does not imply atomic compound operations or reentrancy. |
+| **Reentrant** | A function/object remains correct if called again before the previous invocation completes, often through callbacks. | “Safe if it calls back into itself.” | Binder callbacks while holding locks often fail this property. |
+| **Atomic** | An operation appears indivisible with respect to other concurrent operations. | “All-or-nothing at one point.” | Atomic field writes do not make a multi-step protocol thread-safe. |
+| **Memory leak** | A live reference path keeps objects reachable even though the program will never use them again. | “Accidentally still reachable.” | Different from retention (deliberate cache) and churn (short-lived allocation rate). |
+| **Retention** | Objects are intentionally kept reachable, usually caches/state. | “Still held on purpose.” | May be correct but can increase PSS and LMKD risk. |
+| **Churn** | High allocation/free rate with low long-term retained size. | “Garbage treadmill.” | Causes GC CPU and jank without a classic leak. |
+| **Blocking** | Occupying a thread while waiting for I/O, lock, Binder reply, sleep, or other completion. | “Thread cannot do other work.” | Blocking main blocks input, frames, Binder callbacks, and lifecycle dispatch. |
+| **Suspending** | Kotlin coroutine state machine saves continuation and returns the thread to the dispatcher until resumed. | “Logical wait without keeping the thread.” | A suspending function can still block internally if it calls blocking APIs on the wrong dispatcher. |
+
+---
+
+## Staff-level internal walkthroughs
+
+### `startActivity()` end-to-end
+
+1. App code calls `Context.startActivity`; in an Activity this flows through `Instrumentation.execStartActivity`.
+2. The client-side framework packages the `Intent`, options, resolved calling identity, and result token into Binder calls toward `ActivityTaskManagerService` / `ActivityManagerService` in `system_server`.
+3. `system_server` resolves the target through `PackageManagerService`, checks exported/permission/package-visibility rules, updates task/activity records, and decides whether a process exists.
+4. If no suitable process exists, AMS asks zygote or the USAP pool to create/specialize one; the child starts `ActivityThread.main`, binds the application, installs providers, and calls into the launch transaction machinery.
+5. The client process receives a transaction through `ClientTransaction`/`ActivityThread`, creates the Activity, attaches a window, and eventually schedules traversal through `ViewRootImpl` and `Choreographer`.
+6. The first frame is not “activity started”; it is a later render pipeline event involving measure/layout/draw, RenderThread, BufferQueue, SurfaceFlinger, and display present.
+7. Failure can happen at every boundary: package resolution, permission denial, zygote latency, provider startup, Binder congestion, main-thread work, or SurfaceFlinger composition.
+
+### Binder AIDL generated-code shape
+
+```java
+// 🟡 Approximate shape of generated AIDL; exact code changes by Android branch/tooling.
+public interface IUserService extends android.os.IInterface {
+  UserSummary getUserSummary(String id) throws android.os.RemoteException;
+
+  abstract class Stub extends android.os.Binder implements IUserService {
+    public boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+      data.enforceInterface(DESCRIPTOR);
+      String id = data.readString();
+      UserSummary result = this.getUserSummary(id); // local service implementation
+      reply.writeNoException();
+      reply.writeTypedObject(result, 0);
+      return true;
+    }
+  }
+
+  final class Proxy implements IUserService {
+    public UserSummary getUserSummary(String id) throws RemoteException {
+      Parcel data = Parcel.obtain();
+      Parcel reply = Parcel.obtain();
+      data.writeInterfaceToken(DESCRIPTOR);
+      data.writeString(id);
+      remote.transact(TRANSACTION_getUserSummary, data, reply, 0); // synchronous Binder
+      reply.readException();
+      return reply.readTypedObject(UserSummary.CREATOR);
+    }
+  }
+}
+```
+
+The important point is ownership and direction: the client owns a `BinderProxy`, the server owns a `Binder` node, and the kernel driver owns the cross-process reference table and transaction routing. The server method runs on a Binder thread, not magically on the client thread; if the server takes a lock and calls back synchronously into the client, you can create reentrancy and deadlock hazards.
+
+### Frame production end-to-end
+
+1. `DisplayEventReceiver` wakes `Choreographer` for VSYNC-app.
+2. `Choreographer#doFrame` drains input, animation, and traversal callbacks in priority order.
+3. `ViewRootImpl#performTraversals` runs measure/layout/draw and records display lists into `RenderNode`s.
+4. Main thread synchronizes display-list changes to `RenderThread`; HWUI builds GPU work.
+5. The app dequeues a buffer from its `BufferQueue`, renders, queues the buffer, and returns to the Looper.
+6. `SurfaceFlinger` wakes on VSYNC-sf, latches buffers, chooses hardware overlay vs GPU composition through HWC, and submits the final frame.
+7. Perfetto frame timeline lets you separate app deadline misses from SurfaceFlinger/GPU/display issues.
+
+---
+
+## 🧩 Design patterns in play
+
+```mermaid
+classDiagram
+    class AppClient
+    class BinderProxy
+    class BinderDriver
+    class BinderStub
+    class SystemService
+    AppClient --> BinderProxy : owns remote handle
+    BinderProxy --> BinderDriver : transact(Parcel)
+    BinderDriver --> BinderStub : routes to node/thread
+    BinderStub --> SystemService : dispatches method
+```
+
+| Component | Pattern | Why it qualifies | Participants |
+|---|---|---|---|
+| `ServiceManager` + `getSystemService()` | [Service Locator](../android-design-patterns/06-architectural-patterns.md#service-locator) 🟡 | Apps ask a registry for named system capabilities instead of constructing services. This is not DI; the dependency direction is app → locator → Binder handle. | Locator = `ServiceManager`/`ContextImpl`; Service = Binder handle; Client = app manager wrapper such as `ActivityManager`. |
+| AIDL `Stub` / `Proxy` | [Proxy](../android-design-patterns/04-structural-patterns.md#proxy) ✅ | Client calls a local object that represents a remote service; the proxy marshals into `Parcel` and delegates to `/dev/binder`. | Subject = AIDL interface; Proxy = generated `Proxy`; RealSubject = service implementation behind `Stub`; Transport = Binder driver. |
+| `Binder` permission checks | [Protection Proxy](../android-design-patterns/04-structural-patterns.md#proxy) ✅ | The boundary checks caller UID/PID/AppOps before allowing the real operation. | Proxy/guard = framework service method; Subject = privileged operation; Client = calling UID; Policy = PMS/AppOps/SELinux. |
+| `Choreographer` callback queues | [Observer](../android-design-patterns/05-behavioral-patterns.md#observer) 🟡 | Frame callbacks subscribe to vsync-driven phases, but delivery is ordered by callback type and sync barriers rather than a generic Subject list. | Subject-like source = `DisplayEventReceiver`/`Choreographer`; Observers = input/animation/traversal callbacks; Owner = main `Looper`. |
+| `Handler` + `Message` | [Command](../android-design-patterns/05-behavioral-patterns.md#command) ✅ | Work is packaged as `Message`/`Runnable` and executed later by a `Handler` receiver on its owning Looper thread. | Command = `Message`/`Runnable`; Receiver = `Handler` target; Invoker = `MessageQueue`/`Looper`; Client = caller posting work. |
+| `PackageInstaller.Session` | [Builder](../android-design-patterns/03-creational-patterns.md#builder) / Unit of Work 🟡 | A session accumulates install data/options and commits atomically later. It is session-oriented, not classic GoF Builder only. | Builder/session = `PackageInstaller.Session`; Product = staged install; Director = installer app/Play; Committer = PMS/installd. |
+| `BitmapFactory` naming contrast | **not** GoF Factory Method despite the name 🔴 | `BitmapFactory` is mostly a static factory façade; subclasses do not override a factory method to vary product creation. | Static creator = `BitmapFactory`; Product = `Bitmap`; Decoder internals choose implementation. See [Factory](../android-design-patterns/03-creational-patterns.md#factory-method). |
+| Zygote process model | [Prototype](../android-design-patterns/03-creational-patterns.md#prototype) 🟡 | New app processes are forked from a pre-initialized prototype VM image using copy-on-write. It is OS `fork`, not an OO `clone()` API. | Prototype = zygote; Clone = app process; Shared state = preloaded pages; Specializer = AMS/zygote protocol. |
+| `SurfaceFlinger` composition choice | [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy) 🟡 | Composition can use GPU or hardware overlays depending on layer/device constraints. The strategy is selected by framework/native policy, not injected by app code. | Context = `SurfaceFlinger`; Strategies = GPU composition / HWC overlay; Inputs = layers, buffers, fences. |
+| `ActivityThread` transaction handling | [Command](../android-design-patterns/05-behavioral-patterns.md#command) ✅ | `ClientTransaction` packages lifecycle operations to execute on the app main thread. | Command = lifecycle item/transaction; Receiver = `ActivityThread`; Invoker = system_server client lifecycle manager; Queue = main Looper. |
+
+---
+
+## 🎤 Senior-level questions
+
+**Q:** Why did Android choose zygote fork + copy-on-write instead of starting a fresh VM for every app?
+
+**A:** A fresh VM would reload framework classes, resources, native libraries, and ART metadata for every process, which is too slow and memory-heavy for mobile. Zygote preloads common state once, then forks app processes so clean pages are shared until written. The trade-off is that mutable global state and file descriptors must be fork-safe, and app startup still pays package-specific providers, resources, and class loading. USAP extends the idea by pre-forking app-independent work when device config enables it.
+
+**Q:** Why is almost every SDK call treated as potentially remote?
+
+**A:** Many manager APIs are thin wrappers around Binder handles to services in system_server or another process. The mechanism is generated or hand-written proxy code that writes a Parcel, enters /dev/binder, and runs service code on a Binder thread. This centralizes security and global policy, but it means a call that looks local can block on locks, service load, or another process. Senior code keeps such calls out of frame-critical loops unless measured.
+
+**Q:** Production users see TransactionTooLargeException only when rotating or backgrounding. Diagnose it.
+
+**A:** The failure usually happens when Activity state is marshalled through Binder during onSaveInstanceState, stop, or relaunch, not when the large object was first created. The Binder transaction buffer is roughly 1 MB per process and shared by in-flight transactions. Large Bundles, lists of Parcelables, bitmaps, or CursorWindow payloads can overflow it. The fix is to persist large state in Room/DataStore/files and save only IDs, scroll positions, and small primitives.
+
+**Q:** Production traces show jank but the main thread looks mostly idle. Where do you look next?
+
+**A:** Jank is a missed frame timeline deadline, not necessarily main-thread CPU. Inspect RenderThread, GPU completion, BufferQueue, SurfaceFlinger, HWC overlay decisions, sched/freq, GC, and Binder tracks in Perfetto. A heavy shader, buffer starvation, thermal throttling, or SurfaceFlinger composition issue can miss present deadlines even when app traversal is fine. The caveat is that UI code can still be the root cause through excessive invalidation or layer creation.
+
+**Q:** Why can an app get OutOfMemoryError while the device still has free RAM?
+
+**A:** ART enforces a per-app heap growth limit and also needs allocations to fit in suitable heap spaces. Native/graphics memory and zygote-shared PSS affect process pressure, while Java heap limits remain separate. Large-object fragmentation or a single oversized allocation can fail even if system RAM exists. largeHeap raises the cap on some devices but increases LMKD pressure and usually masks live-set design problems.
+
+**Q:** A background app stops receiving timer callbacks but restarts quickly when opened. Diagnose it.
+
+**A:** On modern Android the process may be cached and then frozen by the cached app freezer, especially Android 14+ robust freezer behavior. Frozen threads do not execute Java timers, Handler messages, or GC until the process is unfrozen by lifecycle elevation. The app remained in RAM, so reopening can be faster than a cold start, but background execution was intentionally stopped. Durable background work belongs in WorkManager/JobScheduler/foreground-service patterns, not cached-process timers.
+
+**Q:** Why are Binder caller identity and SELinux both needed?
+
+**A:** Binder identity lets framework services know the calling UID/PID for each transaction and apply permission/AppOps policy. SELinux constrains what processes, including privileged daemons, can access at the kernel object and service boundary. They defend different layers: framework authorization vs mandatory access control. The caveat is that runtime permission grant is still not the whole story because AppOps, foreground state, roles, and targetSdk policy can also deny operations.
+
+**Q:** How do you distinguish ANR, jank, and a frozen frame in a bug report?
+
+**A:** ANR is a framework timeout with traces: input dispatch, broadcast, service, or content provider timeouts. Jank is a frame timeline/presentation miss visible in rendering metrics. A frozen frame is an extreme visual stall where the same frame remains presented for a long interval. They can share root causes, such as main-thread blocking, but the evidence and tools differ: ANR traces and ActivityManager logs versus Perfetto frame timeline and rendering metrics.
+
+**Q:** Why was ART designed as hybrid JIT + AOT + profile-guided compilation?
+
+**A:** Dalvik-era JIT had warmup and steady-state costs, while early full-AOT ART made installs and updates expensive in time and storage. Modern ART verifies code, interprets cold methods, JITs hot methods, records profiles, and later runs dex2oat on profile-selected code. Baseline Profiles seed that process before organic usage exists. The trade-off is performance depends on compilation state, so benchmarks must specify CompilationMode.
+
+**Q:** A senior reviewer sees Handler.post { heavyWork() } used to fix UI freezes. What should they say?
+
+**A:** Posting only changes ordering; it does not make work non-blocking. If the posted block runs on the main Looper, it still prevents 
+ativePollOnce from returning to input, Binder callbacks, and Choreographer frames. Heavy CPU belongs on Dispatchers.Default; blocking I/O belongs on Dispatchers.IO or a proper scheduler. Use Handler for main-thread ownership transitions, not as a performance primitive.
+
+
+---
+
 ## ✅ Best practices checklist
 
 - Treat framework manager calls as possible Binder IPC; keep them off hot UI paths unless measured.
@@ -1858,3 +2015,4 @@ try {
 - Cross-link app-facing detail to `13-concurrency-and-background-work.md`, `14-performance-and-memory.md`, `16-gradle-build-r8-delivery.md`, and `18-security-and-privacy.md`.
 
 **Next:** [20 · Firebase & Google Play Services →](20-firebase-and-play-services.md)
+

@@ -540,6 +540,924 @@ Coverage is a map, not a target. Require stronger evidence around money, auth, p
 | `D:\Repos\backpack-android` | Roborazzi dependencies and component standards requiring snapshot/accessibility/state/RTL coverage | design systems need visual and accessibility gates |
 
 ---
+## Expanded testing deep dives: coroutines, Robolectric, Espresso, Compose, and Hilt
+
+### Coroutine test scheduler internals
+
+**In one line:** coroutine tests are deterministic only when every coroutine that matters is owned by the same `TestCoroutineScheduler`.
+
+#### `runTest` end-to-end
+1. `runTest` creates a `TestScope` with a root `Job` and scheduler.
+2. `StandardTestDispatcher(testScheduler)` dispatches continuations into that scheduler queue.
+3. `launch { delay(1_000); emit() }` schedules a continuation at virtual time +1000.
+4. `advanceTimeBy(999)` moves clock but does not run the +1000 continuation.
+5. `advanceTimeBy(1)` makes it eligible; `runCurrent()` runs tasks scheduled at the current virtual time.
+6. `advanceUntilIdle()` repeatedly drains tasks until no scheduled work remains.
+7. At the end, `runTest` checks uncaught exceptions and structured child jobs.
+8. Work launched on `GlobalScope`, hardcoded `Dispatchers.IO`, or a real executor can escape.
+
+```kotlin
+class DispatcherProvider(
+    val main: CoroutineDispatcher,
+    val io: CoroutineDispatcher,
+    val default: CoroutineDispatcher,
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MainDispatcherRule(
+    val dispatcher: TestDispatcher = StandardTestDispatcher(),
+) : TestWatcher() {
+    override fun starting(description: Description) { Dispatchers.setMain(dispatcher) }
+    override fun finished(description: Description) { Dispatchers.resetMain() }
+}
+
+@Test fun retriesWithVirtualTime() = runTest {
+    val provider = DispatcherProvider(
+        main = StandardTestDispatcher(testScheduler),
+        io = StandardTestDispatcher(testScheduler),
+        default = StandardTestDispatcher(testScheduler),
+    )
+    val api = FakeApi(failuresBeforeSuccess = 2)
+    val repo = RetryRepository(api, provider)
+
+    val result = async { repo.loadWithBackoff() }
+    runCurrent()
+    assertThat(api.calls).isEqualTo(1)
+    advanceTimeBy(1_000); runCurrent()
+    assertThat(api.calls).isEqualTo(2)
+    advanceTimeBy(2_000); runCurrent()
+    assertThat(result.await()).isEqualTo(Success)
+}
+```
+
+| Dispatcher | Execution model | Correct use | Risk |
+|---|---|---|---|
+| `StandardTestDispatcher` | queued, lazy | complex ordering, debounce, retry | must advance explicitly |
+| `UnconfinedTestDispatcher` | eager until first suspension | simple state initialization | hides ordering races |
+| real `Dispatchers.IO` | thread pool | integration tests only | flake/leak in unit tests |
+| `Main.immediate` with test Main | immediate if already main | UI state tests | ensure Main set/reset |
+
+### Turbine recipes
+```kotlin
+@Test fun coldFlowRestartsPerCollector() = runTest {
+    var starts = 0
+    val flow = flow { starts++; emit(starts) }
+    flow.test { assertThat(awaitItem()).isEqualTo(1); awaitComplete() }
+    flow.test { assertThat(awaitItem()).isEqualTo(2); awaitComplete() }
+}
+
+@Test fun stateFlowInitialValueIsIntentional() = runTest {
+    val state = MutableStateFlow<UiState>(Loading)
+    state.test {
+        assertThat(awaitItem()).isEqualTo(Loading)
+        state.value = Content("Android")
+        assertThat(awaitItem()).isEqualTo(Content("Android"))
+        cancelAndIgnoreRemainingEvents()
+    }
+}
+
+@Test fun multipleFlowsWithTestIn() = runTest {
+    turbineScope {
+        val names = repo.names.testIn(backgroundScope)
+        val errors = repo.errors.testIn(backgroundScope)
+        repo.refresh()
+        assertThat(names.awaitItem()).contains("R8")
+        errors.expectNoEvents()
+        names.cancel(); errors.cancel()
+    }
+}
+```
+
+### Robolectric shadow mechanism in detail
+
+**In one line:** Robolectric replaces selected Android framework behavior with JVM shadow implementations while preserving familiar Android APIs.
+
+#### Call flow
+1. Test starts with `RobolectricTestRunner` / AndroidX runner integration.
+2. Robolectric chooses an SDK jar (`android-all`) based on `@Config` or properties.
+3. Bytecode instrumentation redirects framework method behavior to shadows where available.
+4. App code calls `context.getSystemService(...)` or `Looper.getMainLooper()` as usual.
+5. The shadow tracks state in JVM objects, for example queued looper tasks or clipboard contents.
+6. Test can inspect shadows via `Shadows.shadowOf(...)`.
+7. No real `system_server`, Binder service, GPU compositor, or OEM framework participates.
+
+```kotlin
+@RunWith(AndroidJUnit4::class)
+@Config(sdk = [35], qualifiers = "en-rUS-night-xhdpi")
+class RobolectricLooperTest {
+    @Test fun drainsMainLooper() {
+        val handler = Handler(Looper.getMainLooper())
+        var ran = false
+        handler.post { ran = true }
+
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertThat(ran).isTrue()
+    }
+}
+```
+
+| What Robolectric is good at | What it can lie about |
+|---|---|
+| resources, qualifiers, simple lifecycle | OEM framework behavior |
+| main looper scheduling | Binder/system_server behavior |
+| SharedPreferences/SQLite-ish flows | GPU/hardware rendering |
+| Broadcast/Service basics | permission dialogs/system UI |
+| medium-speed component tests | final release-device truth |
+
+### Espresso synchronization internals
+
+**In one line:** Espresso avoids many sleeps by owning the UI interaction loop and waiting for registered idleness.
+
+#### Interaction flow
+1. `onView(matcher)` creates a `ViewInteraction`.
+2. Espresso waits for the main looper to become idle.
+3. It checks registered `IdlingResource`s through `IdlingRegistry`.
+4. It traverses the View hierarchy and resolves exactly one matching view unless the assertion allows otherwise.
+5. It verifies the `ViewAction` constraints, such as displayed/enabled.
+6. It runs the action on the main thread.
+7. It waits for idleness again.
+8. The assertion runs and failure output includes hierarchy details.
+
+```kotlin
+class RepositoryIdlingResource(
+    private val repository: LoadingRepository,
+) : IdlingResource {
+    @Volatile private var callback: IdlingResource.ResourceCallback? = null
+    override fun getName() = "RepositoryIdlingResource"
+    override fun isIdleNow(): Boolean {
+        val idle = !repository.isLoading.value
+        if (idle) callback?.onTransitionToIdle()
+        return idle
+    }
+    override fun registerIdleTransitionCallback(cb: IdlingResource.ResourceCallback) {
+        callback = cb
+    }
+}
+```
+
+| Flake | Why Espresso did not wait | Fix |
+|---|---|---|
+| coroutine still running | dispatcher invisible to Espresso | fake data or idling bridge |
+| WorkManager not done | separate scheduler/process | test driver or observe work state |
+| animation ongoing | animator not disabled/controlled | disable animations or wait on condition |
+| network response late | OkHttp not idling by default | fake server + idling/counting resource |
+| system permission dialog | outside app process | UiAutomator/GrantPermissionRule |
+
+### Compose semantics and clock deep dive
+
+**In one line:** Compose tests assert the semantics model and control Compose frame time; they do not automatically control arbitrary IO.
+
+```kotlin
+@Test fun animationCanBeTestedDeterministically() {
+    compose.mainClock.autoAdvance = false
+    compose.setContent { ExpandingPanel(expanded = true, modifier = Modifier.testTag("panel")) }
+
+    compose.onNodeWithTag("panel").assertExists()
+    compose.mainClock.advanceTimeBy(150)
+    compose.waitForIdle()
+    compose.onNodeWithTag("panel").assertExists()
+}
+```
+
+| Query | Reads | Use when |
+|---|---|---|
+| `onNodeWithText` | text semantics | visible/user text is contract |
+| `onNodeWithContentDescription` | accessibility label | icon-only/action UI |
+| `onNodeWithTag` | test tag | no stable user semantics exists |
+| `useUnmergedTree` | raw child semantics | debugging/leaf assertions |
+| `printToLog` | semantics dump | matcher failure diagnosis |
+
+### Hilt full test setup
+```kotlin
+// build.gradle.kts
+android { defaultConfig { testInstrumentationRunner = "com.example.HiltRunner" } }
+dependencies {
+    androidTestImplementation(libs.hilt.android.testing)
+    kspAndroidTest(libs.hilt.compiler)
+}
+
+class HiltRunner : AndroidJUnitRunner() {
+    override fun newApplication(cl: ClassLoader, name: String, context: Context): Application =
+        super.newApplication(cl, HiltTestApplication::class.java.name, context)
+}
+
+@Module
+@TestInstallIn(components = [SingletonComponent::class], replaces = [NetworkModule::class])
+object FakeNetworkModule {
+    @Provides fun api(): NewsApi = FakeNewsApi()
+}
+```
+
+| Replacement mechanism | Scope | Best use |
+|---|---|---|
+| `@TestInstallIn` | many tests/source set | stable fake module |
+| `@UninstallModules` | one test class | rare class-specific override |
+| `@BindValue` | one field/object | per-test fake instance |
+| constructor injection | local unit tests | fastest, no Hilt graph |
+
+---
+## Expanded subsystem recipes: Room, WorkManager, MockWebServer, screenshots, devices, and flakes
+
+### Room migration test, fully worked
+
+**In one line:** a Room migration test must create the old schema, insert old-shaped data, run migrations, and validate both schema and data.
+
+```kotlin
+@RunWith(AndroidJUnit4::class)
+class AppDatabaseMigrationTest {
+    @get:Rule
+    val helper = MigrationTestHelper(
+        InstrumentationRegistry.getInstrumentation(),
+        AppDatabase::class.java,
+        FrameworkSQLiteOpenHelperFactory(),
+    )
+
+    @Test fun migrate2To3_addsAuthorTableAndPreservesNews() {
+        helper.createDatabase(TEST_DB, 2).apply {
+            execSQL("INSERT INTO news(id, title, authorName) VALUES('n1', 'R8', 'Android Team')")
+            close()
+        }
+
+        helper.runMigrationsAndValidate(TEST_DB, 3, true, MIGRATION_2_3).use { db ->
+            db.query("SELECT title FROM news WHERE id='n1'").use { cursor ->
+                assertThat(cursor.moveToFirst()).isTrue()
+                assertThat(cursor.getString(0)).isEqualTo("R8")
+            }
+            db.query("SELECT name FROM authors WHERE name='Android Team'").use { cursor ->
+                assertThat(cursor.moveToFirst()).isTrue()
+            }
+        }
+    }
+}
+```
+
+| Migration mistake | Test that catches it |
+|---|---|
+| forgot non-null default | migrate old rows with missing column |
+| dropped data during split table | assert copied rows |
+| index/foreign key mismatch | `runMigrationsAndValidate(..., true, ...)` |
+| auto-migration spec bug | schema JSON + representative data |
+| destructive migration accidentally enabled | old DB data preservation assertion |
+
+### WorkManager TestDriver recipe
+```kotlin
+@RunWith(AndroidJUnit4::class)
+class SyncWorkerTest {
+    @Before fun setUp() {
+        val config = Configuration.Builder()
+            .setExecutor(SynchronousExecutor())
+            .build()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context, config)
+    }
+
+    @Test fun runsWhenConstraintsAndDelayAreMet() = runTest {
+        val request = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setInitialDelay(1, TimeUnit.HOURS)
+            .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED))
+            .build()
+        val wm = WorkManager.getInstance(context)
+        wm.enqueue(request).result.get()
+
+        val driver = WorkManagerTestInitHelper.getTestDriver(context)!!
+        driver.setInitialDelayMet(request.id)
+        driver.setAllConstraintsMet(request.id)
+
+        val info = wm.getWorkInfoById(request.id).get()
+        assertThat(info.state).isEqualTo(WorkInfo.State.SUCCEEDED)
+    }
+}
+```
+
+### MockWebServer production-grade recipes
+```kotlin
+@Test fun handles500() = runTest {
+    server.enqueue(MockResponse().setResponseCode(500).setBody("server exploded"))
+    assertFailsWith<ServerException> { api.news() }
+}
+
+@Test fun handlesMalformedJson() = runTest {
+    server.enqueue(MockResponse().setResponseCode(200).setBody("{"))
+    assertFailsWith<SerializationException> { api.news() }
+}
+
+@Test fun handlesTimeout() = runTest {
+    server.enqueue(MockResponse().setBodyDelay(5, TimeUnit.SECONDS).setBody("[]"))
+    assertFailsWith<IOException> { api.news() }
+}
+
+@Test fun refreshesTokenAfter401ThenRetries() = runTest {
+    server.enqueue(MockResponse().setResponseCode(401))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("{\"access_token\":\"new\"}"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("[]"))
+
+    api.news()
+
+    assertThat(server.takeRequest().getHeader("Authorization")).isEqualTo("Bearer old")
+    assertThat(server.takeRequest().path).isEqualTo("/oauth/token")
+    assertThat(server.takeRequest().getHeader("Authorization")).isEqualTo("Bearer new")
+}
+```
+
+| Scenario | MockWebServer API | Assertion |
+|---|---|---|
+| HTTP 500 | `setResponseCode(500)` | domain error mapping |
+| malformed JSON | invalid body | converter error path |
+| timeout | `setBodyDelay` / socket policy | retry/backoff/cancel |
+| token refresh | queued 401/token/200 | request order and headers |
+| pagination | multiple queued pages | query params and append state |
+| gzip/cache | headers/body | OkHttp cache/interceptor behavior |
+
+### Screenshot testing comparison in practice
+
+| Dimension | AGP Compose screenshotTest | Paparazzi | Roborazzi | Device screenshots |
+|---|---|---|---|---|
+| renderer | Compose preview host tooling | LayoutLib | Robolectric | Android device GPU/UI stack |
+| speed | fast | very fast | fast | slow |
+| source set | `screenshotTest` | usually `test` | usually `test` | `androidTest` |
+| best for | preview-driven Compose | design-system components | Compose/View host snapshots | final fidelity |
+| caveats | experimental/alpha docs | LayoutLib differences | shadow fidelity | emulator/device flakes |
+| output | HTML diff report | image diff | image diff | image/video reports |
+
+`D:\Repos\backpack-android` is a useful reference because its component standards require snapshot coverage for visual states, light/dark themes, RTL, and accessibility-related behavior; its catalog includes Roborazzi. That is the right bias for a design-system library: visual regressions are API regressions.
+
+### Gradle Managed Devices full config
+```kotlin
+android {
+    testOptions {
+        animationsDisabled = true
+        managedDevices {
+            localDevices {
+                create("pixel6api35") {
+                    device = "Pixel 6"
+                    apiLevel = 35
+                    systemImageSource = "aosp-atd"
+                }
+                create("pixelTabletApi35") {
+                    device = "Pixel C"
+                    apiLevel = 35
+                    systemImageSource = "aosp-atd"
+                }
+            }
+            groups {
+                create("ci") {
+                    targetDevices.add(devices["pixel6api35"])
+                    targetDevices.add(devices["pixelTabletApi35"])
+                }
+            }
+        }
+    }
+}
+```
+
+```properties
+# gradle.properties: sharding managed devices when infrastructure can handle it.
+android.experimental.androidTest.numManagedDeviceShards=2
+```
+
+### Flaky-test triage playbook
+
+| Step | Action | Why |
+|---|---|---|
+| 1 | reproduce with same variant/device/API | eliminates environment mismatch |
+| 2 | attach logcat, screenshot, video, test report | preserve evidence |
+| 3 | classify flake: timing, state, data, device, network, order | fixes differ |
+| 4 | remove sleeps and add synchronization/fakes | sleeps hide race |
+| 5 | randomize/order-shard locally | exposes shared state |
+| 6 | run failing test 50–100 times | estimate flake rate |
+| 7 | quarantine only with owner and expiry | avoids permanent ignore pile |
+| 8 | add regression test for root cause | prevents return |
+
+| Flake type | Example | Fix |
+|---|---|---|
+| timing | assertion before Flow emits | virtual time/Turbine/idling |
+| shared state | user remains logged in | clear data/fresh fake/Orchestrator |
+| backend | staging data changed | hermetic fake/seeded dataset |
+| animation | click during transition | disable/control clock |
+| resource | locale/font mismatch | pin config/qualifiers |
+| process | worker still running | TestDriver/await state |
+| order | test passes alone | independent setup/teardown |
+| device | API-specific behavior | targeted managed-device matrix |
+
+---
+## Advanced Android testing glossary and recipes
+
+### Precise test vocabulary
+
+| Term | Exact definition | Loose usage to avoid | Why seniors care |
+|---|---|---|---|
+| unit test | test with a small behavioral scope | "JVM test" only | a Robolectric test can still be unit-scoped |
+| integration test | verifies collaboration between components | "slow test" | scope matters more than runner |
+| hermetic test | controls all external inputs and time | "mocked test" | deterministic CI requires hermeticity |
+| deterministic test | same inputs always produce same outcome | "usually passes" | required for sharding/retry trust |
+| flaky test | same code sometimes passes/fails | "CI issue" | usually a product race or bad synchronization |
+| fixture | reusable test data/environment | any helper | can cause shared-state bugs |
+| golden | approved reference output | screenshot only | can apply to API/text/binary outputs |
+| oracle | mechanism deciding pass/fail | assertion | weak oracle gives false confidence |
+| fake clock | controllable time source | sleep replacement | makes time testable |
+| idling | framework-observed quiescence | waiting | only covers registered resources |
+| process death | OS kills app process and later restores from persistent/saved state | rotation | ViewModel does not survive it |
+| recreation | Activity destroyed/recreated in same process | process death | ViewModel may survive config change |
+
+### Choosing assertions that survive refactors
+
+| Bad assertion | Why brittle | Stronger assertion |
+|---|---|---|
+| `verify(repo).load()` | implementation detail | screen shows loaded state |
+| assert exact private state | internal representation | public state/output |
+| screenshot for click behavior | visual oracle for behavior | semantics/action assertion |
+| `assertTrue(list.isNotEmpty())` | weak oracle | exact items/order when contract says so |
+| checking log text | diagnostic implementation | telemetry abstraction call or visible error |
+| sleeping then checking | time guess | virtual time/idling/resource state |
+
+### Process-death simulation recipe
+
+```kotlin
+@Test fun restoresDraftAfterProcessDeathLikeRecreation() {
+    val savedState = SavedStateHandle(mapOf("draft" to "hello"))
+    val repo = FakeDraftRepository(persistedDraft = "hello")
+    val vm = EditorViewModel(savedState, repo)
+
+    assertThat(vm.uiState.value.draft).isEqualTo("hello")
+
+    // Simulate new ViewModel after process restart: no old instance fields survive.
+    val restoredHandle = SavedStateHandle(mapOf("draft" to savedState["draft"]))
+    val restored = EditorViewModel(restoredHandle, repo)
+    assertThat(restored.uiState.value.draft).isEqualTo("hello")
+}
+```
+
+| State location | Survives rotation | Survives process death | Test |
+|---|---|---|---|
+| local composable state | no, unless rememberSaveable | maybe via saved state | Compose recreation |
+| ViewModel field | yes | no | recreate ViewModel |
+| SavedStateHandle | yes | small bundle restore | process-death-like test |
+| DataStore/Room | yes | yes | persistence test |
+| singleton cache | maybe | no | avoid as source of truth |
+
+### Paging test recipe
+```kotlin
+@Test fun pagerShowsRemoteItems() = runTest {
+    val pagingSource = FakeNewsPagingSource(items = (1..50).map { News("n$it") })
+    val pager = Pager(PagingConfig(pageSize = 10)) { pagingSource }
+
+    val snapshot = pager.flow.asSnapshot {
+        scrollTo(index = 25)
+    }
+
+    assertThat(snapshot[25].id).isEqualTo("n26")
+}
+```
+
+### Navigation test recipe
+```kotlin
+@Test fun clickingTopicNavigatesToTopicDetail() {
+    val navController = TestNavHostController(context).apply {
+        navigatorProvider.addNavigator(ComposeNavigator())
+    }
+    compose.setContent { AppNavHost(navController) }
+
+    compose.onNodeWithText("R8").performClick()
+
+    assertThat(navController.currentBackStackEntry?.destination?.route).contains("topic")
+}
+```
+
+### DataStore test recipe
+```kotlin
+@Test fun writesPreferencesAtomically() = runTest {
+    val file = temporaryFolder.newFile("settings.preferences_pb")
+    val store = PreferenceDataStoreFactory.create(scope = backgroundScope) { file }
+
+    store.edit { it[themeKey] = "dark" }
+
+    assertThat(store.data.first()[themeKey]).isEqualTo("dark")
+}
+```
+
+### Accessibility assertions for Compose
+```kotlin
+@Test fun iconButtonHasMeaningfulActionLabel() {
+    compose.setContent { FavoriteButton(favorited = false, onClick = {}) }
+    compose.onNodeWithContentDescription("Add to bookmarks")
+        .assertHasClickAction()
+        .assertIsEnabled()
+}
+```
+
+| Accessibility risk | Test signal |
+|---|---|
+| icon-only button unlabeled | content description assertion |
+| state not announced | semantics state description |
+| tiny touch target | layout/semantics bounds or screenshot/manual audit |
+| RTL broken | screenshot with RTL qualifier |
+| font scale clipping | screenshot/Compose preview with `fontScale` |
+| loading not exposed | progress semantics |
+
+### Test suite architecture by module type
+
+| Module type | Primary tests | Secondary tests |
+|---|---|---|
+| domain pure Kotlin | JUnit + property/mutation | none/device unnecessary |
+| data repository | coroutine + fakes + MockWebServer | Room/DataStore integration |
+| database | DAO + migration | device smoke for risky SQL |
+| design system | Compose semantics + screenshots | accessibility/manual TalkBack |
+| feature UI | ViewModel + Compose screen tests | small E2E journey |
+| app shell | navigation/Hilt/instrumented | E2E release smoke |
+| background sync | WorkManager harness | managed-device constraints |
+| performance-sensitive | macro/microbenchmarks | Perfetto investigation |
+
+### CI test tiering
+
+| Tier | Time budget | Runs | Failure policy |
+|---|---|---|---|
+| pre-submit local | seconds | focused JVM test | developer fixes before push |
+| PR fast | under ~10–15 min | lint, unit, selected Robolectric/Compose | required |
+| PR optional | variable | screenshots/managed device smoke | required for touched areas |
+| main | broader | full unit, screenshots, selected devices | required, blocks release |
+| nightly | expensive | Test Lab matrix, mutation, long E2E | creates bugs/flakes |
+| release | artifact-real | minified, macrobenchmark, internal sharing | release gate |
+
+---
+## Android testing failure-mode laboratory
+
+### Lab 1 · `Thread.sleep` made the test pass locally
+- **Symptom:** CI still flakes after adding longer sleeps.
+- **Mechanism:** wall-clock waiting does not synchronize the main looper, Compose recomposer, coroutine scheduler, network, or WorkManager.
+- **Diagnostic:** remove sleep and identify the actual async owner.
+- **Fix:** use virtual time, IdlingResource, fake data, or WorkManager `TestDriver`.
+- **Caveat:** a long sleep can hide a production race.
+
+### Lab 2 · `StateFlow` first assertion is wrong
+- **Symptom:** Turbine receives `Loading` before expected `Content`.
+- **Mechanism:** `StateFlow` is hot and always replays its current value.
+- **Diagnostic:** classify flow as hot/cold and inspect replay.
+- **Fix:** assert the initial value or intentionally skip it with explanation.
+- **Caveat:** skipping initial state may hide bad first-frame UI.
+
+### Lab 3 · ViewModel test leaks coroutine
+- **Symptom:** `runTest` fails after test body completes.
+- **Mechanism:** child job remains active in the structured test scope.
+- **Diagnostic:** inspect launched jobs and dispatcher injection.
+- **Fix:** cancel in `onCleared`, inject scope/dispatcher, avoid `GlobalScope`.
+- **Caveat:** jobs on real dispatchers may escape detection.
+
+### Lab 4 · Robolectric passes, device fails
+- **Symptom:** permission or graphics behavior differs.
+- **Mechanism:** Robolectric shadows are JVM substitutes, not OEM framework/system services.
+- **Diagnostic:** reproduce on managed device or Test Lab.
+- **Fix:** keep Robolectric for medium tests; add device smoke for platform-sensitive behavior.
+- **Caveat:** shadow fidelity improves but is never the same as a device.
+
+### Lab 5 · Espresso cannot find a visible view
+- **Symptom:** `NoMatchingViewException` while screenshot shows the text.
+- **Mechanism:** view may be in another window, RecyclerView item not scrolled, or system UI outside Espresso process.
+- **Diagnostic:** inspect hierarchy dump and window roots.
+- **Fix:** scroll, use root matchers, or UiAutomator for system UI.
+- **Caveat:** Compose content inside a View should often use Compose test APIs.
+
+### Lab 6 · Espresso clicks too early
+- **Symptom:** click happens before network result renders.
+- **Mechanism:** async work is not represented by Espresso idling.
+- **Diagnostic:** check IdlingRegistry and repository loading state.
+- **Fix:** fake repository, CountingIdlingResource, or deterministic scheduler.
+- **Caveat:** avoid putting test-only idling deeply into domain code.
+
+### Lab 7 · Compose test sees two matching nodes
+- **Symptom:** assertion fails due to multiple nodes.
+- **Mechanism:** semantics tree has duplicate text/content descriptions.
+- **Diagnostic:** `printToLog` and inspect merged/unmerged tree.
+- **Fix:** narrow with parent/hasClickAction/state, or improve semantics.
+- **Caveat:** adding arbitrary tags can reduce user-meaning coverage.
+
+### Lab 8 · Hilt fake not installed
+- **Symptom:** real network module used in test.
+- **Mechanism:** `@TestInstallIn` missing source set, wrong component, or rule launches Activity before injection.
+- **Diagnostic:** generated Hilt components and rule order.
+- **Fix:** correct component replacement and put `HiltAndroidRule` first.
+- **Caveat:** local unit tests usually should not use Hilt.
+
+### Lab 9 · Room migration loses data
+- **Symptom:** upgrade succeeds but user table empty.
+- **Mechanism:** schema valid but semantic data copy missing.
+- **Diagnostic:** old-schema database with representative rows.
+- **Fix:** `MigrationTestHelper` with data assertions.
+- **Caveat:** include null/default/foreign-key edge cases.
+
+### Lab 10 · WorkManager test never finishes
+- **Symptom:** WorkInfo remains ENQUEUED.
+- **Mechanism:** constraints or initial delay are not satisfied.
+- **Diagnostic:** inspect request constraints and test driver.
+- **Fix:** `setAllConstraintsMet` and `setInitialDelayMet`.
+- **Caveat:** periodic work has additional scheduling rules.
+
+### Lab 11 · MockWebServer test passes but production fails TLS
+- **Symptom:** real server handshake fails.
+- **Mechanism:** basic MockWebServer setup tests HTTP semantics, not full production TLS/cert pinning.
+- **Diagnostic:** add HTTPS/certificate-specific test or integration environment.
+- **Fix:** configure MockWebServer TLS or add targeted integration test.
+- **Caveat:** do not test the whole internet in every PR.
+
+### Lab 12 · token refresh test is flaky
+- **Symptom:** sometimes two refresh calls occur.
+- **Mechanism:** concurrent 401s race without single-flight synchronization.
+- **Diagnostic:** enqueue parallel responses and assert refresh request count.
+- **Fix:** mutex/single-flight token refresh and regression test.
+- **Caveat:** avoid blocking OkHttp dispatcher threads.
+
+### Lab 13 · screenshot tests fail after JDK/AGP update
+- **Symptom:** many goldens differ slightly.
+- **Mechanism:** renderer/toolchain changed rasterization or font behavior.
+- **Diagnostic:** compare environment metadata and diff categories.
+- **Fix:** regenerate goldens in a controlled review if differences are acceptable.
+- **Caveat:** do not rubber-stamp broad golden updates.
+
+### Lab 14 · managed device tests are slow
+- **Symptom:** CI waits on emulator boot and install.
+- **Mechanism:** device startup, snapshots, sharding, and resource limits dominate.
+- **Diagnostic:** managed-device reports and runner CPU/memory.
+- **Fix:** ATD images, smaller smoke suite, groups, sharding where capacity allows.
+- **Caveat:** more shards can overload the host and become slower.
+
+### Lab 15 · JUnit 5 test not discovered on device
+- **Symptom:** JVM test works; androidTest does not run.
+- **Mechanism:** official AndroidJUnitRunner is JUnit 4-based by default.
+- **Diagnostic:** check runner and community JUnit5 bridge configuration.
+- **Fix:** use JUnit 4 for instrumented tests or deliberately configure bridge.
+- **Caveat:** community bridge support may lag AndroidX/AGP changes.
+
+### Lab 16 · flaky E2E login
+- **Symptom:** login flow fails only on shared staging.
+- **Mechanism:** shared mutable backend state or rate limits.
+- **Diagnostic:** correlate failures with account state and server logs.
+- **Fix:** hermetic fake backend for PR; seeded unique accounts for staging smoke.
+- **Caveat:** one real-backend release smoke can still be valuable.
+
+### Lab 17 · coverage increased but bugs escaped
+- **Symptom:** high line coverage with shallow tests.
+- **Mechanism:** assertions do not distinguish correct from incorrect behavior.
+- **Diagnostic:** mutation testing or manual mutant review.
+- **Fix:** assert outcomes, edge cases, and error paths.
+- **Caveat:** coverage remains useful as a map of unvisited code.
+
+### Lab 18 · test order dependency
+- **Symptom:** passes alone, fails in suite or shard.
+- **Mechanism:** shared DB, DataStore file, singleton, fake, clock, or server queue.
+- **Diagnostic:** randomize order and run repeated suite.
+- **Fix:** fresh fixtures and teardown per test.
+- **Caveat:** Orchestrator helps but increases time.
+
+### Lab 19 · Compose animation assertion flaky
+- **Symptom:** animation sometimes mid-state.
+- **Mechanism:** `mainClock.autoAdvance` and frame scheduling not controlled.
+- **Diagnostic:** disable autoAdvance and advance exact time.
+- **Fix:** use main clock and stable animation specs in tests.
+- **Caveat:** real device frame timing still needs macro/UI tests for jank.
+
+### Lab 20 · process death bug missed by rotation test
+- **Symptom:** app loses draft after OS kill, but rotation test passes.
+- **Mechanism:** ViewModel survives rotation but not process death.
+- **Diagnostic:** recreate ViewModel with only `SavedStateHandle`/persistent storage.
+- **Fix:** store durable state in SavedStateHandle/DataStore/Room as appropriate.
+- **Caveat:** Bundle size limits apply to saved state.
+
+---
+## Test observability and reporting deep dive
+
+| Artifact | Produced by | What it tells you | What it does not tell you |
+|---|---|---|---|
+| JUnit XML | Gradle/JUnit | pass/fail/time per test | screenshots/log context unless attached |
+| HTML test report | Gradle | browsable failures | cross-run trends |
+| logcat | device tests | platform/app logs | deterministic root cause alone |
+| screenshot on failure | UI runners/custom rules | visible final state | hidden semantics/network state |
+| video | E2E/Test Lab | interaction timing | code-level cause |
+| Perfetto trace | macrobenchmark/manual tracing | frames, CPU, schedulers | business assertion correctness |
+| heap dump | LeakCanary/profiler | reference chains | whether retention is user-visible |
+| MockWebServer requests | network tests | exact request sequence | real internet behavior |
+| Room schema JSON | Room | schema history | semantic data correctness without tests |
+| golden diff | screenshot tools | visual delta | accessibility or behavior correctness |
+
+### Failure artifact rule
+Every large/UI/E2E test failure should leave enough evidence for someone who cannot reproduce locally: test name, device/API, app variant, logcat slice, screenshot, video if available, seed account/data, network script, and build scan/test report URL. Without artifacts, teams waste time debating whether a failure is product, test, or infrastructure.
+
+### Example JUnit rule for screenshots on failure
+```kotlin
+class ScreenshotOnFailureRule : TestWatcher() {
+    override fun failed(e: Throwable, description: Description) {
+        val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+        val file = File(
+            InstrumentationRegistry.getInstrumentation().targetContext.cacheDir,
+            "${description.methodName}.png"
+        )
+        device.takeScreenshot(file)
+    }
+}
+```
+
+### Test data builders
+```kotlin
+fun aNewsResource(
+    id: String = "news-1",
+    title: String = "R8 configuration analyzer",
+    followed: Boolean = false,
+    publishDate: Instant = Instant.parse("2026-08-02T00:00:00Z"),
+) = NewsResource(id = id, title = title, followed = followed, publishDate = publishDate)
+```
+
+| Builder rule | Why |
+|---|---|
+| defaults are valid | each test overrides only relevant fields |
+| names are domain-specific | failures read like product behavior |
+| avoid shared mutable instances | no order dependency |
+| expose edge helpers | `anExpiredToken()`, `aCorruptPayload()` |
+| do not mirror production constructors blindly | tests should communicate intent |
+
+### Mutation-thinking examples
+| Code mutant | Weak test misses it | Strong test catches it |
+|---|---|---|
+| `>=` changed to `>` | only middle values tested | boundary values tested |
+| error swallowed | asserts no crash | asserts error state/event |
+| retry count changed | mocks one call | verifies request sequence/time |
+| sort reversed | asserts non-empty | asserts exact order |
+| migration drops null row | empty DB migration | representative nullable data |
+| dispatcher hardcoded | test uses real time | virtual-time test expects control |
+
+### Accessibility + screenshot combined matrix
+| Variant | Semantics test | Screenshot test |
+|---|---|---|
+| light theme | labels/actions enabled | visual tokens |
+| dark theme | labels/actions unchanged | contrast/regression |
+| RTL | traversal/labels sane | layout mirroring |
+| font scale 200% | no hidden actions | clipping/wrapping |
+| disabled state | state semantics | visual disabled affordance |
+| error state | error exposed | color/icon/message layout |
+| loading | progress semantics | spinner/skeleton layout |
+| selected | selected state | selected visuals |
+
+---
+## Test design review checklist by Android subsystem
+
+### Compose screen review
+| Question | Good answer | Red flag |
+|---|---|---|
+| Are nodes found by user meaning? | text/content description/role | only arbitrary tags |
+| Is loading tested? | progress/skeleton state | only final content |
+| Is error tested? | retry/action semantics | swallowed exception |
+| Is animation deterministic? | mainClock controlled | sleep |
+| Is accessibility covered? | labels/actions/states | screenshot only |
+| Is navigation asserted? | back stack/route | only click happened |
+
+### Repository/network review
+| Question | Good answer | Red flag |
+|---|---|---|
+| Does test hit real OkHttp stack? | MockWebServer | mocked Retrofit interface only |
+| Are errors represented? | 401/500/timeout/malformed JSON | happy path only |
+| Are retries timed virtually? | test scheduler | real sleep/backoff |
+| Is token refresh serialized? | concurrent 401 test | duplicate refresh calls |
+| Are request headers asserted? | RecordedRequest | only response parsed |
+| Is cancellation tested? | canceled coroutine/request | leak after scope cancel |
+
+### Persistence review
+| Question | Good answer | Red flag |
+|---|---|---|
+| Are DAO queries real SQLite? | Room in-memory/file DB | mocked DAO |
+| Are migrations tested with old data? | MigrationTestHelper + rows | schema-only empty DB |
+| Is DataStore file unique per test? | temp/new file | shared file |
+| Are corruption/defaults tested? | corrupt bytes/default migrations | happy path only |
+| Are transactions tested? | rollback/atomicity assertion | individual DAO calls only |
+| Is process death modeled? | new instance from persisted state | rotation only |
+
+### Background work review
+| Question | Good answer | Red flag |
+|---|---|---|
+| Are constraints satisfied explicitly? | TestDriver | waiting for real network |
+| Is delay controlled? | `setInitialDelayMet` | sleeping hour-equivalent |
+| Is retry/backoff asserted? | WorkInfo state + attempts | only `doWork()` direct call |
+| Is input/output Data checked? | exact Data keys | success only |
+| Are unique-work policies tested? | enqueue conflict scenarios | duplicate workers |
+| Is cancellation tested? | stopped worker behavior | ignored coroutine scope |
+
+### UI automation review
+| Question | Good answer | Red flag |
+|---|---|---|
+| Is this journey worth E2E? | critical user/business path | every small branch |
+| Is data hermetic? | fake/seeded unique data | shared staging account |
+| Are artifacts captured? | logcat/screens/video | failure text only |
+| Is flake policy explicit? | owner + expiry | silent retry forever |
+| Is device choice risk-based? | API/form factor/locale | random emulator |
+| Is suite shard-safe? | independent setup | order dependency |
+
+### Senior testing heuristics
+- A test that cannot fail for the right reason is worse than no test because it creates false confidence.
+- If a fake is more complex than the production dependency, reconsider the seam.
+- Every flaky test is either a product race, a test synchronization bug, or an infrastructure instability; classify it explicitly.
+- Prefer one deterministic medium test over five black-box E2E tests for the same logic.
+- Do not use screenshots as accessibility tests; combine semantics and visual assertions.
+- Do not use coverage to reward testing getters while migrations, auth, and payments remain untested.
+- If a test requires real time, real network, and shared state, it belongs in a non-PR tier unless it is a release gate.
+- Test names should describe behavior under condition, not method names.
+- A process-death bug is not fixed until a new process/new ViewModel can reconstruct state from saved or persistent storage.
+- For each new library, identify its official test harness before writing mocks.
+
+### Additional recipes worth keeping nearby
+```kotlin
+@Test fun cancellationStopsRepositoryWork() = runTest {
+    val job = launch { repository.longRunningLoad() }
+    job.cancelAndJoin()
+    assertThat(fakeApi.inFlightCalls).isEqualTo(0)
+}
+```
+
+```kotlin
+@Test fun malformedServerPayloadShowsRetry() = runTest {
+    server.enqueue(MockResponse().setResponseCode(200).setBody("not-json"))
+    viewModel.refresh()
+    advanceUntilIdle()
+    assertThat(viewModel.state.value).isInstanceOf(UiState.Error::class.java)
+}
+```
+
+```kotlin
+@Test fun uniqueWorkKeepsExistingSync() {
+    workManager.enqueueUniqueWork("sync", ExistingWorkPolicy.KEEP, first).result.get()
+    workManager.enqueueUniqueWork("sync", ExistingWorkPolicy.KEEP, second).result.get()
+    assertThat(workManager.getWorkInfosForUniqueWork("sync").get()).hasSize(1)
+}
+```
+
+---
+## Final testing sanity matrix
+
+| Area | Green signal | Yellow signal | Red signal |
+|---|---|---|---|
+| unit tests | fast behavioral assertions | some mocks | private-method tests |
+| coroutine tests | one scheduler, virtual time | mixed dispatchers documented | sleeps and real IO |
+| Flow tests | initial/replay handled | skipped initial with reason | unconsumed Turbine events |
+| Robolectric | medium-risk Android behavior | sdk-specific caveats | treated as device truth |
+| instrumented | focused platform risk | broad but stable | giant slow suite |
+| Espresso | idling/fakes | custom polling | Thread.sleep |
+| Compose | semantics-first | tags where needed | pixel-only behavior checks |
+| Hilt | fakes at module seams | class-specific uninstall | real network in tests |
+| Room | migration data assertions | schema-only smoke | no migration tests |
+| WorkManager | TestDriver constraints | direct worker plus one schedule test | sleeping for delays |
+| network | MockWebServer request assertions | interface mocks for trivial cases | no error/timeout tests |
+| screenshots | reviewed goldens | tolerances documented | auto-update goldens |
+| E2E | critical paths only | nightly broad suite | every branch as E2E |
+| flakes | owner + expiry | temporary quarantine | ignored forever |
+| coverage | risk map | team threshold | vanity percentage |
+
+### One-page senior summary
+- Choose the smallest test that exercises the risk; do not pay device cost for pure logic.
+- A fake is a behavioral substitute, not just a cheap mock. It must preserve contract semantics.
+- Coroutine determinism requires structured concurrency and dispatcher injection.
+- A hot stream test must account for current/replayed state; a cold stream test must account for restart per collector.
+- Robolectric is a fast shadowed framework, not an emulator.
+- Espresso synchronizes only with what it can see: main looper, old AsyncTask, and registered idling resources.
+- Compose semantics tests are also accessibility pressure; bad semantics make bad tests and bad UX.
+- Hilt test failures are often graph/rule-order failures, not business-logic failures.
+- Room migrations are user-data compatibility tests. Empty schema validation is insufficient.
+- MockWebServer is preferred because it exercises the real Retrofit/OkHttp/converter stack.
+- Screenshot tests protect visual API, especially in design systems, but they do not prove behavior or accessibility.
+- E2E tests are high-value and high-cost; keep them rare, deterministic, and artifact-rich.
+- Flakes are bugs. A retry without root-cause ownership is technical debt.
+- Coverage is a flashlight, not a scoreboard.
+
+---
+## Closing testing mantra
+
+- Name the risk before choosing the runner.
+- Prefer a fake when behavior matters.
+- Prefer virtual time when time matters.
+- Prefer semantics when user meaning matters.
+- Prefer screenshot tests when visual API matters.
+- Prefer device tests when platform truth matters.
+- Prefer fewer, clearer E2E tests over broad brittle journeys.
+- Capture artifacts for every large-test failure.
+- Treat flaky tests as production race reports.
+- Treat migration tests as data-compatibility tests.
+- Treat performance regressions as test failures when performance is a product feature.
+- Treat coverage as a map, not a goal.
+
+### Final quick-reference table
+| If the risk is... | Start with... | Escalate to... |
+|---|---|---|
+| domain rule | JVM unit | mutation/property test |
+| coroutine timing | runTest + Turbine | integration test |
+| Android resources | Robolectric | device test |
+| UI semantics | Compose/Espresso | accessibility audit |
+| visual regression | screenshot | device screenshot/manual review |
+| lifecycle/process | ActivityScenario/SavedState | instrumented process-death scenario |
+| network protocol | MockWebServer | staging smoke |
+| background constraints | WorkManager TestDriver | managed device |
+| release performance | Macrobenchmark | Perfetto investigation |
+| critical journey | focused E2E | Test Lab matrix |
+
+---
+
+### Last-mile reminder
+- If a test fails without artifacts, improve observability before retrying.
+- If a test passes without a meaningful assertion, improve the oracle before counting coverage.
+
 ## Precise definitions and end-to-end internals
 
 **In one line:** testing terms are contracts; senior engineers debug failures by naming the exact contract that was violated.
@@ -671,5 +1589,15 @@ flowchart LR
 **Previous:** [16 · Gradle, Build, R8 & App Delivery →](16-gradle-build-r8-delivery.md)
 
 **Next:** [18 · Security & Privacy →](18-security-and-privacy.md)
+
+
+
+
+
+
+
+
+
+
 
 
