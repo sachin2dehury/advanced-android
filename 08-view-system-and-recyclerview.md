@@ -308,7 +308,6 @@ class MainActivity : AppCompatActivity(R.layout.activity_main) {
 - <https://developer.android.com/topic/performance/hardware-accel>
 - <https://developer.android.com/reference/android/graphics/RenderNode>
 - <https://developer.android.com/topic/performance/rendering/overdraw>
-- <https://developer.android.com/topic/performance/rendering>
 
 ---
 
@@ -905,7 +904,10 @@ class OrderDetailFragment : Fragment(R.layout.fragment_order_detail) {
 
     private lateinit var binding: FragmentOrderDetailBinding   // strong ref, never cleared
 
-    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+    override fun onViewCreated(
+        view: View,
+        savedInstanceState: Bundle?,
+    ) {
         binding = FragmentOrderDetailBinding.bind(view)
         binding.title.text = "Order #1042"
     }
@@ -923,7 +925,10 @@ class OrderDetailFragment : Fragment(R.layout.fragment_order_detail) {
         "Binding accessed outside onViewCreated..onDestroyView"
     }
 
-    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+    override fun onViewCreated(
+        view: View,
+        savedInstanceState: Bundle?,
+    ) {
         _binding = FragmentOrderDetailBinding.bind(view)
 
         binding.title.text = "Order #1042"
@@ -1881,7 +1886,6 @@ abstract class OrderAdapter<VH : RecyclerView.ViewHolder> :
 - <https://developer.android.com/reference/androidx/recyclerview/widget/DiffUtil>
 - <https://developer.android.com/reference/androidx/recyclerview/widget/ListAdapter>
 - <https://developer.android.com/reference/androidx/recyclerview/widget/AsyncListDiffer>
-- <https://developer.android.com/develop/ui/views/layout/recyclerview>
 
 ---
 
@@ -1951,7 +1955,10 @@ class InvoiceListFragment : Fragment(R.layout.fragment_invoice_list) {
     private val invoiceAdapter = InvoiceAdapter(::onInvoiceClicked)
     private val footerAdapter = LoadStateFooterAdapter()
 
-    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+    override fun onViewCreated(
+        view: View,
+        savedInstanceState: Bundle?,
+    ) {
         val binding = FragmentInvoiceListBinding.bind(view)
         val list = binding.invoiceList
 
@@ -2338,7 +2345,10 @@ flowchart LR
 // View system
 class CheckoutSuccessFragment : Fragment(R.layout.fragment_checkout_success) {
 
-    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+    override fun onViewCreated(
+        view: View,
+        savedInstanceState: Bundle?,
+    ) {
         val binding = FragmentCheckoutSuccessBinding.bind(view)
 
         with(binding.successAnimation) {

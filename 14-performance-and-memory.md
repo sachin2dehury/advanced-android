@@ -969,6 +969,7 @@ class ThumbnailCache(context: Context) {
     fun put(key: String, bitmap: Bitmap) { cache.put(key, bitmap) }
     fun get(key: String): Bitmap? = cache.get(key)
 
+    // Forward the Application/Activity callback to this cache owner.
     fun onTrimMemory(level: Int) {
         when {
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> cache.evictAll()
@@ -1591,6 +1592,8 @@ After **5 seconds** and a garbage-collection request, LeakCanary checks the queu
 
 #### 🔬 Reading a leak trace
 
+Condensed illustrative trace (compiler-generated names vary):
+
 ```
 ====================================
 HEAP ANALYSIS RESULT
@@ -1609,7 +1612,7 @@ HEAP ANALYSIS RESULT
 ├─ com.example.feed.FeedFragment instance
 │    ↓ FeedFragment#_binding                 ← binding was not cleared
 ├─ com.example.feed.FragmentFeedBinding instance
-│    ↓ FragmentFeedBinding#root
+│    ↓ FragmentFeedBinding#rootView
 ├─ androidx.recyclerview.widget.RecyclerView instance
 │    ↓ View#mContext
 ╰─→ com.example.feed.FeedActivity instance

@@ -198,7 +198,7 @@ adb shell setprop log.tag.FragmentManager VERBOSE
 The first Kotlin-friendly answer was `lifecycleScope.launchWhenStarted { … }` (lifecycle 2.2, 2019). It **suspends** the coroutine below the target state rather than ending collection. A suspended collector still holds its subscription, so:
 
 - a `callbackFlow` wrapping `LocationManager` keeps GPS running with the screen off;
-- a `SharedFlow` fed by a WebSocket keeps the socket open and keeps buffering;
+- a WebSocket shared with `shareIn(..., SharingStarted.WhileSubscribed())` still sees a subscriber, so its sharing policy keeps the socket open;
 - a Room or other callback-backed `Flow` can keep its observer registered; the exact upstream work and buffering depend on that producer's implementation.
 
 None of this crashes, logs, or shows up in a profiler run of the foreground app. It shows up as a battery-drain complaint and in Play Console's excessive-wakelock vitals — weeks later. `launchWhenStarted` and friends were deprecated in lifecycle 2.6.
@@ -1204,7 +1204,7 @@ fun NavController.selectTopLevel(tabRoute: Any) {
 |---|---|
 | "SafeArgs works with Compose" | SafeArgs generates classes from XML nav graphs. Compose uses `@Serializable` typed routes (2.8+); they are unrelated mechanisms. |
 | "`popBackStack()` and `navigateUp()` are the same" | `navigateUp()` additionally handles the Activity boundary — finishing, or rebuilding a synthetic parent stack after a deep link — and returns `false` at the graph root. |
-| "Entries below the top are destroyed" | They drop to `CREATED` and keep their `ViewModelStore` and saved state. That is exactly why returning to them is cheap. |
+| "Entries below the top are destroyed" | Ordinary covered entries drop to `CREATED` and keep their store and saved state. `SupportingPane`, visible floating destinations and transition participants are lifecycle exceptions. |
 | "Every `composable {}` automatically gets its own ViewModel" | It does, *if* you resolve the ViewModel inside that composable's scope. Hoisting the `viewModel()` call up to the `NavHost` silently switches the owner to the Activity. |
 | "Nav2 is deprecated" | It is the only option for Fragment destinations and remains supported. It is 🔵 *for new Compose code* specifically. |
 | "`launchSingleTop` prevents all duplicates" | It only dedupes when the destination is already **on top**. The same destination deeper in the stack is untouched. |
@@ -1644,7 +1644,7 @@ fun AvatarPicker(onPicked: (Uri) -> Unit) {
 - **`getSynchronousResult` can avoid launching another Activity.** `ComponentActivity` still posts that result through the main `Handler`, so its callback is not re-entrant before `launch()` returns.
 - **Custom `parseResult` must handle `intent == null`** — that is what a cancelled result looks like.
 - **`StartActivityForResult` with an unresolvable implicit Intent throws `ActivityNotFoundException` at `launch()`**, not in the callback.
-- **The launcher is bound to a `LifecycleOwner`, so a ViewModel cannot launch one.** Expose an event; the UI launches.
+- **A launcher is a UI-owned registry handle, not a ViewModel dependency.** Activity/Fragment launchers are lifecycle-bound and Compose launchers are composition-managed; expose an event and let the UI launch.
 - **`unregister()` exists but is rarely correct**; launching an unregistered launcher throws.
 - **Fragment results are delivered once and cleared.** A result set before the listener exists is buffered for exactly one delivery under that request key.
 
@@ -1652,7 +1652,7 @@ fun AvatarPicker(onPicked: (Uri) -> Unit) {
 | Misconception | Reality |
 |---|---|
 | "`onActivityResult` was replaced because it was ugly" | It was replaced because request-code routing was global, untyped and centrally coupled, with no scoped callback/state reconstruction model. Aesthetics were the least of it. |
-| "The launcher can be created lazily when the button is clicked" | The registry enforces registration before `STARTED` and throws. Lazy creation is precisely the bug the check exists to prevent. |
+| "An Activity/Fragment launcher can be created lazily when the button is clicked" | The lifecycle-bound registry overload enforces registration before `STARTED` and throws. |
 | "The result callback runs on a background thread" | Main thread, and only while the owner is at least `STARTED`. |
 | "Permissions need `onRequestPermissionsResult`" | That is the same legacy path. `RequestPermission`/`RequestMultiplePermissions` provide typed callbacks through the same recreation-aware registry. |
 | "Activity Result works from a ViewModel" | It requires a `LifecycleOwner` and an `ActivityResultRegistry`. The ViewModel emits an event; the UI owns the launcher. |

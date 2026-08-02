@@ -2507,7 +2507,6 @@ flowchart LR
 | **Diagnose: a `WorkManager`-driven sync submitted the same purchase twice after a retry.** | The operation was not idempotent, and `WorkManager` did exactly what it promises: it retried after a failure it could not distinguish from a transient one. The classic sequence is that the server processed the request, the response was lost, the worker returned `Result.retry()`, and the second attempt created a second purchase. The fix is an **idempotency key** generated and persisted locally *before* the first attempt — the same client UUID that identifies the local row — sent on every attempt, with the server returning the original result for a repeat key. Without server-side support, retries of side-effecting operations are unsafe and no client-side change makes them safe. |
 | **Why does `cachedIn` exist, and what breaks without it?** | `PagingData` is a stream of page *events* — inserts, drops, state changes — belonging to one generation of loaded pages. That is what allows far-away pages to be dropped from memory, and it is also why the stream cannot meaningfully be replayed: collecting a delta stream twice is not defined. Without `cachedIn`, a second collection (which every configuration change causes) throws an `IllegalStateException` about collecting twice from the page-event flow. `cachedIn(viewModelScope)` multicasts events into a scope-bound cache, so rotation re-reads the cache instead of re-fetching page one. It also creates a rule people miss: transformations *before* `cachedIn` run once per generation, transformations *after* it run per collector. |
 | **What does application-level encryption actually buy you on a device that already has File-Based Encryption?** | Less than most teams assume, and it is worth being precise. Since Android 7, app-private storage lives in Credential Encrypted storage whose key derives from the lock-screen credential, so on a locked, non-rooted device your files are already encrypted at rest. App-level crypto adds four specific things: protection against **backup and device-transfer exfiltration**, **binding a value to user authentication** via `setUserAuthenticationRequired` so it is unreadable until the user re-authenticates, defence against a **rooted device or a legitimate backup agent** reading your files, and a **compliance artefact** where policy demands application-layer encryption. It buys nothing against a compromised running process, because the plaintext is in your heap by definition. And `androidx.security:security-crypto` is deprecated, so the path is Tink plus the Keystore directly. |
-| **Why is `MANAGE_EXTERNAL_STORAGE` rarely the right answer?** | Because scoped storage already answers the three real questions: your own files need no permission at all, user media goes through `MediaStore` with `RELATIVE_PATH`, and user-chosen documents go through SAF with a persistable URI grant. `MANAGE_EXTERNAL_STORAGE` exists for the residual category — file managers, backup tools, anti-virus — and is gated by both a Settings toggle the user must find and a Google Play policy that restricts it to apps whose *core purpose* requires it. Requesting it because a rewrite is inconvenient is a review risk with a real chance of removal, and the rewrite is usually smaller than the policy exception process. |
 | **Why does WAL mode help, and when does it not?** | The rollback journal writes original pages elsewhere and mutates the database file in place, so a writer excludes readers. WAL inverts this: writers append to a separate write-ahead log and readers continue reading the last committed snapshot from the main file, so **readers and one writer proceed concurrently**. That is why Room enables it by default on supported configurations. What it does not change is that SQLite still allows only **one writer at a time** — WAL removes reader/writer contention, not writer/writer contention. It also introduces `-wal` and `-shm` sidecar files (so copying just the `.db` can lose committed data) and a checkpointing cost that can grow if long-lived readers prevent the WAL from being truncated. |
 
 ---
@@ -2515,61 +2514,42 @@ flowchart LR
 ## ✅ Best practices checklist
 
 **Choosing and configuring storage**
-- [ ] 🔴 **Hard rule:** Use DataStore, not `SharedPreferences`, for every new app-owned setting.
-- [ ] 🔴 **Hard rule:** Keep exactly one `DataStore` instance per file per process — a second one throws `IllegalStateException` on first read or write.
-- [ ] 🔴 **Hard rule:** Never mix `SingleProcessDataStore` and `MultiProcessDataStore` on the same file, and never use `MODE_MULTI_PROCESS` on `SharedPreferences`.
-- [ ] 🔴 **Hard rule:** Never call `SharedPreferences.commit()` on the main thread, and never let the *first* access to a large preferences file happen there either.
-- [ ] 🔴 **Hard rule:** Give every Proto DataStore a `CorruptionHandler`; an unhandled `CorruptionException` is a permanent crash loop that only a reinstall clears.
-- [ ] 🟠 **Judgement call:** Reach for Proto DataStore when schema and type evolution matter more than ad-hoc flexibility; Preferences DataStore is fine for a handful of independent flags.
-- [ ] 🟠 **Judgement call:** Anything you need to *query*, *sort*, *join*, or *paginate* belongs in Room, however small it looks today.
+- [ ] 🔴 **Hard rule:** Use DataStore, not `SharedPreferences`, for every new app-owned setting — and in surviving `SharedPreferences` code, never call `commit()` on the main thread or let the *first* access to a large file happen there.
+- [ ] 🔴 **Hard rule:** Keep exactly one `DataStore` instance per file per process; never mix `SingleProcessDataStore` and `MultiProcessDataStore` on one file; never use `MODE_MULTI_PROCESS`.
+- [ ] 🔴 **Hard rule:** Give every Proto DataStore a `CorruptionHandler` — an unhandled `CorruptionException` is a permanent crash loop that only a reinstall clears.
+- [ ] 🟠 **Judgement call:** Anything you need to *query*, *sort*, *join*, or *paginate* belongs in Room however small it looks today; use Proto DataStore when type evolution matters and Preferences DataStore for a handful of independent flags.
 
 **Room correctness**
-- [ ] 🔴 **Hard rule:** Export schemas with `room.schemaLocation` and **commit the JSON to version control** — without it you cannot write or verify a migration.
-- [ ] 🔴 **Hard rule:** Test every migration with `MigrationTestHelper`, starting from every schema version you have ever shipped. Fresh installs never exercise migrations.
-- [ ] 🔴 **Hard rule:** Treat `fallbackToDestructiveMigration()` 🔺 as *deleting user data*. It is acceptable only for a genuinely disposable cache, and only with a deliberate decision recorded.
-- [ ] 🔴 **Hard rule:** Use `@Transaction` on every DAO method that has an `@Relation` or issues more than one statement.
+- [ ] 🔴 **Hard rule:** Export schema JSON with `room.schemaLocation`, **commit it to version control**, and test every migration with `MigrationTestHelper` from every version you have ever shipped — fresh installs never exercise migrations.
+- [ ] 🔴 **Hard rule:** Treat `fallbackToDestructiveMigration()` 🔺 as *deleting user data*; acceptable only for a genuinely disposable cache, and only as a recorded decision.
+- [ ] 🔴 **Hard rule:** Put `@Transaction` on every DAO method that has an `@Relation` or issues more than one statement.
 - [ ] 🔴 **Hard rule:** Never ship `allowMainThreadQueries()` 🔴.
-- [ ] 🟠 **Judgement call:** Prefer `@Upsert` over `@Insert(onConflict = REPLACE)` — `REPLACE` is a DELETE followed by an INSERT, so it fires `ON DELETE CASCADE` and destroys child rows.
-- [ ] 🟠 **Judgement call:** Use auto-migrations for pure structural changes and hand-written `Migration` objects the moment data must be transformed.
+- [ ] 🟠 **Judgement call:** Prefer `@Upsert` over `@Insert(onConflict = REPLACE)` — `REPLACE` is DELETE-then-INSERT, so it fires `ON DELETE CASCADE` and destroys child rows. Use auto-migrations for purely structural change and hand-written `Migration` objects the moment data must be transformed.
 
 **Room performance**
-- [ ] 🔴 **Hard rule:** Index every foreign-key child column, and every column used in a hot `WHERE`, `JOIN`, or `ORDER BY`.
-- [ ] 🔴 **Hard rule:** Batch bulk writes into a single transaction — per-row transactions are the single most common cause of a slow sync.
-- [ ] 🟠 **Judgement call:** Verify index usage with `EXPLAIN QUERY PLAN` rather than assuming; `SCAN TABLE` on a hot query is the signal to act.
-- [ ] 🟠 **Judgement call:** Project the columns you need instead of `SELECT *`, especially when the table holds a `BLOB` — Room otherwise reads it on every row.
+- [ ] 🔴 **Hard rule:** Index every foreign-key child column and every column used in a hot `WHERE`, `JOIN`, or `ORDER BY`.
+- [ ] 🔴 **Hard rule:** Batch bulk writes into a single transaction — per-row transactions are the most common cause of a slow sync.
 - [ ] 🔴 **Hard rule:** Store large files on disk and keep only the path, URI, or metadata in the database.
-- [ ] 🟠 **Judgement call:** Add `distinctUntilChanged` to `Flow` queries whose consumers are expensive, because invalidation is table-granular and will over-emit.
+- [ ] 🟠 **Judgement call:** Verify index usage with `EXPLAIN QUERY PLAN` instead of assuming, project the columns you need rather than `SELECT *` (especially with `BLOB` columns), and add `distinctUntilChanged` to `Flow` queries with expensive consumers — invalidation is table-granular and will over-emit.
 
 **Files, backup, and encryption**
 - [ ] 🔴 **Hard rule:** Never hand a `file://` URI to another app — use `FileProvider` with an explicit, time-limited URI grant.
-- [ ] 🔴 **Hard rule:** Exclude non-recoverable encrypted blobs from **both** `<cloud-backup>` and `<device-transfer>`, or put them in `noBackupFilesDir`. Keystore keys do not travel with a restore.
-- [ ] 🔴 **Hard rule:** Handle Keystore key invalidation (lock-screen removal, biometric re-enrolment) as a designed recovery path, not an uncaught exception.
-- [ ] 🔴 **Hard rule:** Do not start new work on `androidx.security:security-crypto` — every API in it is deprecated. Use the Android Keystore with Tink, over DataStore or files.
+- [ ] 🔴 **Hard rule:** Exclude non-recoverable ciphertext from **both** `<cloud-backup>` and `<device-transfer>` (or put it in `noBackupFilesDir`), and handle Keystore key invalidation as a designed recovery path rather than an uncaught exception.
+- [ ] 🔴 **Hard rule:** Start no new work on `androidx.security:security-crypto` — every API in it is deprecated. Use the Android Keystore with Tink, over DataStore or files.
 - [ ] 🔴 **Hard rule:** Do not request `MANAGE_EXTERNAL_STORAGE` 🔺 unless your app's Play-policy-qualifying core purpose requires it.
-- [ ] 🟠 **Judgement call:** Treat anything in `cacheDir` as data the OS may delete between two lines of your code; if losing it is a bug, it does not belong there.
-- [ ] 🟠 **Judgement call:** Call `takePersistableUriPermission` for SAF URIs you will reuse, and release grants you no longer need — the per-app budget is finite.
+- [ ] 🟠 **Judgement call:** Treat anything in `cacheDir` as data the OS may delete between two lines of your code; persist the SAF grants you will reuse and release the ones you will not.
 
 **Sync and cloud**
-- [ ] 🔴 **Hard rule:** Make every sync operation idempotent with a client-generated key persisted *before* the first attempt. `WorkManager` will retry, and duplicate side effects are on you.
-- [ ] 🔴 **Hard rule:** Never let a full pull overwrite rows with unsynced local edits.
-- [ ] 🔴 **Hard rule:** Represent deletes as tombstones in any delta-sync protocol; without them, deleted rows live on the client forever.
-- [ ] 🔴 **Hard rule:** Treat Firestore security rules as the authorization layer, test them in the emulator, and never ship the open test rules.
+- [ ] 🔴 **Hard rule:** Make every sync operation idempotent with a client-generated key persisted *before* the first attempt — `WorkManager` will retry, and duplicate side effects are on you.
+- [ ] 🔴 **Hard rule:** Never let a pull overwrite rows with unsynced local edits, and represent deletes as tombstones — without them, deleted rows live on the client forever.
+- [ ] 🔴 **Hard rule:** Treat Firestore security rules as the authorization layer, test them in the Local Emulator Suite, and never ship the open test rules.
 - [ ] 🔴 **Hard rule:** Remove every Firestore snapshot listener when its scope ends — a forgotten listener leaks memory and money simultaneously.
-- [ ] 🟠 **Judgement call:** Make conflict resolution a product decision (LWW, versioning, or server-authoritative) recorded in writing, not an implicit consequence of repository code.
-- [ ] 🟠 **Judgement call:** Base sync ordering on server time or a server-assigned version, never on the client clock.
+- [ ] 🟠 **Judgement call:** Record the conflict policy (LWW, versioning, or server-authoritative) as a written product decision, and order sync on server time or a server-assigned version — never on the client clock.
 - [ ] 🟠 **Judgement call:** Use Paging 3 only for genuinely large or unbounded lists — and when you do, `cachedIn` before transforming and before exposing the flow.
 
 **Observability**
-- [ ] 🔴 **Hard rule:** Run StrictMode with disk-read and disk-write detection in debug builds, and check the paths that run during startup, navigation, and lifecycle transitions.
-- [ ] 🔴 **Hard rule:** Surface sync status — last success time, pending outbox count, last failure reason — in debug or support tooling, and alert on the age of the last successful sync.
-- [ ] 🟠 **Judgement call:** Keep `setQueryCallback` behind a debug flag so you can see the SQL Room actually issues without shipping the logging.
+- [ ] 🔴 **Hard rule:** Run StrictMode with disk-read and disk-write detection in debug builds over the paths that execute during startup, navigation, and lifecycle transitions — and surface sync status (last success time, pending outbox count, last failure reason) in debug or support tooling, with an alert on the age of the last successful sync.
 
 ---
 
 **Previous:** [10 · Dependency Injection ←](10-dependency-injection.md) · **Next:** [12 · Networking, Serialization & Images →](12-networking-serialization-images.md)
-
-
-
-
-
-
