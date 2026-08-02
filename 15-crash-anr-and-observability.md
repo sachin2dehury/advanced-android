@@ -90,9 +90,10 @@ Android favors process isolation, user privacy, and system-collected quality sig
 ### 🏗️ How it works internally
 - Verified official values: input dispatch about 5 s
 - startForeground after startForegroundService 5 s
-- foreground broadcast 5 s
-- service and JobService callbacks within a few seconds
-- historical values like broadcast 10/60 s and service 20/200 s are approximate and OEM/API dependent
+- foreground broadcast ~10 s
+- background broadcast ~60 s
+- service start foreground ~20 s / background ~200 s
+- ContentProvider publish ~10 s
 - detection via InputDispatcher and ActivityManagerService
 - traces in /data/anr/traces.txt or /data/anr/anr_*
 - read main-thread stack

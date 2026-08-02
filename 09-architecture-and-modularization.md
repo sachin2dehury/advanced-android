@@ -64,7 +64,11 @@ class BadActivity: Activity(){ var profile: Profile? = null /* lost on kill */ }
 
 ```kotlin
 // 🟢 Right
-class ProfileViewModel(private val repo: ProfileRepository): ViewModel(){`n  val uiState = repo.profileStream().map(::ProfileUiState)`n    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ProfileUiState.Loading)`n  fun refresh() = viewModelScope.launch { repo.refresh() }`n}
+class ProfileViewModel(private val repo: ProfileRepository): ViewModel(){
+  val uiState = repo.profileStream().map(::ProfileUiState)
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ProfileUiState.Loading)
+  fun refresh() = viewModelScope.launch { repo.refresh() }
+}
 ```
 
 ### ⚠️ Caveats & gotchas
@@ -301,7 +305,8 @@ data class LoginState(val navigateHome:Boolean) // repeats after rotation
 
 ```kotlin
 // 🟢 Right
-sealed interface LoginEffect{ data object NavigateHome:LoginEffect; data class Snackbar(val msg:String):LoginEffect }`nprivate val effects = Channel<LoginEffect>(Channel.BUFFERED)
+sealed interface LoginEffect{ data object NavigateHome:LoginEffect; data class Snackbar(val msg:String):LoginEffect }
+private val effects = Channel<LoginEffect>(Channel.BUFFERED)
 ```
 
 ### ⚠️ Caveats & gotchas
@@ -620,7 +625,8 @@ Keep network/local models internal; map at boundaries; avoid reflective generic 
 
 ```kotlin
 // 🟢 Right
-internal fun NetworkUser.asEntity()=UserEntity(id=id, name=name.orEmpty())`nfun UserEntity.asExternalModel()=User(id=UserId(id), displayName=name)
+internal fun NetworkUser.asEntity()=UserEntity(id=id, name=name.orEmpty())
+fun UserEntity.asExternalModel()=User(id=UserId(id), displayName=name)
 ```
 
 ### ⚠️ Caveats & gotchas
@@ -1534,6 +1540,291 @@ flowchart TD
 
 ---
 
+---
+
+## Worked vertical slice: bookmarks feature
+
+**In one line:** ✅ A vertical slice proves architecture by showing exactly what crosses each boundary and what each boundary buys you.
+
+### Feature goal
+
+A feed item can be bookmarked while offline. The UI should update immediately, persist across process death, sync later, and roll back only when the server rejects the change authoritatively.
+
+```mermaid
+sequenceDiagram
+    participant UI as ArticleCard Composable
+    participant VM as FeedViewModel
+    participant UC as ToggleBookmarkUseCase
+    participant Repo as ArticlesRepository
+    participant DB as Room ArticleDao
+    participant Work as WorkManager SyncWorker
+    participant API as ArticlesApi
+    UI->>VM: onBookmarkClick(articleId)
+    VM->>UC: invoke(articleId)
+    UC->>Repo: toggleBookmark(articleId)
+    Repo->>DB: transaction: optimistic local write + pending op
+    DB-->>Repo: invalidation
+    Repo-->>VM: Flow emits new Article
+    VM-->>UI: UiState(bookmarked=true, sync=pending)
+    Repo->>Work: enqueue bookmark sync
+    Work->>API: PATCH bookmark
+    API-->>Work: success / conflict / auth error
+    Work->>DB: mark synced or rollback / conflict state
+```
+
+### Boundary-by-boundary code
+
+```kotlin
+@Composable
+fun ArticleCard(
+    article: ArticleUiModel,
+    onBookmarkClick: (ArticleId) -> Unit,
+) {
+    IconToggleButton(
+        checked = article.isBookmarked,
+        onCheckedChange = { onBookmarkClick(article.id) },
+    ) {
+        Icon(
+            imageVector = if (article.isBookmarked) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+            contentDescription = "Bookmark",
+        )
+    }
+}
+```
+
+**Boundary gain:** the Composable knows only render state and a callback. It does not know Room, WorkManager, auth, retry, or conflict policy.
+
+```kotlin
+data class FeedUiState(
+    val articles: List<ArticleUiModel> = emptyList(),
+    val refresh: RefreshStatus = RefreshStatus.Idle,
+    val snackbar: String? = null,
+)
+
+class FeedViewModel(
+    observeFeed: ObserveFeedUseCase,
+    private val toggleBookmark: ToggleBookmarkUseCase,
+) : ViewModel() {
+    val uiState: StateFlow<FeedUiState> = observeFeed()
+        .map { articles -> FeedUiState(articles = articles.map(Article::asUiModel)) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FeedUiState(refresh = RefreshStatus.Loading))
+
+    fun onBookmarkClick(id: ArticleId) = viewModelScope.launch {
+        toggleBookmark(id)
+    }
+}
+```
+
+**Boundary gain:** the ViewModel owns screen state production and coroutine lifetime, but delegates business policy. It can be tested with fake use cases and virtual time.
+
+```kotlin
+class ToggleBookmarkUseCase(
+    private val repository: ArticlesRepository,
+) {
+    suspend operator fun invoke(id: ArticleId) {
+        repository.toggleBookmark(id)
+    }
+}
+```
+
+**Boundary gain:** this use case is thin today, but earns its keep if multiple screens, widgets, or workers share the same bookmark policy. If only one ViewModel ever calls it, inline it and avoid ceremony.
+
+```kotlin
+class OfflineFirstArticlesRepository(
+    private val dao: ArticleDao,
+    private val syncDao: SyncOperationDao,
+    private val workManager: WorkManager,
+    private val clock: Clock,
+) : ArticlesRepository {
+    override fun observeFeed(): Flow<List<Article>> = dao.observeFeed()
+        .map { rows -> rows.map(ArticleEntity::asExternalModel) }
+
+    override suspend fun toggleBookmark(id: ArticleId) {
+        dao.withTransaction {
+            val current = dao.getBookmarkState(id.value)
+            val next = !current.isBookmarked
+            dao.setBookmarked(
+                id = id.value,
+                bookmarked = next,
+                syncState = SyncState.Pending,
+                updatedAt = clock.now(),
+            )
+            syncDao.upsert(
+                SyncOperationEntity.bookmark(
+                    id = id.value,
+                    desiredState = next,
+                    idempotencyKey = "bookmark-${id.value}-${clock.now().toEpochMilliseconds()}",
+                ),
+            )
+        }
+        workManager.enqueueUniqueWork(
+            "sync-bookmarks",
+            ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<BookmarkSyncWorker>().build(),
+        )
+    }
+}
+```
+
+**Boundary gain:** the repository makes the optimistic update atomic with the pending sync record. The UI updates from Room invalidation, not from a guessed in-memory flag.
+
+### Same screen, three UI-state models
+
+```kotlin
+// Option A: one immutable data class.
+data class SearchUiState(
+    val query: String = "",
+    val results: List<ArticleUiModel> = emptyList(),
+    val refresh: RefreshStatus = RefreshStatus.Idle,
+    val firstLoad: FirstLoadStatus = FirstLoadStatus.Loading,
+)
+```
+
+| Avoids | Still risks | Best when |
+|---|---|---|
+| Partial updates when emitted as one object | Orthogonal flags can still combine badly | Screen has content plus independent controls |
+| Stale data disappearing during refresh | `firstLoad` and `refresh` meanings can blur | Product wants content + refresh indicators |
+
+```kotlin
+// Option B: sealed hierarchy.
+sealed interface SearchUiState {
+    data object FirstLoading : SearchUiState
+    data class Empty(val query: String) : SearchUiState
+    data class Content(val query: String, val results: List<ArticleUiModel>, val refresh: RefreshStatus) : SearchUiState
+    data class Failed(val query: String, val message: String) : SearchUiState
+}
+```
+
+| Avoids | Still risks | Best when |
+|---|---|---|
+| Impossible states like loading + first-load error + content | Variant explosion | Phases are mutually exclusive |
+| Ambiguous empty/error/loading rendering | Duplication of common fields | Interview-clear LCE modelling |
+
+```kotlin
+// Option C: multiple flows. Useful only when widgets are truly independent.
+val query: StateFlow<String>
+val results: StateFlow<List<ArticleUiModel>>
+val refresh: StateFlow<RefreshStatus>
+val selectedFilter: StateFlow<FeedFilter>
+```
+
+| Avoids | Still risks | Best when |
+|---|---|---|
+| Re-emitting a giant state for independent widgets | UI can observe inconsistent combinations between emissions | Independent panels with no atomic screen invariant |
+| Boilerplate `copy` calls | Harder screenshot/state tests | Performance-sensitive independent controls |
+
+### Events debate: loss matrix
+
+```kotlin
+// Channel: good for one collector and ephemeral effects.
+private val _effects = Channel<FeedEffect>(Channel.BUFFERED)
+val effects = _effects.receiveAsFlow()
+```
+
+```kotlin
+// SharedFlow: useful for broadcast-style effects, but replay must be intentional.
+private val _effects = MutableSharedFlow<FeedEffect>(extraBufferCapacity = 1, replay = 0)
+val effects = _effects.asSharedFlow()
+```
+
+```kotlin
+// Consumable state: durable enough to survive recreation, but must be acknowledged.
+data class FeedUiState(val pendingSnackbar: ConsumableMessage? = null)
+```
+
+| Scenario | Channel | SharedFlow(replay=0) | SharedFlow(replay=1) | Consumable state |
+|---|---|---|---|---|
+| Config change during effect | Buffered event may survive if not consumed | Usually lost | Replayed, maybe duplicated | Survives until acknowledged |
+| No active collector | Buffered until capacity, then suspend/drop by policy | Lost | Latest retained | Retained as state |
+| Multiple collectors | One receives from Channel flow | All active collectors receive | All active and late collectors may receive | All see state unless acknowledgement is centralized |
+| Process death | Lost | Lost | Lost | Lost unless persisted/saved |
+| Navigation after payment | Risky unless idempotent | Risky | Duplicate risk | Better as durable transaction/session state |
+
+### Flow-based offline sync without `RemoteMediator`
+
+```kotlin
+class FeedRefreshPolicy(private val clock: Clock) {
+    fun shouldRefresh(lastSyncedAt: Instant?, force: Boolean): Boolean {
+        if (force) return true
+        if (lastSyncedAt == null) return true
+        return clock.now() - lastSyncedAt > 30.minutes
+    }
+}
+
+class RefreshFeedUseCase(
+    private val repository: ArticlesRepository,
+    private val policy: FeedRefreshPolicy,
+) {
+    suspend operator fun invoke(force: Boolean) {
+        val metadata = repository.syncMetadata()
+        if (policy.shouldRefresh(metadata.lastFeedSync, force)) {
+            repository.refreshFeed()
+        }
+    }
+}
+```
+
+| Conflict strategy | Mechanics | Use when | Caveat |
+|---|---|---|---|
+| Last-write-wins | Highest timestamp/version replaces old value | Low-value preferences | Clock skew and lost edits |
+| Server-authoritative | Server response always decides final state | Payments, permissions, inventory | UI must explain rejected optimistic updates |
+| Version vector | Each actor/device tracks version; conflicts become explicit | Collaborative/offline editing | More storage, protocol, and UX complexity |
+| Merge-by-field | Independent fields merge, conflicting fields prompt/choose | Profile/settings forms | Requires product-specific merge rules |
+
+### Gradle ABI rebuild example
+
+```kotlin
+// :core:network public API leak
+api(project(":core:network"))
+public data class FeedUiModel(val dto: NetworkArticleDto)
+```
+
+A change to `NetworkArticleDto` is now a public ABI change for the module exposing `FeedUiModel`. Downstream feature modules must recompile because their compile classpath changed.
+
+```kotlin
+// Boundary-preserving version
+implementation(project(":core:network"))
+public data class FeedUiModel(val id: ArticleId, val title: String)
+internal fun NetworkArticleDto.asFeedUiModel(): FeedUiModel = FeedUiModel(id = ArticleId(id), title = title)
+```
+
+Now `NetworkArticleDto` can change without becoming feature ABI. The data module recompiles; consumers avoid a wide rebuild unless `FeedUiModel` changes.
+
+### Cross-feature navigation solutions
+
+| Solution | How it is wired | Dependency direction | Best fit |
+|---|---|---|---|
+| Core navigation contracts | `:core:navigation` owns route keys/interfaces | Features depend on core; app wires implementations | Simple apps with stable routes |
+| DI multibindings | Each feature contributes `DestinationFactory` into a map | Feature contributes upward; app consumes registry | Plugin-like feature sets |
+| Shared key module | `:feature:profile:api` exposes Nav3 keys; implementation stays hidden | Callers depend on API-only module | Large apps needing feature-owned contracts |
+
+### Mechanical enforcement example
+
+```kotlin
+// Konsist-style architecture test: domain must remain Android-free.
+@Test
+fun domainDoesNotDependOnAndroid() {
+    Konsist.scopeFromProject()
+        .files
+        .filter { it.path.contains("/domain/") }
+        .assertFalse { file ->
+            file.imports.any { it.name.startsWith("android.") || it.name.startsWith("androidx.compose.") }
+        }
+}
+```
+
+### Monolith-to-modules migration playbook
+
+| Step | Move | Validation |
+|---|---|---|
+| 1 | Add `build-logic` convention plugins while still monolithic | No behavior change; build scripts shrink |
+| 2 | Extract `:core:model` and `:core:common` only for stable pure Kotlin types | No Android dependencies leak inward |
+| 3 | Extract `:core:database` and `:core:network` behind internal DTO/entity models | Room/API tests still pass |
+| 4 | Extract `:core:data` repositories as SSoT owners | ViewModels still observe same flows |
+| 5 | Extract one low-risk `:feature:*` with app-level navigation wiring | Module graph remains acyclic |
+| 6 | Add architecture tests for forbidden imports and feature cycles | CI rejects regression |
+| 7 | Repeat feature-by-feature; delete old app package only after ownership stabilizes | Build scan improves or rationale documented |
+
 ## 🔬 Precise definitions and internal walkthroughs
 
 **In one line:** ✅ Senior architecture work starts by defining the word being argued about, then tracing the runtime path that proves the definition.
@@ -1685,4 +1976,5 @@ flowchart LR
 - [ ] **Hard rule:** Verify architecture changes with process-death, airplane-mode, rotation, and Gradle build-impact checks before calling them complete.
 
 **Next:** [10 · Dependency Injection at Scale →](10-dependency-injection.md)
+
 

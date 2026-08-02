@@ -24,7 +24,7 @@ Act->>F: reportFullyDrawn TTFD
 
 ```mermaid
 flowchart TD
-FG[Foreground lowest oom_adj]-->VIS[Visible]-->SVC[Service]-->CACHED[Cached]-->EMPTY[Empty cached]-->LMKD[LMKD kills highest oom_adj first]
+FG[Foreground lowest oom_adj]-->VIS[Visible]-->PER[Perceptible]-->SVC[Service]-->CACHED[Cached]-->EMPTY[Empty cached]-->LMKD[LMKD kills highest oom_adj first]
 ```
 
 ---
@@ -395,7 +395,7 @@ Android performance APIs are shaped by the frame deadline, memory pressure, proc
 - onTrimMemory and onLowMemory levels
 - dumpsys meminfo line-by-line PSS/RSS/USS and Private Dirty
 - MemoryInfo
-- LMKD and oom_adj order foreground < visible < service < cached
+- LMKD and oom_adj order foreground < visible < perceptible < service < cached < empty
 - why apps restart when users return.
 
 ### Example

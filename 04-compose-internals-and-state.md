@@ -766,8 +766,9 @@ C-.graphicsLayer/draw.->C1[draw only]
 | Deferred read | Skips | Use |
 |---------|
 | Modifier.offset { } | composition | scroll-driven position |
-| graphicsLayer { } | composition/layout for layer props | alpha/scale/translation |
-| drawWithCache | allocation per draw | paths/brushes/text layout |
+| graphicsLayer { } | composition + layout (for layer props) | alpha/scale/translation |
+| drawBehind { } | composition + layout | per-frame draw-phase state reads |
+| drawWithCache | composition + layout (cache block re-runs on size/state change) | avoid re-allocating Path/Brush/text layout every frame |
 
 **Previous:** [03 · Coroutines & Flow ←](03-coroutines-and-flow.md)
 

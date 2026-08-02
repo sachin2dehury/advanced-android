@@ -239,7 +239,7 @@ The design is driven mostly by **fragmentation**, then by **battery**, **process
 | Mechanic | There are limits including 500 distinct event types and 25 user properties. |
 | Mechanic | DebugView uses adb setprop debug.firebase.analytics.app. |
 | Mechanic | BigQuery export is for serious analysis. |
-| Mechanic | Consent mode and AD_ID permission matter. |
+| Mechanic | Consent mode matters; the `AD_ID` permission is required on API 33+ to access advertising ID for analytics. |
 
 
 ### Example
@@ -661,7 +661,7 @@ interface Analytics { fun track(event: ProductEvent) }
 ### ⚠️ Caveats & gotchas
 
 - ⚠️ Payload limit is small, commonly 4 KB.
-- ⚠️ High priority is for urgent user-visible work and Doze.
+- ⚠️ `normal` priority messages may be batched or deferred while the device is in Doze; `high` priority can wake a Doze device and should be reserved for urgent user-visible work.
 - ⚠️ TTL and collapse keys express expiry/replacement.
 - ⚠️ POST_NOTIFICATIONS is required on API 33+ for notification display.
 - ⚠️ Non-GMS needs other push.

@@ -581,7 +581,7 @@
 ## Predictive back (MANDATORY at targetSdk 36)  ### In one line Predictive back is a progress-driven navigation contract; legacy onBackPressed assumptions fail at targetSdk36.  ### The problem it solves
 - Back is now preview/commit/cancel gesture
 - imperative interceptors break prediction
-- old callbacks may not run as before
+- `onBackPressed()` is **not called** for the back gesture at targetSdk 36; old callbacks fail silently
 
 ### Why it was designed this way
 - gesture fragmentation needs consistency

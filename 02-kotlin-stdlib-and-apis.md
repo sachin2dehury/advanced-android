@@ -1552,11 +1552,11 @@ val cache = object : LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
 - `toList()` is shallow. If `Row` contains mutable fields, the snapshot still observes those inner mutations.
 - Pre-sizing an `ArrayList` avoids repeated growth copies when you know the final size.
 - `HashMap` iteration order is not API-stable; if order matters, use `LinkedHashMap` or a sorted structure.
-- `LinkedHashMap(accessOrder = true)` mutates order on read. That means a `get()` is structurally meaningful and can matter for concurrent iteration.
+- `LinkedHashMap` in access-order mode (constructed as `LinkedHashMap(16, 0.75f, true)` — Kotlin does not support named-argument form for Java constructors) mutates order on read. That means a `get()` is structurally meaningful and can matter for concurrent iteration.
 - `listOf()` return classes are implementation details. Never branch on concrete class names.
 
 ### 🧠 Misconceptions
-- “`List` means immutable.” It means the reference exposes no mutating methods.
+- "`List` means immutable." It is a **read-only interface** — the interface exposes no mutating methods, but the backing object may still be a mutable `ArrayList` whose contents can change through another reference. For a true immutability guarantee, snapshot with `toList()` or use a persistent immutable collection.
 - “`ArrayList.add` is always O(1).” It is amortized O(1); growth points allocate and copy.
 - “`HashMap` has one object.” It has the table plus per-entry nodes, and boxed keys/values when primitives are used through generics.
 - “`LinkedHashMap` is only for insertion order.” Access-order mode is the basis of many LRU caches.
@@ -1624,7 +1624,7 @@ val cache = object : LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
 | `chunked` | list of lists | 1 | ❌ | Window lists allocate |
 | `windowed` | list of windows | 1 | ❌ | High allocation for sliding windows |
 | `zip` | `ArrayList<Pair<A,B>>` or transform list | 1 | stops at shorter | Pair overload allocates Pair objects |
-| `distinct` | `HashSet` + `ArrayList` | 1 | ❌ | Stores seen elements |
+| `distinct` | `LinkedHashSet`, then result list | 1 | ❌ | Preserves encounter order via `LinkedHashSet` (Kotlin 2.x impl); `distinctBy` uses `HashSet` + `ArrayList` |
 | `distinctBy` | `HashSet<K>` + `ArrayList<T>` | 1 | ❌ | Key extraction per element |
 | `sorted` / `sortedBy` | copied mutable list/array | O(n log n) | ❌ | Sort copy, not in-place source mutation |
 | `sumOf` | accumulator | 1 | ❌ | `BigDecimal`/`BigInteger` variants allocate |
@@ -1798,7 +1798,7 @@ val oneShot = generateSequence { reader.readLine() }.constrainOnce()
 - Lookup binary-searches the hash array, then scans adjacent equal-hash entries to compare keys.
 - Insert finds the sorted position and shifts later hashes/key-values to make room.
 - Remove shifts elements back and may shrink storage depending on implementation and size.
-- AndroidX/Android implementations maintain small-array caches for common capacities to reduce churn for tiny maps.
+- AndroidX `SimpleArrayMap`/`ArrayMap` no longer maintains the old 4/8-element caches from earlier platform versions; any pooling behaviour is platform/version-specific. For better general performance on modern targets, AndroidX now recommends **`MutableScatterMap`** (open-addressing hash table, fewer allocations than `ArrayMap`).
 - `SparseArray<E>` stores sorted `int[] keys` and `Object[] values`, avoiding `Integer` key boxing entirely.
 - `SparseIntArray` avoids boxing both key and value for `int -> int` mappings.
 - Java `Integer` boxing has a cache for values typically in `-128..127`; outside that range, boxing can allocate new `Integer` objects unless optimized. Even cached boxes are still references and generic-map entries still need nodes.
@@ -1827,7 +1827,7 @@ val usersByRemoteId = HashMap<Int, User>(20_000)
 - Array shifting makes frequent middle insert/remove expensive as N grows.
 - Do not rely on insertion order from `ArrayMap`; sorted hashes/keys are implementation details.
 - `SparseArray` keys are sorted numeric keys, not insertion order.
-- Small-array caches reduce churn but do not make these collections thread-safe.
+- For new code on modern targets consider `MutableScatterMap` (AndroidX `collection` artifact) which uses open-addressing and avoids `ArrayMap`'s shifting cost.
 
 ### 🧠 Misconceptions
 - “O(log n) means worse.” For tiny N, lower allocation and better locality can win.
@@ -1862,7 +1862,7 @@ val usersByRemoteId = HashMap<Int, User>(20_000)
 ## kotlin.time Duration internals
 
 ### In one line
-**`Duration` is a value class that packs a signed magnitude plus precision information into one `Long`, giving unit-safe time arithmetic without ordinary object allocation.**
+**`Duration` is a value class encoding a signed shifted payload plus a low-bit unit discriminator into one `Long`, giving unit-safe time arithmetic without ordinary object allocation.**
 
 ### The problem it solves
 - Raw `Long` milliseconds lose units and invite bugs like passing seconds to a millis API.
@@ -1876,8 +1876,7 @@ val usersByRemoteId = HashMap<Int, User>(20_000)
 
 ### 🏗️ How it works internally
 - `Duration` is a Kotlin value class over a single `Long` representation.
-- The representation encodes the magnitude and the storage precision. Kotlin's implementation uses low-bit tagging to distinguish nanosecond-scale and millisecond-scale representations, preserving precision for small values and range for huge values.
-- The sign is carried in the encoded long value; operations normalize and saturate according to Duration rules.
+- The representation uses a **signed shifted payload** (`rawValue shr 1` = magnitude) plus a low-bit unit discriminator (`0` = nanoseconds, `1` = milliseconds), plus special infinity encodings. Small durations use nanosecond precision; large ones fall back to millisecond range. Operations normalize and saturate according to `Duration` rules.
 - Direct use can avoid allocation because the underlying value is passed like a primitive in many JVM positions.
 - Boxing can still occur when a `Duration` is nullable, generic, stored in `Any`, reflected, or placed in generic collections.
 - `measureTime` uses a monotonic time source and returns a `Duration`, separating elapsed time from wall-clock time.

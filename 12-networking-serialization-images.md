@@ -324,8 +324,8 @@ Serialization maps untrusted bytes to typed models; the library decides whether 
 ### How it works internally
 - `@Serializable` generates serializers; `Json { ignoreUnknownKeys, coerceInputValues, explicitNulls, encodeDefaults }` defines compatibility.
 - Sealed/polymorphic serializers use discriminators; contextual serializers handle custom types like `Instant`.
-- Moshi `@JsonClass(generateAdapter = true)` generates `JsonAdapter` code; `@ToJson`/`@FromJson` customize.
-- Gson reflects fields and can instantiate without constructors, producing `null` in non-null Kotlin fields.
+- Moshi `@JsonClass(generateAdapter = true)` generates `JsonAdapter` code via KSP (not KAPT); `@ToJson`/`@FromJson` customize.
+- Gson uses `Unsafe` to instantiate objects without calling constructors, bypassing Kotlin nullability and default-value checks; a non-null property can silently receive `null` from the wire.
 - Protobuf/protobuf-lite uses field numbers for compact, evolvable binary schema and is a natural Proto DataStore format.
 - gRPC on Android uses HTTP/2 generated stubs; watch binary size, deadlines, and channel lifecycle.
 - `Parcelable` is for Android IPC/state transfer, not a durable wire format.

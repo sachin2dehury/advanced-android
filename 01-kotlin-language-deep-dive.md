@@ -16,17 +16,20 @@ flowchart LR
   KT[.kt source] --> FIR[K2 / FIR]
   FIR --> IR[Kotlin IR]
   IR --> JVM[JVM bytecode]
-  JVM --> D8[D8 dex]
-  D8 --> R8[R8 optimize / shrink]
+  JVM --> D8[D8 → dex\nnon-optimised / debug]
+  JVM --> R8[R8 → dex\noptimised / release\nshrink · obfuscate · desugar]
+  D8 --> APK
   R8 --> APK[APK or AAB]
 ```
+
+> ⚠️ **D8 and R8 are two distinct tools, not a sequential pipeline.** Debug/non-optimised builds use **D8** (dex conversion only). Release builds use **R8**, which subsumes D8 and also shrinks, obfuscates, optimises, and desugars in one pass. AGP 9.3 adds the `optimization { enable = true }` DSL to control R8 optimisation behaviour per variant.
 
 ---
 
 ## Compilation model: K2/FIR, IR, bytecode, KSP2 and KAPT
 
 ### In one line
-**Kotlin on Android is a pipeline from `.kt` through K2/FIR, IR, JVM bytecode, D8/R8, and dex.**
+**Kotlin on Android is a pipeline from `.kt` through K2/FIR, IR, JVM bytecode, and then either D8 (debug) or R8 (release) to dex.**
 
 ### The problem it solves
 - It replaces convention and folklore with a compiler-checked model.
@@ -39,9 +42,12 @@ flowchart LR
 - The design usually chooses explicit compile-time rules over framework magic.
 
 ### 🏗️ How it works internally
-- K2/FIR: unified frontend for parsing, resolution, smart casts, contracts, diagnostics, and IDE/compiler consistency
-- IR backend: lowers defaults, inline, suspend, value classes, objects, properties, and bridges
-- `.kt` to bytecode: Kotlin emits JVM `.class` files before D8/R8 produces dex
+- K2/FIR: unified frontend for parsing, resolution, smart casts, contracts, diagnostics, and IDE/compiler consistency; FIR pipeline phases: `RAW_FIR` → `IMPORTS` → `SUPER_TYPES` → `TYPES` → `STATUS` → `CONTRACTS` → `IMPLICIT_TYPES_BODY_RESOLVE` → `BODY_RESOLVE`; compiler plugins hook in via `FirExtension` at specific phases
+- IR backend: lowers defaults, inline, suspend, value classes, objects, properties, and bridges; IR plugins can transform the tree before backend-specific codegen
+- KSP2 processing model: processes Kotlin declarations directly from the FIR model in up to `rounds` until no new files are generated; no Java stub generation; incremental by file
+- KAPT processing model: compiles Kotlin to stubs (Java source), runs Java annotation processors against those stubs, then merges; loses Kotlin nullability and variance; one round per run
+- `.kt` to bytecode: Kotlin emits JVM `.class` files; **debug builds** then use **D8** (dex conversion only); **release builds** use **R8** (subsumes D8 — one pass that desugars, shrinks, obfuscates, and optimises)
+- AGP 9.3: the `optimization { enable = true }` DSL in `android {}` controls R8 optimisation behaviour per variant
 - Show Kotlin Bytecode: reveals Intrinsics checks, `$default`, `DefaultConstructorMarker`, `INSTANCE`, bridge methods, erased generics
 - K2 rationale: old frontend duplicated logic and slowed feature/tooling evolution
 - KSP2: K2-based symbol processing over Kotlin declarations and types
@@ -52,7 +58,8 @@ flowchart LR
 |---|---|
 | K2/FIR | unified frontend for parsing, resolution, smart casts, contracts, diagnostics, and IDE/compiler consistency |
 | IR backend | lowers defaults, inline, suspend, value classes, objects, properties, and bridges |
-| `.kt` to bytecode | Kotlin emits JVM `.class` files before D8/R8 produces dex |
+| `.kt` to bytecode | Kotlin emits JVM `.class` files; debug builds use **D8** (dex only); release builds use **R8** (single pass: desugar + shrink + obfuscate + optimise) |
+| AGP 9.3 | `optimization { enable = true }` DSL controls R8 optimisation behaviour per variant |
 | Show Kotlin Bytecode | reveals Intrinsics checks, `$default`, `DefaultConstructorMarker`, `INSTANCE`, bridge methods, erased generics |
 | K2 rationale | old frontend duplicated logic and slowed feature/tooling evolution |
 | KSP2 | K2-based symbol processing over Kotlin declarations and types |
@@ -320,8 +327,10 @@ val users: List<User> = emptyList()
 - out: producer/covariant declaration-site variance
 - in: consumer/contravariant declaration-site variance
 - use-site projection: `MutableList<out User>` restricts writes
-- star projection: safe unknown, read upper bound and write almost nothing
+- star projection: precise rule — for `Foo<out T : U>`, `Foo<*>` ≈ `Foo<out U>` (reads yield `U`, writes forbidden); for `Foo<in T>`, `Foo<*>` ≈ `Foo<in Nothing>` (writes forbidden, reads yield `Any?`); for invariant `Foo<T>`, reading treats it as `out Any?` and writing is forbidden
 - UnsafeVariance: library escape hatch, not app habit
+- JVM wildcard: `out T` → `? extends T` in bytecode for Java interop; `in T` → `? super T`; Kotlin adds `@NotNull`/`@Nullable` annotations to erase Java-side confusion
+- bridge methods: when an override narrows the type (covariant return or contravariant parameter) the compiler emits a synthetic bridge with the erased signature that delegates to the real implementation
 - erasure: `List<User>` and `List<Order>` share raw runtime class
 - reified: inline call-site substitution enables `T::class` and `is T`
 - nested erasure: `List<String>` element type still needs tokens or inspection
@@ -332,7 +341,7 @@ val users: List<User> = emptyList()
 | out | producer/covariant declaration-site variance |
 | in | consumer/contravariant declaration-site variance |
 | use-site projection | `MutableList<out User>` restricts writes |
-| star projection | safe unknown, read upper bound and write almost nothing |
+| star projection | `Foo<out T: U>` → `Foo<*>` ≈ `Foo<out U>` (reads OK, writes forbidden); `Foo<in T>` → `Foo<*>` ≈ `Foo<in Nothing>` (writes forbidden, reads `Any?`); invariant `Foo<T>` → read as `out Any?`, write forbidden |
 | UnsafeVariance | library escape hatch, not app habit |
 | erasure | `List<User>` and `List<Order>` share raw runtime class |
 | reified | inline call-site substitution enables `T::class` and `is T` |
@@ -410,7 +419,7 @@ fun logUnknown(items: List<*>) { val first: Any? = items.firstOrNull() }
 - The design usually chooses explicit compile-time rules over framework magic.
 
 ### 🏗️ How it works internally
-- inline: substitutes function and lambda body at call site
+- inline: IR-level inlining — the IR backend substitutes the callee's IR subtree at each call site before bytecode generation; lambda parameters become local IR blocks, avoiding `Function0`/`Function1` object creation; non-local return works because the enclosing function's return IR node is in scope
 - noinline: lambda remains an object and can be stored or passed
 - crossinline: still inlined but forbids non-local return
 - non-local returns: inline lambdas can return from caller
@@ -490,7 +499,7 @@ inline fun later(crossinline block: () -> Unit): Runnable = Runnable { block() }
 ## value class / @JvmInline boxing rules
 
 ### In one line
-**A value class may erase to its wrapped value, but nullable, generic, interface, and collection positions box.**
+**A value class stays unboxed only when the compiler can see the exact static type. The general rule: boxing occurs whenever it is used *as another type* — nullable, generic (`T`), interface/supertype (including `Any`), or crossing a reflective/Java boundary. Collection boxing is a consequence of generic storage, not a separate rule.**
 
 ### The problem it solves
 - It makes an advanced Kotlin feature explicit enough to reason about in Android production code.
@@ -504,11 +513,12 @@ inline fun later(crossinline block: () -> Unit): Runnable = Runnable { block() }
 
 ### 🏗️ How it works internally
 - single field: exactly one primary constructor property
-- direct static type: can pass underlying value
+- general rule: a value class boxes whenever used *as another type* — the compiler must emit an object anywhere the wrapped type cannot be substituted in its place
 - boxes nullable: `UserId?` needs wrapper
 - boxes generic: erased `T` needs object
-- boxes interface: interface reference needs object
-- boxes collections: `List<UserId>` stores object references
+- boxes interface/Any: interface or `Any` reference needs object
+- boxes reflective/Java boundary: reflection, JNI, and Java callers see a boxed object; `@JvmExposeBoxed` (experimental, `-Xjvm-expose-boxed`) lets you opt in to a boxed API for Java callers without mangling
+- collection boxing: consequence of generic `T` storage (`List<UserId>` ≈ `List<T>`)
 - use cases: type-safe IDs, units, validated tiny wrappers
 - Java interop: mangling and box helpers require API design
 
@@ -516,11 +526,13 @@ inline fun later(crossinline block: () -> Unit): Runnable = Runnable { block() }
 | Mechanic | What to remember |
 |---|---|
 | single field | exactly one primary constructor property |
-| direct static type | can pass underlying value |
+| general rule | boxes whenever used *as another type* — nullable, generic `T`, interface/`Any`, reflection, or Java/JNI boundary |
 | boxes nullable | `UserId?` needs wrapper |
 | boxes generic | erased `T` needs object |
-| boxes interface | interface reference needs object |
-| boxes collections | `List<UserId>` stores object references |
+| boxes interface/Any | interface or `Any` reference needs object |
+| boxes reflective/Java boundary | reflection, JNI, and Java callers see a boxed object |
+| collection boxing | consequence of generic storage (`List<UserId>` ≈ `List<T>`) |
+| @JvmExposeBoxed | 🧪 experimental (`-Xjvm-expose-boxed`) — generates a named boxed API for Java callers |
 | use cases | type-safe IDs, units, validated tiny wrappers |
 | Java interop | mangling and box helpers require API design |
 
@@ -881,7 +893,7 @@ class User private constructor() {
 - class delegation: compiler forwards interface members to delegate
 - trap: delegate internal calls call delegate methods, not wrapper overrides
 - property delegation: getValue/setValue with receiver and KProperty
-- lazy modes: SYNCHRONIZED locks, PUBLICATION may run multiple initializers, NONE no safety
+- lazy modes: `SYNCHRONIZED` is the **default** — the `Lazy` instance itself is the lock; a failed initialiser (exception) is **retried** on the next access; `PUBLICATION` may run several initialisers concurrently but publishes only one value (no retry guarantee); `NONE` has no thread safety and requires caller confinement (e.g. main-thread only)
 - observable/vetoable: after vs before assignment
 - map delegation: property name to key
 - provideDelegate: declaration-time validation hook
@@ -892,7 +904,7 @@ class User private constructor() {
 | class delegation | compiler forwards interface members to delegate |
 | trap | delegate internal calls call delegate methods, not wrapper overrides |
 | property delegation | getValue/setValue with receiver and KProperty |
-| lazy modes | SYNCHRONIZED locks, PUBLICATION may run multiple initializers, NONE no safety |
+| lazy modes | `SYNCHRONIZED` is the **default** (the `Lazy` is its own lock; failed init is retried); `PUBLICATION` may run several initialisers but publishes one; `NONE` requires caller confinement |
 | observable/vetoable | after vs before assignment |
 | map delegation | property name to key |
 | provideDelegate | declaration-time validation hook |
@@ -1518,29 +1530,30 @@ class Args(val b: Bundle) {
 
 ### 🏗️ How it works internally
 - targets: @field, @get, @param, @set, @setparam choose JVM element
-- default target: depends on annotation allowed targets and can surprise
-- Hilt/Room/Moshi/Gson: processors and reflection inspect different elements
+- default target: Kotlin places annotations on the element that matches the annotation's own `@Target`; a property backed by a field will receive `@SerializedName` on the field automatically if the annotation allows only `FIELD` — explicit `@field:` is a clarity or override choice, not always required
+- Kotlin 2.4 behaviour: the `@all:` propagation target can broadcast to all applicable elements; default placement rules are documented and should be verified when migrating from older versions
+- Hilt/Room/Moshi/Gson: processors and reflection inspect different elements; verify with decompiled output
 - retention: source/binary/runtime controls visibility
 - KSP vs KAPT: symbol vs stub exposure differs
-- broken example: Gson often needs @field:SerializedName
-- fix: choose target from library docs
 
 ### Mechanics table
 | Mechanic | What to remember |
 |---|---|
 | targets | @field, @get, @param, @set, @setparam choose JVM element |
-| default target | depends on annotation allowed targets and can surprise |
-| Hilt/Room/Moshi/Gson | processors and reflection inspect different elements |
+| default target | Kotlin places an annotation on the element matching its own `@Target`; `@SerializedName` targets `FIELD` so a backed property receives it on the field without `@field:` — explicit use-site targets are for clarity or conflict resolution |
+| Kotlin 2.4 | `@all:` propagates to all applicable elements; verify default-placement rules after Kotlin upgrades |
+| Hilt/Room/Moshi/Gson | processors and reflection inspect different elements; verify with decompiled output |
 | retention | source/binary/runtime controls visibility |
 | KSP vs KAPT | symbol vs stub exposure differs |
-| broken example | Gson often needs @field:SerializedName |
-| fix | choose target from library docs |
 
 ### Example
 ```kotlin
-// Gson-style field reflection:
+// SerializedName's @Target is FIELD, so a backed property receives it on the field
+// automatically — the explicit @field: here adds clarity but is not required:
 data class ApiUser(@field:SerializedName("user_name") val name: String)
-// Moshi code gen commonly works with property/parameter metadata:
+// For a processor that reads constructor-parameter metadata, @param: is correct:
+data class InjectedUser(@param:MyInject val repo: Repo)
+// Moshi code gen reads property/parameter metadata via KSP:
 @JsonClass(generateAdapter = true)
 data class MoshiUser(@Json(name = "user_name") val name: String)
 ```
@@ -1610,10 +1623,10 @@ data class MoshiUser(@Json(name = "user_name") val name: String)
 - Android release builds are transformed by D8/R8, so source shape and final dex shape must both be understood.
 
 ### 🏗️ How it works internally
-- ::class: KClass handle
-- ::class.java: Java Class literal
+- `Foo::class`: produces a `KClass<Foo>` — lightweight, no `kotlin-reflect` needed; backed by `Class.forName` + `Reflection.getOrCreateKotlinClass` wrapper
+- `Foo::class.java`: produces the `Class<Foo>` directly — cheapest literal, no Kotlin metadata overhead
 - kotlin-reflect: needed for rich member/constructor introspection, not simple class literals
-- metadata: Kotlin @Metadata stores language info
+- metadata: Kotlin @Metadata annotation on every class stores language info; `kotlin-reflect` parses it at runtime
 - R8: reflection may need keep rules and blocks shrinking
 - codegen: Room/Hilt/Moshi/kotlinx.serialization avoid runtime scanning
 - startup: reflection triggers class loading and metadata parsing
@@ -1621,10 +1634,10 @@ data class MoshiUser(@Json(name = "user_name") val name: String)
 ### Mechanics table
 | Mechanic | What to remember |
 |---|---|
-|  | :class: KClass handle |
-|  | :class.java: Java Class literal |
+| `Foo::class` | `KClass<Foo>` — lightweight; no `kotlin-reflect` needed for basic use |
+| `Foo::class.java` | `Class<Foo>` — cheapest literal; no Kotlin metadata overhead |
 | kotlin-reflect | needed for rich member/constructor introspection, not simple class literals |
-| metadata | Kotlin @Metadata stores language info |
+| metadata | `@Metadata` annotation on every class; `kotlin-reflect` parses it at runtime |
 | R8 | reflection may need keep rules and blocks shrinking |
 | codegen | Room/Hilt/Moshi/kotlinx.serialization avoid runtime scanning |
 | startup | reflection triggers class loading and metadata parsing |
@@ -1704,7 +1717,7 @@ val cls: Class<DetailActivity> = DetailActivity::class.java // cheap class liter
 - @JvmStatic: adds static bridge for object/companion
 - @JvmField: exposes field when allowed
 - @Throws: writes checked exception declarations for Java
-- interface defaults: Kotlin 2.2 changed default-method generation options
+- interface defaults: `-jvm-default=enable` (current default since Kotlin 2.2+) emits real JVM default methods; `no-compatibility` removes the legacy `DefaultImpls` bridge class entirely; `disable` is legacy-only and should be migrated away from
 - pitfalls: internal is not JVM private, Java can pass null, Companion access visible
 
 ### Mechanics table
@@ -1715,7 +1728,7 @@ val cls: Class<DetailActivity> = DetailActivity::class.java // cheap class liter
 | @JvmStatic | adds static bridge for object/companion |
 | @JvmField | exposes field when allowed |
 | @Throws | writes checked exception declarations for Java |
-| interface defaults | Kotlin 2.2 changed default-method generation options |
+| interface defaults | `-jvm-default=enable` (current default): real JVM default methods; `no-compatibility`: removes `DefaultImpls` bridge; `disable`: legacy only |
 | pitfalls | internal is not JVM private, Java can pass null, Companion access visible |
 
 ### Example
@@ -1889,7 +1902,7 @@ suspend fun load(): Result<User> = try {
 - syntax: `context(users: UserService) fun outputMessage(...)`
 - call site: `context(users) { outputMessage(...) }`
 - resolution: type-based and ambiguity is an error
-- explicit args: `-Xexplicit-context-arguments` for explicit context arguments
+- enable flag: `-Xcontext-parameters` in `freeCompilerArgs` (Kotlin 2.2+; beta in 2.2.x; stabilised in 2.4)
 - restrictions: no constructors, no backing fields/initializers/delegation on context properties
 - use: scoped DSL capabilities, not DI container replacement
 
@@ -1900,7 +1913,7 @@ suspend fun load(): Result<User> = try {
 | syntax | `context(users: UserService) fun outputMessage(...)` |
 | call site | `context(users) { outputMessage(...) }` |
 | resolution | type-based and ambiguity is an error |
-| explicit args | `-Xexplicit-context-arguments` for explicit context arguments |
+| enable flag | `-Xcontext-parameters` in `freeCompilerArgs` (Kotlin 2.2+; beta in 2.2.x; stabilised in 2.4) |
 | restrictions | no constructors, no backing fields/initializers/delegation on context properties |
 | use | scoped DSL capabilities, not DI container replacement |
 
@@ -1949,7 +1962,7 @@ context(auditLog) { save(profile) }
 - [ ] syntax has an explicit test, bytecode check, or code review note.
 - [ ] call site has an explicit test, bytecode check, or code review note.
 - [ ] resolution has an explicit test, bytecode check, or code review note.
-- [ ] explicit args has an explicit test, bytecode check, or code review note.
+- [ ] enable flag has an explicit test, bytecode check, or code review note.
 - [ ] restrictions has an explicit test, bytecode check, or code review note.
 - [ ] Nullability, boxing, lifecycle, and Java interop are considered.
 - [ ] Public API behavior is documented without promising implementation details.
@@ -2147,7 +2160,7 @@ data class UserDto(val id: String)
 | If you remember one thing | It prevents |
 |---|---|
 | Extensions are static | Fake-polymorphism bugs |
-| Value classes box in nullable/generic/interface/collection positions | False zero-allocation claims |
+| Value classes box in nullable/generic/interface/collection/reflective/Java-boundary positions | False zero-allocation claims |
 | `runCatching` catches `CancellationException` | Broken coroutine cancellation |
 | `const val` is inlined into callers | Binary compatibility surprises |
 | KSP sees Kotlin symbols; KAPT sees Java stubs | Processor migration mistakes |
@@ -2170,7 +2183,7 @@ data class UserDto(val id: String)
 
 **End-to-end: calling a Kotlin function from Java.** Java calls the JVM method name, not the Kotlin source abstraction. If the Kotlin parameter is non-null, the method begins with `Intrinsics.checkNotNullParameter`. If the function has defaults, Java normally cannot use them unless `@JvmOverloads` generated overloads; Kotlin callers may use a synthetic `$default` method with bit masks. R8 may inline or remove those methods in release if no reflective/Java boundary keeps them.
 
-**End-to-end: evaluating `list.filter { }.map { }` in Kotlin source.** The compiler resolves inline extension functions, substitutes their loop bodies at the call site where possible, and emits bytecode that creates destination `ArrayList`s. The lambda body may be inlined, but the output lists are still real allocations. D8 converts bytecode to dex; R8 may optimize simple cases, but it does not promise general collection pipeline fusion.
+**End-to-end: evaluating `list.filter { }.map { }` in Kotlin source.** The compiler resolves inline extension functions, substitutes their loop bodies at the call site where possible, and emits bytecode that creates destination `ArrayList`s. The lambda body may be inlined, but the output lists are still real allocations. In a debug build, D8 converts bytecode to dex without optimisation; in a release build, R8 runs a single combined pass (desugar + shrink + obfuscate + optimise) that may simplify simple pipelines, but does not promise general collection-pipeline fusion.
 
 ---
 
@@ -2178,16 +2191,16 @@ data class UserDto(val id: String)
 
 | Component | Pattern | Why it qualifies | Participants |
 |---|---|---|---|
-| `object` declaration | **Singleton** ✅ | JVM class initialization creates one process-local `INSTANCE`. | Singleton = generated object class; access point = `INSTANCE`; owner = class loader. See [Singleton](../android-design-patterns/03-creational-patterns.md#singleton-pattern). |
-| Companion factory | **Static Factory** ✅, not GoF Factory Method | Caller asks a named factory function instead of calling a public constructor. | Product = enclosing class; Creator = companion object; dependency direction = callers depend on factory API. See [Factory](../android-design-patterns/03-creational-patterns.md#factory-pattern). |
-| Class delegation `by` | **Decorator / Proxy** 🟡 | Wrapper implements the same interface and forwards to a delegate, optionally overriding selected behavior. | Component = interface; ConcreteComponent = delegate; Decorator = delegating class; trap = delegate self-calls do not dispatch to decorator. See [Decorator](../android-design-patterns/04-structural-patterns.md#decorator-pattern). |
+| `object` declaration | **Singleton** ✅ | JVM class initialization creates one process-local `INSTANCE`. | Singleton = generated object class; access point = `INSTANCE`; owner = class loader. See [Singleton](../android-design-patterns/03-creational-patterns.md#singleton). |
+| Companion factory | **Static Factory** ✅, not GoF Factory Method | Caller asks a named factory function instead of calling a public constructor. | Product = enclosing class; Creator = companion object; dependency direction = callers depend on factory API. See [Factory](../android-design-patterns/03-creational-patterns.md#simple-static-factory). |
+| Class delegation `by` | **Decorator / Proxy** 🟡 | Wrapper implements the same interface and forwards to a delegate, optionally overriding selected behavior. | Component = interface; ConcreteComponent = delegate; Decorator = delegating class; trap = delegate self-calls do not dispatch to decorator. See [Decorator](../android-design-patterns/04-structural-patterns.md#decorator). |
 | Property delegates | **Proxy** 🟡 | Access to a property is mediated by `getValue`/`setValue`. | Subject = property contract; Proxy = delegate object; Client = generated accessor; Real state = delegate/backing store. |
 | `lazy` delegate | **Virtual Proxy** ✅ | Expensive value is created only on first access. | Proxy = `Lazy<T>`; RealSubject = initialized value; Client = property getter. |
-| Higher-order functions / lambdas | **Strategy / Command** ✅ | Behavior is passed as an object/function and invoked later or inside an algorithm. | Strategy/Command = lambda; Context = caller such as `map` or retry loop; Receiver = captured service/object. See [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy-pattern). |
-| Sealed UI state | **State** 🟡 | A closed hierarchy represents possible states; rendering dispatches by `when`. | Context = screen; States = sealed subtypes; transition owner = ViewModel/reducer. See [State](../android-design-patterns/05-behavioral-patterns.md#state-pattern). |
+| Higher-order functions / lambdas | **Strategy / Command** ✅ | Behavior is passed as an object/function and invoked later or inside an algorithm. | Strategy/Command = lambda; Context = caller such as `map` or retry loop; Receiver = captured service/object. See [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy). |
+| Sealed UI state | **State** 🟡 | A closed hierarchy represents possible states; rendering dispatches by `when`. | Context = screen; States = sealed subtypes; transition owner = ViewModel/reducer. See [State](../android-design-patterns/05-behavioral-patterns.md#state). |
 | `when` over sealed hierarchy | **Visitor-like** 🟡 | Operation is external to variants and must handle every known subtype, but no double-dispatch visitor object exists. | Elements = sealed subtypes; Visitor operation = `when`; compiler = exhaustiveness checker. |
 | Annotation processors / KSP | **Builder / Abstract Factory** 🟡 | Processors generate factories/adapters from declarations. | Abstract product = adapter/factory API; Concrete product = generated class; Creator = processor. |
-| `Result` / sealed error | **Result Object / Null Object** 🟡 | Success/failure is represented as a value instead of exceptional control flow. | Client = use case; Product = `Result` or sealed subtype; Handler = caller's `when`/recovery logic. |
+| `Result` / sealed error | **Result Object / Either-style outcome / discriminated union** 🟡 | Success/failure is represented as a typed value instead of exceptional control flow; callers must discriminate the cases explicitly. | Client = use case; Product = `Result` or sealed subtype; Handler = caller's `when`/recovery logic. |
 
 ```mermaid
 classDiagram
@@ -2233,8 +2246,8 @@ classDiagram
 - [ ] **Hard rule:** Rethrow `CancellationException` from every broad `catch`, `runCatching`, or `Result` wrapper used in suspend/coroutine code.
 - [ ] **Hard rule:** Do not use `!!` in domain or UI logic unless the invariant is proven locally and a crash is the intended failure mode.
 - [ ] **Hard rule:** Never store `Activity`, `Fragment`, `View`, or view binding references in `object`, companion, or process-wide singleton state.
-- [ ] **Hard rule:** Use explicit annotation use-site targets (`@field:`, `@get:`, `@param:`) for Hilt, Room, Moshi, Gson, and Java-reflection boundaries.
-- [ ] **Hard rule:** Do not claim a `@JvmInline value class` is allocation-free when it is nullable, generic, interface-typed, reflected, or stored in collections.
+- [ ] **Hard rule:** Know the default annotation placement rules; add explicit use-site targets (`@field:`, `@get:`, `@param:`, `@set:`) when a processor or reflection API reads a specific element that differs from the default, or for explicit clarity at public boundaries.
+- [ ] **Hard rule:** Do not claim a `@JvmInline value class` is allocation-free when it is nullable, generic, interface-typed, reflected, crosses a Java/JNI boundary, or is stored in collections.
 - [ ] **Hard rule:** Avoid broad `@Keep`; prefer generated adapters, narrow keep rules, and release-build shrinker tests.
 - [ ] **Hard rule:** Do not expose experimental context-parameter APIs in stable app/library ABI without an explicit opt-in and migration plan.
 - [ ] **Judgement call:** Prefer KSP over KAPT when the library supports it, but validate generated code and incremental build behavior after migration.

@@ -1642,6 +1642,7 @@ UI needs current state, events need delivery semantics, repositories may need sh
 | Current value? | Required initial `value` | replay cache only if configured |
 | Replay | latest one | `replay` values |
 | Conflation | strong equality via `Any.equals` | no automatic distinct |
+| Emit suspends? | **Never** — `value` setter is not a suspend function; `emit()` completes immediately (equal values are dropped, different values are published synchronously) | Yes if all subscribers are full and `onBufferOverflow = SUSPEND`; `tryEmit` never suspends |
 | Buffer | no extra beyond latest | `replay + extraBufferCapacity` |
 | Implementation note | lock; O(1) subscriber add; O(N) update | lock; O(1) subscriber add; O(N) emit |
 

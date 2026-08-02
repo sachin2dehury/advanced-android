@@ -590,7 +590,7 @@ suspend fun requestIntegrity(nonceFromServer: String): String {
 ```
 
 ⚠️ **Caveats & gotchas**
-- SafetyNet Attestation is 🔴 migrated/deprecated; use Play Integrity.
+- SafetyNet Attestation API was fully shut down January 31, 2025 🔴; use Play Integrity exclusively.
 - Verify tokens and nonce on your server; never unlock value based only on client code.
 - Root/emulator detection is bypassable; collect telemetry before enforcement.
 - APK Signature Scheme v3 signing lineage helps updates/key rotation; it does not prevent reverse engineering.

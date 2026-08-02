@@ -553,7 +553,7 @@ The design is driven by the five forces from chapter 00: memory pressure, frame 
 
 ### 🏗️ How it works internally
 - Foreground service types mandatory API 34+
-- startForeground timing and ForegroundServiceStartNotAllowedException
+- `startForeground()` must be called within 5 s of service start or the system throws `ForegroundServiceStartNotAllowedException`
 - API 35 dataSync/mediaProcessing time limits 6 hours per 24h while backgrounded and Service.onTimeout
 - decision table WorkManager vs FGS vs JobScheduler vs AlarmManager vs ViewModel coroutine
 

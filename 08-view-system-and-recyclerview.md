@@ -201,8 +201,8 @@ override fun onTouchEvent(e: MotionEvent): Boolean { if(e.action==ACTION_DOWN) p
 - findViewById solved ID lookup but caused casts, nulls, and boilerplate.
 - View Binding generates *Binding classes, handles include/merge, and is the recommended View-era default.
 - Fragment binding leak pattern: keep _binding nullable and clear it in onDestroyView.
-- Data Binding uses <layout>, expressions, BindingAdapter, two-way binding; Google now generally discourages new use due to build cost, opaque errors, and XML logic.
-- Kotlin synthetics are removed/deprecated legacy; Compose removes lookup by making UI a function of state.
+- 🔵 Data Binding uses <layout>, expressions, BindingAdapter, two-way binding; Google now generally discourages new use due to KAPT build cost, opaque errors, and logic in XML.
+- 🔴 Kotlin synthetics are removed; Compose removes lookup by making UI a function of state.
 - The main thread owns the mutable View tree; violating thread confinement causes undefined UI behavior.
 - Invalidation and layout requests schedule traversals through ViewRootImpl and Choreographer.
 - Reuse systems are only correct if binding/state reset is complete and immutable snapshots are respected.
@@ -1693,6 +1693,8 @@ flowchart LR
 
 | Component | Pattern | Why it qualifies | Participants |
 |---|---|---|---|
+| `View` / `ViewGroup` | [Composite](../android-design-patterns/04-structural-patterns.md#composite) ✅ | A single View and a ViewGroup containing children are treated uniformly by traversal. | Component = `View`; Composite = `ViewGroup`; Leaf = non-container View; Client = `ViewRootImpl` traversal. |
+| Touch dispatch | [Chain of Responsibility](../android-design-patterns/05-behavioral-patterns.md#chain-of-responsibility) ✅ | `dispatchTouchEvent` passes the event down the tree; each node may handle or pass it along; `onTouchEvent` bubbles up when unhandled; `onInterceptTouchEvent` lets a ViewGroup claim events early. | Handlers = View/ViewGroup chain; request = `MotionEvent`; sender = `ViewRootImpl`; escape hatch = `requestDisallowInterceptTouchEvent`. |
 | View lifecycle hooks | [Template Method](../android-design-patterns/05-behavioral-patterns.md#template-method) ✅ | Framework owns traversal and calls overridable hooks. | Algorithm = `ViewRootImpl` traversal; Hooks = `onMeasure`, `onLayout`, `onDraw`; Concrete = custom View. |
 | `MeasureSpec` handling | [Protocol Object](../android-design-patterns/01-oop-concepts.md) 🟡 | Packed ints encode a parent-child sizing protocol; not a GoF pattern. | Sender = parent ViewGroup; Message = `MeasureSpec`; Receiver = child View. |
 | `LayoutManager` | [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy) ✅ | RecyclerView delegates item positioning/recycling policy to interchangeable layout algorithms. | Context = `RecyclerView`; Strategy = `LayoutManager`; Concrete = Linear/Grid/Staggered/custom. |

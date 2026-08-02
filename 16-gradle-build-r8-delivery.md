@@ -369,6 +369,8 @@ ksp {
 ### Internals
 Source sets merge from broad to specific: `main`, flavors, build type, then full variant. Resources override by priority; manifests merge with tools markers. `matchingFallbacks` and `missingDimensionStrategy` guide variant-aware dependency selection. Modern AGP requires `buildFeatures.buildConfig = true` if you use `BuildConfig`.
 
+`android.nonTransitiveRClass = true` is the AGP default: each module's `R` class contains only resources declared in that module, not transitive dependencies. This reduces compile-classpath coupling, narrows resource-merge scope, and avoids name collisions across modules.
+
 ```kotlin
 android {
     buildFeatures { buildConfig = true }

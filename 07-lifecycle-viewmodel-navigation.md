@@ -463,8 +463,12 @@ val state: StateFlow<UiState> = repo.flow.stateIn(viewModelScope, SharingStarted
 
 ### Example
 ```kotlin
-val backStack = rememberNavBackStack(Home); NavDisplay(backStack = backStack, onBack = { backStack.removeLastOrNull() }, entryProvider = { key -> NavEntry(key) { Screen(key) } })
+val backStack = rememberNavBackStack(Home)
+val entries = backStack.rememberDecoratedEntries { key -> NavEntry(key) { Screen(key) } }
+NavDisplay(entries = entries, onBack = { backStack.removeLastOrNull() })
 ```
+
+> 🟡 *Verify against the current Nav3 release notes.*
 
 ### ⚠️ Caveats & gotchas
 - Rotation success does not prove process-death safety.

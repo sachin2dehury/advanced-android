@@ -352,9 +352,9 @@ A component can click correctly while padding, contrast, RTL, typography, icon a
 ### Tooling landscape
 | Tool | Runs where | Strength | Caveat |
 |---|---|---|---|
-| Compose Preview Screenshot Testing | host-side `screenshotTest` | official preview-based IDE/Gradle flow | 🧪 experimental/alpha; Android projects only |
-| Paparazzi | JVM via LayoutLib | no emulator, very fast | fonts/API/LayoutLib differences |
-| Roborazzi | Robolectric-based JVM | Compose/View screenshots, accessibility options | shadow/rendering fidelity |
+| Compose Preview Screenshot Testing | host-side `screenshotTest` | official (Google) preview-based IDE/Gradle flow | 🧪 experimental/alpha; Android projects only |
+| Paparazzi | JVM via LayoutLib | no emulator, very fast | community project (CashApp/Square); fonts/API/LayoutLib differences |
+| Roborazzi | Robolectric-based JVM | Compose/View screenshots, accessibility options | community project; shadow/rendering fidelity |
 | Shot / Facebook screenshot-tests | device/emulator | real renderer | slower/flakier |
 
 Official Compose Preview Screenshot Testing uses `@PreviewTest`, the `screenshotTest` source set, `update{Variant}ScreenshotTest`, `validate{Variant}ScreenshotTest`, and HTML diff reports. Golden images need review workflow and deterministic environment.
@@ -1502,6 +1502,353 @@ fun aNewsResource(
 
 ---
 
+## Worked feature spine: one screen, five tests
+
+> A mature strategy is clearest when the same feature is tested at every layer. This Bookmarks feature has a Compose screen, ViewModel, repository, Room DAO, and Retrofit API. Each test buys different confidence; duplicated assertions are a smell.
+
+```mermaid
+flowchart LR
+  UI[BookmarksScreen] --> VM[BookmarksViewModel]
+  VM --> Repo[BookmarksRepository]
+  Repo --> Dao[BookmarkDao]
+  Repo --> Api[BookmarksApi]
+  Api --> Server[MockWebServer / backend]
+```
+
+```kotlin
+data class BookmarkEntity(@PrimaryKey val id: String, val title: String, val updatedAtMillis: Long)
+data class BookmarkDto(val id: String, val title: String, val updatedAtMillis: Long)
+data class Bookmark(val id: String, val title: String)
+
+@Dao
+interface BookmarkDao {
+    @Query("SELECT * FROM bookmarks ORDER BY updatedAtMillis DESC")
+    fun observeBookmarks(): Flow<List<BookmarkEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(items: List<BookmarkEntity>)
+}
+
+interface BookmarksApi { @GET("/v1/bookmarks") suspend fun bookmarks(): List<BookmarkDto> }
+
+class BookmarksRepository(
+    private val dao: BookmarkDao,
+    private val api: BookmarksApi,
+    private val io: CoroutineDispatcher,
+) {
+    fun observeBookmarks(): Flow<List<Bookmark>> = dao.observeBookmarks()
+        .map { rows -> rows.map { Bookmark(it.id, it.title) } }
+
+    suspend fun refresh() = withContext(io) {
+        dao.upsertAll(api.bookmarks().map { BookmarkEntity(it.id, it.title, it.updatedAtMillis) })
+    }
+}
+
+sealed interface BookmarksUiState {
+    data object Loading : BookmarksUiState
+    data class Content(val items: List<Bookmark>) : BookmarksUiState
+    data class Error(val message: String) : BookmarksUiState
+}
+```
+
+### Test 1 — ViewModel unit test with MainDispatcherRule + Turbine
+
+```kotlin
+@OptIn(ExperimentalCoroutinesApi::class)
+class BookmarksViewModelTest {
+    @get:Rule val main = MainDispatcherRule()
+
+    private class FakeRepository : BookmarksRepositoryContract {
+        val rows = MutableStateFlow<List<Bookmark>>(emptyList())
+        var refreshCalls = 0
+        var refreshFailure: Throwable? = null
+        override fun observeBookmarks(): Flow<List<Bookmark>> = rows
+        override suspend fun refresh() { refreshCalls++; refreshFailure?.let { throw it } }
+    }
+
+    @Test fun emitsLoadingThenContentAndRefreshes() = runTest {
+        val repo = FakeRepository()
+        val vm = BookmarksViewModel(repo, StandardTestDispatcher(testScheduler))
+
+        vm.uiState.test {
+            assertThat(awaitItem()).isEqualTo(BookmarksUiState.Loading)
+            repo.rows.value = listOf(Bookmark("r8", "R8 analyzer"))
+            assertThat(awaitItem()).isEqualTo(BookmarksUiState.Content(listOf(Bookmark("r8", "R8 analyzer"))))
+            vm.refresh()
+            advanceUntilIdle()
+            assertThat(repo.refreshCalls).isEqualTo(1)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+}
+```
+
+**What this proves:** ViewModel state mapping, initial state, refresh trigger, virtual-time ownership. It does **not** prove SQL, Retrofit, or pixels.
+
+### Test 2 — Repository test with fake DAO and fake API
+
+```kotlin
+class FakeBookmarkDao : BookmarkDao {
+    val rows = MutableStateFlow<List<BookmarkEntity>>(emptyList())
+    override fun observeBookmarks(): Flow<List<BookmarkEntity>> = rows
+    override suspend fun upsertAll(items: List<BookmarkEntity>) { rows.value = items }
+}
+
+class FakeBookmarksApi(private val result: List<BookmarkDto>) : BookmarksApi {
+    override suspend fun bookmarks(): List<BookmarkDto> = result
+}
+
+@Test fun refreshStoresRemoteBookmarksInDao() = runTest {
+    val dao = FakeBookmarkDao()
+    val api = FakeBookmarksApi(listOf(BookmarkDto("r8", "R8 analyzer", 20)))
+    val repo = BookmarksRepository(dao, api, StandardTestDispatcher(testScheduler))
+
+    repo.refresh()
+    advanceUntilIdle()
+
+    assertThat(dao.rows.value).containsExactly(BookmarkEntity("r8", "R8 analyzer", 20))
+}
+```
+
+**What this proves:** repository orchestration and mapping. It intentionally avoids Room because SQL correctness belongs in the DAO test.
+
+### Test 3 — DAO test with in-memory Room
+
+```kotlin
+@RunWith(AndroidJUnit4::class)
+class BookmarkDaoTest {
+    private lateinit var db: AppDatabase
+    private lateinit var dao: BookmarkDao
+
+    @Before fun createDb() {
+        db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        dao = db.bookmarkDao()
+    }
+
+    @After fun closeDb() = db.close()
+
+    @Test fun observeBookmarksOrdersNewestFirstAndReplacesById() = runTest {
+        dao.upsertAll(listOf(
+            BookmarkEntity("old", "Old", 1),
+            BookmarkEntity("new", "New", 2),
+        ))
+        dao.upsertAll(listOf(BookmarkEntity("old", "Old updated", 3)))
+
+        dao.observeBookmarks().test {
+            val rows = awaitItem()
+            assertThat(rows.map { it.id }).containsExactly("old", "new").inOrder()
+            assertThat(rows.first().title).isEqualTo("Old updated")
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+}
+```
+
+**What this proves:** generated DAO, SQL ordering, conflict replacement, and Room invalidation. It does not prove network refresh.
+
+### Test 4 — API test with MockWebServer
+
+```kotlin
+class BookmarksApiTest {
+    private val server = MockWebServer()
+
+    @After fun tearDown() = server.shutdown()
+
+    @Test fun parsesBookmarksAndSendsAuthHeader() = runTest {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""
+            [{"id":"r8","title":"R8 analyzer","updatedAtMillis":20}]
+        """.trimIndent()))
+
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            chain.proceed(chain.request().newBuilder().header("Authorization", "Bearer test").build())
+        }.build()
+        val api = Retrofit.Builder()
+            .baseUrl(server.url("/"))
+            .client(client)
+            .addConverterFactory(MoshiConverterFactory.create())
+            .build()
+            .create(BookmarksApi::class.java)
+
+        assertThat(api.bookmarks().single().title).isEqualTo("R8 analyzer")
+        val request = server.takeRequest()
+        assertThat(request.path).isEqualTo("/v1/bookmarks")
+        assertThat(request.getHeader("Authorization")).isEqualTo("Bearer test")
+    }
+}
+```
+
+**What this proves:** Retrofit path, OkHttp interceptor, converter, and request shape. It does not prove production DNS, TLS, CDN, or backend data.
+
+### Test 5 — Compose UI test
+
+```kotlin
+@get:Rule val compose = createComposeRule()
+
+@Test fun bookmarksScreenShowsContentAndRefreshAction() {
+    var refreshCalls = 0
+    compose.setContent {
+        BookmarksScreen(
+            state = BookmarksUiState.Content(listOf(Bookmark("r8", "R8 analyzer"))),
+            onRefresh = { refreshCalls++ },
+        )
+    }
+
+    compose.onNodeWithText("R8 analyzer").assertIsDisplayed()
+    compose.onNodeWithContentDescription("Refresh bookmarks").performClick()
+    assertThat(refreshCalls).isEqualTo(1)
+}
+```
+
+| Layer | Test style | Proves | Does not prove |
+|---|---|---|---|
+| ViewModel | JVM + Turbine | state/coroutine behavior | SQL/HTTP/UI pixels |
+| Repository | fakes | orchestration/mapping | SQL syntax |
+| DAO | Room in-memory | generated SQL/invalidation | network |
+| API | MockWebServer | path/headers/converters | real internet |
+| Compose | semantics | user-visible behavior | repository correctness |
+
+---
+
+## Test doubles, decided: fake vs mock vs stub vs spy vs real
+
+| Collaborator | Prefer | Why | Example |
+|---|---|---|---|
+| repository feeding UI state | fake | state stream is the contract | `MutableStateFlow` fake |
+| analytics logger | mock | outbound call is the contract | verify event name/properties |
+| Retrofit API | real Retrofit + MockWebServer | request/converter behavior matters | assert `RecordedRequest` |
+| Room DAO | real Room | generated SQL matters | in-memory database |
+| clock | fake | deterministic time | `Clock.fixed(...)` |
+| random/UUID | stub/fake | deterministic IDs | `FakeIdGenerator` |
+| image loader | fake | avoid network/bitmaps | static painter |
+| WorkManager | real test WorkManager | constraints and state matter | `WorkManagerTestInitHelper` |
+| legacy static singleton | temporary static mock | no seam exists | migrate to injected seam |
+
+```kotlin
+@Test fun brittleMockTest() = runTest {
+    val repo = mockk<BookmarksRepositoryContract>()
+    every { repo.observeBookmarks() } returns flowOf(listOf(Bookmark("r8", "R8")))
+    coEvery { repo.refresh() } returns Unit
+    val vm = BookmarksViewModel(repo, StandardTestDispatcher(testScheduler))
+    vm.refresh(); advanceUntilIdle()
+    coVerify(exactly = 1) { repo.refresh() } // brittle: call count is not user behavior
+}
+
+@Test fun robustFakeTest() = runTest {
+    val repo = FakeBookmarksRepository()
+    val vm = BookmarksViewModel(repo, StandardTestDispatcher(testScheduler))
+    vm.uiState.test {
+        repo.rows.value = listOf(Bookmark("r8", "R8"))
+        assertThat(awaitItem()).isAnyOf(BookmarksUiState.Loading, BookmarksUiState.Content(listOf(Bookmark("r8", "R8"))))
+        cancelAndIgnoreRemainingEvents()
+    }
+}
+```
+
+---
+## Operational playbooks added after the feature spine
+
+### Robolectric internals: shadow mechanism precisely
+| Mechanism | What happens | Divergence risk |
+|---|---|---|
+| sandbox classloader | Robolectric loads instrumented Android/framework classes through a sandbox | classloading differs from device boot classpath |
+| `@Implements` | shadow class declares which Android class it shadows | shadow coverage may be partial |
+| `@Implementation` | method body used instead of framework/native behavior | native/system behavior may be approximated |
+| `@Config(sdk=)` | selects an `android-all` SDK jar and behavior set | one SDK pass does not prove all devices |
+| shadow state | JVM objects store framework-like state | no real system_server/Binder/GPU |
+
+A classic false confidence case is notification, permission, graphics, or WebView behavior: Robolectric may model the public API enough for unit logic, but the real device path crosses Binder services, OEM code, GPU renderer, or package manager state. Use Robolectric for medium tests and keep device smoke tests for platform truth.
+
+### Espresso synchronization engine: practical model
+| Step | Engine behavior | Your responsibility |
+|---|---|---|
+| 1 | wait for main looper idle | do not block main thread |
+| 2 | query registered `IdlingResource`s | register real async sources if needed |
+| 3 | resolve matcher in View hierarchy | make matchers unique and visible |
+| 4 | execute `ViewAction` on main thread | satisfy action constraints |
+| 5 | wait again before assertion | expose post-action async work |
+
+Coroutines are invisible because a coroutine scheduled on `Dispatchers.IO` or a custom dispatcher is not automatically represented as an Espresso idling resource. Prefer injecting test dispatchers and fakes for app-owned async work. Use `CountingIdlingResource` when you genuinely cross a real async boundary that the UI test must observe, such as a debug-wrapped repository load.
+
+### Hard-things code snippets
+```kotlin
+@Test fun notificationPermissionDialog() {
+    assumeTrue(Build.VERSION.SDK_INT >= 33)
+    ActivityScenario.launch(MainActivity::class.java)
+    onView(withText("Enable notifications")).perform(click())
+    UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+        .findObject(UiSelector().textMatches("(?i)Allow"))
+        .click()
+    onView(withText("Notifications enabled")).check(matches(isDisplayed()))
+}
+
+@Test fun savedStateHandleRestoresSelectedTopic() {
+    val handle = SavedStateHandle(mapOf("topicId" to "android"))
+    val vm = TopicViewModel(handle, fakeRepository)
+    vm.selectTopic("gradle")
+    val restored = TopicViewModel(SavedStateHandle(mapOf("topicId" to handle["topicId"])), fakeRepository)
+    assertThat(restored.state.value.selectedTopicId).isEqualTo("gradle")
+}
+
+@Test fun tokenRefresh401ThenRetry() = runTest {
+    server.enqueue(MockResponse().setResponseCode(401))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("{\"access_token\":\"new\"}"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("[]"))
+    api.news()
+    assertThat(server.takeRequest().getHeader("Authorization")).isEqualTo("Bearer old")
+    assertThat(server.takeRequest().path).isEqualTo("/oauth/token")
+    assertThat(server.takeRequest().getHeader("Authorization")).isEqualTo("Bearer new")
+}
+```
+
+### Flaky-test symptom table
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| fails only in CI | resource starvation/timing | collect artifacts, reduce parallelism, remove sleeps |
+| passes alone, fails in suite | shared state/order dependency | fresh DB/DataStore/fakes; randomize order |
+| Compose node sometimes missing | async state not controlled | fake data, `waitForIdle`, semantics dump |
+| Espresso races network | missing idling/fake | inject fake or CountingIdlingResource |
+| coroutine test timeout | dispatcher leakage | inject shared `TestCoroutineScheduler` |
+| screenshot tiny diffs | fonts/AA/API/density | pin renderer, review threshold |
+| E2E login flakes | shared backend account | seeded unique data or hermetic fake |
+| WorkManager stuck | constraints/delay unmet | `TestDriver` |
+| permission test flakes | system dialog text/device | UiAutomator selector + API assumptions |
+| singleton state leak | un-reset global | reset rule or remove singleton |
+
+**Quarantine strategy:** quarantine only with owner, linked issue, failure artifacts, flake rate, and expiry date. Re-run suspected flakes 30–100 times on the same device/runner to estimate rate; do not hide them behind infinite retries.
+
+### Screenshot operations and CI budgets
+| Topic | Recommendation |
+|---|---|
+| golden storage | checked in near screenshot tests or owned snapshot directory |
+| review | visual owner/design reviewer approves diffs |
+| false diffs | pin fonts, renderer, density, API, locale |
+| tolerance | tiny and documented; exact for icons when possible |
+| tool status | AGP screenshotTest is Google-backed; Paparazzi/Roborazzi are community projects |
+| Backpack reference | `D:\Repos\backpack-android` gates design-system components with snapshot/state/theme/RTL expectations |
+| PR budget | fast JVM + changed screenshots, ideally under 15–25 min |
+| nightly | broad device/Test Lab/mutation/E2E, not every PR |
+| release | minified artifact, macrobenchmark, critical journey, Play-like install |
+
+### Coverage and mutation example
+```kotlin
+fun discountPercent(member: Boolean, cents: Int): Int = if (member && cents >= 10_000) 10 else 0
+
+@Test fun coveredButWeak() {
+    discountPercent(member = true, cents = 20_000) // line covered, no oracle
+}
+
+@Test fun killsMutants() {
+    assertThat(discountPercent(true, 9_999)).isEqualTo(0)   // kills >= to > mutant
+    assertThat(discountPercent(true, 10_000)).isEqualTo(10)
+    assertThat(discountPercent(false, 20_000)).isEqualTo(0) // kills && to || mutant
+}
+```
+
+JaCoCo/Kover measure executed bytecode/lines/branches; they do not know whether assertions are meaningful. Mutation testing changes behavior and checks whether tests fail, which is why it is a stronger signal for pure JVM policy code.
+
+---
 ## 🧩 Design patterns in play
 
 ```mermaid
@@ -1589,6 +1936,11 @@ flowchart LR
 **Previous:** [16 · Gradle, Build, R8 & App Delivery →](16-gradle-build-r8-delivery.md)
 
 **Next:** [18 · Security & Privacy →](18-security-and-privacy.md)
+
+
+
+
+
 
 
 

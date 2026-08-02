@@ -485,7 +485,7 @@ interface SecretStore {
 ```
 
 ### ⚠️ Caveats & gotchas
-- The official API reference marks `EncryptedSharedPreferences` deprecated.
+- The official API reference marks `EncryptedSharedPreferences` deprecated (since `security-crypto` 1.1.0-alpha07, April 2025). For new encrypted persistence, use **Proto DataStore + Tink** (Google Tink library) with Android Keystore-backed key wrapping as the recommended replacement path.
 - Do not back up non-recoverable encrypted blobs unless you also back up/recover the key strategy.
 - Do not log crypto failures with plaintext or key aliases that reveal sensitive design.
 - StrongBox is not always available.
