@@ -843,15 +843,41 @@ class Args(val b: Bundle) {
 | KSP vs KAPT | symbol vs stub exposure differs |
 
 ### Example
+
 ```kotlin
-// SerializedName's @Target is FIELD, so a backed property receives it on the field
-// automatically — the explicit @field: here adds clarity but is not required:
-data class ApiUser(@field:SerializedName("user_name") val name: String)
-// For a processor that reads constructor-parameter metadata, @param: is correct:
-data class InjectedUser(@param:MyInject val repo: Repo)
-// Moshi code gen reads property/parameter metadata via KSP:
+// ── Broken: Hilt @Inject on a property without @field: ────────────────────
+// Hilt's field injection reads @Inject on the JVM field.
+// A plain Kotlin val/var emits annotations on the *property* metadata,
+// not on the backing field. Hilt's bytecode inspector does not find it.
+class ViewModel {
+    @Inject lateinit var repo: Repo  // BROKEN for kapt-era Hilt — @Inject on property
+    // Hilt may silently skip this field; repo stays uninitialized → NPE.
+}
+// Fix: explicit @field: ensures the annotation reaches the JVM field
+class ViewModel {
+    @field:Inject lateinit var repo: Repo  // @Inject now on the backing field
+}
+
+// ── Broken: Moshi @Json without code-gen on a constructor parameter ────────
+// Moshi's reflective adapter (no code gen) reads @Json on the *constructor parameter*.
+// Kotlin places @Json on the property by default.
+data class User(
+    @Json(name = "user_name") val name: String  // may map wrong with reflection adapter
+)
+// Fix: for reflection-based Moshi, use @field: to reach the field,
+// or use @JsonClass(generateAdapter = true) so KSP reads property/param metadata directly.
 @JsonClass(generateAdapter = true)
-data class MoshiUser(@Json(name = "user_name") val name: String)
+data class UserFixed(@Json(name = "user_name") val name: String)  // KSP reads param correctly
+
+// ── Broken: Room @ColumnInfo on a get accessor rather than the field ───────
+// Room's KAPT/KSP processor reads the field or constructor parameter for column metadata.
+@Entity
+data class UserRow(@ColumnInfo(name = "full_name") val name: String)
+// Room processor sees this on the constructor parameter — this works for Room with KSP.
+// If you are on KAPT and placing the annotation with @get:ColumnInfo, Room may not see it.
+// Safest cross-version form:
+@Entity
+data class UserRow(@field:ColumnInfo(name = "full_name") val name: String)
 ```
 
 ### 📚 References

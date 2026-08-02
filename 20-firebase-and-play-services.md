@@ -266,6 +266,40 @@ Fetch2-->Fetched
 - 🧠 Feature flags are not free.
 - 🧠 Security belongs on server/rules.
 
+### 🔴→🟢 Anti-pattern: blocking cold start on `fetchAndActivate`
+
+**Broken** — awaits `fetchAndActivate` on the main thread in `Application.onCreate`. On a cold start with a weak connection, the timeout defaults to 60 seconds, blocking every component start and risking an ANR:
+
+```kotlin
+// 🔴 Wrong: runBlocking holds the main thread until the network call finishes or times out.
+class App : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        runBlocking { Firebase.remoteConfig.fetchAndActivate() }  // can block up to 60 s
+        startNormalAppFlow()
+    }
+}
+```
+
+**Fixed** — loads local XML defaults synchronously (no network), then fetches in the background. The first launch uses defaults; fetched values are activated before the second foreground entry:
+
+```kotlin
+// 🟢 Right: defaults are instant; real values arrive before the user's second session.
+class App : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        val rc = Firebase.remoteConfig
+        rc.setDefaultsAsync(R.xml.remote_config_defaults)          // local, no network
+        rc.fetchAndActivate()                                       // async, returns immediately
+            .addOnSuccessListener { updated ->
+                if (updated) notifyFeatureGates()                   // optional: refresh UI
+            }
+    }
+}
+```
+
+With real-time Remote Config active, `addOnConfigUpdateListener` pushes invalidations to foregrounded apps without waiting for the next cold start. The only legitimate reason to block on `fetchAndActivate` is a narrow first-run onboarding gate—even then, use a short explicit timeout with a default fallback, not `runBlocking`.
+
 ### 📚 References
 
 - <https://firebase.google.com/docs/remote-config>
@@ -320,6 +354,50 @@ end
 - 🧠 FCM is not instant guaranteed delivery.
 - 🧠 A token is a route, not identity.
 - 🧠 Do not run long work in callback.
+
+### FCM payload shapes and `onMessageReceived` contract
+
+Three delivery paths exist; which one fires depends on payload shape and app state.
+
+**Notification-only** (`notification` keys, no `data`)
+
+- App **backgrounded**: FCM SDK intercepts at the Play services layer, the system builds and posts the notification, **`onMessageReceived` is NOT called**.
+- App **foregrounded**: **`onMessageReceived` IS called**; no system notification is auto-posted.
+
+**Data-only** (`data` keys, no `notification`)
+
+- **Any app state**: **`onMessageReceived` is ALWAYS called** within a short execution window (~10 s budget enforced by the OS).
+- `high` priority bypasses Doze and wakes the device; `normal` priority may be batched until the next Doze maintenance window.
+
+**Combined** (`notification` + `data`)
+
+- App **backgrounded**: system posts the notification, **`onMessageReceived` is NOT called**; the `data` bundle arrives via `Intent.getExtras()` when the user taps.
+- App **foregrounded**: **`onMessageReceived` IS called** with both notification and data present.
+
+**WorkManager handoff** — the only safe pattern for background processing:
+
+```kotlin
+override fun onMessageReceived(message: RemoteMessage) {
+    val data = message.data
+    if (data.isEmpty()) return   // notification-only in foreground: nothing to enqueue
+
+    val request = OneTimeWorkRequestBuilder<MessageWorker>()
+        .setInputData(workDataOf(
+            "type" to data["type"],
+            "id"   to data["id"]
+        ))
+        .build()
+    // Unique work prevents double-processing if the message is redelivered.
+    WorkManager.getInstance(applicationContext).enqueueUniqueWork(
+        "fcm_${data["id"]}",
+        ExistingWorkPolicy.KEEP,
+        request
+    )
+    // onMessageReceived returns here; WorkManager runs the Worker independently.
+}
+```
+
+`onMessageReceived` runs on the main thread with a short time budget; any I/O or network call that exceeds it will be killed by the OS. `WorkManager` survives process death and retries on failure.
 
 ### 📚 References
 
@@ -482,6 +560,30 @@ end
 - 🧠 Server ledger is trustworthy.
 - 🧠 RTDN drives durable state.
 - 🧠 Auto-refund is real if ack missed.
+
+### Purchase flow traced end-to-end
+
+```
+1. launchBillingFlow()                  → Play Store UI (Google-hosted, outside app)
+2. User confirms                        → PurchasesUpdatedListener fires:
+                                          Purchase(state=PURCHASED, token="GPA.xxx", isAcknowledged=false)
+3. App POST token to backend            → backend calls Play Developer API:
+                                          GET /purchases/products/{productId}/tokens/{token}
+4. Play API response                    → { purchaseState:0, orderId:"...", acknowledged:false }
+5. Backend grants entitlement in ledger → INSERT or UPDATE user_entitlements SET active=true
+6. Backend acknowledges                 → POST /purchases/products/{productId}/tokens/{token}:acknowledge
+7. App renders entitlement              → reads from backend ledger, NOT from local purchase object
+```
+
+**Critical failure modes**:
+
+| Failure | Root cause | Fix |
+|---|---|---|
+| Unacknowledged auto-refund after 3 days | Backend acknowledge never called (crash, network) | Retry acknowledge on every RTDN `PURCHASED` event; `queryPurchasesAsync` on startup surfaces unacknowledged purchases |
+| Consumable double-grant | `consumeAsync` called twice in a retry storm | Backend ledger is idempotent: check if orderId already granted before applying |
+| Restore on reinstall shows nothing | App skips `queryPurchasesAsync` at launch | Always call `billingClient.queryPurchasesAsync(ProductType.INAPP)` on startup and `onResume` |
+| Process death between purchase and acknowledgement | `PurchasesUpdatedListener` never fired | `queryPurchasesAsync` returns unacknowledged purchases from any prior session across process deaths |
+| Subscription state stale after cancellation | App caches the last purchase token locally | RTDN `voided_purchase` / `subscription_cancelled` updates the server ledger; app reads from server |
 
 ### 📚 References
 

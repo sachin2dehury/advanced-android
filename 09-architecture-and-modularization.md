@@ -37,6 +37,37 @@ flowchart LR
 | Should screens have ViewModels? | Does state outlive a Composable call site? |
 | How do features navigate? | Can they do so without cycles? |
 
+### ⚠️ Caveats & gotchas
+
+- The diagrams above show the happy path; every arrow is a failure mode when the wrong lifetime owns the data — process kill breaks any state stored only in memory.
+- Calling something a "repository" or "use case" satisfies no architectural constraint; the class must enforce the contract both at runtime and in tests.
+- Architecture diagrams rot under delivery pressure; without Gradle dependency enforcement, `internal`, or lint, illegal edges are added silently.
+- Domain-layer objects are not automatically "pure"; they leak if they hold a `Context`, a `ViewModel`, or a `LiveData` reference.
+
+### 🧠 Misconceptions
+
+- Everyone believes architecture is choosing MVVM vs Clean Architecture; actually the invariants are UDF, reconstructable state after process death, and a single observable source of truth — the pattern name is secondary.
+- A layered architecture automatically gives you testability; actually testability comes from explicit constructor dependencies, not from having a `domain` package.
+- Google's recommended architecture defines a required rigid structure; actually it defines invariants and leaves module count, naming, and layer granularity to teams.
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| State reconstructible after process kill | Requires tooling and team discipline to enforce |
+| Main thread stays free for rendering | Layer crossings add allocation in hot mapping paths |
+| Team and module ownership becomes explicit | Wrong boundaries add ceremony without benefit |
+| Testability increases when deps are constructor-explicit | Abstraction hides product semantics unless named well |
+
+### 🎯 When to use / when to avoid
+
+| Use when | Avoid when | Use something else instead |
+|---|---|---|
+| App must survive background/process kill | Ephemeral prototype with no state | Single ViewModel, no persistence layer |
+| Multiple developers or feature teams | One screen with no process-death risk | `remember` + in-memory holder |
+| Offline / sync / conflict resolution required | Purely local visual state | Hoisted Compose state |
+| Long-lived product with stable team | Throwaway script or one-shot form | Plain function returning result |
+
 ---
 
 ## Google's recommended architecture
@@ -153,6 +184,33 @@ sealed interface SearchUiState{ data object Loading:SearchUiState; data class Co
 ### 🧠 Misconceptions
 
 - Everyone believes **UI state modelling** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
+- `UiState` classes should mirror the screen layout fields; actually they model a state machine — loading/empty/success/error are distinct states, not boolean flags on the same class.
+- A sealed interface is overengineering for simple screens; actually it makes `when` exhaustive and removes untested `else` branches that hide real state-machine gaps.
+
+### ⚠️ Caveats & gotchas
+
+- Combining `loading: Boolean` and `error: String?` produces four states of which three are undesirable; sealed types make illegal states unrepresentable at the Kotlin type level.
+- A `data class` carrying a nullable error alongside a non-null list permits "loaded-successfully-with-an-error-shown" which is typically a bug.
+- `WhileSubscribed(5_000)` in `stateIn` stops the upstream 5 s after the last collector — forgetting the timeout leaks network polling across every screen in the back stack.
+- `Result<T>` loses retry-button state, stale-content-during-refresh, and partial-failure metadata; prefer a domain-specific sealed interface.
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Illegal UI states become compile errors | Mapping from network/DB adds code |
+| `when` exhaustiveness removes untested branches | Deep sealed hierarchies become noisy |
+| One atomic snapshot prevents inconsistent renders | Multiple flows risk mid-render inconsistency |
+| State machine is unit-testable end to end | Requires discipline naming distinct phases |
+
+### 🎯 When to use / when to avoid
+
+| Use when | Avoid when | Use something else instead |
+|---|---|---|
+| States are mutually exclusive | Single boolean toggle | Boolean field in ViewModel |
+| Multiple async phases needed | Read-only display, no loading | Direct value in `StateFlow<T>` |
+| Error vs stale-content distinction matters | No process death / no async | `remember` in Composable |
+| Screen tested with a fake ViewModel | Micro-widget with no business logic | Inline `var` in local state holder |
 
 ### Topic-specific advanced notes
 
@@ -198,6 +256,33 @@ class FeedViewModel(repo: Repo): ViewModel(){ val uiState = repo.feed().stateIn(
 ### 🧠 Misconceptions
 
 - Everyone believes **State holders** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
+- ViewModel is the only correct state holder; actually small UI logic (toggle, animation, text field focus) belongs in a plain remembered holder — it does not need screen-wide scope or `SavedStateHandle`.
+- `ViewModel.onCleared()` is a reliable destructor; actually it is NOT called when the OS kills the process, so it cannot be the only place to release resources that require explicit cleanup.
+
+### ⚠️ Caveats & gotchas
+
+- ViewModel survives configuration change but NOT process death; `onSaveInstanceState` and `SavedStateHandle` are required for state that must survive a kill.
+- `SharingStarted.Eagerly` in `stateIn` starts the upstream on ViewModel creation regardless of whether any UI collects — it keeps network connections alive even when the screen is not visible; prefer `WhileSubscribed(5_000)`.
+- Injecting `viewModelScope` as a constructor parameter is wrong in production; it comes from the `ViewModel` superclass and is cancelled on `onCleared()` — pass a `CoroutineDispatcher` instead for testing.
+- `SavedStateHandle` is for small reconstructive primitives (IDs, query strings), not caches, images, or full domain models.
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Survives rotation without re-fetching | Doesn't survive process kill without SavedStateHandle |
+| `stateIn` produces a hot snapshot across brief lifecycle gaps | `WhileSubscribed` timeout must be measured, not guessed |
+| Testable with a fake repository and `TestCoroutineScheduler` | Coroutine scope complicates testing without a test dispatcher |
+| `SavedStateHandle` bridges death/recreation for small values | Only for small reconstructive values, not large objects |
+
+### 🎯 When to use / when to avoid
+
+| Use when | Avoid when | Use something else instead |
+|---|---|---|
+| State must outlive a Composable call site | Local UI toggle, animation flag | `remember` in Composable |
+| Screen-wide async operations | Per-widget independent state | Plain remembered state holder |
+| ViewModel.Factory params needed | Stateless data class from route | Hoisted Compose state |
+| Tested with a fake ViewModel | Micro-component tested via Compose preview | Compose preview + in-preview data |
 
 ### Topic-specific advanced notes
 
@@ -244,6 +329,33 @@ private val effects = Channel<LoginEffect>(Channel.BUFFERED)
 ### 🧠 Misconceptions
 
 - Everyone believes **Events** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
+- Every ViewModel output is an event; actually most UI changes should be state in `StateFlow` — events are for one-time side effects like navigation and snackbars that must not repeat.
+- One-shot events cannot be modeled with state; actually acknowledging an event via a consumed-flag or deriving navigation from session/auth state is often more robust than a Channel.
+
+### ⚠️ Caveats & gotchas
+
+- `SharedFlow(replay=0)` drops events silently when no collector is active — navigation events sent before the Composable starts collecting are lost.
+- `SharedFlow(replay=1)` re-delivers the last event after configuration change — the user may navigate twice to the same screen.
+- `Channel.UNLIMITED` accumulates events without bound and masks bugs where the producer fires multiple times; prefer `Channel.BUFFERED` (capacity=64) to create back-pressure.
+- `LaunchedEffect(true)` consuming a `Channel` restarts if the key recomposites; use `LaunchedEffect(Unit)` or a dedicated side-effects wrapper.
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| `Channel` guarantees at-most-once delivery | Only one collector can receive each item |
+| `SharedFlow` broadcasts to multiple collectors | Replay semantics require careful tuning per use case |
+| Named effects decouple side effects from state | Adds ViewModel complexity vs. plain StateFlow |
+| Lifecycle-aware collection prevents stale actions | Consumer must be active to receive; drop is the default |
+
+### 🎯 When to use / when to avoid
+
+| Use when | Avoid when | Use something else instead |
+|---|---|---|
+| Side effect must not repeat (e.g., payment) | Repeated navigation is correct behavior | State flag in StateFlow |
+| No permanent state change | Snackbar can be safely dropped | `SharedFlow(replay=0)` + allow-drop |
+| Ordered delivery between producer and UI | Navigation driven by auth/session state | Derive from StateFlow directly |
+| Destructive one-shot action | Simple UI feedback with no ordering need | `emit()` to `StateFlow` |
 
 ### Topic-specific advanced notes
 
@@ -289,6 +401,33 @@ fun reduce(s: FeedState, a: FeedAction)=when(a){ is Loaded -> s.copy(items=a.ite
 ### 🧠 Misconceptions
 
 - Everyone believes **MVVM vs MVI in practice** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
+- MVVM and MVI are incompatible approaches; actually both can implement UDF — the difference is how strictly transitions are centralized; disciplined `StateFlow`-based MVVM IS a form of UDF.
+- MVI frameworks add correctness; actually they add discipline — correctness still requires the reducer to be free of side effects and the effects pipeline to handle failures correctly.
+
+### ⚠️ Caveats & gotchas
+
+- MVVM with multiple `MutableStateFlow` fields produces race conditions if two coroutines update related fields concurrently — combine them into one atomic `data class` state.
+- Pure reducers require ALL side effects to be modeled as commands/effects; any hidden side effect (e.g., `analytics.track()` inside `reduce()`) breaks replay and test determinism.
+- MVI ceremony is real overhead; if ordering bugs are rare, a single `StateFlow` ViewModel with disciplined `update {}` calls is often simpler and sufficient.
+- Molecule uses the Compose runtime to produce a `Flow` — full recomposition overhead runs on every state change; avoid in tight loops.
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Reducer makes every state transition testable in isolation | Ceremony: IntentS/Actions/Effects/State classes per feature |
+| Single atomic state snapshot prevents partial renders | All side effects must be modeled as effects |
+| Time-travel debug possible when reducers are truly pure | Only viable when reducers have zero hidden side effects |
+| Consistent pattern across team and features | Framework lock-in; DSL learning curve |
+
+### 🎯 When to use / when to avoid
+
+| Use when | Avoid when | Use something else instead |
+|---|---|---|
+| Complex multi-step transitions with many concurrent events | Simple screen with one async operation | `StateFlow` + MVVM |
+| Debugging ordering bugs frequently | Straightforward CRUD with no race conditions | ViewModel + `update {}` |
+| Team has agreed on and adopted a framework | Solo project or rapid prototype | Plain ViewModel |
+| Existing MVI library already in the repo | Greenfield screen — evaluate first | Start with ViewModel, migrate if needed |
 
 ### Topic-specific advanced notes
 
@@ -337,6 +476,33 @@ class OfflineRepo(val dao:Dao,val api:Api){ fun items()=dao.observe().map{it.map
 ### 🧠 Misconceptions
 
 - Everyone believes **Repository pattern at scale** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
+- A repository is a thin Retrofit wrapper that maps DTOs; actually it owns cache invalidation, conflict resolution, offline reads, optimistic writes, and sync coordination.
+- Repositories should expose the same model as the API; actually the data layer must isolate the app from backend contract changes by mapping at the repository boundary.
+
+### ⚠️ Caveats & gotchas
+
+- A repository that calls the network on every `get()` is not offline-first — it returns an error rather than stale data when offline, which breaks the UX on flaky connections.
+- `suspend fun getItems(): List<Item>` cannot be observed; callers must re-fetch on every screen start; use `Flow<List<Item>>` so Room/DataStore push updates reactively.
+- Optimistic updates without a `pending` / `rollingBack` state field cause the UI to flash between the optimistic and server-confirmed values on slow networks.
+- `networkBoundResource` from the Architecture Components sample is a valid mental model but not required; modern repositories use Room `Flow` + a separate `refresh()` coroutine.
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Owns all data policy: cache, conflict, sync | Adds a layer even for simple read-only screens |
+| Observable `Flow` enables reactive UI with no polling | Interface grows to model every product data contract |
+| Testable with fake network and in-memory Room | Freshness and staleness logic can grow complex |
+| Offline reads separate from network refreshes | WorkManager sync plumbing is non-trivial to set up |
+
+### 🎯 When to use / when to avoid
+
+| Use when | Avoid when | Use something else instead |
+|---|---|---|
+| App requires offline reads | Stateless one-off API call, no caching | `suspend fun` in ViewModel |
+| Data shared across multiple screens | Single-use transient local data | Local ViewModel state |
+| Complex sync / conflict / optimistic update needed | Read-only display, no persistence | Simple `suspend fun` in ViewModel |
+| Module owned by a data team | Ephemeral search results with no persistence | Plain `suspend fun` to API |
 
 ### Topic-specific advanced notes
 
@@ -383,6 +549,33 @@ class CanStartCheckoutUseCase(val cart:CartRepo,val account:AccountRepo){ operat
 ### 🧠 Misconceptions
 
 - Everyone believes **Domain layer and use cases** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
+- Every screen must have a use case; actually use cases earn their keep when they compose multiple repositories, validate input, or centralize business rules — a single-repository delegation is a file with zero benefit.
+- Use cases improve testability automatically; actually they improve testability only when they contain real business logic — delegating `repo.user(id)` adds no testable surface.
+
+### ⚠️ Caveats & gotchas
+
+- A use case that only calls `repo.user(id)` and returns the result adds a class, an interface, a test file, and a DI binding with no architectural value — omit it.
+- Threading responsibility must be explicit: if the use case is main-safe it must `flowOn` or dispatch internally; relying on the repository silently being main-safe is an undocumented contract.
+- One interface per use case multiplies file count dramatically; skip the interface unless there is a real substitution or test-injection need.
+- Use cases returning `Flow` must not perform heavy computation on the collector's dispatcher; they should `flowOn(ioDispatcher)` or delegate to a repository that already does so.
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Reusable business logic isolated in pure Kotlin | Adds classes/files even for simple pass-through cases |
+| `operator fun invoke` is ergonomic | Looks like magic to developers unfamiliar with the pattern |
+| Combining repositories is safe here | Threading contract still needs explicit documentation |
+| Main-safe abstraction possible for easy testing | Overhead vs. calling the repository directly from ViewModel |
+
+### 🎯 When to use / when to avoid
+
+| Use when | Avoid when | Use something else instead |
+|---|---|---|
+| Operation composes two or more repositories | Single-repository read with no transformation | Call repository from ViewModel directly |
+| Business rule shared across multiple features | Per-screen unique logic with no reuse | ViewModel |
+| Input validation or conditional branching | Read-only data fetch with no logic | Repository `Flow` or `suspend fun` |
+| Operation has multiple distinct failure modes | Display-only, no business rules | Repository method exposed to ViewModel |
 
 ### Topic-specific advanced notes
 

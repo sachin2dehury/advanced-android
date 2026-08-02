@@ -807,6 +807,103 @@ analytics.record(DeviceEvent.ScreenView("ProductDetail"))
 - [ ] **Accessibility DOD:** documented, owned, and enforced by tooling or CODEOWNERS.
 - [ ] **Localisation DOD:** documented, owned, and enforced by tooling or CODEOWNERS.
 
+### Convention plugin worked example
+
+Convention plugins are the Android-idiomatic answer to copy-pasted Gradle configuration. Here is a minimal but complete `AndroidLibraryConventionPlugin` modelled on Now in Android's `build-logic`:
+
+```kotlin
+// build-logic/convention/src/main/kotlin/AndroidLibraryConventionPlugin.kt
+import com.android.build.gradle.LibraryExtension
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+import org.gradle.kotlin.dsl.configure
+
+class AndroidLibraryConventionPlugin : Plugin<Project> {
+    override fun apply(target: Project) {
+        with(target) {
+            with(pluginManager) {
+                apply("com.android.library")
+                apply("org.jetbrains.kotlin.android")
+                apply("org.jetbrains.kotlinx.binary-compatibility-validator")
+            }
+
+            extensions.configure<LibraryExtension> {
+                compileSdk = 37
+                defaultConfig {
+                    minSdk = 21
+                    // Resource prefix prevents resource name collisions between modules
+                    resourcePrefix = path.split(":").drop(1)
+                        .joinToString("_") { it.replace("-", "_") } + "_"
+                    consumerProguardFiles("consumer-rules.pro")
+                }
+                compileOptions {
+                    sourceCompatibility = JavaVersion.VERSION_17
+                    targetCompatibility = JavaVersion.VERSION_17
+                }
+                testOptions.unitTests {
+                    isIncludeAndroidResources = true
+                    isReturnDefaultValues = true
+                }
+                lint {
+                    checkReleaseBuilds = true
+                    abortOnError = true
+                    warningsAsErrors = true
+                    htmlReport = true
+                }
+            }
+        }
+    }
+}
+```
+
+```kotlin
+// build-logic/convention/build.gradle.kts — register the plugin
+gradlePlugin {
+    plugins {
+        register("androidLibrary") {
+            id = "myapp.android.library"
+            implementationClass = "AndroidLibraryConventionPlugin"
+        }
+    }
+}
+```
+
+Any library module then just applies one line:
+```kotlin
+// :core:network/build.gradle.kts
+plugins { alias(libs.plugins.myapp.android.library) }
+```
+
+All SDK levels, lint config, resource prefix policy, and ABI gating are enforced automatically without each module repeating them. To change the `compileSdk` across all 40 modules, you change one line in `AndroidLibraryConventionPlugin`.
+
+### Feature-flag lifecycle
+
+Feature flags are not set-and-forget. They are temporary instruments; a flag that lives permanently doubles the testing surface and reasoning complexity of every code path it guards.
+
+| Lifecycle stage | Owner | Gate |
+|---|---|---|
+| Created | Feature engineer | Flag name follows naming convention; default value documented; expiry date set in tracking ticket |
+| Development | Feature engineer | All code paths behind flag; rollout plan written before PR is merged |
+| Alpha/canary | Feature engineer + PM | Flag enabled for ≤ 5%; telemetry confirming user behaviour is wired |
+| Full rollout | PM + engineer | Flag stable at 100% for ≥ 2 weeks with no regressions |
+| **Cleanup** | Feature engineer | Old code path removed; flag deleted from remote config; tests updated; tracking ticket closed |
+| Kill switch | Platform/infra | Permanent; documented; tested in runbook; reviewed quarterly |
+
+**Cleanup is the most skipped step.** To enforce it:
+1. Set a `flag_expiry` field in your feature flag system.
+2. Add a lint rule or CI check that fails if code references a flag older than the expiry date.
+3. Make flag cleanup a sprint commitment, not a "nice to have".
+4. Treat an uncleaned flag as a bug: open a ticket with `P2` severity.
+
+```kotlin
+// Example: flag usage should reference a constant, not a string literal,
+// so the lint rule can grep for flag names and compare against an expiry registry.
+object FeatureFlags {
+    const val NOTIFICATIONS_INBOX_V2 = "notifications_inbox_v2"  // expires: 2025-12
+    const val OFFLINE_MAPS           = "offline_maps"             // expires: 2026-03
+}
+```
+
 ---
 
 ## Quality gates and release process
@@ -830,6 +927,32 @@ analytics.record(DeviceEvent.ScreenView("ProductDetail"))
 | Delight | Fast startup, smooth UI, adaptive layouts. |
 | Premium devices | Large screens/foldables/high refresh/hardware. |
 | Safety | Permissions minimal, data transparent, crashes/ANRs below thresholds. |
+
+### Quality gates in depth
+
+**Pre-merge gates** protect `main` and must complete in under 5 minutes to avoid creating a context-switch bottleneck. The cost of a slow pre-merge gate is developers batching commits or circumventing CI.
+
+Minimum pre-merge gate set:
+1. Lint (all modules, `checkReleaseBuilds = true`)
+2. Unit tests for changed modules (`./gradlew testReleaseUnitTest --rerun-tasks` on affected modules only via Gradle task graph)
+3. API check for library modules
+4. Screenshot diff for any composable in the changed set
+
+**Pre-release gates** can take 20–40 minutes because they run once per release candidate, not per commit.
+
+Additional pre-release checks:
+- Full instrumented test matrix (API 28, 31, 34 minimum; add OEM if you have known OEM bugs)
+- Macrobenchmark startup regression against the previous release baseline
+- Play pre-launch report on an actual device (Firebase Test Lab or equivalent)
+- Minified consumer app build
+
+**Post-release gates (monitoring)** are automated dashboards rather than blocking checks:
+- Firebase Crashlytics / Play Vitals: crash-free sessions %, ANR rate %; alert threshold 0.5% above baseline.
+- Startup P50/P95: alert if > 10% regression.
+- Core-journey conversion funnel: alert if > 5% regression.
+- Weekly technical-debt review: new LeakCanary findings, new lint suppressions, new `TODO(JIRA-*)` comments.
+
+The `## Android Vitals halt thresholds` are absolute limits; your custom alert thresholds should be tighter to catch regressions before you reach the Play "bad behaviour" limit.
 
 | Stage | Percentage | Observation | Halt criteria |
 |---|---|---|---|
@@ -863,6 +986,49 @@ flowchart LR
 | Testing | TalkBack, Switch Access, font scale 200%, automated checks | Pseudolocale `en-XA` (stretched LTR), `ar-XB` (RTL), long text, RTL layouts. |
 | Release | A11y bugs triaged as quality bugs | Translation complete. |
 
+### Accessibility audit workflow
+
+Running TalkBack once before release is not an audit. A structured audit covers:
+
+1. **Focus traversal:** Navigate the entire screen with TalkBack swiping left/right. Every interactive element must receive focus in a logical reading order. Elements that should be skipped (decorative icons, containers) must not receive focus.
+2. **Role announcements:** Long-press each interactive element and verify TalkBack announces the correct role ("button", "checkbox", "switch") and state ("checked", "expanded").
+3. **Custom actions:** Swipe-to-dismiss, pull-to-refresh, and drag-to-reorder are unreachable by default; they must be exposed via `CustomAction` semantics or replicated as a secondary interactive element.
+4. **Switch Access scan:** Enable Switch Access with two-switch scanning. Every interactive element must be highlighted; no element must be trapped (unreachable to advance past).
+5. **Large text (200%):** Enable font scale 200% in Accessibility settings. Text must not clip, truncate unexpectedly, or overlap other elements.
+6. **Contrast:** Use the Accessibility Scanner or the Compose accessibility testing utilities to verify contrast ratio for every text/icon/UI element pair.
+
+File findings as bugs with the same P-level as visual bugs of comparable severity.
+
+### Localisation audit workflow
+
+1. **Pseudolocale en-XA:** build with `adb shell setprop persist.sys.locale en-XA`. All strings should be visible as accented expanded versions. Any truncated text is a layout bug.
+2. **Pseudolocale ar-XB:** switch to RTL mode. Verify that all layouts mirror correctly: leading icons are on the right, chevrons point left, progress indicators fill right-to-left.
+3. **Long strings:** request a "worst case" translation set from the localization team before the final UI handoff. German and Finnish typically produce 30–40% longer strings than English; Finnish URLs and compound words do not break on spaces.
+4. **Plural forms:** test with quantities 0, 1, 2, and 11 (Arabic has six plural forms; Russian has four). Verify the correct plural form appears.
+5. **Dynamic RTL content:** if the app displays user-generated content that may be Arabic, Hebrew, or other BiDi scripts, verify that RTL runs are rendered with `Bidi.REORDERING_DEFAULT` and that LTR UI chrome does not interfere.
+
+---
+
+### Technical communication: writing that moves work forward
+
+The best engineers at senior and staff level write clearly. Ambiguous writing defers decisions; clear writing compresses them.
+
+| Document type | Purpose | Success signal |
+|---|---|---|
+| Design doc | Align on approach before writing code | Reviewer can reproduce the decision without asking questions |
+| ADR | Record why; enable future change | Team cites it two years later to understand a constraint |
+| Post-mortem | Identify systemic fix; not blame | Action items closed; the class of bug did not recur |
+| Runbook | Enable anyone to operate the system | On-call engineer who never saw the feature can execute it |
+| PR description | Inform reviewer; reduce back-and-forth | Reviewer approves without asking "why does this change do X?" |
+| CHANGELOG entry | Inform users | User can decide whether to upgrade without reading the diff |
+
+**Anti-patterns to avoid:**
+- Writing a design doc that is just code: "We will add a `NotificationViewModel` that calls `notificationRepository.getAll()`". This describes implementation, not design decisions or trade-offs.
+- Writing a post-mortem that names an individual as the root cause: root causes are always systemic (missing gate, unclear contract, insufficient testing) not personal.
+- PR descriptions that just say "fixes the thing": reviewers must read the full diff without context; approval becomes slow or rubber-stamp.
+
+Pair writing and code: the best PR descriptions are written before the code is submitted, as a commitment of intent that reviewers can verify. The best design docs are written before implementation begins, not after.
+
 ---
 
 ## Common organisational anti-patterns
@@ -881,6 +1047,106 @@ flowchart LR
 | Architecture astronautics | Too many abstractions | Walking skeleton. |
 | Design system as screenshots | No governance | Standards + lint + snapshots. |
 | Release hero culture | One person can ship | Runbooks + rehearsals. |
+| Accessibility as QA task | A11y bugs found late in cycle | A11y in definition of done and design review. |
+| Localisation handoff at feature-complete | Strings locked, no time for review | Translation slots planned alongside dev; pseudolocale CI gate from day one. |
+| "The API is stable because it compiles" | No ABI gate in CI | `binary-compatibility-validator` on every PR. |
+| ADRs exist but nobody reads them | Decisions relitigated | ADR index in README; link ADRs from PR descriptions that reference them. |
+| Convention plugins too abstract | Teams work around them | Expose explicit extension points; do not over-DSL. |
+| Review comments as design feedback | Designs happen in PRs | Require design doc for cross-team or risky features before a PR is opened. |
+| Tech-debt register exists but is never scheduled | Debt only grows | One debt item per sprint minimum; gated by severity and proximity to affected code. |
+| "Good enough for now" caching | No cache invalidation strategy | Caching policy (TTL, eviction, conflict resolution) documented before shipping. |
+
+---
+
+## Library release runbook
+
+**Scope:** a library or SDK release from a stable API baseline to a published, immutable Maven Central artefact. Differs from an app runbook in that there is no staged rollout percentage — once published, the version is globally available.
+
+### Phase 0 — Pre-release gates (all blocking)
+
+| Check | Command | Pass condition |
+|---|---|---|
+| API baseline | `./gradlew apiCheck` | No `-` lines on non-experimental symbols |
+| Lint | `./gradlew lintRelease` | Zero errors |
+| Unit tests | `./gradlew testReleaseUnitTest` | Zero failures |
+| Screenshot baselines | Roborazzi CI | Zero unexplained diffs |
+| Minified consumer smoke | Separate consumer project, release build | No `ClassNotFoundException` or R8 crash |
+| POM metadata review | `generatePomFile*` task output | `name`, `description`, `url`, `license`, `developer`, `scm` all present |
+| CHANGELOG drafted | CHANGELOG.md | Covers all user-visible changes since last release |
+| Migration guide | docs/ | Present if any API was deprecated or changed |
+| Signature key available | CI env vars | `SIGNING_KEY` and `SIGNING_PASSWORD` set in GitHub Secrets |
+| Namespace verified | Central Portal account | Group ID listed under verified namespaces |
+
+### Phase 1 — Publish to staging
+
+```bash
+# Tag the release
+git tag v1.2.0
+git push origin v1.2.0
+```
+
+CI runs `publishAndReleaseToMavenCentral`. Monitor the deployment at <https://central.sonatype.com/publishing/deployments>.
+
+**Expected transition:** PENDING → VALIDATING → VALIDATED → PUBLISHING → PUBLISHED.
+
+If status is FAILED, inspect the error. Common causes:
+- Missing POM field (`<url>` or `<license>` absent).
+- PGP key not uploaded to a public keyserver.
+- Artifact checksum mismatch (usually from a partial upload; drop and re-upload).
+- Group ID not matching a verified namespace.
+
+### Phase 2 — Post-publication verification
+
+1. Wait 10–20 minutes after PUBLISHED status.
+2. Resolve from `mavenCentral()` in a fresh consumer project (no `mavenLocal()`):
+   ```kotlin
+   // consumer build.gradle.kts
+   repositories { mavenCentral() }
+   dependencies { implementation("com.example:device-analytics-android:1.2.0") }
+   ```
+3. Confirm sources and Javadoc jars are navigable in the IDE.
+4. Confirm the `binary-compatibility-validator` `.api` file reflects the published ABI.
+
+### Phase 3 — GitHub release
+
+Create a GitHub release from the tag with:
+- The CHANGELOG section for this version.
+- The `.aar` artifact attached.
+- A link to the Maven Central page.
+
+### Rollback / hotfix
+
+Maven Central coordinates are immutable; you cannot retract a published version. If a critical bug is found:
+1. File `1.2.1` immediately; prepare and ship the fix using this same runbook.
+2. Add a deprecation notice to the `1.2.0` POM if consumers can detect it programmatically.
+3. Announce through the same channels used for the original release.
+4. Document the incident in a post-mortem linked from the CHANGELOG.
+
+---
+
+## Senior-engineer self-audit checklist
+
+Use this quarterly to identify growth areas. Items marked 🔴 are blockers for staff-level impact.
+
+### Technical depth
+- [ ] 🔴 Can explain from memory how `kotlinx.coroutines` structured cancellation propagates across a `SupervisorJob` boundary, including `CancellationException` handling.
+- [ ] 🔴 Can read a `binary-compatibility-validator` `.api` diff and identify every breaking change type without looking up documentation.
+- [ ] 🟠 Can write a correct `Room` migration with a foreign-key constraint change and test it with `MigrationTestHelper`.
+- [ ] 🟠 Has debugged an ANR in production using a Perfetto trace and a Vitals report, not just a stack trace.
+- [ ] 🟢 Has shipped a baseline profile and measured the startup improvement with `Macrobenchmark` before and after.
+
+### Process and design
+- [ ] 🔴 Has written a technical design doc that changed the implementation approach after review.
+- [ ] 🔴 Has owned a staged rollout, halted it based on a Vitals regression, and shipped a hotfix.
+- [ ] 🟠 Has written an ADR that was cited in a future decision or code review.
+- [ ] 🟠 Has turned a repeated code-review comment into a lint rule, convention plugin, or automated gate.
+- [ ] 🟢 Has run an accessibility pass (TalkBack + Switch Access) on a shipped feature and filed findings.
+
+### Leadership and communication
+- [ ] 🔴 Has facilitated a design review that productively questioned the alternatives section, not just the proposed design.
+- [ ] 🟠 Has written a blameless post-mortem that identified a systemic fix rather than attributing the incident to individual error.
+- [ ] 🟠 Has mentored someone through their first release, first incident response, or first library publication.
+- [ ] 🟢 Has proposed and tracked a quality metric (crash rate, ANR rate, startup P95, test coverage of critical path) over at least two releases.
 
 ---
 
@@ -1061,6 +1327,8 @@ flowchart LR
 | **Memory leak** | Objects remain reachable longer than intended due to an unintended reference path. | "GC cannot collect it." | Calling every high allocation rate a leak. |
 | **Retention** | Object is intentionally or accidentally kept alive for some period. | "It is still referenced." | Treating all retention as a leak. |
 | **Churn** | High allocation/free rate causing GC pressure without necessarily retaining objects. | "Too many short-lived objects." | Diagnosing churn with leak tools only. |
+| **Configuration change** | Android destroys and recreates the Activity when device configuration (rotation, locale, font size, display size) changes; the ViewModel survives if using `viewModels()`. | "The screen was rotated." | Assuming the ViewModel is the only state that survives; `SavedStateHandle` is needed for non-ViewModel state. |
+| **Process death** | Android kills the entire application process to reclaim memory; all in-memory state is lost; only `SavedStateHandle`, `DataStore`, and `Room` survive. | "The app was killed in the background." | Assuming the ViewModel survives process death; it does not. |
 | **ANR** | Android reports Application Not Responding when the main thread or broadcast/service execution misses platform time limits. | "The OS declared us unresponsive." | Calling any slow frame an ANR. |
 | **Jank** | Missed frame deadlines causing uneven visual motion. | "Dropped/late frames." | Calling a five-second main-thread stall merely jank. |
 | **Frozen frame** | A frame taking very long, commonly hundreds of milliseconds, visible as a freeze. | "A big visual stall." | Confusing with process-wide ANR. |
@@ -1086,6 +1354,47 @@ When you build the first vertical slice, the goal is not feature completeness; i
 ### Release pipeline internals
 
 A healthy release pipeline is a set of gates with different failure scopes. Pre-merge checks optimize for fast feedback and protecting `main`. Pre-release checks optimize for confidence across variants, devices, minification, Play policy, pre-launch reports, screenshots, and performance baselines. Staged rollout changes only the exposure percentage while dashboards watch crash-free sessions, ANRs, vitals, startup, and product KPIs. Halt criteria must be numeric or operationally explicit; otherwise the rollout decision becomes politics.
+
+### Convention plugin anti-patterns
+
+Convention plugins reduce boilerplate but introduce their own failure modes:
+
+| Anti-pattern | Symptom | Fix |
+|---|---|---|
+| One plugin does everything | Modules that need only half the config get all of it | Split into composable plugins: `android.library`, `android.library.compose`, `android.library.publish` |
+| Plugin configuration is not tested | Plugin breaks silently on AGP/Kotlin upgrade | Write `ProjectBuilder` or Gradle integration tests for the plugin |
+| No extension point | A module with a legitimate difference hacks around the plugin | Add a `ProjectExtension` interface so modules can opt-out of specific behaviors |
+| Plugin version is not part of the version catalog | Plugin update is forgotten | Register plugin version in `libs.versions.toml` under `[plugins]` |
+
+### Incident response for Android engineers
+
+Most Android engineers are not on an on-call rotation for infrastructure, but they are first responders when a mobile release triggers a crash or ANR spike.
+
+**First five minutes:**
+1. Open Play Console → Android Vitals and set the time range to "Last 7 days, daily". Confirm the spike started after the release.
+2. Look at the crash/ANR cluster with the highest session percentage. Read the stack trace.
+3. Check which rollout percentage is currently active. If > 5%, pause the rollout immediately.
+4. Post in the incident channel: version, percentage, crash rate, stack trace, and whether rollout is paused.
+
+**Next 30 minutes:**
+5. Determine if a kill switch can mitigate. Toggle it and watch vitals in the next 15 minutes.
+6. If the crash is in a code path changed in this release, identify the specific commit.
+7. Reproduce locally in a release build. Run `./gradlew :app:assembleRelease` and test on a real device.
+8. If the crash involves R8 obfuscation, deobfuscate the stack trace using the mapping file from the release build artefact.
+
+**Next 2 hours:**
+9. Prepare a hotfix. The fix must be minimal and surgical — no feature work in a hotfix.
+10. Run the full Phase 0 pre-release gate on the hotfix build.
+11. Create a hotfix release starting at 0.5% rollout; treat it as a fresh canary.
+12. Write a blameless post-mortem within 48 hours, even if the incident was brief.
+
+**What prevents similar incidents:**
+- Pre-launch report catches R8-related crashes before production.
+- Minified consumer smoke in CI catches `ClassNotFoundException` before release.
+- A kill switch on every significant new code path reduces MTTR from hours to minutes.
+- The explicit halt criteria agreed before rollout begins means the pause decision is procedural, not political.
+
+---
 
 ---
 
@@ -1150,6 +1459,30 @@ The wiring direction matters: conventions and ADRs live in the repository, CI co
 
 **Q:** Why centralize Gradle conventions instead of letting every module configure itself?  
 **A:** Android builds have many cross-cutting constraints: SDK levels, lint, Java/Kotlin options, desugaring, resource prefixes, test devices, Compose setup, and dependency scopes. Convention plugins act as a facade/template over AGP and Kotlin Gradle Plugin APIs, reducing drift and making upgrades tractable. Now in Android's `build-logic\convention` is a concrete example of encoding module policy as code. The trade-off is learning Gradle plugin code and keeping build logic tested. The caveat is not to hide legitimate module differences; expose explicit extension points.
+
+**Q:** A team consistently ships features that work in testing but fail in production. What systemic gaps does this indicate?  
+**A:** The testing environment does not model production. Common root causes: tests run against debug builds (R8 not active), against a single emulator API level (not the user API distribution), without network variability, with "Don't keep activities" off, and on wi-fi-only devices. A second root cause is that test environments do not exercise the staging-to-production config delta: feature flags, A/B test allocations, remote config values, and certificate chains differ. The fix is to run at least a smoke test of the release build variant, gate on a pre-launch report, and run a small canary before 5% to catch configuration-sensitive bugs early.
+
+**Q:** Why is a "walking skeleton" better than building each layer completely before moving to the next?  
+**A:** A walking skeleton validates the seams: UI event, ViewModel/state holder, repository, network, database, telemetry, tests, and release build. It reveals bad assumptions about dependency direction, serialization, migrations, threading, and R8 while the feature is still cheap to change. Building all screens first optimizes visible progress but defers integration risk. The trade-off is that the first slice feels slower because it builds infrastructure. The caveat is to keep the skeleton thin; it is not permission to over-engineer a framework.
+
+**Q:** A library consumer reports that a type from a transitive dependency of your library disappeared from their compile classpath. Diagnose and fix.  
+**A:** You moved a dependency that appears in your public signatures from `api` to `implementation`. Gradle's `api` configuration exposes a dependency on the consumer's compile classpath; `implementation` hides it. If any of your public function parameters, return types, or thrown exceptions are types from that dependency, consumers need it on their compile path. The fix is either to restore `api` or to remove the third-party type from your public API surface through your own abstraction wrapper. Run `./gradlew :library:dependencies --configuration releaseApiElements` to see what the consumer's compiler actually receives.
+
+**Q:** You are asked to estimate the effort to introduce a new Screen on a mature Compose app. What factors drive the estimate?  
+**A:** Beyond the UI itself: (1) **navigation integration** — typed Nav3 key or Nav2 route, deep-link support, back-stack state restoration; (2) **ViewModel and state modelling** — SavedStateHandle for process death, UiState sealed class, error/loading/empty states; (3) **data layer** — new API endpoints, migrations, caching policy, offline behavior; (4) **permission flows** — request, denial, rationale, settings redirect; (5) **telemetry** — event taxonomy, redaction, feature-flag instrumentation; (6) **testing** — unit tests for ViewModel, screenshot for each state, integration for the data path, process-death test; (7) **accessibility** — semantics, touch targets, focus order; (8) **localisation** — strings, plurals, RTL. Teams that omit factors 5–8 from estimates then scramble to add them in "polish" sprints, which is where schedule slippage originates.
+
+**Q:** Your CI is failing intermittently on screenshot tests even when no UI code changed. What are the likely causes and how do you stabilise?  
+**A:** Screenshot flakiness usually comes from rendering environment variation. Root causes: (1) Roborazzi/Paparazzi run against a JVM renderer whose font metrics differ by JDK version — pin the JDK in CI; (2) system font or density changes between CI image updates — use a fixed emulator image or Robolectric SDK; (3) animations not disabled — call `ComposeTestRule.mainClock.advanceTimeByFrame()` or `testCoroutineScheduler.advanceUntilIdle()` before capture; (4) dark mode detection is non-deterministic — force `UiModeManager.MODE_NIGHT_YES/NO` in the test config explicitly; (5) flaky diffs caused by anti-aliasing at screen edges — use a pixel-exact comparison only in the centre; tolerate edge noise. The fix is a frozen CI environment (pinned JDK + pinned Robolectric SDK level + explicit rendering mode) rather than increasing the tolerance threshold, which hides real regressions.
+
+**Q:** What is the internal mechanism that makes `StateFlow` behave differently from a cold `Flow` in the context of Android lifecycle-aware collection?  
+**A:** `StateFlow` is always hot and has a current value; it starts running when created, not when collected. `repeatOnLifecycle(STARTED)` creates a new collection on each `STARTED` transition and cancels on `STOPPED`. Because `StateFlow` replays its current value to each new collector, the UI always receives the latest state on resume. A cold `flow { }` block, by contrast, re-executes its producer on each new collection. The practical implication is that `repeatOnLifecycle` + `StateFlow` is safe for configuration changes: the ViewModel's `StateFlow` is not recreated (ViewModel survives config change), the UI resubscribes and immediately receives the current state. The caveat is that `SharedFlow` with `replay=0` drops events between STOPPED and STARTED — use `replay=1` or `StateFlow` for state, and a one-shot event mechanism (channel or `repeatOnLifecycle` with careful flow setup) for navigation events.
+
+**Q:** When and why should you prefer `@Binds` over `@Provides` in Hilt modules?  
+**A:** `@Binds` is an abstract function that tells Dagger/Hilt "when someone asks for `Interface`, give them `ConcreteClass`". It generates zero additional bytecode because the binding is resolved purely at code-generation time. `@Provides` is a concrete function that the DI framework calls at runtime to produce the value; it generates a full provider class. Use `@Provides` only when you need to call a constructor that Hilt cannot see (third-party class, initialization logic, factory pattern). Every `interface → impl` binding is simpler and leaner as `@Binds`. The caveat is that `@Binds` requires the module to be abstract (which precludes putting non-abstract `@Provides` methods in the same module unless you separate them).
+
+**Q:** A Room DAO query returns stale data even though the underlying table was just updated. Diagnose it.  
+**A:** The most likely cause is that the query was written as `suspend fun` returning a `List<Entity>` rather than `fun` returning `Flow<List<Entity>>`. A `suspend` DAO query is a one-shot snapshot: it captures a single database state at the instant of the call and does not respond to subsequent writes. `Flow<List<Entity>>` from Room is a cold stream that Room automatically re-emits whenever any relevant table changes. A second cause is transaction isolation: a write and a read in different coroutines may observe different snapshot states if the write was not committed before the read was dispatched. Wrap both in `withTransaction` to ensure the read sees the write.
 
 ---
 

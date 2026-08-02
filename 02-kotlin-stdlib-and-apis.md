@@ -51,11 +51,6 @@ val snapshot = backing.toList() // shallow outer copy
 ```
 
 ### ⚠️ Caveats & gotchas
-- List vs MutableList: this is where production bugs usually hide; test the boundary case.
-- val: this is where production bugs usually hide; test the boundary case.
-- listOf: this is where production bugs usually hide; test the boundary case.
-- mutableListOf: this is where production bugs usually hide; test the boundary case.
-- buildList/buildMap: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -113,12 +108,37 @@ val names = users
     .sortedBy { it }               // copied sorted list 4
 ```
 
+### Allocation comparison: eager chain vs `asSequence()`
+
+Given `users: List<User>` with N=1000 active users out of 1200 total:
+
+```kotlin
+// Eager: 4 intermediate collections
+val eager = users
+    .filter { it.active }          // new ArrayList(~1000 items)   ← alloc 1
+    .map { it.name.trim() }        // new ArrayList(1000 items)    ← alloc 2
+    .distinctBy { it.lowercase() } // new LinkedHashSet + ArrayList ← alloc 3+4
+    .sortedBy { it }               // Arrays.sort copy              ← alloc 5
+```
+
+```kotlin
+// Lazy: 0 intermediate collections (one terminal list)
+val lazy = users.asSequence()
+    .filter { it.active }          // wraps with FilteringSequence — no alloc
+    .map { it.name.trim() }        // wraps with TransformingSequence — no alloc
+    .distinctBy { it.lowercase() } // wraps with DistinctSequence (uses LinkedHashSet at pull time)
+    .sortedBy { it }               // terminal: pulls all into array, sorts, returns List
+    .toList()                      // one final ArrayList
+```
+
+| Version | Intermediate allocations | Final result | When to prefer |
+|---|---|---|---|
+| Eager chain | 5 collections (ArrayList ×2, LinkedHashSet, ArrayList, sorted copy) | `List<String>` | Small N, needs random access mid-chain, profiling shows no pressure |
+| `asSequence()` chain | 0 intermediate lists (LinkedHashSet only at `distinctBy` pull time) | `List<String>` | Large N, early `filter` discards many, or chain is inside `onBindViewHolder` |
+
+**Practical rule:** wrap with `asSequence()` when the chain has ≥3 operators and the input is likely ≥500 elements in a hot path. Below that threshold the iterator and lambda overhead of sequences can outweigh the savings — measure with Macrobenchmark before committing.
+
 ### ⚠️ Caveats & gotchas
-- map: this is where production bugs usually hide; test the boundary case.
-- filter: this is where production bugs usually hide; test the boundary case.
-- flatMap: this is where production bugs usually hide; test the boundary case.
-- fold/reduce: this is where production bugs usually hide; test the boundary case.
-- groupBy: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -173,11 +193,6 @@ val names = users
 | `firstOrNull` | none | ✅ |
 
 ### ⚠️ Caveats & gotchas
-- map allocates List: this is where production bugs usually hide; test the boundary case.
-- filter allocates List: this is where production bugs usually hide; test the boundary case.
-- groupBy allocates Map+lists: this is where production bugs usually hide; test the boundary case.
-- associateBy allocates Map: this is where production bugs usually hide; test the boundary case.
-- chunked/windowed allocate windows: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -231,11 +246,6 @@ val firstAdult = people.asSequence()
 | eager sync collections | lazy sync pull | async suspend stream |
 
 ### ⚠️ Caveats & gotchas
-- asSequence: this is where production bugs usually hide; test the boundary case.
-- intermediate ops: this is where production bugs usually hide; test the boundary case.
-- terminal ops: this is where production bugs usually hide; test the boundary case.
-- wins: this is where production bugs usually hide; test the boundary case.
-- loses: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -284,11 +294,6 @@ val existing = holders.get(viewType)
 ```
 
 ### ⚠️ Caveats & gotchas
-- HashMap cost: this is where production bugs usually hide; test the boundary case.
-- ArrayMap: this is where production bugs usually hide; test the boundary case.
-- ArraySet: this is where production bugs usually hide; test the boundary case.
-- SparseArray: this is where production bugs usually hide; test the boundary case.
-- SparseIntArray: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -343,11 +348,6 @@ flowchart LR
 ```
 
 ### ⚠️ Caveats & gotchas
-- ImmutableList: this is where production bugs usually hide; test the boundary case.
-- PersistentList: this is where production bugs usually hide; test the boundary case.
-- structural sharing: this is where production bugs usually hide; test the boundary case.
-- builder: this is where production bugs usually hide; test the boundary case.
-- Compose: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -393,11 +393,6 @@ val boxed: Array<Int> = Array(width * height) { 0 } // boxed Int references
 ```
 
 ### ⚠️ Caveats & gotchas
-- IntArray: this is where production bugs usually hide; test the boundary case.
-- Array<Int>: this is where production bugs usually hide; test the boundary case.
-- arrayOfNulls: this is where production bugs usually hide; test the boundary case.
-- covariance hazard: this is where production bugs usually hide; test the boundary case.
-- conversions: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -448,11 +443,6 @@ val msg = buildString { append("Hi "); append(name) }
 ```
 
 ### ⚠️ Caveats & gotchas
-- interning: this is where production bugs usually hide; test the boundary case.
-- StringBuilder/buildString: this is where production bugs usually hide; test the boundary case.
-- templates: this is where production bugs usually hide; test the boundary case.
-- Regex: this is where production bugs usually hide; test the boundary case.
-- trimIndent/trimMargin: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -500,11 +490,6 @@ println(Photo(byteArrayOf(1)) == Photo(byteArrayOf(1))) // false
 ```
 
 ### ⚠️ Caveats & gotchas
-- ==: this is where production bugs usually hide; test the boundary case.
-- ===: this is where production bugs usually hide; test the boundary case.
-- data class arrays: this is where production bugs usually hide; test the boundary case.
-- equals/hashCode contract: this is where production bugs usually hide; test the boundary case.
-- mutable keys: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -553,11 +538,6 @@ val overflow = Int.MAX_VALUE + 1 // wraps
 ```
 
 ### ⚠️ Caveats & gotchas
-- overflow: this is where production bugs usually hide; test the boundary case.
-- checked math: this is where production bugs usually hide; test the boundary case.
-- UInt: this is where production bugs usually hide; test the boundary case.
-- floating point: this is where production bugs usually hide; test the boundary case.
-- BigDecimal: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -607,11 +587,6 @@ if (percent in 0..100) save(percent)
 ```
 
 ### ⚠️ Caveats & gotchas
-- ..: this is where production bugs usually hide; test the boundary case.
-- `..<`: this is where production bugs usually hide; test the boundary case.
-- until: this is where production bugs usually hide; test the boundary case.
-- downTo: this is where production bugs usually hide; test the boundary case.
-- step: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -664,11 +639,6 @@ suspend fun safe(): Result<User> = try {
 ```
 
 ### ⚠️ Caveats & gotchas
-- Result internals: this is where production bugs usually hide; test the boundary case.
-- runCatching: this is where production bugs usually hide; test the boundary case.
-- API positions: this is where production bugs usually hide; test the boundary case.
-- sealed errors: this is where production bugs usually hide; test the boundary case.
-- map/recover: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -718,11 +688,6 @@ val expired = SystemClock.elapsedRealtime() - start > timeoutMs
 ```
 
 ### ⚠️ Caveats & gotchas
-- Duration: this is where production bugs usually hide; test the boundary case.
-- measureTime: this is where production bugs usually hide; test the boundary case.
-- TimeSource.Monotonic: this is where production bugs usually hide; test the boundary case.
-- System.nanoTime: this is where production bugs usually hide; test the boundary case.
-- elapsedRealtime: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -770,11 +735,6 @@ val date = Instant.now().atZone(ZoneId.of("Asia/Kolkata")).toLocalDate()
 ```
 
 ### ⚠️ Caveats & gotchas
-- desugar: this is where production bugs usually hide; test the boundary case.
-- java.time: this is where production bugs usually hide; test the boundary case.
-- kotlinx-datetime: this is where production bugs usually hide; test the boundary case.
-- Calendar/SimpleDateFormat: this is where production bugs usually hide; test the boundary case.
-- time zones: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -826,11 +786,6 @@ fun increment(): Int = count.incrementAndGet()
 ```
 
 ### ⚠️ Caveats & gotchas
-- @Volatile: this is where production bugs usually hide; test the boundary case.
-- synchronized: this is where production bugs usually hide; test the boundary case.
-- AtomicInteger/Reference: this is where production bugs usually hide; test the boundary case.
-- ConcurrentHashMap: this is where production bugs usually hide; test the boundary case.
-- CopyOnWriteArrayList: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -881,11 +836,6 @@ resolver.openInputStream(uri)?.source()?.buffer().use { source ->
 ```
 
 ### ⚠️ Caveats & gotchas
-- use: this is where production bugs usually hide; test the boundary case.
-- Okio Buffer: this is where production bugs usually hide; test the boundary case.
-- Source/Sink: this is where production bugs usually hide; test the boundary case.
-- File: this is where production bugs usually hide; test the boundary case.
-- Uri: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -910,7 +860,7 @@ resolver.openInputStream(uri)?.source()?.buffer().use { source ->
 - buildList/buildMap/buildString: temporary builders
 - require/check/error: IllegalArgumentException, IllegalStateException, Nothing
 - assert: off by default on Android/JVM unless enabled
-- lazy modes: synchronized/publication/none
+- lazy modes: SYNCHRONIZED default (double-checked locking, retries on failure), PUBLICATION (idempotent, first-write-wins), NONE (single-threaded, no locking)
 - takeIf/takeUnless: receiver or null
 - repeat: indexed loop helper
 - TODO: throws NotImplementedError and returns Nothing
@@ -924,7 +874,7 @@ resolver.openInputStream(uri)?.source()?.buffer().use { source ->
 | buildList/buildMap/buildString | temporary builders |
 | require/check/error | IllegalArgumentException, IllegalStateException, Nothing |
 | assert | off by default on Android/JVM unless enabled |
-| lazy modes | synchronized/publication/none |
+| lazy modes | default mode is `SYNCHRONIZED` (double-checked locking; retries initializer on failure); `PUBLICATION` allows multiple threads to run the initializer but only the first stored wins (must be idempotent); `NONE` assumes single-threaded access; unlike JVM class-init, `lazy` is not guaranteed exactly-once if the initializer throws — `SYNCHRONIZED` retries on next access, class-init marks the class broken |
 | takeIf/takeUnless | receiver or null |
 | repeat | indexed loop helper |
 | TODO | throws NotImplementedError and returns Nothing |
@@ -939,11 +889,6 @@ val port = input.toIntOrNull()?.takeIf { it in 1..65535 } ?: error("bad port")
 ```
 
 ### ⚠️ Caveats & gotchas
-- typealias: this is where production bugs usually hide; test the boundary case.
-- buildList/buildMap/buildString: this is where production bugs usually hide; test the boundary case.
-- require/check/error: this is where production bugs usually hide; test the boundary case.
-- assert: this is where production bugs usually hide; test the boundary case.
-- lazy modes: this is where production bugs usually hide; test the boundary case.
 
 
 
@@ -1189,7 +1134,12 @@ val firstLargePng = files.asSequence()
     .map { decodeHeader(it) }              // stateless wrapper
     .firstOrNull { it.width > 2_000 }      // terminal short-circuits
 
-val oneShot = generateSequence { reader.readLine() }.constrainOnce()
+val oneShot = generateSequence { reader.readLine() }
+// Note: .constrainOnce() here is redundant — the no-seed generateSequence { }
+// overload already models a single logical pass; re-iteration just re-runs the
+// stateful lambda from wherever the underlying source (reader) now is.
+// Use constrainOnce() when wrapping a replayable Sequence that must NOT be
+// iterated more than once, e.g. an iterator-backed sequence or test-only source.
 ```
 
 ### ⚠️ Caveats & gotchas
@@ -1479,9 +1429,11 @@ mainHandler.postDelayed({ showHint() }, 500)
 ### 🏗️ How it works internally
 - D8/R8 performs desugar transformations while converting JVM bytecode to dex.
 - Language desugaring handles bytecode patterns for features such as lambdas/default interface methods where possible.
-- **Core library desugaring** additionally rewrites calls to supported Java library APIs to implementations shipped in `desugar_jdk_libs`.
-- The build includes a separate dex contribution from the desugar library. This increases app size and method count, though R8 can remove unused parts.
+- **Core library desugaring** additionally **retargets** calls to supported `java.*` APIs so they point to `j$.*` implementations (the bundled backport classes). D8/R8 rewrites call sites, type references, and API-boundary conversions at build time — the change is transparent to source code but visible in the compiled dex.
+- The backport classes contribute a **separate dex** to the APK, increasing size and method count. R8 strips unused parts.
+- At **API boundaries** (e.g., passing a `java.time.Instant` to a platform API that expects `java.time.Instant`), D8 inserts wrapper/conversion calls so `j$.*` types interoperate with native platform types on newer OS versions.
 - Supported APIs include a subset of `java.time`, `java.util.stream`, `java.util.function`, newer `Collection`/`Map` helpers, optionals, and selected concurrent/atomic additions depending on AGP/desugar version.
+- **Known `java.time` limitations on legacy devices with desugaring:** locale-sensitive formatting for some locale categories (e.g., `FULL` month names in non-Latin locales) may differ from desktop JDK; **non-ISO chronology** (Hijri, Japanese imperial) formatting is incomplete; **historical `ZoneRules`** transitions before ~1970 may be missing or inaccurate; transition-rule lists (used to project future DST) can be empty for some zones. Test on actual legacy API-level devices.
 - It does not magically provide every new JDK API or VM feature. Unsupported APIs such as some `MethodHandle` patterns still require newer minSdk or alternative libraries.
 
 ### Example
@@ -1632,7 +1584,8 @@ val bodyText = response.body.source().use { it.readUtf8() }
 - `synchronized` creates happens-before from monitor exit to a later monitor enter on the same lock.
 - `volatile` creates happens-before from a write to a later read of the same volatile field.
 - Thread start and join create happens-before edges: writes before `Thread.start()` are visible to the started thread; writes in a thread are visible after `join()` returns.
-- Safe publication means an object reference is made visible only after construction is complete, through a volatile, lock, final field guarantee, class initialization, or thread-safe collection.
+- Safe publication means an object reference is made visible only after construction is complete. **Final-field freeze**: the JMM guarantees all writes to `final` fields in a constructor are visible to any thread that reads the reference *after* construction — but this guarantee requires construction does **not** leak `this` before the constructor returns. For non-final fields, full safe publication requires volatile, locks, or class-init synchronization.
+- **Reentrant**: a lock is reentrant if the owning thread can acquire it again without self-deadlocking. `synchronized` in Java/Kotlin is reentrant (same thread can enter nested `synchronized(this)` blocks). Kotlin `Mutex` in coroutines is **non-reentrant** — attempting to acquire it while already holding it deadlocks the coroutine.
 - Broken double-checked locking without `volatile` can publish a reference before constructor writes are visible to another thread.
 - `AtomicReference.compareAndSet(expected, update)` uses CAS: succeeds only when the current reference is **the same object** as `expected` (reference identity `===`, not `equals()`), then atomically replaces it with `update`.
 - CAS loops can suffer from **ABA**: value changes A → B → A, so CAS sees A and succeeds even though an intermediate change happened. Version stamps or `AtomicStampedReference` solve ABA when it matters.

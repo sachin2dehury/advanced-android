@@ -185,6 +185,51 @@ kotlin {
 }
 ```
 
+### ⚠️ Caveats & gotchas
+
+| Caveat | What actually happens |
+|---|---|
+| `expect class` is tested only once in `commonTest` | You must also add `androidTest`/`iosTest` suites that exercise actual implementations; the common test cannot call platform APIs. |
+| Kotlin/Native exceptions vanish into `NSError` | A Kotlin `IllegalStateException` thrown in `iosMain` becomes an opaque `NSError` or crash in Swift unless you wrap the boundary with `runCatching` and convert to a typed result. |
+| `Dispatchers.Main` is absent in `commonTest` | `Dispatchers.Main` requires the `kotlinx-coroutines-test` main dispatcher injection; omitting `Dispatchers.setMain` in common tests causes failures or hangs. |
+| iOS ABI changes break XCFramework consumers silently | Changing `expect class` signatures re-generates ObjC headers; if the iOS app links the old XCFramework it compiles but crashes at runtime. |
+| KSP2/KAPT in `commonMain` can fail for some plugins | Plugins that assume JVM-only annotation processing break when applied to KMP modules; check each plugin's KMP support matrix. |
+
+### 🧠 Misconceptions
+
+| Myth | Reality |
+|---|---|
+| "KMP removes platform code." | Platform code becomes explicit and smaller — `actual` implementations still handle files, crypto, permissions, settings, sensors, and UI integration. |
+| "KMP and Compose Multiplatform are the same thing." | KMP is a compiler and source-set mechanism for sharing any Kotlin code across targets. Compose Multiplatform is a UI library that builds on KMP. You can use KMP without sharing UI. |
+| "The new memory manager makes Kotlin/Native thread-safe." | The new memory manager removes the freezing requirement. Data races, deadlocks, and unstructured coroutines are still possible and still bugs. |
+| "Sharing logic is free." | Each additional target multiplies compile time. `iosArm64` + `iosSimulatorArm64` + `androidTarget` can triple clean build time for a non-trivial module. |
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | Cost |
+|---|---|
+| One tested domain layer for Android and iOS | Initial investment: 2–4 sprints to restructure modules |
+| Bugs fixed once diverge less across platforms | Requires iOS team to accept and consume Kotlin frameworks |
+| Enables backend-inspired domain testing on common logic | Build time grows proportionally with target count |
+| `kotlinx.serialization` + `kotlinx-datetime` stabilise shared models | Library ecosystem coverage still uneven for some domains |
+
+| ❌ Cons | Cost |
+|---|---|
+| Kotlin/Native compile + link is slow | Often 3–5× slower than JVM compilation per module |
+| Swift interop ergonomics require design | `suspend`, `Flow`, sealed classes, generics all need wrapping |
+| IDE indexing across targets can be slow | IntelliJ/Android Studio KMP support has improved but varies |
+| Debugging Kotlin frames in Xcode is limited | Stack traces, exception names, and variable inspection degrade |
+
+### 🎯 When to use / avoid
+
+| Use ✅ KMP when | Use alternative instead when |
+|---|---|
+| Android + iOS duplicate complex domain logic (validation, transforms, business rules) | Shared code would only be trivial JSON field names |
+| iOS engineers agree to consume Kotlin frameworks | iOS team has no bandwidth or buy-in |
+| You start with `:shared:domain` before `:shared:ui` | You want to rewrite both apps at once in a big bang |
+| CI already handles multi-target builds or team can invest | Build times are already a crisis and no tooling owner |
+| Key libraries have `commonMain` artifacts | Critical SDKs publish JVM/Android-only artifacts |
+
 📚 References: KMP docs <https://kotlinlang.org/docs/multiplatform.html> · expect/actual <https://kotlinlang.org/docs/multiplatform-expect-actual.html> · hierarchy <https://kotlinlang.org/docs/multiplatform-hierarchy.html> · native memory manager <https://kotlinlang.org/docs/native-memory-manager.html>
 
 ---
@@ -206,6 +251,39 @@ kotlin {
 | Okio | ✅ | Multiplatform I/O primitives | Excellent low-level dependency. |
 | Multiplatform Settings | 🟠 | Key/value settings across platforms | Useful; compare with DataStore KMP. |
 | Firebase KMP wrappers | 🟠/🧪 | Shared Firebase access via community wrappers | Official Firebase is platform-first; wrappers add maintenance risk. |
+
+### ⚠️ Caveats & gotchas
+
+| Caveat | What actually happens |
+|---|---|
+| No `commonMain` artifact = expect/actual wrapper tax | Libraries that ship JVM-only require a thin interface in `commonMain` plus per-platform actuals; this wrapper debt accumulates if not audited before adoption. |
+| Version catalogs for KMP require all-targets BOMs | Some library families (e.g., Ktor) publish separate artifacts per platform engine; missing engine dependencies cause `ClassNotFoundException` at iOS runtime or linkage failures. |
+| `Room KMP` 🟠 migration status changes per AGP version | Room 3.x KMP direction is documented but migration guides and artifact names have changed; check the exact `androidx.room:room-ktx` / `room-runtime` KMP artifact status against your AGP before committing. |
+
+### 🧠 Misconceptions
+
+| Myth | Reality |
+|---|---|
+| "Add a KMP library and it works in `commonMain`." | Only if it publishes a `commonMain`/`commonJvm`/all-targets artifact. JVM-only libraries silently disappear from non-JVM targets. |
+| "Koin is safe because it's just a service locator." | Runtime resolution errors in Koin aren't caught at compile time; a missing definition crashes at startup on whichever target you forgot to configure. |
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Ktor + kotlinx.serialization = one HTTP+JSON client for all targets | Must choose platform engine per target (OkHttp/Darwin/CIO); wrong choice causes missing `actual` linker errors |
+| SQLDelight generates typesafe SQL for every platform | You own SQL schema migration; Room's auto-migration helpers don't exist |
+| `kotlinx-datetime` removes `java.time` assumptions | API surface is smaller than `java.time`; some operations need wrapping |
+| Koin 3.x supports KMP with minor configuration | No compile-time graph verification; graph errors surface at runtime on first screen load |
+
+### 🎯 When to use / avoid
+
+| Use in `commonMain` when | Keep in `androidMain` / platform instead when |
+|---|---|
+| Library publishes a verified `commonMain` artifact | Library is JVM/Android-only and wrapping it costs more than the benefit |
+| Ktor instead of Retrofit for shared HTTP | Retrofit's interface-annotation model is JVM annotation-processor–based |
+| `kotlinx-datetime` for shared date logic | `java.time` when the code is Android-only and the team knows it |
+| SQLDelight for shared persistent queries | Room KMP when AndroidX migration tooling and SQLite convenience matter more |
 
 🎯 Prefer libraries that are boring in `commonMain`: no reflection, no Android `Context`, no hidden global dispatchers.
 
@@ -248,11 +326,68 @@ Compose Multiplatform has its own resource story. Do not assume Android `R.drawa
 | Shared UI for selected flows | 🟠 | Internal tools, settings, onboarding, simple screens | Heavy platform integration, complex accessibility. |
 | Shared UI for whole app | 🟠/🧪 | Team is Kotlin-heavy and product accepts common UI | iOS team rejects tooling or app requires pixel-perfect native patterns. |
 
+### ⚠️ Caveats & gotchas
+
+| Caveat | What actually happens |
+|---|---|
+| iOS "stable ~1.8 with caveats" means caveats matter | Text input IME behavior, accessibility tree, native navigation gestures, and platform modal sheets still differ. Test on real device, not only Simulator. |
+| Compose Multiplatform resources are not `R.drawable` | Shared icons/strings live in `composeResources/` under a dedicated API; Android `stringResource(R.string.*)` does not exist in `commonMain`. |
+| `ViewModel` sharing requires lifecycle library for each target | The `lifecycle-viewmodel` KMP artifact exists, but Compose Multiplatform navigation lifetime and back stack semantics differ per platform. |
+| Skia rendering on iOS is not Core Animation | CMP renders through Skia (not UIKit/Core Animation), so platform-specific animations, blur effects, and some SwiftUI interop patterns are unavailable in shared UI. |
+
+### 🧠 Misconceptions
+
+| Myth | Reality |
+|---|---|
+| "Compose Multiplatform iOS stable means production-ready for any app." | JetBrains declared iOS stable for the renderer and core APIs. Accessibility, text input edge cases, system font rendering, and platform conventions still require platform-specific work. |
+| "We share Compose UI so we need zero Swift." | iOS integration (entry point, navigation from native, permission dialogs, push notifications, app lifecycle) is always Swift/UIKit/SwiftUI. |
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| One Compose UI codebase for Android + Desktop | iOS team must adopt Kotlin toolchain; not all iOS developers accept this |
+| Design tokens and component library live once | Platform affordances (bottom sheets, nav bars, typography) need platform-specific overrides |
+| Shared state/ViewModel avoids duplicated logic | Compose Multiplatform testing on iOS requires Kotlin/Native test runner |
+| Desktop is strong for internal tools | Web/Wasm is evolving; do not rely on it for production without current validation |
+
+### 🎯 When to use / avoid
+
+| Use Compose Multiplatform when | Use native UI per platform when |
+|---|---|
+| Team is Kotlin-heavy and iOS buy-in is secured | iOS team prefers SwiftUI and own the entire UI layer |
+| Internal tools, admin apps, or settings flows where pixel-perfect platform feel is secondary | App requires deep platform integration (CarPlay, Spotlight, Share Sheet) |
+| Design system is custom and already Compose-based | App targets accessibility-critical workflows where CMP accessibility maturity isn't verified |
+
 📚 References: Compose Multiplatform <https://www.jetbrains.com/compose-multiplatform/> · Kotlin Compose Multiplatform <https://kotlinlang.org/compose-multiplatform/>
 
 ---
 
 ## Adoption strategy
+
+### ⚠️ Caveats & gotchas
+
+| Caveat | What actually happens |
+|---|---|
+| Starting KMP mid-project doubles incremental build time before it stabilises | See the "What actually breaks" table above: `iosArm64` + `iosSimulatorArm64` each run a full LLVM compile pipeline. |
+| CocoaPods and SPM are both partial stories | CocoaPods has broad iOS project support but adds pod workflow. SPM is modern Apple-native but KMP publishing pipelines are younger. Neither works "out of the box" without team investment. |
+| `gradleKotlinDsl` type-safe accessors break in multi-target KMP modules | `iosMain.dependencies {}` shorthand requires Kotlin Gradle plugin version alignment; older plugin versions need the string-based access form. |
+| CI must build every declared target | A KMP module that declares `iosArm64()` but only runs `./gradlew build` on a Linux agent will not link the iOS binary and will not catch `actual` mismatches. |
+
+### 🧠 Misconceptions
+
+| Myth | Reality |
+|---|---|
+| "KMP adoption is reversible any time." | Reversing shared-module adoption requires un-sharing APIs that both Android and iOS teams already depend on; the exit cost grows with adoption surface. |
+| "Sharing validation logic alone has low risk." | Validation that uses `kotlinx-datetime`, platform-specific formatting, or locale-aware string manipulation needs careful `actual` design or the shared output diverges across platforms. |
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Phased approach: start domain, add networking, add UI optionally | Each phase requires iOS team synchronisation |
+| SPM module distribution is increasingly well-supported | XCFramework CI automation (sign, version, distribute) adds maintenance |
+| Small shared modules can be adopted per-team | If module boundaries are wrong, shared code accumulates platform conditionals |
 
 ### 🎯 When to adopt / avoid KMP
 
@@ -318,9 +453,37 @@ These are not theoretical risks. Each has a concrete mechanism and a concrete fi
 | React Native | 🟠 | JS/TS + native bridge | Good when optimized | Native-ish components | Large pool | Bridge/new-architecture churn, dependency quality. |
 | Web/PWA | 🟠 | Web | Variable | Browser-like | Large pool | Platform capability gaps. |
 
----
+### ⚠️ Caveats & gotchas
 
-## Large screens foldables and tablets
+| Caveat | What actually happens |
+|---|---|
+| Flutter's Dart is not optional if the engine is used | App size grows by the Flutter engine (~10–15 MB compressed); you cannot tree-shake the engine out of an APK that includes Flutter. |
+| React Native "new architecture" is not universal yet | Libraries must opt into the JSI/Fabric model; mixing old-arch and new-arch bridges in one app can cause subtle rendering and threading bugs. |
+| Flutter/RN platform channels still require native code | Device camera, Bluetooth, audio routing, push notifications, and other platform capabilities need native implementations behind the channel. |
+
+### 🧠 Misconceptions
+
+| Myth | Reality |
+|---|---|
+| "Flutter gives identical UI on Android and iOS." | Flutter renders its own widget set through Skia/Impeller, so it looks consistent but differs from both Android Material and iOS Human Interface Guidelines. Platform conventions must be explicitly coded. |
+| "React Native is just a web app in a shell." | RN compiles JavaScript through a JS engine and bridges to native components; it is not a WebView. Performance, threading, and touch behavior are closer to native than a web hybrid. |
+
+### ✅❌ Pros & cons
+
+| Option | ✅ Pros | ❌ Cons |
+|---|---|---|
+| Native Android + native iOS | Best performance and platform fidelity | Duplicated domain logic; two teams |
+| KMP shared logic | Native UI quality; proven KMP data layer | Build complexity; iOS team investment |
+| Flutter | One UI codebase; large community | Engine APK overhead; Dart skill requirement |
+| React Native | Web developer on-ramp; large ecosystem | Bridge complexity; perf varies |
+
+### 🎯 When to use / avoid
+
+| Use alternative when | Stick with native Android/KMP when |
+|---|---|
+| Team has strong Dart/JS experience and no Kotlin | Team is Kotlin-first and iOS is a secondary target |
+| Budget forces truly one mobile team | Product quality requires platform-native affordances |
+| Internal tools where performance isn't paramount | App needs deep OS integration (Widgets, CarPlay, Shortcuts) |
 
 **In one line:** ✅ Adaptive UI is no longer optional: API 36 large-screen orientation and resize behavior makes phone-only assumptions visible.
 
@@ -428,6 +591,39 @@ fun CameraScreen(posture: Posture) {
 | Stylus | Notes/drawing/signatures | Palm rejection and latency. |
 | Multi-window | Android may resize anytime | Split screen, freeform, fold posture. |
 
+### ⚠️ Caveats & gotchas
+
+| Caveat | What actually happens |
+|---|---|
+| `currentWindowAdaptiveInfo()` reads the current window, not the physical device | If the user is in split-screen, the window is half-screen wide; layout decisions based on `WindowWidthSizeClass.EXPANDED` can be wrong if code reads display size instead. |
+| Posture changes do not restart the Activity by default | Fold/unfold does not trigger `onCreate`; if your UI state is rebuilt on recomposition it may reset. Save state in `ViewModel` and restore from `SavedStateHandle`. |
+| `FoldingFeature.bounds` is relative to the window, not the display | When the app is in multi-window mode, the fold origin shifts; overlays that try to avoid the hinge using display-relative coordinates mis-position. |
+| `resizeableActivity=false` stops working under targetSdk 36 on large screens | The platform increasingly ignores orientation and resize locks for large-screen form factors; designing with constraints is the only durable fix. |
+| Drag-and-drop clipboard content may require READ_MEDIA permissions | Apps receiving dragged content from other apps must declare and handle the right content permissions or silently get null. |
+
+### 🧠 Misconceptions
+
+| Myth | Reality |
+|---|---|
+| "Tablet support means running the phone layout on a larger screen." | Adaptive design means a different layout at medium/expanded widths, not a scaled-up phone UI. A stretched single column on a 12-inch tablet is a large-screen failure. |
+| "Checking `isTablet()` by screen diagonal is the right approach." | Window size classes from `WindowSizeClass` are the correct unit. The same physical device can be compact (half-split) or expanded (full screen) in the same session. |
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Window size classes are coarse and easy to test | Three-pane layouts on very large displays need extra breakpoint work |
+| `WindowInfoTracker` provides a reliable posture Flow | Real foldable testing requires physical devices; emulators are good but not perfect |
+| Activity embedding lets legacy multi-Activity apps adapt without full rewrite | Embedding rules configuration is XML-based and can conflict with dynamic deep links |
+
+### 🎯 When to use / avoid
+
+| Use adaptive layout APIs when | Use alternative approach when |
+|---|---|
+| App targets tablets, foldables, or ChromeOS distribution | App is exclusively a phone-only kiosk or single-device deployment |
+| You are updating to targetSdk 36 | You are in a freeze window and large-screen issues are minor |
+| Feature needs posture-aware camera/media layout | Feature is unrelated to display configuration |
+
 📚 Cross-link: [05 · Compose UI, Performance & Adaptive Design](05-compose-ui-performance-and-adaptive.md). References: adaptive quality <https://developer.android.com/docs/quality-guidelines/adaptive-app-quality> · orientation/resizability <https://developer.android.com/develop/adaptive-apps/guides/app-orientation-aspect-ratio-resizability> · WindowManager <https://developer.android.com/jetpack/androidx/releases/window>
 
 ---
@@ -452,7 +648,36 @@ fun CameraScreen(posture: Posture) {
 | Health Services | ✅ | Exercise/sensor data with platform mediation. |
 | Data Layer API | ✅/🟠 | Phone-watch sync messages/assets | Handle delays and disconnection. |
 
-🎯 Build standalone when the watch experience is useful without the phone. Build companion when the phone app owns setup/data entry.
+### ⚠️ Caveats & gotchas
+
+| Caveat | What actually happens |
+|---|---|
+| Wear OS apps that read raw sensors drain battery fast | Health Services API mediates sensor access and applies batching; direct sensor polling can prevent the watch entering low-power mode. |
+| Tiles are not composables — they use a separate Tiles API | A Wear OS Tile is defined using `TileService` and a `Tile`/`Layout` object model, not a `@Composable`; Tiles Tooling helps but do not confuse them with Compose for Wear OS. |
+| Data Layer API messages can be delayed or dropped | The Data Layer API is best-effort and latency is variable; design for messages arriving late or out of order. |
+| Ambient display updates have strict rate limits | `WatchFaceService` and ambient tiles have very restricted update rates; calling UI updates too frequently keeps the screen active and drains battery. |
+
+### 🧠 Misconceptions
+
+| Myth | Reality |
+|---|---|
+| "Compose for Wear OS is the same as phone Compose." | It is a separate dependency with Wear-specific Material components (`ScalingLazyColumn`, `Chip`, `CompactButton`). Standard Compose UI components often lack round-screen and crown input support. |
+| "A Wear OS companion app is optional." | For apps that rely on phone data (e.g., contacts, messages, media library), the companion app manages sync; watch-only standalone apps skip it but must handle offline gracefully. |
+
+### ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Health Services API manages sensor batching and power | API surface is Wear-specific; knowledge transfer from phone Compose is partial |
+| Compose for Wear OS gives declarative Tiles and app UI | Wear components (ScrollableColumn, ScalingLazyColumn) differ from phone counterparts |
+| Tiles surface content without launching the app | Tile update latency is not real-time; not suitable for second-by-second data |
+
+### 🎯 When to use / avoid
+
+| Build Wear OS surface when | Skip or defer when |
+|---|---|
+| App has a health, fitness, notification, or quick-access workflow that benefits from the wrist | App is content-heavy (long articles, complex media) with no glanceable component |
+| Existing phone data can be synced or the watch can work standalone | Product team has no capacity for separate Wear design and QA |
 
 ---
 

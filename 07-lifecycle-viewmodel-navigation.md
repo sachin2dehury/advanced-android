@@ -70,6 +70,49 @@ class MyFragment : Fragment() {
 viewLifecycleOwner.lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { flow.collect { render(it) } } }
 ```
 
+### 🔍 How to observe it
+```bash
+# Watch lifecycle events in logcat — ComponentActivity logs them at DEBUG level
+adb logcat -s "LifecycleRegistry"
+# Or add a DefaultLifecycleObserver and log each callback
+```
+
+⚠️ **Caveats & gotchas**
+
+- **`ProcessLifecycleOwner` is not a crash detector.** It goes `STARTED` when any Activity starts and `STOPPED` when all Activities are stopped, with a 700 ms debounce. A cold foreground service never moves it to `STARTED`.
+- **Fragment has two lifecycles.** The Fragment lifecycle and `viewLifecycleOwner` diverge the moment `onDestroyView()` is called (back-stack pause). Collecting from the Fragment lifecycle in a back-stacked Fragment keeps a stale observer alive.
+- **`repeatOnLifecycle` block must be idempotent.** It re-runs from scratch on every start; if you emit an analytics event inside, you'll double-fire on every rotation.
+- **`DefaultLifecycleObserver` vs `LifecycleEventObserver`:** `DefaultLifecycleObserver` has all 8 callbacks with default no-ops (safe to implement partially); `LifecycleEventObserver` receives raw `ON_ANY` and needs a `when` switch — fine for debugging, brittle for production.
+- **`launchWhenX` is soft-deprecated.** `@Deprecated` in 2.6; migration is `repeatOnLifecycle`.
+
+🧠 **Misconceptions**
+
+| Misconception | Reality |
+|---|---|
+| "`ProcessLifecycleOwner` detects process death" | It detects *foreground*; process death doesn't trigger lifecycle callbacks at all |
+| "Lifecycle `State` and `Event` are the same thing" | `State` = where you are (`STARTED`); `Event` = what just happened (`ON_START`). Events are emitted during the transition, states are the stable positions |
+| "`repeatOnLifecycle` re-emits the latest value when it restarts" | No — it restarts the upstream *collector*. Whether a value is re-emitted depends on whether the Flow itself replays (e.g. `StateFlow` replays the latest; `SharedFlow(0)` doesn't) |
+| "Lifecycle-aware means thread-safe" | `LifecycleRegistry` must be updated from the main thread; the safety guarantee is about *timing*, not *concurrency* |
+
+✅❌ **Pros & cons**
+
+| Aspect | ✅ Pro | ❌ Con |
+|---|---|---|
+| **Lifecycle-aware collection** | Stops work automatically when UI is invisible; prevents null-binding crashes | Block re-executes on every start; stateful side effects inside must be guarded |
+| **`DefaultLifecycleObserver`** | All callbacks are no-ops by default; safe partial implementation | Slight overhead of an interface object per observer |
+| **`ProcessLifecycleOwner`** | Zero-config app-foreground tracking | Debounce and Activity-count heuristic; not reliable for precise background work |
+| **`LifecycleRegistry`** | Provides a custom owner for tests and custom views | Not thread-safe; must be driven from main thread only |
+
+🎯 **When to use / avoid**
+
+| Scenario | Recommendation | Alternative |
+|---|---|---|
+| Collecting a `StateFlow` in a Fragment | `viewLifecycleOwner.lifecycleScope + repeatOnLifecycle(STARTED)` ✅ | Avoid plain `lifecycleScope.launch` — it outlives the view |
+| Lifecycle callbacks in a custom `View` | `LifecycleEventObserver` + owner injection or `findViewTreeLifecycleOwner()` | Don't hold a static reference to the owner |
+| Detecting app foreground/background globally | `ProcessLifecycleOwner.get().lifecycle` | Not suitable for strict foreground-service logic |
+| Testing lifecycle transitions | `LifecycleRegistry` with manual `handleLifecycleEvent()` | Avoid `Robolectric` if only testing the observer logic |
+| Reacting to screen off / window focus | `WindowManager` callbacks or `BroadcastReceiver(ACTION_SCREEN_OFF)` | Do NOT use lifecycle — screen off doesn't stop Activities |
+
 ### 📚 References
 - <https://developer.android.com/topic/libraries/architecture/lifecycle>
 - <https://developer.android.com/reference/androidx/lifecycle/repeatOnLifecycle>

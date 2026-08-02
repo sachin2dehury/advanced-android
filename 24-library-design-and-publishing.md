@@ -1105,6 +1105,23 @@ The root `.module` file's `variants` array lists each target with its attributes
 | Telemetry ethics | Opt-in policy | No silent tracking. |
 | License attribution | POM/license + OSS licenses | Document licenses. |
 
+### License hygiene in practice
+
+Every library you publish must declare its license in the POM. Every third-party dependency you include must have a compatible license. Before a 1.0 release:
+
+```bash
+# List all transitive dependency licenses
+./gradlew :library:generateLicenseReport   # com.jaredsburrows.license plugin
+```
+
+Key license compatibility rules for Android libraries:
+- **Apache 2.0, MIT, BSD:** compatible with each other and with closed-source apps; can be included in an AAR without legal risk.
+- **LGPL:** consumers must be able to swap the LGPL library; static linking (as in most Android builds) requires a relinking right. **Avoid LGPL in Android libraries unless your legal team approves.**
+- **GPL:** copyleft; generally incompatible with proprietary consumer apps. **Do not include GPL-licensed code in a distributed library.**
+- **Proprietary SDK inside your library:** must be explicitly licensed for redistribution or you cannot include it in a published AAR.
+
+Include a `NOTICE` or `THIRD_PARTY_LICENSES` file in your repository and keep it updated in CI. The `com.jaredsburrows.license` Gradle plugin can generate an HTML report and an Activity/Fragment for the OSS licenses screen.
+
 ---
 
 ## Design-system libraries
@@ -1122,7 +1139,62 @@ The root `.module` file's `variants` array lists each target with its attributes
 | Governance | Generator, stories, docs, screenshots | CONTRIBUTING. |
 | Experimental | Opt-in and cleanup | `ExperimentalBackpackApi` guidance. |
 
+### Versioning a design-system library: support windows and deprecation windows
+
+Design-system libraries serve more consumers than typical utility libraries because they provide the visual identity of the app. As a result, migration windows for deprecated APIs need to be longer than for utility libraries.
+
+| Phase | Duration guidance | Action |
+|---|---|---|
+| Current | — | Actively supported; bugs fixed within sprint. |
+| Deprecated (WARNING) | ≥ 2 minor versions | `@Deprecated(level = WARNING)` with `ReplaceWith`; migration guide published. |
+| Deprecated (ERROR) | ≥ 1 minor version | New source cannot accidentally use the API; still binary-compatible for old apps. |
+| Hidden | Until next major | `@Deprecated(level = HIDDEN)`; binary callers still link; source callers cannot see it. |
+| Removed | Major version only | BREAKING entry in CHANGELOG; migration guide required. |
+
+For tokens specifically, introduce a two-name period: ship the new semantic name while aliasing the old name to it, then remove the alias in the next major. Downstream apps that consumed a token by name (as a `val`, not `const val`) pick up the new semantic meaning automatically on recompile.
+
 🧠 **Misconception:** design tokens are constants. Actually they are semantic contracts; changing a token can break screenshots, contrast, and brand.
+
+### Dependency management in a published library
+
+A library's transitive dependency footprint is part of its public contract. An unused transitive dependency that pulls in a large SDK (e.g., an analytics SDK you only used in an old feature) bloats every consumer's APK. Use these guidelines:
+
+```kotlin
+dependencies {
+    // api: consumer's compile classpath includes this type (use sparingly)
+    api(libs.kotlinx.coroutines.core)
+
+    // implementation: hidden from consumer's compile classpath
+    implementation(libs.okhttp)
+    implementation(libs.moshi.kotlin)
+
+    // compileOnly: not included in the AAR at all (caller provides it)
+    compileOnly(libs.androidx.compose.runtime)   // if callers already have Compose
+
+    // Avoid these in published libraries:
+    // runtimeOnly: confusing for library consumers
+    // Any transitive api on a UI/analytics SDK that most consumers don't want
+}
+```
+
+Run `./gradlew :library:dependencies --configuration releaseRuntimeClasspath` before every major release. The output should surprise no one: every dependency was intentional.
+
+---
+
+## Library support model
+
+Before publishing a library's first stable release, define and publish the support model so consumers know what to expect:
+
+| Dimension | Decision to make | Example policy |
+|---|---|---|
+| Compatibility promise | How long do you maintain binary compatibility? | "Stable API within a major version; breaking changes only on major bumps." |
+| Security fixes | Do you backport security fixes to older major versions? | "Latest major only; CVEs on older majors receive a 30-day disclosure window." |
+| Deprecation window | How long between deprecation announcement and removal? | "Two minor versions at WARNING, one at ERROR, then removed on next major." |
+| Java interop | Do you guarantee Java call-site ergonomics? | "`@JvmOverloads` and `@JvmStatic` on all primary entry points." |
+| minSdk floor | Under what conditions do you raise minSdk? | "Only on major versions; communicated 3 months before the major release." |
+| GitHub Issues | Do you triage issues from external consumers? | "All issues triaged within 7 business days; bugs with reproduction cases prioritised." |
+
+Publishing a support model before consumers exist avoids retroactive disappointment. An SDK consumed by 50 apps without a support model becomes a maintenance trap.
 
 ---
 

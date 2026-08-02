@@ -2,7 +2,7 @@
 
 > Android concurrency is not just “use a background thread”; it is a negotiation with the UI frame deadline, process death, battery policy, and schedulers.
 
-**In this chapter:** [Threads on Android](#threads-on-android) · [Handler / Looper / MessageQueue](#handler-looper-messagequeue) · [Choreographer and frame scheduling](#choreographer-and-frame-scheduling) · [Executor / ExecutorService](#executor-executorservice) · [Java Memory Model on Android](#java-memory-model-on-android) · [WorkManager](#workmanager) · [JobScheduler](#jobscheduler) · [AlarmManager](#alarmmanager) · [Services & foreground services](#services-foreground-services) · [Power management & background limits](#power-management-background-limits) · [Notifications](#notifications) · [FCM as a background trigger](#fcm-as-a-background-trigger)
+**In this chapter:** [Threads on Android](#threads-on-android) · [Handler / Looper / MessageQueue](#handler--looper--messagequeue) · [Choreographer and frame scheduling](#choreographer-and-frame-scheduling) · [Executor / ExecutorService](#executor--executorservice) · [Java Memory Model on Android](#java-memory-model-on-android) · [WorkManager](#workmanager) · [JobScheduler](#jobscheduler) · [AlarmManager](#alarmmanager) · [Services & foreground services](#services--foreground-services) · [Power management & background limits](#power-management--background-limits) · [Notifications](#notifications) · [FCM as a background trigger](#fcm-as-a-background-trigger)
 
 ---
 
@@ -18,11 +18,13 @@ participant V as Vsync
 participant C as Choreographer
 participant I as Input
 participant A as Animation
+participant IA as InsetsAnimation
 participant T as Traversal
 participant R as RenderThread/GPU
 V->>C: vsync
 C->>I: CALLBACK_INPUT
 C->>A: CALLBACK_ANIMATION
+C->>IA: INSETS_ANIMATION
 C->>T: CALLBACK_TRAVERSAL
 T->>R: submit frame
 ```
@@ -43,7 +45,7 @@ The design is driven by the five forces from chapter 00: memory pressure, frame 
 - Thread stack reservation is commonly around 1 MB
 - kernel scheduling and context switches are not free
 - unbounded thread creation kills memory and responsiveness
-- Process.setThreadPriority with THREAD_PRIORITY_BACKGROUND moves work to lower-priority background scheduling/cgroups where it may receive roughly 5-10% CPU under load
+- `Process.setThreadPriority(THREAD_PRIORITY_BACKGROUND)` applies Linux nice +10 and moves the thread into a reduced-weight background cgroup; under CPU contention background threads yield to foreground, but the "5–10% CPU" figure is an approximate relative weight under contention, not a guaranteed percentage
 - daemon threads do not create reliable Android shutdown semantics
 
 ### Example
@@ -69,13 +71,15 @@ class SafeOwner(private val scope: CoroutineScope) {
 - “The platform promised exact time.” Only exact-alarm APIs make that narrow promise, and they are permission/policy gated.
 
 ### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons | |---|---|
+| ✅ Pros | ❌ Cons |
+|---|---|
 | Platform-aware scheduling and ordering | More rules than desktop/server Java |
 | Observable with Perfetto, dumpsys, Vitals | OEM and power policy still matter |
 | Avoids leaks and ANRs when used correctly | Misuse is often worse than no abstraction |
 
 ### 🎯 When to use / avoid
-| Use | Avoid / use instead | |---|---|
+| Use | Avoid / use instead |
+|---|---|
 | Use when the API contract exactly matches the work | Avoid for short UI-only work; use lifecycle coroutines |
 | Use when you can test process death, Doze, and reboot | Avoid exact timing with WorkManager |
 | Use when the user can understand visible work | Avoid hidden foreground services |
@@ -96,13 +100,13 @@ class SafeOwner(private val scope: CoroutineScope) {
 
 ### 🏗️ How it works internally
 - Looper.prepare stores a Looper in ThreadLocal and prepare twice throws
-- Looper.loop dispatches forever
+- `Looper.loop()` dispatches until `MessageQueue.next()` returns null; the main Looper's queue cannot be quit (quit/quitSafely throw on main)
 - myLooper and getMainLooper expose current/main loopers
 - MessageQueue is a singly-linked list sorted by uptime `when`, not FIFO
 - next blocks in nativePollOnce on epoll/eventfd
 - enqueueMessage inserts by timestamp and may nativeWake
 - sync barriers and async messages let Choreographer/ViewRootImpl frame work jump the queue
-- Message.obtain uses sPool max 50 object pool and recycle prevents GC
+- `Message.obtain()` uses `sPool` (exact cap: 50 entries) to reduce GC pressure by reusing `Message` objects; recycling reduces allocation but does not eliminate GC entirely
 - reusing an in-use Message crashes
 - Handler binds to Looper and supports post, postDelayed, postAtFrontOfQueue, sendMessage, sendMessageAtTime, handleMessage, Runnable callbacks, removeCallbacksAndMessages
 - non-static inner Handler plus delayed message leaks Activity
@@ -124,7 +128,7 @@ handler.postDelayed(r, 100)
 `Handler.postDelayed` calls `sendMessageDelayed` → `sendMessageAtTime(msg, SystemClock.uptimeMillis() + 100)`. Internally it wraps the Runnable in a `Message` obtained from the pool (`Message.obtain()`), sets `msg.callback = r`, `msg.target = this` (the Handler), and `msg.when = uptimeMillis + 100`.
 
 **2. `MessageQueue.enqueueMessage`**
-`enqueueMessage` acquires the queue lock and walks the singly-linked list of pending `Message`s sorted by `when`. It inserts the new node at the correct sorted position (O(n) walk). If the new message is the earliest-due head, it calls `nativeWake(mPtr)` to unblock the epoll wait.
+`enqueueMessage` acquires the queue lock and inserts the new node into the singly-linked list sorted by `when` (O(n) walk). `nativeWake(mPtr)` is conditional, not unconditional: it is called only when the queue is currently blocked (`mBlocked == true`) AND the new message becomes the new earliest-due head. If there is an active sync barrier, an async insertion wakes only if the new message is the earliest eligible async message; adding a synchronous message behind the barrier does not wake the poller.
 
 **3. `nativePollOnce` — the Looper thread sleeps here**
 `Looper.loop()` calls `MessageQueue.next()`, which calls native `nativePollOnce(mPtr, timeoutMs)`. That blocks the main thread on `epoll_wait(efd, …)` with a timeout derived from the head message's `when`. When either the timeout fires or `nativeWake` is called, the kernel wakes the thread.
@@ -241,7 +245,7 @@ The `WeakReference` breaks the strong path from Handler to Activity, so the Acti
 
 ### 🏗️ How it works internally
 - postFrameCallback receives vsync time
-- CALLBACK_INPUT, CALLBACK_ANIMATION, CALLBACK_TRAVERSAL, CALLBACK_COMMIT run in order
+- Callback phases in order: `CALLBACK_INPUT` → `CALLBACK_ANIMATION` → `CALLBACK_INSETS_ANIMATION` → `CALLBACK_TRAVERSAL` → `CALLBACK_COMMIT`
 - ViewRootImpl schedules traversal
 - async messages and sync barriers prioritize frame work
 - 60/90/120 Hz budgets are about 16.6/11.1/8.3 ms
@@ -287,10 +291,10 @@ The `WeakReference` breaks the strong path from Handler to Activity, so the Acti
 - ExistingWorkPolicy and ExistingPeriodicWorkPolicy
 - unique work
 - WorkContinuation chaining and combine
-- Data 10 KB limit so pass IDs
-- Result success/failure/retry and BackoffPolicy
+- `Data.MAX_DATA_BYTES = 10,240` serialized bytes; exceeding it throws `IllegalStateException` at build time; store large payloads on disk and pass a key/ID instead
+- `Result.success()`/`failure()`/`retry()`; default `BackoffPolicy.EXPONENTIAL` with initial delay 30 s and minimum 10 s
 - CoroutineWorker and setForeground
-- Hilt @HiltWorker, WorkerFactory, Configuration.Provider and default initializer gotcha
+- Hilt wiring: `@HiltWorker` on the Worker + `@AssistedInject` constructor + install `HiltWorkerFactory` via `Configuration.Provider.workManagerConfiguration()` + remove `androidx.work.WorkManagerInitializer` from `InitializationProvider` in the manifest; without this step WorkManager initializes before Hilt can inject
 - ListenableWorker
 - getWorkInfoByIdFlow
 - WorkManagerTestInitHelper and TestDriver
@@ -308,8 +312,9 @@ The `WeakReference` breaks the strong path from Handler to Activity, so the Acti
 - offload and call jobFinished
 - standby-bucket quotas
 - setExpedited
-- 100 jobs per app
-- setUserInitiated API 34+
+- job cap: 100 per app before API 31; **150 from API 31+** (expedited jobs count toward the limit)
+- API 34+ raises explicit ANRs for slow `onStartJob()`/`onStopJob()` callbacks
+- `setUserInitiated()` API 34+; user-initiated jobs must call `setNotification()` within 10 s or the system terminates them
 - direct use rarely correct
 
 ---
@@ -321,9 +326,11 @@ The `WeakReference` breaks the strong path from Handler to Activity, so the Acti
 ### 🏗️ How it works internally
 - set, setExact, setExactAndAllowWhileIdle, setWindow, setAlarmClock, setRepeating
 - inexact since API 19
-- SCHEDULE_EXACT_ALARM and USE_EXACT_ALARM API 31/33+ and Play policy
-- wakeup vs non-wakeup
-- RTC vs ELAPSED_REALTIME
+- `SCHEDULE_EXACT_ALARM`: API 31 special access, revocable by the user, check `canScheduleExactAlarms()` at runtime; **denied by default** on fresh Android 14 installs with targetSdk 33+
+- `USE_EXACT_ALARM`: API 33 normal permission; Play-policy-restricted to alarm-clock, timer, and calendar apps; not revocable
+- listener-based exact alarms (`setExact` with `OnAlarmListener`) need no special permission but are not durable across process death
+- `RTC`/`RTC_WAKEUP`: wall clock (affected by clock/timezone changes); `ELAPSED_REALTIME`/`ELAPSED_REALTIME_WAKEUP`: monotonic time since boot including sleep
+- wakeup vs non-wakeup; Doze considerations
 - Doze
 - BOOT_COMPLETED rescheduling
 
@@ -335,8 +342,12 @@ The `WeakReference` breaks the strong path from Handler to Activity, so the Acti
 
 ### 🏗️ How it works internally
 - Foreground service types mandatory API 34+
-- `startForeground()` must be called within 5 s of service start or the system throws `ForegroundServiceStartNotAllowedException`
-- API 35 dataSync/mediaProcessing time limits 6 hours per 24h while backgrounded and Service.onTimeout
+- `startForeground()` must be called within 5 s of `startForegroundService()` or the system throws `RemoteServiceException$ForegroundServiceDidNotStartInTimeException` (this is a crash, not an ANR; it is not a stable public exception you can catch by name)
+- `ForegroundServiceStartNotAllowedException` is a separate exception thrown when a foreground service *start* itself is disallowed (e.g., app is in background, FGS quota exhausted at API 35+)
+- API 35 (targetSdk 35+): `dataSync` and `mediaProcessing` FGS types each have a **separate** 6-cumulative-hours-per-rolling-24h quota while the app is backgrounded; `Service.onTimeout(int startId, int fgsType)` is called a few seconds before force-stop; reset after the user brings the app to the foreground; `ForegroundServiceStartNotAllowedException` thrown after quota exhaustion
+- API 36: JobScheduler/WorkManager/DownloadManager quota enforcement applies even to top-started jobs
+- API 37: background-audio hardening — invalid playback/volume calls fail silently; `requestAudioFocus()` returns `AUDIOFOCUS_REQUEST_FAILED` for background apps without media session
+- API 34 (targetSdk 34+): foreground service types mandatory in manifest; type-specific permissions required (e.g., `FOREGROUND_SERVICE_CAMERA`, `FOREGROUND_SERVICE_MICROPHONE`)
 - decision table WorkManager vs FGS vs JobScheduler vs AlarmManager vs ViewModel coroutine
 
 ---
@@ -347,13 +358,13 @@ The `WeakReference` breaks the strong path from Handler to Activity, so the Acti
 
 ### 🏗️ How it works internally
 - Doze maintenance windows and deep Doze
-- App Standby Buckets Active/Working set/Frequent/Rare/Restricted quotas
-- API 26 service starts, API 29 activity starts, API 31 FGS starts
+- App Standby Buckets: **Active**, **Working set**, **Frequent**, **Rare**, **Restricted**, and **Never** (device-managed, no quota)
+- Bucket job/alarm quotas (run-time/window per bucket): Active 20 min/60 min (expedited 30 min/24 h, alarms+network unrestricted); Working set 10 min/4 h (expedited 15 min/24 h, 10 alarms/h); Frequent 10 min/12 h (expedited 10 min/24 h, 2 alarms/h); Rare 10 min/24 h (1 alarm/h, network disabled); Restricted 1 session/day ≤10 min (expedited 5 min/24 h, 1 alarm/day, network disabled)
+- API 26 service starts, API 29 activity starts, API 31 FGS starts restricted
 - battery optimization allowlist and Play policy
-- restricted bucket
-- cached-app freezer API 34+
+- cached-app freezer originated in **Android 11 / API 30**; Android 14 tightened freeze aggressiveness (not "API 34+")
 - OEM aggressiveness and dontkillmyapp
-- adb force-idle and set-standby-bucket
+- `adb shell am force-idle`, `am set-standby-bucket`, `am get-standby-bucket`
 
 ---
 
@@ -370,7 +381,8 @@ The `WeakReference` breaks the strong path from Handler to Activity, so the Acti
 - BigText, BigPicture, Inbox, MessagingStyle
 - grouping and summary
 - PendingIntent mutability
-- full-screen intents API 34 permission
+- `USE_FULL_SCREEN_INTENT` permission added in **API 29**; Android 14 tightened default eligibility to phone/alarm apps only; other apps must request via Play Console
+- Android 16 introduced `Notification.ProgressStyle` for long-running operations and promoted-ongoing Live Update eligibility for media/calls/navigation
 - setOngoing
 - notification trampolines banned API 31+
 - Live Updates/progress-style additions should be verified against Android 16+ docs
@@ -391,7 +403,8 @@ The `WeakReference` breaks the strong path from Handler to Activity, so the Acti
 
 ## Decision tables and debugging recipes
 
-| Scenario | Choose | Avoid | |---|---|---|
+| Scenario | Choose | Avoid |
+|---|---|---|
 | Screen-only request | ViewModel coroutine | WorkManager |
 | Offline sync | WorkManager | Raw thread |
 | Clock reminder | AlarmManager exact if eligible | PeriodicWorkRequest |
@@ -441,13 +454,16 @@ The `WeakReference` breaks the strong path from Handler to Activity, so the Acti
 
 | Component | Pattern | Why it qualifies | Participants |
 |---|---|---|---|
-| `Handler` + `Message` + `Looper` | [Command](../android-design-patterns/05-behavioral-patterns.md#command) ✅ | A `Message`/`Runnable` packages work to execute later on a receiver thread | Command = `Message` or `Runnable`; Invoker/queue = `MessageQueue`; Receiver = `Handler`; executor loop = `Looper.loop()` |
+| `Handler` + `Message` + `Looper` | [Command](../android-design-patterns/05-behavioral-patterns.md#command) ✅ + Producer–Consumer + Event Loop (Reactor as qualified analogy) | A `Message`/`Runnable` packages work; producers enqueue from any thread; the Looper is a single-threaded event loop | Command = `Message`/`Runnable`; Invoker/queue = `MessageQueue`; Receiver = `Handler`; event loop = `Looper.loop()`; pure GoF Reactor does not fit because Android's loop is not an I/O multiplexer |
 | `Message.obtain()` | [Object Pool](../android-design-patterns/03-creational-patterns.md#object-pool) ✅ | Reuses up to ~50 Message objects to reduce allocation and GC churn | Pool owner = static `Message.sPool`; pooled product = `Message`; client = `Handler`/framework dispatch |
 | `MessageQueue.IdleHandler` | [Observer](../android-design-patterns/05-behavioral-patterns.md#observer) 🟡 | Clients register callbacks notified when the queue becomes idle; it is observer-like but not a general event bus | Subject = `MessageQueue`; Observer = `IdleHandler`; ownership = queue holds handlers until they return false or are removed |
 | `ThreadPoolExecutor` | [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy) ✅ | Queue, `ThreadFactory`, and `RejectedExecutionHandler` are replaceable policies | Context = `ThreadPoolExecutor`; Strategy = queue/rejection/thread factory; client submits `Runnable` |
 | WorkManager schedulers | [Facade](../android-design-patterns/04-structural-patterns.md#facade) + [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy) ✅ | WorkManager hides platform scheduler differences and chooses scheduler implementations | Facade = `WorkManager`; Strategies = `Scheduler` implementations; persistent model = Room `WorkSpec` |
 | `WorkerFactory` / Hilt workers | [Factory Method](../android-design-patterns/03-creational-patterns.md#factory-method) 🟡 | Creation is delegated to a factory because Workers need runtime params plus DI objects | Creator = `WorkerFactory`; Product = `ListenableWorker`; runtime params = `Context` + `WorkerParameters`; DI graph supplies collaborators |
 | `AlarmManager` pending operation | [Command](../android-design-patterns/05-behavioral-patterns.md#command) 🟡 | A `PendingIntent` is a token for future work executed by the system on behalf of your app | Command token = `PendingIntent`; invoker = system alarm service; receiver = Activity/Service/BroadcastReceiver |
+| `WorkRequest` / `Runnable` | [Command](../android-design-patterns/05-behavioral-patterns.md#command) ✅ | Encapsulates the unit of work as an object that can be queued, persisted, and executed later | Command = `WorkRequest`/`Runnable`; Invoker = `WorkManager`/`Executor`; Receiver = `Worker`/runnable target |
+| `BackoffPolicy` | [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy) ✅ | Replaceable retry delay calculation | Context = WorkManager retry logic; Strategies = `EXPONENTIAL`/`LINEAR`; consumed at retry scheduling time |
+| WorkManager `doWork()` hook | [Template Method](../android-design-patterns/05-behavioral-patterns.md#template-method) ✅ | `ListenableWorker` defines the lifecycle scaffold (start, setForeground, constraints check, result persistence); `doWork()` is the hook subclasses implement | Template = `CoroutineWorker`; Hook = `doWork()`; invariant steps = Worker lifecycle managed by `Processor` |
 | `NotificationCompat.Builder` | [Builder](../android-design-patterns/03-creational-patterns.md#builder) ✅ | Incrementally assembles an immutable-ish notification payload with many optional fields | Builder = `NotificationCompat.Builder`; Product = `Notification`; Director = app code/FGS |
 
 ```mermaid
