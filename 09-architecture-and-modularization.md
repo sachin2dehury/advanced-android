@@ -2872,11 +2872,11 @@ Android architecture is a composition of patterns. The useful exercise is not re
 | Offline-first coordination | [Mediator](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#mediator) 🟡 | The repository is the only object that knows about DAO, API and the sync queue simultaneously; they never talk to each other. | **Mediator** = `OfflineFirstArticlesRepository` · **Colleagues** = DAO, API, outbox, `WorkManager` · **Notification channel** = Room's `InvalidationTracker` → DAO `Flow`. |
 | Use case / interactor | [Command](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#command) 🟡 | An operation reified as an object with its dependencies bound at construction and `invoke()` as `execute()`. 🟡 because there is usually no undo and no queueing, which are core to GoF Command. | **Command** = `ToggleBookmarkUseCase` · **Receiver** = repositories · **Invoker** = ViewModel or Worker · **Binding** = constructor injection. |
 | MVI action + reducer | [Command](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#command) ✅ + [State](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#state) 🟡 | Actions are reified requests placed on a queue — canonical Command. 🟡 State because the sealed `UiState` selects behaviour, but the *transition* lives in the reducer rather than in the state objects themselves. | **Command** = `SearchAction` · **Queue/Invoker** = the store or container · **Receiver** = `reduce` · **State** = sealed `UiState` variants · **Effects** = returned as data, executed by an effect handler. |
-| DTO ↔ entity ↔ domain ↔ UI mapping | **Not** the GoF Adapter 🟡 | GoF Adapter makes an *existing incompatible interface* usable through a target interface, via an object holding the adaptee. A Kotlin mapping extension function is a pure transformation between two data types — closer to a translator/converter than a structural Adapter. Call it a *Mapper*. | **Source** = `NetworkArticle` · **Target** = `ArticleEntity`/`Article`/`ArticleUiModel` · **Mapper** = `internal fun NetworkArticle.asEntity()` · **Client** = the repository. |
+| DTO ↔ entity ↔ domain ↔ UI mapping | [Data Mapper](https://github.com/sachin2dehury/android-design-patterns/blob/main/06-architectural-patterns.md#mapper-data-mapper) ✅ — **not** the GoF Adapter 🟡 | GoF Adapter makes an *existing incompatible interface* usable through a target interface, via an object holding the adaptee. A Kotlin mapping extension function is a pure transformation between two data types — a Data Mapper, not a structural Adapter. | **Source** = `NetworkArticle` · **Target** = `ArticleEntity`/`Article`/`ArticleUiModel` · **Mapper** = `internal fun NetworkArticle.asEntity()` · **Client** = the repository. |
 | Navigation contracts (`:core:navigation`, feature `:api` modules) | [Dependency Inversion](https://github.com/sachin2dehury/android-design-patterns/blob/main/02-solid-principles.md#d--dependency-inversion-principle-dip) ✅ | Both the caller and the implementer depend on an abstraction owned by neither (or by the implementer, in the `:api` split); the concrete wiring happens at the composition root. | **Abstraction** = `NavKey` subtypes (`TopicNavKey`) · **High-level module** = `:feature:bookmarks:impl` · **Low-level module** = `:feature:topic:impl` · **Composition root** = `:app` installing every `EntryProvider`. |
 | DI multibindings for feature registration | [Abstract Factory](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md#abstract-factory) 🟡 + Registry | Each feature contributes a factory for its destinations; the app consumes a `Set` of them without naming any. | **Factories** = `FeatureEntries` implementations · **Registry** = the `Set<FeatureEntries>` multibinding · **Client** = `:app`'s `NavDisplay`. |
 | Gradle convention plugin | [Template Method](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#template-method) 🟡 | The plugin fixes the configuration skeleton; the module supplies the variable parts. 🟡 because the "hooks" are DSL properties rather than overridden methods. | **Template** = `AndroidFeatureImplConventionPlugin.apply()` · **Fixed steps** = apply library + Hilt, set test options, add core deps · **Hooks** = `namespace`, extra `dependencies { }` · **Clients** = every `:feature:*:impl`. |
-| `Channel` / `SharedFlow` effect pipeline | [Producer–Consumer](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#observer) 🟡 | Not a GoF pattern. `Channel` is a bounded queue with hand-off semantics; `SharedFlow` is a multicast subject. Naming it "Observer" hides the difference that matters (one consumer vs N). | **Producer** = state holder · **Buffer** = `Channel`'s 64-element buffer or `SharedFlow`'s replay+extra capacity · **Consumer(s)** = lifecycle-scoped collectors. |
+| `Channel` / `SharedFlow` effect pipeline | Producer–Consumer 🟡 — **not** a GoF pattern | `Channel` is a bounded queue with hand-off semantics; `SharedFlow` is a multicast subject. Calling both "Observer" hides the difference that decides correctness: one consumer receives each element vs every consumer receives it. | **Producer** = state holder · **Buffer** = `Channel`'s capacity or `SharedFlow`'s replay + extra capacity · **Consumer(s)** = lifecycle-scoped collectors. |
 | `RecyclerView.Adapter` (name contrast) | **Not** the GoF Adapter 🔴 | Despite the name, nothing is being adapted to a client-expected interface. It is a data source plus a **Factory Method** for `ViewHolder`s. Included here because the misnaming shows up in interviews. | **Factory method** = `onCreateViewHolder` · **Product** = `ViewHolder` · **Binder** = `onBindViewHolder` · **Client** = `RecyclerView`/`LayoutManager`. See [08 · The View System & RecyclerView](08-view-system-and-recyclerview.md). |
 
 ```mermaid
@@ -2950,54 +2950,44 @@ Cross-links: [sibling guide · structural patterns](https://github.com/sachin2de
 
 **State and lifetime**
 - [ ] 🔴 Expose `StateFlow`, never `MutableStateFlow`. Backing field private, `asStateFlow()` public, one mutation point per state object.
-- [ ] 🔴 Drive UI from immutable state. `val` fields holding mutable collections are not immutable — Compose will not see the change.
+- [ ] 🔴 Drive UI from immutable state and collect with `collectAsStateWithLifecycle()` — `collectAsState()` never stops the upstream, and a `val` holding a mutable collection is not immutable, so Compose will not see the change.
 - [ ] 🔴 Verify durable state with `adb shell am kill <package>`, not rotation. A ViewModel survives configuration change, never process death.
-- [ ] 🔴 Keep `SavedStateHandle` to IDs, queries, enum ordinals and indices. It is `Bundle`-backed and crosses Binder; large values become `TransactionTooLargeException`.
-- [ ] 🔴 Collect with `collectAsStateWithLifecycle()`, not `collectAsState()` — otherwise `WhileSubscribed` never stops the upstream.
+- [ ] 🔴 Keep `SavedStateHandle` to IDs, queries, enum ordinals and indices. It is `Bundle`-backed and crosses Binder; large values become `TransactionTooLargeException`. Drafts belong in Room or DataStore.
 - [ ] 🟠 Use `stateIn(viewModelScope, WhileSubscribed(5_000), initial)` as the default and treat 5 s as a tunable convention, not a constant.
-- [ ] 🟠 Put state at the shortest lifetime where it is still correct: `remember` → plain state holder → `ViewModel`. Not every screen needs a ViewModel.
-- [ ] 🟠 Model first-load, empty-success, refresh-over-stale-content, refresh-failure and first-load-failure as five distinct states, not three booleans.
+- [ ] 🟠 Put state at the shortest lifetime where it is still correct (`remember` → plain state holder → `ViewModel`), and model first-load, empty-success, refresh-over-stale-content, refresh-failure and first-load-failure as five distinct states rather than three booleans.
 
 **Events**
 - [ ] 🔴 Decide explicitly whether an effect may be lost, duplicated, or must be durable — *before* choosing `Channel`, `SharedFlow`, or consumable state.
-- [ ] 🔴 If losing the effect loses money or data, it is not an effect: persist it as state and derive the navigation.
-- [ ] 🟠 Prefer `Channel(BUFFERED)` over `Channel.UNLIMITED` so a runaway producer suspends and is visible instead of growing silently.
-- [ ] 🟠 Never ignore `MutableSharedFlow.tryEmit`'s return value; in debug builds, `check()` it.
+- [ ] 🔴 If losing the effect loses money or data, it is not an effect: persist it as state and derive the navigation from that state.
+- [ ] 🟠 Prefer `Channel(BUFFERED)` over `Channel.UNLIMITED` so a runaway producer suspends visibly, and never ignore `MutableSharedFlow.tryEmit`'s return value.
 
 **Data layer**
 - [ ] 🔴 One source of truth per data type, with exactly one writer. SSoT is per datum, not per app.
 - [ ] 🔴 For offline-capable data, read from local storage unconditionally; the network writes into it. If the first frame awaits the radio, it is not offline-first.
 - [ ] 🔴 Write the optimistic local change and its pending-sync record in the **same** transaction, and store the rollback value on disk.
 - [ ] 🔴 Give every retryable write an idempotency key — WorkManager retries and process death both re-send.
-- [ ] 🟠 Choose a conflict policy by name (last-write-wins / server-authoritative / versioned / field-merge) and write it down; the default is "whatever happened to be implemented".
-- [ ] 🟠 Return `Flow` for anything observable; `suspend fun get()` forces every consumer to poll.
+- [ ] 🟠 Choose a conflict policy by name (last-write-wins / server-authoritative / versioned / field-merge), write it down, and return `Flow` for anything observable — `suspend fun get()` forces every consumer to poll.
 
 **Layers and mapping**
 - [ ] 🔴 No `Context`, `Resources`, `Uri`, `Cursor`, `LiveData`, Retrofit DTO or Room entity in the domain layer. Make `:core:domain` a JVM library so this is a compile error.
 - [ ] 🔴 Keep DTOs and entities `internal` to their modules; expose domain models across boundaries.
-- [ ] 🟠 Add a use case when it composes ≥2 sources, has ≥2 callers, or encodes a named rule — not one per repository method.
-- [ ] 🟠 Map at boundaries and above `stateIn`, never inside a `LazyColumn` item lambda.
-- [ ] 🟠 Use three models when three contracts change independently; two is correct when you own both ends and the shapes match.
+- [ ] 🟠 Add a use case when it composes ≥2 sources, has ≥2 callers, or encodes a named rule — not one per repository method — and map at boundaries and above `stateIn`, never inside a `LazyColumn` item lambda.
 
 **Modularization and build**
 - [ ] 🔴 Default to `implementation`. Justify every `api` in a comment — the only valid reasons are a public signature, a supertype, or an `inline`/`const` usage.
 - [ ] 🔴 No feature module may depend on another feature module, in either direction. Route through a contract module, a feature `:api` module, or DI multibindings.
 - [ ] 🔴 Review convention plugins as public API: one `api` there leaks into every module that applies it.
-- [ ] 🟠 Prefer a wide, shallow graph (`:app → :feature:* → :core:*`). Depth serialises compilation and destroys the benefit.
-- [ ] 🟠 Modularize when you can name the pressure — build time, ownership, or delivery — and measure the *incremental* build, never `clean assembleDebug`.
-- [ ] 🟠 Split `:core:common` by capability before it becomes the module everything waits on.
-- [ ] 🟠 Choose dynamic feature delivery only after R8, resource shrinking and asset formats are exhausted, and only if you can run a Play internal test track.
+- [ ] 🟠 Prefer a wide, shallow graph (`:app → :feature:* → :core:*`) and measure the *incremental* build after a leaf edit and after a core-body edit, never `clean assembleDebug`.
+- [ ] 🟠 Split `:core:common` by capability before it becomes the module everything waits on, and adopt dynamic delivery only after R8, resource shrinking and asset formats are exhausted.
 
 **Enforcement and verification**
-- [ ] 🔴 Every architectural rule must be able to fail a build: Gradle boundaries first, then `internal`, then lint, then Konsist/ArchUnit tests. A rule that only exists in a document does not exist.
-- [ ] 🔴 Test state holders with fakes and assert emitted state sequences; do not `verify()` repository calls on your own interfaces.
-- [ ] 🟠 Give fakes explicit failure switches and test the failure paths, or they will drift from the real implementation.
-- [ ] 🟠 Run architecture tests on the whole project in CI, not only on changed modules.
+- [ ] 🔴 Every architectural rule must be able to fail a build: Gradle boundaries first, then `internal`, then lint, then Konsist/ArchUnit tests run project-wide in CI. A rule that only exists in a document does not exist.
+- [ ] 🔴 Test state holders with fakes and assert emitted state sequences; give fakes explicit failure switches; do not `verify()` calls on interfaces you own.
 - [ ] 🟠 Re-verify after every architectural change with the same four checks: process kill, airplane mode, rotation, and an incremental-build measurement.
 
 ---
 
-**Previous:** [← 08 · The Classic View System & RecyclerView](08-view-system-and-recyclerview.md)
+**Previous:** [08 · The Classic View System & RecyclerView ←](08-view-system-and-recyclerview.md)
 
 **Next:** [10 · Dependency Injection at Scale →](10-dependency-injection.md)
 
