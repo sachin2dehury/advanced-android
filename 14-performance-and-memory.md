@@ -15,8 +15,9 @@ participant App as Application
 participant Act as Activity
 participant F as Display
 Z->>P: fork (heap + preloaded classes shared COW)
+P->>App: instantiate Application
 P->>CP: installContentProviders()
-CP->>App: onCreate()
+P->>App: Application.onCreate()
 App->>Act: performLaunchActivity()
 Act->>F: first frame → TTID
 Act->>F: reportFullyDrawn() → TTFD
@@ -24,7 +25,7 @@ Act->>F: reportFullyDrawn() → TTFD
 
 ```mermaid
 flowchart LR
-FG["foreground<br/>oom_score_adj 0"] --> VIS["visible<br/>100"] --> PER["perceptible<br/>200"] --> SVC["service<br/>500"] --> HOME["home 600<br/>previous 700"] --> CACHED["cached<br/>900-999"] --> LMKD["lmkd kills the<br/>highest score first"]
+FG["foreground<br/>oom_score_adj 0"] --> VIS["visible<br/>100"] --> PER["perceptible<br/>200"] --> SVC["service<br/>500"] --> HOME["home 600<br/>previous 700"] --> CACHED["cached<br/>900-999"] --> LMKD["lmkd targets the<br/>highest eligible band"]
 ```
 
 ---
@@ -34,7 +35,7 @@ FG["foreground<br/>oom_score_adj 0"] --> VIS["visible<br/>100"] --> PER["percept
 🟢 **Do this:** pick the user-visible symptom first, then the metric, then the tool. Never the reverse.
 
 ### 1 · In one line
-Users perceive exactly five things — how long the app takes to appear, whether frames land on time, whether taps respond, what it costs in battery, and how big the download is — and Play Vitals is the only scoreboard that measures those five on real devices at real scale.
+Users perceive a small set of outcomes — how long the app takes to appear, whether frames land on time, whether taps respond, what it costs in battery, how big the download is, and whether state survives process death — and field telemetry such as Play Vitals is the scoreboard for several of them at real-device scale.
 
 ### 2 · The problem it solves
 Before field metrics existed, "is the app fast?" was answered by a developer with a flagship phone, a debug build, and a warm cache. That answer is wrong in three independent ways: debug builds disable ART optimisations, flagships hide CPU-bound work, and a warm process skips the entire cold-start path. Teams shipped regressions that only appeared as one-star reviews mentioning "laggy" — with no way to reproduce or quantify them. Vitals replaced argument with a denominator.
@@ -51,7 +52,7 @@ Vitals aggregates anonymous, opt-in telemetry from Play-certified devices, bucke
 | User-perceived ANR rate | **0.47 %** | daily active users |
 | User-perceived crash rate, per device | **8 %** | daily active users **on that phone model** |
 | User-perceived ANR rate, per device | **8 %** | daily active users **on that phone model** |
-| Excessive partial wake locks | non-exempt locks held **≥ 2 h cumulatively in a 24 h session**, in **> 5 % of sessions over 28 days** | app sessions |
+| Excessive partial wake locks | non-exempt locks held **≥ 2 h cumulatively in a 24 h period**, in **> 5 % of sessions over 28 days** | app sessions |
 | Excessive cold start | TTID **≥ 5 s** | launches |
 | Excessive warm start | TTID **≥ 2 s** | launches |
 | Excessive hot start | TTID **≥ 1.5 s** | launches |
@@ -177,7 +178,7 @@ The cold-start timeline, in order:
 
 Android vitals flags cold starts ≥ 5 s, warm ≥ 2 s, hot ≥ 1.5 s, using TTID.
 
-#### 🔬 A real cold-start fix, end to end
+#### 🔬 An illustrative cold-start fix, end to end
 
 **Symptom:** Vitals p50 cold start 2.4 s; target < 1.5 s.
 
@@ -261,10 +262,9 @@ class AnalyticsInitializer : Initializer<Analytics> {
 ```
 
 ```kotlin
-// 🔴 The splash anti-pattern. This holds the system splash on screen until data
-// arrives. TTID now measures the splash — the metric improves while the user waits
-// exactly as long as before. Use it only for a genuinely bounded wait (< ~1 frame
-// of work), never as a loading screen.
+// 🔴 The splash anti-pattern. This blocks the app's first draw until data arrives,
+// increasing TTID while the user keeps looking at the system splash. Use the
+// condition only for a short, bounded readiness handoff, never as a loading screen.
 class LauncherActivity : ComponentActivity() {
     private val viewModel: LauncherViewModel by viewModels()
 
@@ -287,7 +287,7 @@ class LauncherActivity : ComponentActivity() {
 
 ### 7 · 🧠 Misconceptions
 - *"`Application.onCreate` is the start of my app."* It is step 5 of 8. Providers and class loading precede it.
-- *"The splash screen makes startup faster."* It makes startup *look* deliberate. `setKeepOnScreenCondition` actively moves work behind a metric boundary — the user's wait is unchanged.
+- *"The splash screen makes startup faster."* It makes startup *look* deliberate. `setKeepOnScreenCondition` does not remove work; while true, it prevents the app's first frame and increases TTID.
 - *"Lazy DI fixes startup."* Lazy graphs help only if the objects are genuinely not needed for the first frame. A lazily-created object still costs its construction time the moment the first screen touches it.
 - *"`am start -W` is enough."* It is one sample on one warm device. Use it to find a problem, Macrobenchmark to prove it.
 
@@ -298,7 +298,7 @@ class LauncherActivity : ComponentActivity() {
 | `IdleHandler` deferral | zero cost on the critical path | timing is best-effort; work can land during the first scroll |
 | Lazy DI (`Provider`/`Lazy`) | construction moves to first use | first use may be inside the first frame, moving the cost, not removing it |
 | Background thread init | truly parallel on multi-core | needs thread-safe SDKs; adds contention on low-core devices |
-| Splash `setKeepOnScreenCondition` | matches system splash visuals | 🔴 corrupts TTID if used as a loading gate |
+| Splash `setKeepOnScreenCondition` | bridges a short readiness handoff without a visual flash | 🔴 inflates TTID if used as a loading gate |
 
 ### 9 · 🎯 When to use / avoid
 | Use | Avoid / use instead |
@@ -337,7 +337,7 @@ Full AOT of an entire app was Android 5's approach and it was abandoned: install
 
 ### 4 · 🏗️ How it works internally
 
-**Authoring → binary form.** You write (or generate) human-readable rules in `baseline-prof.txt`:
+**Authoring → binary form.** You write (or, preferably, generate) human-readable source rules such as `baseline-prof.txt`:
 
 ```
 HSPLcom/example/delivery/feed/FeedViewModel;->loadPage(I)V
@@ -348,14 +348,14 @@ Lcom/example/delivery/feed/FeedItem;
 AGP does **not** ship that text file. R8/D8 compile the rules — rewriting them through the obfuscation map so they match the minified release code — into binary artefacts:
 
 - **APK:** `assets/dexopt/baseline.prof` plus `assets/dexopt/baseline.profm` (the metadata that lets `ProfileInstaller` translate the profile for the device's DEX files).
-- **AAB:** the equivalent bytes travel as bundle metadata, and Play injects them into the generated split APKs.
+- **AAB:** `BUNDLE-METADATA/com.android.tools.build.profiles/baseline.prof` plus `.profm`; Play places the profile into generated APKs.
 
 **Install → compilation.**
 
 | API level | How the profile reaches ART |
 |---|---|
-| 24–27 | `ProfileInstaller` (via its own `InitializationProvider` entry) writes the profile into the app's reference profile **on first run**; ART compiles it in a later background `dexopt` pass |
-| 28+ | the platform can consume the packaged profile as part of **install-time** `dexopt` |
+| 24–27 | `ProfileInstaller` (via its `InitializationProvider`) writes the embedded profile into the app's **current** profile on first run; a later background `dexopt` pass compiles it |
+| 28+ | package-manager / Play install flows can consume the packaged profile during install-time `dexopt`; installs that do not integrate it rely on `ProfileInstaller` to enqueue later compilation |
 
 **Startup Profiles are a different lever.** The same rule format, but consumed by R8 at build time to order classes within the DEX files so that startup-critical code lands in contiguous pages. Fewer page faults, less I/O, faster class loading — and it needs no runtime support at all. Baseline Profile = *what to AOT-compile*; Startup Profile = *where to put it*.
 
@@ -374,7 +374,7 @@ class DeliveryBaselineProfile {
         startActivityAndWait()
 
         device.wait(Until.hasObject(By.res(packageName, "feed_list")), 10_000)
-        val list = device.findObject(By.res(packageName, "feed_list"))
+        val list = requireNotNull(device.findObject(By.res(packageName, "feed_list")))
         list.setGestureMargin(device.displayWidth / 5) // keep flings off the edge gesture zone
         repeat(2) { list.fling(Direction.DOWN) }
         list.fling(Direction.UP)
@@ -397,20 +397,28 @@ fun logProfileStatus(context: Context) {
     val future = ProfileVerifier.getCompilationStatusAsync()
     future.addListener({
         val status = future.get()
-        Log.i(
-            "Perf",
-            "compiledWithProfile=${status.isCompiledWithProfile} " +
-                "enqueued=${status.hasProfileEnqueuedForCompilation()}",
-        )
+        val result = when (status.profileInstallResultCode) {
+            ProfileVerifier.CompilationStatus.RESULT_CODE_COMPILED_WITH_PROFILE ->
+                "compiled with profile"
+            ProfileVerifier.CompilationStatus.RESULT_CODE_PROFILE_ENQUEUED_FOR_COMPILATION ->
+                "profile enqueued; not compiled yet"
+            ProfileVerifier.CompilationStatus.RESULT_CODE_COMPILED_WITH_PROFILE_NON_MATCHING ->
+                "compiled with a non-matching profile"
+            ProfileVerifier.CompilationStatus.RESULT_CODE_ERROR_UNSUPPORTED_API_VERSION ->
+                "verification unsupported on this API level"
+            else -> "result=${status.profileInstallResultCode}"
+        }
+        Log.i("Perf", result)
     }, ContextCompat.getMainExecutor(context))
 }
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
-- A profile generated against an unminified build and applied to a minified one only works because R8 rewrites the rules. Skip R8's rewriting (old AGP, `-dontoptimize`) and coverage silently collapses.
+- A profile generated against an unminified build and applied to a minified one depends on normal AGP/R8 rule rewriting. Use the Baseline Profile plugin rather than copying generated rules around an unsupported toolchain.
 - `CompilationMode.Partial(BaselineProfileMode.Require)` **fails the benchmark** if the profile is missing — that is the point. `UseIfAvailable` will quietly measure nothing.
 - Profiles go stale. A profile generated three releases ago references methods that no longer exist; the non-matching entries are simply dropped.
 - On API 24–27 the profile applies only after a background `dexopt` pass, so the very first run still pays interpretation cost.
+- `ProfileVerifier` does not distinguish a Baseline Profile from a Cloud Profile. It supports API 28+ except API 30, where the reference-profile directory has the same permission limitation and verification reports unsupported.
 - Emulators can report profile status differently from physical devices. Verify on hardware.
 - Over-broad profiles are counterproductive: compiling everything increases install time and storage while diluting DEX-layout locality.
 
@@ -424,8 +432,8 @@ fun logProfileStatus(context: Context) {
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Cons |
 |---|---|
-| ~30 % faster execution on covered paths, from the very first launch | Adds a benchmark module and a CI job to regenerate profiles |
-| No runtime code, no app-side API to call | Larger APK (profile bytes) and longer install-time `dexopt` |
+| ~30 % faster execution on covered paths; available from first launch when install-time compilation occurs | Adds a benchmark module and a CI job to regenerate profiles |
+| No hot-path app logic; install-time integration is automatic on supported flows | `ProfileInstaller` initialization is still needed for older/non-integrated install flows |
 | Works for library authors — libraries can ship their own profiles | Silent failure modes: stale rules and missing R8 rewriting produce no error |
 | Startup Profile adds a further DEX-layout win at zero runtime cost | Requires release-like variants; unmeasurable in debug |
 
@@ -489,7 +497,7 @@ One frame, stage by stage:
 | **Frozen frame** | a frame taking **> 700 ms** | Play Vitals frozen-frame rate |
 | *(for contrast)* **ANR** | input dispatch not handled within 5 s | ANR trace — see chapter 15 |
 
-A frozen frame is not an ANR: the app is doing work, so input dispatch has not timed out, but the user sees a still image for most of a second.
+A frozen frame is not automatically an ANR: 700 ms is below the usual 5 s input-dispatch timeout, although a sufficiently long main-thread stall can eventually become one.
 
 **Instrumentation layers:**
 - `FrameMetrics` (API 24+) — raw per-frame nanosecond breakdown from the platform: `UNKNOWN_DELAY_DURATION`, `INPUT_HANDLING_DURATION`, `ANIMATION_DURATION`, `LAYOUT_MEASURE_DURATION`, `DRAW_DURATION`, `SYNC_DURATION`, `COMMAND_ISSUE_DURATION`, `SWAP_BUFFERS_DURATION`, `TOTAL_DURATION`.
@@ -626,19 +634,33 @@ adb pull /data/misc/perfetto-traces/feed.pftrace
 | Track | Answers |
 |---|---|
 | **Android App Startups** (derived) | where the launch begins and ends |
-| Main thread **thread state** | Running / Runnable / Sleeping / **Uninterruptible sleep** — the last means disk I/O |
+| Main thread **thread state** | Running / Runnable / Sleeping / **Uninterruptible sleep** — the last often means a kernel I/O wait, not proof of disk I/O |
 | **Frame Timeline** (expected vs actual) | which frames missed and whether the app or SurfaceFlinger caused it |
 | **Binder transactions** | synchronous IPC stalls; hover to see the server-side slice |
 | **CPU frequency / idle** | thermal throttling and little-core scheduling |
 | **`dalvik`/ART slices** | GC pauses, class loading, JIT compilation |
 | Your **custom slices** | the app-level meaning of everything above |
 
-**Custom instrumentation.** `androidx.tracing` gives inline helpers that survive R8 and work back to API 14 (the platform `Trace` class is API 18+):
+**Custom instrumentation.** `androidx.tracing` gives inline helpers that survive R8 and work back to API 14 (the platform `Trace` class is API 18+). Synchronous sections must not span a coroutine suspension, because begin/end must execute on the same thread:
 
 ```kotlin
-suspend fun loadFeed(page: Int): List<FeedItem> = trace("Feed.load") {
-    val cached = trace("Feed.readCache") { cache.read(page) }
-    cached ?: trace("Feed.network") { api.feed(page) }.also { cache.write(page, it) }
+// Safe for non-suspending work.
+fun decode(bytes: ByteArray): Feed = trace("Feed.decode") {
+    parser.decode(bytes)
+}
+
+private val nextTraceCookie = AtomicInteger()
+
+// Async sections can cross suspension and thread hops. Cookies must be unique
+// among overlapping sections with the same name.
+suspend fun <T> traceSuspend(name: String, block: suspend () -> T): T {
+    val cookie = nextTraceCookie.incrementAndGet()
+    Trace.beginAsyncSection(name, cookie)
+    return try {
+        block()
+    } finally {
+        Trace.endAsyncSection(name, cookie)
+    }
 }
 ```
 Slice labels are capped at 127 characters and *must* be constant enough to aggregate — `TraceSectionMetric` matches by name, so `"Feed.load(page=$page)"` produces one metric per page and is useless in CI.
@@ -664,28 +686,28 @@ class FeedRepository(
     private val api: FeedApi,
     private val cache: FeedCache,
 ) {
-    suspend fun load(page: Int): List<FeedItem> = trace("Feed.load") {
-        trace("Feed.readCache") { cache.read(page) }
-            ?: trace("Feed.network") { api.feed(page) }
-                .also { trace("Feed.writeCache") { cache.write(page, it) } }
+    suspend fun load(page: Int): List<FeedItem> = traceSuspend("Feed.load") {
+        traceSuspend("Feed.readCache") { cache.read(page) }
+            ?: traceSuspend("Feed.network") { api.feed(page) }
+                .also { items ->
+                    traceSuspend("Feed.writeCache") { cache.write(page, items) }
+                }
     }
 }
 
-// Async work that outlives the current block needs an explicit cookie so Perfetto
-// can pair begin/end across threads.
-fun prefetchImages(urls: List<String>) {
-    val cookie = urls.hashCode()
-    Trace.beginAsyncSection("Feed.prefetch", cookie)
-    imageLoader.enqueue(urls) {
-        Trace.endAsyncSection("Feed.prefetch", cookie)
+fun prefetchImages(scope: CoroutineScope, urls: List<String>) {
+    scope.launch {
+        traceSuspend("Feed.prefetch") {
+            imageLoader.prefetch(urls)
+        }
     }
 }
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
 - Traces are large. A 20 s system trace with `sched` can be hundreds of MB; size the buffer or the start of your trace is overwritten.
-- `Trace.beginSection` must be matched by `endSection` **on the same thread**; an exception between them corrupts the slice nesting. Use the `trace { }` helper, which uses `try`/`finally`.
-- Tracing is a no-op in production unless the app is debuggable or `<profileable android:shell="true"/>` is declared — which is exactly why benchmark variants set it.
+- `Trace.beginSection` must be matched by `endSection` **on the same thread**; use `trace { }` only for non-suspending work. Use async sections with a unique cookie and `try`/`finally` across suspension.
+- On API 31+, app trace sections are available in all apps when tracing is active. On older releases, debuggable/profileable state (or an intentional `forceEnableAppTracing()` call) controls availability.
 - Instrumented method tracing can make a 2 ms method report as 20 ms. Never compare instrumented numbers across builds.
 - Perfetto needs a physical device for meaningful `sched`/`freq` data; emulator CPU tracks are fiction.
 
@@ -714,7 +736,7 @@ fun prefetchImages(urls: List<String>) {
 ### 10 · 🔍 How to observe it
 - `adb shell perfetto …` (above) or the on-device **System Tracing** developer tile; open at `ui.perfetto.dev`.
 - Android Studio → Profiler → **Capture System Activities**.
-- `androidx.tracing:tracing-perfetto` for Compose composition tracing (composable names as slices).
+- `androidx.compose.runtime:runtime-tracing` for composable names in Studio system traces. Terminal or Macrobenchmark full composition tracing additionally uses `androidx.tracing:tracing-perfetto` plus its binary artifact and the full-tracing instrumentation flag.
 - `simpleperf` for native/C++ hot spots.
 
 ### 11 · 📚 References
@@ -729,17 +751,17 @@ fun prefetchImages(urls: List<String>) {
 🟢 **Do this:** Microbenchmark for functions, Macrobenchmark for journeys, and gate both in CI or they will rot.
 
 ### 1 · In one line
-Microbenchmark measures a function in isolation with warmup and locked clocks; Macrobenchmark measures a real user journey on a real device by driving the app through UI Automator and reading metrics out of a Perfetto trace.
+Microbenchmark measures a function in isolation with warmup and controlled device state; Macrobenchmark measures a real user journey on a real device by driving the app through UI Automator and reading metrics out of a Perfetto trace.
 
 ### 2 · The problem it solves
 Two failure modes made "we measured it" meaningless. Hand-rolled `System.nanoTime()` loops on the JVM measure the JIT's warmup curve, not the code — and on a phone they also measure CPU frequency scaling and thermal state. Meanwhile, function-level numbers say nothing about startup or scrolling, where the cost is class loading, I/O, IPC and frame pacing rather than arithmetic.
 
 ### 3 · Why it was designed this way
-The two libraries make opposite trade-offs deliberately. Microbenchmark runs *in* the app process, repeats the block thousands of times, discards warmup iterations, and asks you to lock CPU clocks — it is a controlled laboratory. Macrobenchmark runs from a **separate `com.android.test` module**, kills and relaunches the target between iterations, and never links against app code — it is a field simulator. You cannot get both properties in one harness, so AndroidX shipped both.
+The two libraries make opposite trade-offs deliberately. Microbenchmark runs *in* the app process, repeats the block thousands of times, discards warmup iterations, and controls or reports device conditions — it is a controlled laboratory. Macrobenchmark runs from a **separate `com.android.test` module**, resets and launches the target as requested by the test, and never links against app code — it is a field simulator. You cannot get both properties in one harness, so AndroidX shipped both.
 
 ### 4 · 🏗️ How it works internally
 
-**Microbenchmark (`androidx.benchmark:benchmark-junit4`).** `BenchmarkRule.measureRepeated` runs the block in phases: a warmup phase that continues until timing stabilises (letting the JIT compile the code), then measured phases. It reports median, min and standard deviation, and it *fails the test* if the device is in a state that invalidates results — debuggable build, low battery, unlocked clocks, emulator — unless you explicitly suppress the error, which invalidates the number.
+**Microbenchmark (`androidx.benchmark:benchmark-junit4`).** `BenchmarkRule.measureRepeated` runs the block in phases: a warmup phase that continues until timing stabilises (letting the JIT compile the code), then measured phases. It reports distributions and surfaces invalidating conditions such as a debuggable build, emulator, or low battery; do not suppress those diagnostics in CI.
 
 - `runWithTimingDisabled { }` excludes setup from the measurement.
 - Dead-code elimination is the classic trap: if nothing consumes the result, R8 and the JIT can delete the work entirely. Assign to a field or return the value.
@@ -800,7 +822,7 @@ class FeedScrollBenchmark {
             startActivityAndWait()
         },
     ) {
-        val list = device.findObject(By.res(packageName, "feed_list"))
+        val list = requireNotNull(device.findObject(By.res(packageName, "feed_list")))
         list.setGestureMargin(device.displayWidth / 5)
         repeat(3) { list.fling(Direction.DOWN) }
         device.waitForIdle()

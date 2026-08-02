@@ -900,7 +900,7 @@ The queue is consulted **before** growing past the core size. That ordering is d
 
 **Coroutine relationship.** `Dispatchers.Default` is **not** a `ThreadPoolExecutor` — it is kotlinx-coroutines' own `CoroutineScheduler`, a work-stealing scheduler with separate CPU and blocking (IO) task classes. `Dispatchers.IO` shares that scheduler and defaults to `max(64, availableProcessors)` parallel blocking tasks, configurable by `kotlinx.coroutines.io.parallelism`. Its `limitedParallelism(n)` views share scheduler resources but are elastic and can cause additional scheduler threads under peak blocking load; they do not create a dedicated pool.
 
-**`AsyncTask` (🔴 deprecated API 30).** Historically it ran tasks on a pool, then serially after Honeycomb unless you called `executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR)`. Its documented failure modes — context leaks, missed callbacks after configuration change, swallowed exceptions from `doInBackground`, and inconsistent serial/parallel behaviour across releases — are exactly the problems `Executor` + lifecycle scopes solve. There is no migration shim; rewrite to coroutines or a plain `Executor` plus a `Handler` for the result hop.
+**`AsyncTask` (🔴 deprecated API 30).** Historically it ran tasks on a pool, then serially after Honeycomb unless you called `executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR)`. Its failure modes — easy context leaks, callbacks detached from configuration lifetimes, and inconsistent serial/parallel behaviour across releases — are exactly the problems `Executor` + lifecycle scopes solve. There is no migration shim; rewrite to coroutines or a plain `Executor` plus a `Handler` for the result hop.
 
 ### 5 · Example
 ```kotlin
@@ -1026,7 +1026,7 @@ The model is deliberately *weak*: it permits aggressive optimisation by default 
 ### 5 · Example
 ```kotlin
 // ❌ BROKEN 1: no happens-before edge. `running` may be cached in a register
-// by the JIT and the loop never observes the write. Reproducible on ARM.
+// by the JIT and the loop is permitted never to observe the write.
 class Poller : Thread() {
     private var running = true              // 🔴 plain field
     override fun run() { while (running) { poll() } }
@@ -1048,22 +1048,20 @@ fun onEvent() { brokenEventCount++ }        // 🔴 read-modify-write, not atomi
 val atomicEventCount = AtomicInteger(0)
 fun onEventFixed() { atomicEventCount.incrementAndGet() }
 
-// ❌ BROKEN 3: `this` escapes the constructor. Another thread can invoke
-// onLocation() before `formatter` is assigned ⇒ NullPointerException on a val.
-class LocationLogger(manager: LocationManager) : LocationListener {
+// ❌ BROKEN 3: `this` escapes the constructor. The executor can run logNow()
+// before the later property initializer assigns `formatter`.
+class LocationLogger(private val executor: Executor) {
     init {
-        manager.requestLocationUpdates(GPS_PROVIDER, 0L, 0f, this)  // 🔴 this-escape
+        executor.execute { logNow() }  // 🔴 lambda captures half-built `this`
     }
     private val formatter = SimpleDateFormat("HH:mm", Locale.US)
-    override fun onLocationChanged(loc: Location) { log(formatter.format(Date())) }
+    private fun logNow() { log(formatter.format(Date())) }
 }
 
 // ✅ FIXED: construct fully, then publish via an explicit start().
-class LocationLoggerFixed(private val manager: LocationManager) : LocationListener {
+class LocationLoggerFixed(private val executor: Executor) {
     private val formatter = SimpleDateFormat("HH:mm", Locale.US)
-    fun start() = manager.requestLocationUpdates(GPS_PROVIDER, 0L, 0f, this)
-    fun stop() = manager.removeUpdates(this)
-    override fun onLocationChanged(loc: Location) { log(formatter.format(Date())) }
+    fun start() = executor.execute { log(formatter.format(Date())) }
 }
 
 // ❌ BROKEN 4: double-checked locking without volatile.
@@ -1087,7 +1085,7 @@ class ConfigHolder(private val ctx: Context) {
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
-- Bugs of this class are **device-dependent**: an x86_64 emulator has a strong memory model and will not reproduce ARM store-store reordering. Always reproduce concurrency bugs on physical ARM hardware.
+- Bugs of this class are **device-dependent**: x86_64 often hides hardware reorderings that ARM exposes, although compiler/JIT optimisations can reveal races on either. Include physical ARM hardware in reproduction.
 - `@Volatile` on an array or a `MutableList` reference protects the **reference**, never the contents. `@Volatile var items = mutableListOf<Int>()` still leaves mutations of that list racing.
 - `synchronized` on a Kotlin object still locks the same monitor as Java's; but `synchronized(this)` in a public class exposes your lock to callers. Prefer a private `Any()` lock object.
 - Compose `MutableState` follows the snapshot system's isolation rules; it is not a substitute for an arbitrary thread-safe mutable collection. Confine UI-facing writes or use explicit snapshot/Flow boundaries rather than racing unsynchronized application state.
@@ -1101,7 +1099,7 @@ class ConfigHolder(private val ctx: Context) {
 | "`synchronized` is slow, so avoid it." | An uncontended lock on ART is a thin-lock CAS — cheap. Contention is expensive; the lock itself usually is not. |
 | "If a field is only ever written once, no synchronisation is needed." | Without an edge, another thread may never observe the write, or may observe the object before its fields. |
 | "Kotlin's `val` means thread-safe." | `val` is *assign-once*, not *safely published*. A `val` read through an escaped `this` can be `null`. |
-| "My unit tests pass, so it is race-free." | JVM/x86 tests exercise the strongest hardware model there is. They prove almost nothing about ARM. |
+| "My unit tests pass, so it is race-free." | JVM/x86 tests often hide weak-ordering failures. Passing them does not establish a happens-before edge or prove the code race-free. |
 | "`AtomicInteger` is just a faster `synchronized`." | It is atomic *per operation*. Two atomics do not compose into one atomic transaction. |
 
 ### 8 · ✅❌ Pros & cons
@@ -1848,6 +1846,7 @@ class ExportService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // MUST happen within 5 s of startForegroundService(), on every start path,
         // including the path where intent == null after a process restart.
+        Notifications.ensureChannels(this)
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
@@ -1864,6 +1863,8 @@ class ExportService : Service() {
                     getSystemService(NotificationManager::class.java)
                         .notify(NOTIFICATION_ID, buildProgressNotification(pct))
                 }
+            } catch (io: IOException) {
+                enqueueDurableExport(id)
             } finally {
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
                     activeExports.remove(startId)
@@ -1879,16 +1880,20 @@ class ExportService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w("export", "FGS timeout for type=$fgsType; handing off to WorkManager")
         activeExports.values.toSet().forEach { id ->
-            WorkManager.getInstance(this).enqueueUniqueWork(
-                "export-$id",
-                ExistingWorkPolicy.KEEP,
-                OneTimeWorkRequestBuilder<ExportWorker>()
-                    .setInputData(workDataOf(ExportCoordinator.EXTRA_ID to id))
-                    .build(),
-            )
+            enqueueDurableExport(id)
         }
         activeExports.clear()
         stopSelf()
+    }
+
+    private fun enqueueDurableExport(id: String) {
+        WorkManager.getInstance(this).enqueueUniqueWork(
+            "export-$id",
+            ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<ExportWorker>()
+                .setInputData(workDataOf(ExportCoordinator.EXTRA_ID to id))
+                .build(),
+        )
     }
 
     override fun onDestroy() { scope.cancel(); super.onDestroy() }
@@ -1969,7 +1974,7 @@ class ExportService : Service() {
 Doze, App Standby Buckets, and the cached-app freezer are the actual runtime environment of your background code: they decide *whether* your correct, well-scheduled work is allowed to execute at all.
 
 ### 2 · The problem it solves
-A phone spends most of its life in a pocket. Before Doze (API 23) an idle device still serviced every app's alarms, jobs, and syncs, so standby drain was dominated by apps doing nothing useful. Two independent mechanisms were added: **Doze** targets the *device* ("nobody runs while the screen is off and the device is still"), and **App Standby Buckets** (API 28) target the *app* ("apps the user does not open get less"). The freezer then closed the last hole — a cached process that is not scheduled can still be woken by a binder call or a timer, so Android stops giving it CPU at all.
+A phone spends most of its life in a pocket. Before Doze (API 23) an idle device still serviced every app's alarms, jobs, and syncs, so standby drain was dominated by apps doing nothing useful. Two independent mechanisms were added: **Doze** targets the *device* (ordinary work is deferred while the device is idle), and **App Standby Buckets** (API 28) target the *app* (less-used apps get less quota). The freezer then closed the last hole — a cached process that is not scheduled can still be woken by an in-process timer, so Android can stop giving it CPU at all.
 
 ### 3 · Why it was designed this way
 The platform deliberately chose **deferral over denial**. Doze does not cancel your work; it batches it into periodic *maintenance windows* so many apps are serviced in one radio wake-up, which is dramatically cheaper than N independent wakeups. Buckets then add a usage-based gradient rather than a binary allow/deny, so a daily-used app is barely affected while an app opened once a year is effectively dormant. Both are opaque by design: exposing exact scheduling would let apps game it, so the platform publishes approximate quotas and reserves the right to change them.
@@ -2000,9 +2005,9 @@ The platform deliberately chose **deferral over denial**. Doze does not cancel y
 | 34 | FGS types mandatory; `JobService` callback ANRs |
 | 36 | Job quota charged even to top-started and FGS-backed jobs |
 
-**Cached-app freezer.** Introduced in **Android 11 / API 30** and progressively tightened — Android 14 freezes cached apps more aggressively and holds binder transactions for frozen processes rather than delivering them. A frozen process gets **no CPU at all**: your `Handler.postDelayed` does not fire, your coroutine does not resume, your socket read does not return. Nothing in your process is scheduled until it is thawed.
+**Cached-app freezer.** Introduced in **Android 11 / API 30** and progressively tightened. Android 12 added queuing for async Binder transactions to frozen processes; Android 14 more consistently disallows background work shortly after a process becomes cached. A frozen process gets **no CPU at all**: your `Handler.postDelayed` does not fire, your coroutine does not resume, and your socket read cannot complete in app code until the process is thawed.
 
-**Escape hatches, ranked honestly.** `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` (Play-policy restricted to a short list of use cases, and users revoke it) < a correctly-typed foreground service < user-initiated jobs < accepting deferral and designing for it. The last one is the only strategy that scales across OEMs.
+**There is no general escape hatch.** `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` is Play-policy restricted and user-revocable; foreground services and user-initiated jobs are valid only for their documented, user-visible cases. For ordinary background work, accepting deferral and persisting intent is the strategy that scales across releases and OEMs.
 
 ### 5 · Example
 ```kotlin
@@ -2469,7 +2474,7 @@ classDiagram
 | **Why is `MessageQueue` a time-sorted singly-linked list instead of a ring buffer or priority heap?** | The dominant operations are "insert at head" (immediate posts) and "pop head" (dispatch), both O(1) on a sorted list. Delayed messages are rare relative to immediate ones and cluster near the tail, so the O(n) insert walk is cheap in practice. A ring buffer cannot express "deliver at time T"; a heap adds allocation and O(log n) with no benefit at these queue depths, and would lose the trivial O(n) `removeMessages` scan and the sync-barrier ordering trick. |
 | **How do sync barriers and async messages actually work, and who uses them?** | `MessageQueue.postSyncBarrier()` inserts a message with a **null `target`**. When `next()` reaches it, it stops considering synchronous messages and scans forward for the first message with `isAsynchronous() == true`. `ViewRootImpl` posts a barrier when it schedules a traversal, and `Choreographer` posts its scheduling messages as async — so frame work can run ahead of ordinary posts. The barrier is removed by token in `removeSyncBarrier()`. Public opt-ins are `Handler.createAsync(looper)` and `Message.setAsynchronous(true)`; they bypass barriers, not ordinary timestamp ordering, and indiscriminate use can interfere with frame ordering. |
 | **`Handler.postDelayed(r, 60_000)` in a `Fragment`. What exactly leaks, and for how long?** | The `Message` sits in the main `Looper`'s queue for 60 s. `Message.target` → your `Handler` → (if non-static/lambda-capturing) the `Fragment` → its `View` hierarchy → the `Activity` `Context` → every bitmap in it. The retention chain is rooted in a **static** field (`Looper.sMainLooper`), so the whole graph is unreachable-for-GC for the full delay even after `onDestroy()`. Fix: `removeCallbacksAndMessages(null)` in `onDestroyView`, or a static handler with a `WeakReference`, or simply `viewLifecycleOwner.lifecycleScope.launch { delay(60_000); … }`, which is cancelled for you. |
-| **Why did `AsyncTask` fail badly enough to be deprecated?** | It leaked (non-static inner class holding the `Activity`), it silently swapped between serial and parallel execution across API levels (parallel in Donut–Gingerbread, serial from Honeycomb), it lost results across configuration change, it swallowed exceptions in `doInBackground` until API 19, and its static single-thread executor became a global bottleneck shared by every library in the process. The lesson is not "callbacks are bad" — it is that an execution API must have a *lifecycle owner*, and `AsyncTask` had none. |
+| **Why did `AsyncTask` fail badly enough to be deprecated?** | It encouraged non-static inner tasks that retained an `Activity`, silently swapped between parallel execution on early releases and serial execution from Honeycomb, lost a meaningful delivery owner across configuration change, and its process-wide serial executor became a bottleneck shared by unrelated callers. The lesson is not "callbacks are bad" — it is that an execution API must have a *lifecycle owner*, and `AsyncTask` had none. |
 | **When does a `ThreadPoolExecutor` with `corePoolSize=2, maximumPoolSize=32` ever create the 3rd thread?** | Only if the queue rejects the offer. `execute()` is: below core → new thread; else `queue.offer()` → if it succeeds, done; only if the offer **fails** does it grow toward max; only if that fails does the `RejectedExecutionHandler` run. With `LinkedBlockingQueue()` (unbounded) the offer never fails, so the pool stays at 2 forever and `maximumPoolSize` is dead configuration. If you want elasticity you need a bounded queue or a `SynchronousQueue`. |
 | **Why is `Executors.newCachedThreadPool()` dangerous in an app?** | It is `corePoolSize=0, maximumPoolSize=Integer.MAX_VALUE, SynchronousQueue`. Every submission that cannot hand off immediately creates a thread. A burst of 2,000 tasks tries to create 2,000 threads, each reserving stack; you get `OutOfMemoryError: pthread_create failed` — an OOM that has nothing to do with heap size, which is why it survives heap tuning and confuses people. |
 | **`Data` bigger than 10 KB — what happens and what do you do?** | `Data.MAX_DATA_BYTES` is **10,240 serialized bytes**; exceeding it throws `IllegalStateException` at build time, not at run time. The fix is architectural: `Data` is a *reference*, not a payload. Write the blob to a file or Room, pass the id/URI, and let the worker load it — which also makes the work correct across retries, because the payload cannot go stale inside a queued request. |

@@ -68,7 +68,7 @@ Two constraints forced the design.
 4. `KillApplicationHandler` calls `ActivityManager.getService().handleApplicationCrash(...)` with an `ApplicationErrorReport.ParcelableCrashInfo`. `AppErrors` in `system_server` decides whether to show the "app keeps stopping" dialog, writes a `data_app_crash` DropBox entry, and stores an `ApplicationExitInfo` record with `REASON_CRASH`.
 5. The handler then calls `Process.killProcess(Process.myPid())` and `System.exit(10)`.
 
-**Why chaining is not optional.** If you install a handler that does not forward, steps 4–5 never happen. `system_server` is never told, the exit is later attributed to `REASON_SIGNALED` or `REASON_EXIT_SELF` instead of `REASON_CRASH`, every SDK installed before you is disabled, and the process may linger with a dead main thread. `Runtime.getRuntime().halt(10)` is the correct last resort when there is no previous handler: unlike `System.exit()`, it skips shutdown hooks, which is what you want when state is already unsound.
+**Why chaining is not optional.** If you install a handler that does not forward, steps 4–5 do not run through the platform handler. Correct AMS attribution and process termination are no longer guaranteed, every SDK installed before you is disabled, and the process may linger with a dead main thread. `Runtime.getRuntime().halt(10)` is a last resort only when there is no previous handler: unlike `System.exit()`, it skips shutdown hooks, which is what you want when state is already unsound.
 
 **The native path.** libc's `debuggerd_init` installs handlers for `SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP`, and `SIGSYS` in *every* process, on an alternate signal stack (`sigaltstack`) so a stack overflow can still be reported. The handler does almost nothing in-process: it hands off to a separate `crash_dump` process which `ptrace`-attaches, unwinds the crashing thread out-of-process, and writes a **tombstone** to `/data/tombstones/`. Out-of-process unwinding is the whole point — after memory corruption, in-process unwinding is exactly the code least likely to work.
 
@@ -76,16 +76,16 @@ Two constraints forced the design.
 
 | Exception | Typical root cause | The non-obvious part |
 |---|---|---|
-| `NullPointerException` | Platform/Java interop returning `null` through a Kotlin non-null type | Kotlin's `NullPointerException` from a platform-type violation is thrown at the *first use*, not at the assignment — the stack often points at innocent code |
+| `NullPointerException` | Platform/Java interop returning `null` through a Kotlin non-null type | Kotlin may fail at a generated boundary check or at a later dereference, depending on how the platform type was inferred — inspect the deobfuscated source line rather than assuming the producer is on top |
 | `IllegalStateException` | Fragment/lifecycle contract violations (`commit()` after `onSaveInstanceState`, `ViewBinding` accessed after `onDestroyView`) | Usually a *timing* bug that only reproduces under memory pressure or slow devices |
 | `OutOfMemoryError` | Bitmap decode, unbounded cache, leaked Activities | The failing allocation is rarely the culprit; it is the last straw. Needs a heap dump, not a stack trace |
 | `TransactionTooLargeException` | > ~1 MB total across *all* concurrent Binder transactions in the process | The 1 MB is a per-process shared buffer, so an innocent `Intent` can fail because another thread is mid-transaction |
-| `NetworkOnMainThreadException` | Blocking network on the UI thread | Thrown by `StrictMode`'s VM policy, always on, since Honeycomb — it is a *deliberate* crash, not a bug in the network stack |
+| `NetworkOnMainThreadException` | Blocking network on the UI thread | Comes from the main thread's network policy/default target-SDK behavior, not the VM policy — it is deliberate enforcement, not a bug in the network stack |
 | `WindowManager$BadTokenException` | Showing a dialog against a finished Activity's token | Common in async callbacks that outlive the Activity |
 | `WindowLeaked` | Activity destroyed while a `Dialog`/`PopupWindow` is still attached | Logged by `WindowManagerGlobal`; on some paths it is a logged error rather than a fatal |
-| `DeadObjectException` | The remote end of a Binder call died (subclass of `RemoteException`) | Must be caught around *every* cross-process call, including framework services and your own bound services |
-| `CursorWindowAllocationException` | The 2 MB `CursorWindow` could not be allocated or filled | Caused by huge rows/blobs or by leaked, never-closed cursors, not by "the device is out of RAM" |
-| `ForegroundServiceDidNotStartInTimeException` | `startForegroundService()` without `startForeground()` within 5 s | It is a **crash**, not an ANR — see the ANR section |
+| `DeadObjectException` | The remote end of a Binder call died (subclass of `RemoteException`) | Catch it where an API actually exposes `RemoteException`; many framework facades translate Binder failure into a documented return value or runtime exception |
+| `CursorWindowAllocationException` | A `CursorWindow` could not be allocated or filled (commonly a 2 MB window, but device/framework configuration can vary) | Caused by huge rows/blobs or leaked cursors as well as memory pressure — do not reduce it to one cause |
+| `RemoteServiceException.ForegroundServiceDidNotStartInTimeException` | `startForegroundService()` without a prompt `startForeground()` call (the platform deadline is 5 s) | It is a **crash**, not an ANR — see the ANR section |
 
 ### 5 · Example
 ```kotlin
@@ -108,9 +108,8 @@ class ChainingCrashHandler(
         if (handling.compareAndSet(false, true)) {
             try {
                 store.writeSynchronously(thread, error)   // small, bounded, no network
-            } catch (secondary: Throwable) {
-                // Deliberately swallow: losing our record is better than losing the crash.
-                Log.w("Crash", "reporter failed", secondary)
+            } catch (_: Throwable) {
+                // Do not format or log another stack while the process may be out of memory.
             }
         }
         // Hand back to whoever was installed before us. If nobody was, halt hard:
@@ -133,7 +132,8 @@ Install order matters: initialise Crashlytics/Sentry **before** your own handler
 - **`OutOfMemoryError` reaches your handler with no memory to work with.** Anything that allocates — string building, `UUID.randomUUID()`, JSON encoding, opening a file — can throw again. Pre-allocate before the crash, not during it.
 - **`StackOverflowError` reaches your handler with a nearly-full stack.** Deep call chains inside the handler will re-overflow.
 - **A crash on a background thread still kills the process.** There is no "only that thread died" mode on Android.
-- **Coroutine exceptions are re-thrown on a scheduler thread**, so the crashing thread name is `DefaultDispatcher-worker-N`, not the thread that logically caused the failure. Install `CoroutineExceptionHandler` or read the suppressed/cause chain.
+- **The default handler is not literally universal.** A thread-specific handler can bypass it; a later SDK can replace it; native signals, ANRs, and system kills never enter it.
+- **Root `launch` failures reach `CoroutineExceptionHandler` or the thread's uncaught-exception path on the current dispatcher thread.** The coroutine cause chain is usually more useful than the worker-thread name.
 - **Native crashes never reach the JVM handler.** A SIGSEGV in a `.so` bypasses Java entirely; only a signal handler or the tombstone sees it.
 - **`System.exit()` in a shutdown hook after a crash can deadlock**; use `halt()`.
 
@@ -142,7 +142,7 @@ Install order matters: initialise Crashlytics/Sentry **before** your own handler
 |---|---|
 | "A `try/catch` around `onCreate` prevents crashes." | It converts a visible crash into an invisible corrupt state. The next NPE will happen somewhere unrelated and be undiagnosable. |
 | "Setting the default handler means I get every crash." | You get every *JVM* crash on threads with no per-thread handler, and only if no later SDK replaced you without chaining. Native crashes, LMK kills, and ANRs are all invisible to you. |
-| "`Runtime.halt()` and `System.exit()` are interchangeable." | `exit()` runs shutdown hooks and finalizers; `halt()` does not. After an uncaught exception you want `halt()`. |
+| "`Runtime.halt()` and `System.exit()` are interchangeable." | `exit()` runs the shutdown sequence, including registered shutdown hooks; `halt()` does not. After an uncaught exception, hooks may deadlock or touch corrupt state. |
 | "The crash dialog is what kills the app." | The process is killed by `KillApplicationHandler` regardless. The dialog is a separate `system_server` decision and is often suppressed. |
 | "`WindowLeaked` is a crash." | It is logged by `WindowManagerGlobal` when an Activity is destroyed with a window still attached; the fatal variant is `BadTokenException` on the *next* attach. |
 
@@ -151,7 +151,7 @@ Install order matters: initialise Crashlytics/Sentry **before** your own handler
 |---|---|---|
 | Chain to the previous handler | AMS attribution, DropBox entry, correct `ApplicationExitInfo` reason, other SDKs keep working | You cannot control what the successor does; a badly written vendor SDK can still hang the crash path |
 | Persist context in the handler | Turns an anonymous stack trace into a diagnosable report | Every byte written extends the window in which the process can die again; keep it under a few tens of KB |
-| Install a native signal handler | Catches the ~10–30 % of crashes that never reach Java in NDK-using apps | Async-signal-safety rules make it genuinely hard; a bad handler corrupts the tombstone too, and adds ~100–300 KB of native code |
+| Install a native signal handler | Captures failures that never reach Java in apps that ship native code | Async-signal-safety rules make it genuinely hard; a bad handler can corrupt or suppress the platform tombstone |
 | Do nothing (platform default only) | Zero code, zero size, zero risk | You get a logcat line on a device you do not own; Play gives you aggregated clusters days later |
 
 ### 9 · 🎯 When to use / avoid
@@ -213,9 +213,13 @@ Android 14 added a second dimension: the modern broadcast queue makes the broadc
 | Broadcast without that flag | **60 s** | **60–120 s**, widened under CPU starvation | Applies to ordered and background-queue broadcasts |
 | `Service.onCreate`/`onStartCommand`/`onBind` | **20 s** foreground / **200 s** background | same | "Foreground" here means the *process* importance |
 | `ContentProvider` publish | **~10 s** | same | Blows up at cold start when a provider does I/O in `onCreate()` |
-| `JobService.onStartJob`/`onStopJob` | a few seconds | same | Silent for apps targeting ≤ 13; explicit and reported for targetSdk 14+ |
+| `JobService.onStartJob`/`onStopJob` | a few seconds | same | Android 14 reports callback overruns as ANRs for apps targeting API 34+ |
 
-> 🔴 **The one that is not an ANR.** `startForegroundService()` followed by no `startForeground()` within **5 s** throws `ForegroundServiceDidNotStartInTimeException` — a **crash**, for apps targeting API 31+. The Vitals ANR documentation still lists it under "ANR is triggered when…", which is a doc simplification predating Android 12. Your crash dashboard, not your ANR dashboard, is where it will land.
+These are AOSP/Pixel defaults used for diagnosis, not compatibility contracts; OEMs can tune several timeout values.
+
+> 🔴 **The one that is not an ANR.** `startForegroundService()` followed by no `startForeground()` within the platform's **5 s** deadline causes a `RemoteServiceException.ForegroundServiceDidNotStartInTimeException` crash on current Android releases. The Vitals ANR page still groups this startup failure under ANR causes; operationally it lands in crash reporting, not as an ANR.
+
+> 🔴 **Another timeout that ends as a crash.** For apps targeting Android 15/API 35+, `dataSync` and `mediaProcessing` foreground services share a budget of **6 hours per service type in a 24-hour period** while the app is in the background. The user bringing the app to the foreground resets the timer. At exhaustion the system calls `Service.onTimeout(int, int)`; failing to stop within a few seconds produces an internal `RemoteServiceException`, not an ANR.
 
 > 🟡 **A second doc discrepancy worth knowing.** The Vitals ANR page phrases the broadcast timeout as "5 seconds if the app has any activity in the foreground". The platform constants are the ones in the table above (`BROADCAST_FG_TIMEOUT` / `BROADCAST_BG_TIMEOUT` in the AOSP broadcast queue), and the distinction they encode is `FLAG_RECEIVER_FOREGROUND` on the `Intent`, not your app's visibility. Treat the constants as authoritative and the doc sentence as a simplification.
 
@@ -237,7 +241,7 @@ class PushReceiver : BroadcastReceiver() {
 class PushReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val payload = intent.getStringExtra("payload") ?: return
-        // Enqueue is a fast, bounded, in-process call; onReceive returns in microseconds.
+        // Enqueue only a small identifier/payload and return promptly.
         WorkManager.getInstance(context).enqueue(
             OneTimeWorkRequestBuilder<IngestMessageWorker>()
                 .setInputData(workDataOf("payload" to payload))   // Data has a ~10 KB cap
@@ -260,12 +264,12 @@ class PushReceiver : BroadcastReceiver() {
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
-- **`goAsync()` does not extend the timeout.** It moves work off the main thread while keeping the process alive; the 10 s/60 s clock is unchanged. Forgetting `finish()` guarantees an ANR.
+- **`goAsync()` does not extend the timeout.** It moves work off the main thread while keeping the process alive; the 10 s/60 s clock is unchanged. Failing to call `finish()` can run the receiver into that timeout.
 - **The main thread can be `RUNNABLE` and still ANR.** CPU starvation by your own background threads (or by another app) counts. Look at CPU usage in the ANR header, not only at the stack.
-- **A `ContentProvider` that touches disk in `onCreate()` runs before `Application.onCreate()` returns.** Library auto-initialisers (including `androidx.startup`) are a classic cold-start ANR source.
+- **A `ContentProvider` that touches disk in `onCreate()` runs before `Application.onCreate()` is invoked.** Library auto-initialisers (including `androidx.startup`) are a classic cold-start ANR source.
 - **`SharedPreferences.apply()` is not free at lifecycle boundaries.** `QueuedWork.waitToFinish()` is called from `ActivityThread` at `onPause`/`onStop`/service stops and *blocks the main thread* until every pending async write has flushed.
 - **ANR traces are a snapshot taken after the timeout expired.** The thread may have moved on; a trace showing `main` idle means the block already cleared.
-- **You cannot catch an ANR.** There is no callback, no exception, and no supported live notification.
+- **You cannot catch an ANR as an exception.** The supported app-facing evidence is post-hoc (`ApplicationExitInfo`) or externally collected; do not build recovery logic around an in-process "ANR callback".
 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
@@ -309,6 +313,7 @@ Play Console → **Android vitals → ANRs**, filtered to *user-perceived*. Perf
 - Keeping the app responsive: <https://developer.android.com/topic/performance/anrs/keep-your-app-responsive>
 - Android 14 behaviour changes (broadcast and FGS): <https://developer.android.com/about/versions/14/behavior-changes-all>
 - Foreground services and the `startForeground()` deadline: <https://developer.android.com/develop/background-work/services/fgs>
+- Android 15 foreground-service time budgets: <https://developer.android.com/develop/background-work/services/fgs/timeout>
 - Broadcast queue constants in AOSP: <https://cs.android.com/android/platform/superproject/main/+/main:frameworks/base/services/core/java/com/android/server/am/BroadcastConstants.java>
 
 ---
@@ -396,15 +401,19 @@ class UserRepository(private val dao: UserDao) {
     suspend fun countUsers(): Int = dao.countUsers()   // @Query + suspend -> off-main by Room
 }
 
-// 🟢 Fix 2 — bound the writer so it can never hold the connection for seconds.
+// 🟢 Fix 2 — keep network completely outside the database transaction.
 override suspend fun doWork(): Result {
     while (true) {
-        val processed = db.withTransaction {
-            val rows = dao.getUnsynced(limit = 50)
-            rows.forEach { row -> dao.markSynced(row.id) }   // network stays OUTSIDE the txn
-            rows.size
+        val rows = dao.getUnsynced(limit = 50)
+        if (rows.isEmpty()) break
+
+        for (row in rows) {
+            api.sync(row)                                   // no DB connection is held
+            db.withTransaction {
+                dao.markSynced(row.id)                       // short, local commit
+            }
         }
-        if (processed < 50) break
+        if (rows.size < 50) break
     }
     return Result.success()
 }
@@ -2631,4 +2640,3 @@ flowchart TD
 ---
 
 **Next:** [16 · Gradle, Build, R8 & App Delivery →](16-gradle-build-r8-delivery.md)
-
