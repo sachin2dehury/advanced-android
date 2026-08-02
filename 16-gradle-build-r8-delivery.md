@@ -130,7 +130,7 @@ tasks.register("dependent") {
 | "`--no-daemon` is faster/safer on CI" | The daemon amortises JVM start, JIT and VFS state. On reused runners it usually wins. Measure before disabling |
 | "`dependsOn` and `mustRunAfter` are two ways to order tasks" | Only `dependsOn` creates an edge. `mustRunAfter` constrains order between tasks that are *already* both scheduled |
 | "Gradle runs tasks in the order I wrote them" | Gradle runs a DAG, in parallel where edges allow. Declaration order is irrelevant |
-| "`clean` fixes weird builds" | It hides the real defect — an undeclared input or a non-deterministic output — and destroys all avoidance |
+| "`clean` fixes weird builds" | It can hide an undeclared-input/output defect by deleting outputs. It removes local output reuse, while build/dependency/configuration caches survive |
 
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Cons |
@@ -387,7 +387,7 @@ abstract class OptimiseVectorDrawablesTask : DefaultTask() {
 
 ## The build cache
 
-**In one line for the interview:** the build cache is memoisation of task outputs keyed by a hash of everything Gradle believes can affect them — so every cache miss is either a real change or a lie in your task's input declaration.
+**In one line for the interview:** the build cache is memoisation of task outputs keyed by everything Gradle believes can affect them; a miss can be a changed key, an absent/evicted entry, or an over-broad/non-relocatable declaration.
 
 ### 1 · In one line
 `UP-TO-DATE` asks "did *I* already do this here?"; the build cache asks "did *anyone* already do this, anywhere, with these exact inputs?" — and answers by unpacking an output archive.
@@ -407,7 +407,7 @@ The constraint is **correctness under sharing**. Reusing a local skip is safe be
 | **Task type + implementation** | Class name of `GenerateFeatureFlagsTask` **plus the hash of the classpath that loaded it** | A change to your `build-logic` jar changes what the task does |
 | **Action implementations** | Each `doFirst`/`doLast` closure's implementation hash | Ad-hoc actions change behaviour without changing the type |
 | **Input property names + values** | `packageName = "com.example.flags"`, `minSdk = 26` | Different arguments ⇒ different results |
-| **Input file fingerprints** | Content hash + normalised path, per file, in order | The actual data being processed |
+| **Input file fingerprints** | Content hash + normalised path, combined according to that property's ordering/normalisation semantics | The actual data being processed |
 | **Output property names** | `outputDir` | Defines the shape of the restored archive — *names only, not contents* |
 | **Tool/plugin implementations** | Gradle, AGP, Kotlin and R8 versions enter where they change a task action, implementation classpath or declared tool input | A different implementation can produce different bytes |
 
@@ -511,7 +511,7 @@ Related per-property normalisers worth knowing: `@Classpath` (runtime-classpath 
 | Cause | What you see | Mechanism | Fix |
 |---|---|---|---|
 | **Absolute paths in output** | Restored output can contain another machine's checkout path; downstream fingerprints also diverge | The producer key can still match even though its bytes are not relocatable | Emit paths relative to a declared root; strip the checkout prefix before writing |
-| **Timestamp in `BuildConfig`** | Every debug install re-links resources and re-dexes | `buildConfigField("long", "BUILD_TIME", "${System.currentTimeMillis()}L")` changes a scalar input on every invocation | Static value for debug; compute the real value only for release, via a `Provider` |
+| **Timestamp in `BuildConfig`** | Every debug build regenerates/recompiles `BuildConfig` and invalidates downstream dex/package work | `buildConfigField("long", "BUILD_TIME", "${System.currentTimeMillis()}L")` changes a scalar input on every invocation | Static value for debug; compute the real value only for release, via a `Provider` |
 | **Non-deterministic output** | Same inputs, different bytes, no hits downstream | Generator iterates a `HashSet`/`HashMap`, or a `Set<File>` from the filesystem | `sortedBy { }` files, keys and generated declarations before writing |
 | **Environment variables read in the action** | A cache hit can restore output produced for a different environment | `System.getenv("USER")`/`CI_JOB_ID` reaches the output but is not a declared input | Model it as `providers.environmentVariable(...)` wired to an `@Input`, or remove it from the output |
 | **`@Input` on a file-like property** | Task validation fails | Current Gradle rejects `File`, `Path`, `RegularFileProperty`, and similar file values under `@Input` | Use `@InputFile`/`@InputFiles`/`@InputDirectory` plus the appropriate normalisation |
@@ -877,7 +877,7 @@ Each cache is owned by the component that understands its invalidation semantics
 
 ```powershell
 # Symptom: "kspDebugKotlin runs fully after a one-line change."
-# Wrong reflex: ./gradlew clean       (destroys every cache and teaches you nothing)
+# Wrong reflex: ./gradlew clean       (deletes outputs, masks the cause, and teaches you nothing)
 
 # 1. Which layer? Is Gradle even avoiding the task?
 ./gradlew :feature:search:kspDemoDebugKotlin --info | Select-String "not up-to-date|UP-TO-DATE"
@@ -908,7 +908,7 @@ kotlin.build.report.output=file
 ### 7 · 🧠 Misconceptions
 | Everyone believes | Actually |
 |---|---|
-| "`clean` resets the build" | It clears `build/` and local task history only. Four other caches survive it |
+| "`clean` resets the build" | It removes build outputs. The root execution-history store and the build, dependency, and configuration caches survive |
 | "`--refresh-dependencies` re-downloads everything" | It refreshes *metadata* and changing modules; unchanged, already-verified artefacts are not re-fetched |
 | "Deleting `~/.gradle/caches` is a normal troubleshooting step" | It is an admission that the actual invalidation bug was never found |
 | "Kotlin incremental compilation is the same as Gradle incremental build" | Different layers: Gradle decides whether the compile *task* runs; Kotlin decides how many *files* it compiles |
@@ -989,7 +989,7 @@ The `buildSrc` invalidation problem is the reason the industry moved: its output
 
 > 🔵 Mutating `android.applicationVariants` / `libraryVariants` is the legacy API. It exposed mutable internals late in configuration, encouraged eager task creation, and is not configuration-cache friendly. Use `AndroidComponentsExtension`.
 
-**Real-world reference — `D:\Repos\nowinandroid\build-logic\convention` (present on this machine).** Its `settings.gradle.kts` uses `pluginManagement { includeBuild("build-logic") }` with repository **content filtering** (`google { content { includeGroupByRegex("androidx.*") } }`) so `google()` is not probed for non-Google artefacts. `AndroidRoomConventionPlugin` applies `androidx.room` + `com.google.devtools.ksp`, sets `arg("room.generateKotlin", "true")` on `KspExtension`, calls `schemaDirectory("$projectDir/schemas")` on `RoomExtension`, and adds `room-runtime`/`room-ktx` as `implementation` with `room-compiler` on the `ksp` configuration. `AndroidLibraryConventionPlugin` configures `LibraryExtension` and then uses `LibraryAndroidComponentsExtension` to disable instrumented tests for modules with no `src/androidTest` directory:
+**Real-world reference — `D:\Repos\nowinandroid\build-logic\convention` (present on this machine).** Its `settings.gradle.kts` uses `pluginManagement { includeBuild("build-logic") }` with repository **content filtering** (`google { content { includeGroupByRegex("androidx.*") } }`) so `google()` is not probed for non-Google artefacts. `AndroidRoomConventionPlugin` applies `androidx.room` + `com.google.devtools.ksp`, sets `arg("room.generateKotlin", "true")` on `KspExtension` (redundant with current Room's KSP default), calls `schemaDirectory("$projectDir/schemas")` on `RoomExtension`, and adds `room-runtime`/`room-ktx` as `implementation` with `room-compiler` on the `ksp` configuration. `AndroidLibraryConventionPlugin` configures `LibraryExtension` and then uses `LibraryAndroidComponentsExtension` to disable instrumented tests for modules with no `src/androidTest` directory:
 
 ```kotlin
 // nowinandroid: build-logic/convention/.../AndroidInstrumentedTests.kt — skip creating
@@ -1015,17 +1015,23 @@ plugins {
     `java-gradle-plugin`
 }
 
+val agpForTestKit = configurations.create("agpForTestKit") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+
 dependencies {
     compileOnly(libs.android.gradlePlugin)
+    add(agpForTestKit.name, libs.android.gradlePlugin)
     testImplementation(kotlin("test-junit"))
 }
 
 // compileOnly is correct for consumers, but TestKit's generated plugin classpath defaults
-// to main.runtimeClasspath. Add compileClasspath so the fixture can apply AGP by ID.
+// to main.runtimeClasspath. Add a dedicated AGP runtime so the fixture can apply AGP by ID.
 tasks.named<org.gradle.plugin.devel.tasks.PluginUnderTestMetadata>(
     "pluginUnderTestMetadata",
 ) {
-    pluginClasspath.from(configurations.named("compileClasspath"))
+    pluginClasspath.from(agpForTestKit)
 }
 
 gradlePlugin {
@@ -1056,7 +1062,7 @@ abstract class ReleaseNotesExtension @Inject constructor(objects: ObjectFactory)
     val changelogFile: Property<String> =
         objects.property(String::class.java).convention("CHANGELOG.md")
     val failOnEmptyChangelog: Property<Boolean> =
-        objects.property(Boolean::class.java).convention(true)
+        objects.property(Boolean::class.javaObjectType).convention(true)
 }
 
 class ReleaseNotesConventionPlugin : Plugin<Project> {
@@ -1115,8 +1121,10 @@ abstract class GenerateReleaseNotesTask : DefaultTask() {
         if (entries.isEmpty() && failOnEmpty.get()) {
             throw GradleException("No changelog entries found for ${variantName.get()}")
         }
-        output.get().asFile.resolve("release-notes.txt")
-            .also { it.parentFile.mkdirs() }
+        val outputDir = output.get().asFile
+        outputDir.deleteRecursively()
+        outputDir.mkdirs()
+        outputDir.resolve("release-notes.txt")
             .writeText(entries.joinToString("\n"))
     }
 }
@@ -1138,9 +1146,11 @@ releaseNotes {
 
 ```kotlin
 import org.gradle.testkit.runner.GradleRunner
+import org.gradle.testkit.runner.TaskOutcome
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class ReleaseNotesConventionPluginTest {
@@ -1173,9 +1183,17 @@ class ReleaseNotesConventionPluginTest {
             .withPluginClasspath()
             .withArguments("generateReleaseReleaseNotes", "--configuration-cache")
 
-        runner.build()
-        val second = runner.build()
+        val first = runner.build()
+        assertEquals(
+            TaskOutcome.SUCCESS,
+            first.task(":generateReleaseReleaseNotes")?.outcome,
+        )
 
+        val second = runner.build()
+        assertEquals(
+            TaskOutcome.UP_TO_DATE,
+            second.task(":generateReleaseReleaseNotes")?.outcome,
+        )
         assertTrue(second.output.contains("Configuration cache entry reused."))
     }
 }
@@ -1266,7 +1284,7 @@ Rich version constraints are expressible in the catalog and are what make it mor
 
 ```toml
 [versions]
-okhttp = { strictly = "[4.12, 5.0[", prefer = "4.12.0" }
+okhttp = { strictly = "[5.4,6.0[", prefer = "5.4.0" }
 ```
 
 ### 5 · Example
@@ -1461,17 +1479,17 @@ This is what `matchingFallbacks` and `missingDimensionStrategy` fix: when `:app`
 
 ```text
 > Task :app:dependencyInsight
-com.squareup.okhttp3:okhttp:4.12.0                              ← (1) the SELECTED component
+com.squareup.okhttp3:okhttp:5.4.0                               ← (1) the SELECTED component
    variant "releaseRuntimeElements" [                            ← (2) the matched variant
       org.gradle.usage             = java-runtime  (compatible with: java-runtime)
       org.gradle.category          = library
       com.android.build.api.attributes.BuildTypeAttr = release
    ]
    Selection reasons:                                            ← (3) WHY this version won
-      - By conflict resolution: between versions 4.12.0 and 4.9.3
-      - By constraint: platform com.squareup.okhttp3:okhttp-bom:4.12.0
+      - By conflict resolution: between versions 5.4.0 and 5.3.2
+      - By constraint: platform com.squareup.okhttp3:okhttp-bom:5.4.0
 
-com.squareup.okhttp3:okhttp:4.9.3 -> 4.12.0                      ← (4) who requested what
+com.squareup.okhttp3:okhttp:5.3.2 -> 5.4.0                      ← (4) who requested what
 \--- com.example:legacy-analytics:2.1.0
      \--- releaseRuntimeClasspath
 ```
@@ -1513,10 +1531,10 @@ dependencies {
         }
     }
 
-    // strictly: fail rather than silently upgrade past a known-incompatible boundary.
+    // strictly: fail rather than silently upgrade past an unvalidated major boundary.
     implementation(libs.okhttp) {
-        version { strictly("[4.12, 5.0[") }
-        because("This application has not yet been validated against OkHttp 5")
+        version { strictly("[5.4,6.0[") }
+        because("This application has not yet been validated against OkHttp 6")
     }
 
     // Remove a transitive we replace ourselves.
@@ -1998,7 +2016,8 @@ flowchart LR
 
 | Change | Detail |
 |---|---|
-| `optimization {}` DSL | `android { buildTypes { release { optimization { enable = true } } } }` replaces the `isMinifyEnabled` + `isShrinkResources` pair. The legacy DSL is still supported |
+| Compatibility | AGP 9.3 supports API 37, requires Gradle 9.5.0+, and requires JDK 17 |
+| `optimization {}` DSL | `android { buildTypes { release { optimization { enable = true } } } }` can replace the `isMinifyEnabled` + `isShrinkResources` pair. The legacy DSL remains supported |
 | `keepRules` source set | With the new DSL, keep rules go in `src/<variant>/keepRules/*.keep` (e.g. `src/main/keepRules/custom-rules.keep`). The source sets also work with the legacy DSL |
 | R8 Configuration Analyzer | `./gradlew :app:analyzeReleaseR8Config` writes `app/build/reports/r8/r8-config-analyzer-release.html` without building the APK/AAB. A full R8 build also emits `build/outputs/mapping/release/configanalyzer.html` |
 | KMP consumer rules | No longer require `publish = true`, and support the `.keep` source set |
@@ -2161,7 +2180,7 @@ Two independent wins: fewer resources in the artefact (shrinking) and smaller, m
 ### 2 · The problem it solves
 **Resource bloat:** a dependency ships 40 drawables and you use two; without shrinking, all 40 are packaged. Resources are often a larger share of an APK than code.
 
-**Transitive R classes:** historically every module's `R` class contained fields for its own resources *plus every resource of every dependency, transitively*. In a 100-module app the leaf modules' `R` classes contained tens of thousands of fields. Consequences: every `R` class had to be regenerated and recompiled whenever any upstream module added a resource; `R` classes were a measurable chunk of DEX; and you could reference `R.string.something_from_a_module_you_never_declared`, creating invisible coupling that broke the moment the dependency graph changed.
+**Transitive R classes:** historically every module's `R` class contained fields for its own resources *plus every resource of every dependency, transitively*. In a 100-module app the leaf modules' `R` classes contained tens of thousands of fields. Consequences: upstream resource changes altered many downstream `R` surfaces and widened compilation invalidation; `R` classes were a measurable chunk of DEX; and code could reference `R.string.something_from_a_module_you_never_declared`, creating invisible coupling.
 
 ### 3 · Why it was designed this way
 Non-transitive R is the resource-level analogue of `implementation` vs `api`: it makes the compile-time surface reflect the **declared** dependency, not the transitive closure. That is what makes recompilation avoidance possible — if your `R` only holds your resources, adding a string to a distant module cannot invalidate your compilation. Resource shrinking is a separate, code-driven pass because a resource's reachability is determined by `R.*` references in code and by references from other resources.
@@ -2182,7 +2201,7 @@ From AGP 8.12 an **optimised resource shrinker** was introduced (behind `android
 import com.example.core.designsystem.R as DesignSystemR
 ```
 
-The build-speed mechanism: with transitive R, module `A`'s `R.java` is a function of the entire upstream resource closure, so any upstream resource change changed `A`'s `R` bytecode and forced `A` (and everything downstream) to recompile. Non-transitive R breaks that chain — the same ABI argument as `implementation` vs `api`, applied to resources.
+The build-speed mechanism: with transitive R, module `A`'s `R.java` is a function of the entire upstream resource closure, so upstream resource changes alter `A`'s compile surface and can invalidate affected downstream compilation. Non-transitive R breaks that chain — the same ABI argument as `implementation` vs `api`, applied to resources.
 
 ### 5 · Example
 
@@ -2322,15 +2341,15 @@ The v1 (JAR) scheme signed *entries* in the ZIP, which meant the archive structu
 | **v2 (APK Signature Scheme v2)** | Android 7.0 | APK contents as a whole, with signatures stored in the APK Signing Block | All protected regions; the signing block itself is excluded from its own digest | Fast whole-APK verification |
 | **v3** | Android 9 | Whole file **plus** a proof-of-rotation lineage | Same as v2, and enables **key rotation** with continuity | Old key signs the new key's certificate |
 | **v3.1** | Android 13 | Rotation targeting specific SDK levels | Rotation without breaking older devices | Lets rotation apply only from a chosen API level |
-| **v4** | Android 11 | A Merkle hash tree in a **separate `.apk.idsig`** | Enables incremental/streaming install | Must be used alongside v2 or v3 |
+| **v4** | Android 11 | A Merkle hash tree in a **separate `.apk.idsig`** | Enables platform/ADB incremental installation | Must be used alongside v2 or v3 |
 
 **Play App Signing** splits the roles:
 
 ```mermaid
 flowchart LR
   DEV["Developer<br/>upload key<br/>(you hold)"] -->|"signs AAB"| PLAY["Play Console<br/>verifies upload signature"]
-  PLAY --> STRIP["Strips upload signature"]
-  STRIP --> SIGN["Signs with app signing key<br/>(Google holds / you enrolled)"]
+  PLAY --> BUILD["Generates optimised per-device APKs"]
+  BUILD --> SIGN["Signs with app signing key<br/>(Google holds / you enrolled)"]
   SIGN --> SPLITS["Generates & signs per-device split APKs"]
   SPLITS --> DEV2["Device installs<br/>verifies against app signing key"]
 ```
@@ -2569,10 +2588,14 @@ dependencies {
 ```
 
 ```kotlin
-// Requesting the module at runtime. The Activity is needed for user confirmation.
-class CameraLauncher(private val activity: Activity) {
+// Requesting the module at runtime. The Activity/Fragment registers this launcher.
+class CameraLauncher(
+    context: Context,
+    private val confirmationLauncher: ActivityResultLauncher<IntentSenderRequest>,
+) {
 
-    private val manager = SplitInstallManagerFactory.create(activity)
+    private val appContext = context.applicationContext
+    private val manager = SplitInstallManagerFactory.create(appContext)
     private var activeListener: SplitInstallStateUpdatedListener? = null
 
     fun dispose() {
@@ -2603,7 +2626,7 @@ class CameraLauncher(private val activity: Activity) {
             activeListener = null
             if (ready) {
                 // Required below Android 10 so the new code/resources are visible now.
-                SplitCompat.install(activity)
+                SplitCompat.install(appContext)
                 onReady()
             } else {
                 onFailure(state.status(), state.errorCode())
@@ -2617,13 +2640,12 @@ class CameraLauncher(private val activity: Activity) {
                 SplitInstallSessionStatus.REQUIRES_USER_CONFIRMATION -> {
                     if (!confirmationLaunched) {
                         confirmationLaunched = true
-                        try {
-                            manager.startConfirmationDialogForResult(
-                                state,
-                                activity,
-                                CONFIRMATION_REQUEST_CODE,
-                            )
-                        } catch (_: IntentSender.SendIntentException) {
+                        val started = manager.startConfirmationDialogForResult(
+                            state,
+                            confirmationLauncher,
+                        )
+                        if (!started) {
+                            manager.cancelInstall(state.sessionId())
                             finish(state, ready = false)
                         }
                     }
@@ -2649,9 +2671,6 @@ class CameraLauncher(private val activity: Activity) {
             }
     }
 
-    private companion object {
-        const val CONFIRMATION_REQUEST_CODE = 1001
-    }
 }
 ```
 
@@ -2681,7 +2700,7 @@ bundletool build-apks --bundle=app-release.aab --output=universal.apks --mode=un
 - Testing only a universal APK means you never exercise the split path; missing resources and `SplitCompat` bugs appear only for real users.
 - Below Android 10, code and resources from a newly installed split are invisible to the running process until `SplitCompat.install()` runs — hence `SplitCompatApplication`.
 - On-demand modules can fail: no network, insufficient storage, user declines the confirmation dialog. Every `SplitInstallManager` call site needs a real fallback UI, not a crash.
-- Unregister the install listener on every terminal/start-failure path and from the owner's lifecycle (`dispose()` above) to avoid retaining an `Activity`.
+- Unregister the install listener on every terminal/start-failure path and from the owner's lifecycle (`dispose()` above) so callbacks do not outlive their UI owner.
 - Dynamic features increase build complexity substantially and change how R8 partitions code; measure whether the saved bytes justify it before adding one.
 - Play enforces a download-size cap for the base + install-time splits a device receives; exceeding it forces content into on-demand modules or Play Asset Delivery.
 - `bundletool` requires a signing key to produce installable APKs; a locally-built `.apks` is signed with your key, not the app signing key, so it is not byte-identical to production.
@@ -2792,7 +2811,7 @@ Lint runs on **UAST** (Unified AST) rather than bytecode so that a single detect
 
 **`ratchetFrom`** is Spotless's answer to legacy codebases: it only checks files that differ from a given Git ref (`ratchetFrom = "origin/main"`), so new and modified code is held to the standard while untouched files are left alone — the same philosophy as a lint baseline, but without a file to maintain.
 
-**detekt with type resolution** is a different tool from detekt without it. Without a classpath, detekt sees an untyped AST and must skip any rule that needs to know a receiver's type. Wiring `classpath.from(...)` and `jvmTarget` enables rules such as unsafe-cast and coroutine-misuse detection that are otherwise silently inactive.
+**detekt with type resolution** is a different tool from detekt without it. The Gradle plugin's generated JVM/Android tasks (`detektMain`, `detekt<Variant>`) supply the compilation classpath; the plain `detekt` task does not. A custom `Detekt` task must set both `classpath` and `jvmTarget` itself, or type-dependent rules are skipped.
 
 ### 5 · Example
 
@@ -2826,7 +2845,8 @@ class StaticAnalysisConventionPlugin : Plugin<Project> {
             parallel = true
         }
 
-        // Type resolution: without a classpath, type-dependent rules silently do nothing.
+        // The generated detekt<Variant> tasks carry Android classpaths for type resolution.
+        // This block configures their common JVM target and reports.
         tasks.withType<Detekt>().configureEach {
             jvmTarget = "17"
             reports {
@@ -2879,6 +2899,14 @@ A custom rule — the concrete shape of `Issue` + `Detector` + `IssueRegistry`:
 
 ```kotlin
 // lint-rules/src/main/kotlin/com/example/lint/BlockingCallInComposableDetector.kt
+import com.android.tools.lint.client.api.IssueRegistry
+import com.android.tools.lint.client.api.Vendor
+import com.android.tools.lint.detector.api.*
+import com.intellij.psi.PsiMethod
+import org.jetbrains.uast.UCallExpression
+import org.jetbrains.uast.UMethod
+import org.jetbrains.uast.getParentOfType
+
 class BlockingCallInComposableDetector : Detector(), SourceCodeScanner {
 
     override fun getApplicableMethodNames(): List<String> = listOf("runBlocking")
@@ -2911,7 +2939,7 @@ class BlockingCallInComposableDetector : Detector(), SourceCodeScanner {
             briefDescription = "Blocking call inside a @Composable",
             explanation = """
                 runBlocking blocks the thread performing composition. It can stall frame
-                production or deadlock; launch asynchronous work outside composition instead.
+                production or deadlock; use a non-blocking coroutine or Compose effect API.
             """.trimIndent(),
             category = Category.PERFORMANCE,
             priority = 8,
@@ -2993,7 +3021,7 @@ class ArchitectureTest {
 - `./gradlew :app:lintRelease` → `app/build/reports/lint-results-release.html` (and `.sarif` / `.xml`).
 - `./gradlew :app:updateLintBaseline` to regenerate; diff the file to see what you added.
 - `./gradlew :app:lintDebug --info` prints per-detector timing — how you find the slow custom rule.
-- `./gradlew detekt` → `build/reports/detekt/detekt.html`; check the run log to confirm type resolution was active.
+- `./gradlew detektDebug` (or another generated variant task) → `build/reports/detekt/`; the plain `detekt` task does not use type resolution.
 - `./gradlew spotlessCheck` / `spotlessApply`; `./gradlew buildHealth` for the dependency-analysis report.
 - `./gradlew dependencyGuard` and its baseline diff in the PR.
 
@@ -3022,7 +3050,7 @@ Match the cost of each check to the frequency of the trigger, and make the remot
 A naive Android pipeline runs `./gradlew build connectedCheck` on every push, takes 45 minutes, has no cache, and flakes on emulators — so people stop reading it and start merging on red. The problem is not "run more checks", it is *scheduling*: which checks must gate a merge, which can run after merge, and which only matter at release. Simultaneously, hosted CI runners usually start without a warm daemon, Gradle User Home, or `build/` directory, so without deliberate cache configuration every run does the maximum possible work.
 
 ### 3 · Why it was designed this way
-`gradle/actions/setup-gradle` exists because caching Gradle correctly is subtle: the daemon must be stopped before the cache is saved, `~/.gradle/caches/modules-2` and the local build cache have different invalidation characteristics, and concurrent PR jobs writing the same cache key cause thrash. Its `cache-read-only` default for non-default branches encodes the right policy: **`main` writes the cache, PRs read it** — otherwise dozens of PR jobs race to write mutually-invalidating entries.
+`gradle/actions/setup-gradle` exists because caching Gradle correctly is subtle: the daemon must be stopped before writable cache state is saved, and Gradle User Home contains stores with different reuse/cleanup characteristics. Its default read-only policy for non-default branches encodes a useful rule: **`main` writes the action cache, PRs read it**, avoiding untrusted and low-value cache writes.
 
 ### 4 · 🏗️ How it works internally
 
@@ -3050,7 +3078,7 @@ A naive Android pipeline runs `./gradlew build connectedCheck` on every push, ta
 
 **Sharding.** Test time on a monorepo is dominated by the largest module, so shard by module or by test class, not by file count. `--tests` filters plus a matrix job is the simplest approach; `./gradlew :feature:a:test :feature:b:test` per shard is more cache-friendly than a global `test` split.
 
-**Device testing.** Gradle Managed Devices (GMD) let AGP provision, boot and tear down an emulator as part of the build — reproducible, cacheable-ish and defined in code (see `GradleManagedDevices.kt` in `nowinandroid`, which registers Pixel/API combinations and groups them). Firebase Test Lab runs on physical and virtual devices in Google's infrastructure and is the right tool for a wide device matrix and for pre-launch reports. GMD for the PR gate; Test Lab nightly.
+**Device testing.** Gradle Managed Devices (GMD) let AGP provision, boot and tear down a declaratively defined emulator as part of the build (see `GradleManagedDevices.kt` in `nowinandroid`, which registers Pixel/API combinations and groups them). Firebase Test Lab runs on physical and virtual devices in Google's infrastructure and is the right tool for a wide device matrix and for pre-launch reports. GMD for the PR gate; Test Lab nightly.
 
 ### 5 · Example
 
@@ -3075,17 +3103,17 @@ jobs:
       # The cache server must also enforce writer credentials; this flag is not the trust boundary.
       GRADLE_CACHE_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0          # Spotless ratchetFrom needs history
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           # main writes the cache; PRs read it. Prevents concurrent PR jobs
           # from thrashing mutually-invalidating cache entries.
@@ -3095,7 +3123,7 @@ jobs:
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
 
       - name: Build and verify
-        run: ./gradlew spotlessCheck detekt lintDebug testDebugUnitTest dependencyGuard :app:assembleRelease
+        run: ./gradlew spotlessCheck detektDebug lintDebug testDebugUnitTest dependencyGuard :app:assembleRelease
 
       - name: Upload reports
         if: always()
@@ -3114,12 +3142,12 @@ jobs:
       matrix:
         shard: [':feature:feed', ':feature:search', ':core:data']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           cache-read-only: true
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
@@ -3178,9 +3206,9 @@ android {
 
 ### 6 · ⚠️ Caveats & gotchas
 - Do not add `--no-daemon` reflexively. Let one daemon serve the job; `setup-gradle` stops it in the post-action before saving caches. One multi-task invocation also avoids repeated startup/configuration.
-- Cache writes from PR branches make the cache non-deterministic and can poison it with entries built from unreviewed code — hence `cache-read-only` for non-`main` refs.
-- A remote cache is only useful if builds are **relocatable**; absolute paths in inputs make CI hits near zero. Verify with a local↔CI cache-hit comparison before blaming the cache.
-- Emulator tests without KVM on GitHub-hosted runners are extremely slow; the `udev` rule above is required.
+- Remote-cache writes from PR branches let unreviewed code populate a shared trust boundary; keep PRs read-only and give write credentials only to trusted jobs.
+- A remote cache is useful only for tasks whose keys and outputs are **relocatable**; absolute paths destroy cross-runner hits for those tasks.
+- Emulator tests without KVM on GitHub-hosted Linux runners are extremely slow; the `udev` rule above is a standard way to grant the runner access.
 - Signing secrets must exist only in the release workflow, gated by an environment with required reviewers — not in the PR workflow where any contributor's code runs.
 - Archive `mapping.txt` **and** the `.aab` from the exact job that built them; even if a controlled rebuild is reproducible, regeneration is not a release-retention strategy.
 - `fetch-depth: 0` is needed for `ratchetFrom` and for any git-based versioning, but slows checkout on large repos — set it only on the jobs that need it.
@@ -3225,7 +3253,7 @@ android {
 
 ### 11 · 📚 References
 - <https://github.com/gradle/actions>
-- <https://docs.gradle.org/current/userguide/build_cache.html>
+- <https://docs.gradle.org/9.5.0/userguide/build_cache.html>
 - <https://developer.android.com/studio/test/gradle-managed-devices>
 - <https://firebase.google.com/docs/test-lab>
 - <https://github.com/android/nowinandroid>

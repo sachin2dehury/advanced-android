@@ -38,7 +38,7 @@ FG["foreground<br/>oom_score_adj 0"] --> VIS["visible<br/>100"] --> PER["percept
 Users perceive a small set of outcomes — how long the app takes to appear, whether frames land on time, whether taps respond, what it costs in battery, how big the download is, and whether state survives process death — and field telemetry such as Play Vitals is the scoreboard for several of them at real-device scale.
 
 ### 2 · The problem it solves
-Before field metrics existed, "is the app fast?" was answered by a developer with a flagship phone, a debug build, and a warm cache. That answer is wrong in three independent ways: debug builds disable ART optimisations, flagships hide CPU-bound work, and a warm process skips the entire cold-start path. Teams shipped regressions that only appeared as one-star reviews mentioning "laggy" — with no way to reproduce or quantify them. Vitals replaced argument with a denominator.
+Before field metrics existed, "is the app fast?" was answered by a developer with a flagship phone, a debug build, and a warm cache. That answer is wrong in three independent ways: debug builds disable several important ART optimisations, flagships hide CPU-bound work, and a warm process skips the entire cold-start path. Teams shipped regressions that only appeared as one-star reviews mentioning "laggy" — with no way to reproduce or quantify them. Vitals replaced argument with a denominator.
 
 ### 3 · Why it was designed this way
 Google needed a quality signal that (a) could not be gamed by lab conditions, (b) worked across a fragmented device population, and (c) could be attached to Play ranking. That forced a two-tier threshold model: a **global bad-behaviour threshold per daily active user**, which catches app-wide defects, plus a **per-phone-model threshold**, which catches defects that only appear on one OEM's device — a bug affecting 100% of users on a 0.5% market-share device would never move a global rate.
@@ -97,7 +97,7 @@ class PerfReporter(
                 mapOf(
                     "session" to PerfSession.id,
                     "ms" to frameData.frameDurationUiNanos / 1_000_000,
-                    "state" to frameData.states.joinToString { "${it.key}=${it.value}" },
+                    "state" to frameData.states.associate { it.key to it.value },
                 ),
             )
         }
@@ -284,7 +284,7 @@ class LauncherActivity : ComponentActivity() {
 - `androidx.startup` still uses one `ContentProvider` (`InitializationProvider`). It removes *N* providers, not all of them.
 - `IdleHandler` fires when the queue is idle, which is *usually* just after the first frame but is not a guarantee. If nothing else is posted it can fire earlier than you expect; if the app is busy it can fire much later.
 - `reportFullyDrawn()` is idempotent in effect but should be called once, from the point where content is actually rendered — not from `onResume`.
-- MultiDex on API < 21 🔵 used to add hundreds of milliseconds; irrelevant now that `minSdk` floors are far above 21.
+- Legacy `MultiDex.install()` on API < 21 🔵 could add substantial startup cost; it is irrelevant when `minSdk` is 21 or higher.
 - Launching the activity from a `Bundle`-restored warm start hides provider cost, so always measure `StartupMode.COLD`.
 
 ### 7 · 🧠 Misconceptions
@@ -584,7 +584,7 @@ class BadgeView(context: Context) : View(context) {
 - **Never hard-code 16.6 ms.** On a 120 Hz panel your budget is 8.3 ms, and modern devices switch refresh rate dynamically mid-session.
 - `frameData` handed to a `JankStats` listener is reused. Retaining it corrupts later frames.
 - JankStats' default heuristic is more tolerant than "one missed vsync" (by default, roughly twice the refresh-period duration). Use Frame Timeline when exact deadline misses matter.
-- The listener runs on the main thread on some API levels. Do not do I/O or string-building beyond a counter increment in it.
+- The listener runs on the main thread on some API levels. Copy only the fields you need and enqueue them to a non-blocking sink; do no I/O or expensive formatting there.
 - The *first* frame of a screen is often janky because of shader/pipeline compilation, not your code. Compare steady-state frames.
 - `Choreographer`'s "skipped frames" count is computed after the fact and over-reports during process startup and configuration changes.
 - Overdraw is a GPU problem: it will not show up as main-thread time. Use the debug GPU overdraw overlay.
@@ -1291,7 +1291,7 @@ Per-process enforcement has to happen below the runtime, because the problem is 
 - `memory.high` — soft limit. Beyond it the kernel evicts file-backed pages and swaps out anonymous memory; the process runs slower.
 - `memory.swap.max` — swap ceiling. If the process keeps allocating anonymous memory and cannot reclaim enough, allocations can fail and the process may crash or otherwise terminate.
 
-**Scope.** App processes (UID ≥ 10000) are covered by default; system processes are exempt. There is no app-facing exemption API, and preinstalled app processes are not inherently exempt.
+**Scope.** App processes (UID ≥ 10000) are covered by default; system processes are generally exempt. There is no app-facing exemption API, and preinstalled app processes are not inherently exempt.
 
 **Tiering by process state:**
 
@@ -1575,7 +1575,7 @@ The four-stage pipeline exists because each stage is more expensive than the pre
 
 **Stage 1 — detecting retained objects.** `AppWatcher` installs lifecycle callbacks and hands objects to `ObjectWatcher` when they should become collectable: destroyed `Activity` instances, destroyed `Fragment` instances, destroyed fragment `View` instances, and cleared `ViewModel` instances. `ObjectWatcher` stores a **`KeyedWeakReference`** (a `WeakReference` with a UUID key and a description) registered against a shared `ReferenceQueue`.
 
-After **5 seconds** and a garbage-collection request, LeakCanary checks the queue again. A watched referent whose weak reference has not cleared is classified as **retained** — evidence that it may be leaking, not proof by itself.
+After the default **5-second** watch delay, `ObjectWatcher` checks the queue and marks a referent that has not cleared as **retained**. Before applying the dump threshold, `HeapDumpTrigger` requests a GC and reads the retained count again, dropping objects that cleared on that retry. Retention is evidence that an object may be leaking, not proof by itself.
 
 **Stage 2 — dumping the heap.** LeakCanary waits for the retained count to cross a threshold — **5 objects while the app is visible, 1 while it is not** — then calls `Debug.dumpHprofData(path)`. This freezes the app briefly; that is why the threshold exists. Backgrounding the app drops the threshold to 1 and triggers a dump within seconds.
 
@@ -1994,7 +1994,7 @@ The final split set depends on the target device configuration. The AAB is there
 | `assets/` | raw assets, ML models, fonts | on-demand asset delivery, compression |
 | `META-INF/` | signatures | — |
 
-**R8** removes unreachable code/resources, rewrites code, and shortens names. Beyond download size, removing code can reduce runtime code footprint. On the chapter baseline, **AGP 9.3**, `optimization { enable = true }` enables code and resource optimisation together; keep rules live under `src/<variant>/keepRules/` in files ending in `.keep`. The legacy `isMinifyEnabled`/`isShrinkResources` DSL remains relevant only to older AGP versions.
+**R8** removes unreachable code/resources, rewrites code, and shortens names. Beyond download size, removing code can reduce runtime code footprint. On the chapter baseline, **AGP 9.3**, `optimization { enable = true }` enables code and resource optimisation together; keep rules live under `src/<variant>/keepRules/` in files ending in `.keep`. The legacy `isMinifyEnabled`/`isShrinkResources` DSL is still supported for migration, but it is not the configuration used here.
 
 **Formats:** WebP and AVIF can reduce image size for suitable assets and quality settings; measure rather than assuming one format always wins. Vector drawables replace density ladders for simple scalable art. A complex vector can cost more to render than a bitmap, so this is a size/CPU trade.
 
@@ -2281,7 +2281,7 @@ OW -- retained? --> Shark[Shark heap analysis]
 **A:** Because the collector has no application value model. A soft reference carries no access-recency, recreation-cost, or importance information, and its clearing policy is not an application cache budget. A bounded `LruCache` makes the policy explicit: choose a measured budget, define `sizeOf`, and get deterministic LRU eviction.
 
 **Q: Why can `System.gc()` never fix a leak?**
-**A:** A leak, by definition, is an object that is still *strongly reachable* from a GC root. No collector, however aggressive, may collect a reachable object — doing so would break the language. `System.gc()` is additionally only a *request*: ART may schedule, defer or ignore it. Calling it on a hot path adds a pause to the frame you were trying to save. The only fix is to break the reference chain, which is why the actionable output of a leak tool is a *path*, not a size.
+**A:** A leak, by definition, is an object that is still *strongly reachable* from a GC root. No collector, however aggressive, may collect a reachable object — doing so would break the language. `System.gc()` is additionally only a *request*: ART may schedule, defer or ignore it. Calling it on a hot path can trigger collection work and a pause near the frame you were trying to save. The only fix is to break the reference chain, which is why the actionable output of a leak tool is a *path*, not a size.
 
 **Q: Where can jank come from that is not the main thread?**
 **A:** The RenderThread (large texture uploads, first-draw shader compilation), the GPU (overdraw, expensive blends, oversized surfaces), and SurfaceFlinger (too many layers, buffer stuffing). Perfetto's Frame Timeline distinguishes them: it classifies each missed frame as `AppDeadlineMissed`, `SurfaceFlingerCpuDeadlineMissed` or `BufferStuffing`. If you only profile the main thread you will conclude "nothing is wrong" while the user watches a stutter.

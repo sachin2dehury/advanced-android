@@ -1161,7 +1161,6 @@ unzip -p library/build/outputs/aar/library-release.aar \
 # aarFormatVersion=1.0
 # aarMetadataVersion=1.0
 # minCompileSdk=34
-# minCompileMinorSdk=0
 # minCompileSdkExtension=0
 # minAndroidGradlePluginVersion=1.0.0
 # coreLibraryDesugaringEnabled=false
@@ -1596,7 +1595,7 @@ android { buildFeatures { prefab = true } }
 - **Prefab pins an AGP version range** through `AgpVersionAttr`; consumers on much older AGP cannot resolve the variant at all.
 - **KMP without the root `.module` is unusable**, and the failure message points at variant matching rather than at the missing file.
 - **Publishing a JAR from an Android module is a trap.** `components["release"]` is an AAR component; there is no supported "just the classes" publication, and hand-rolling one drops the metadata.
-- **A KMP `androidTarget` still produces an AAR**, with all the AAR obligations — resources, manifest, consumer rules — for its Android artifact.
+- **A KMP Android target still produces an AAR**, with all the AAR obligations — resources, manifest, consumer rules — for its Android artifact.
 
 ### 7 · 🧠 Misconceptions
 
@@ -1613,7 +1612,7 @@ android { buildFeatures { prefab = true } }
 | JAR | Fastest to build; JVM-testable; consumable everywhere (apps, build logic, lint, server) | No resources, manifest, or Android APIs | None — strictly cheaper when applicable |
 | AAR | Complete Android component; carries keep rules and lint | AGP-only; full AAPT2/manifest pipeline per build | Extra build tasks; artifact-transform step per consumer |
 | Prefab AAR | C/C++ consumers can `find_package` and link | NDK/STL/AGP coupling; large binaries | Several MB per ABI; narrow consumer set |
-| KMP publication | One coordinate serves Android, JVM, iOS, JS | Apple targets need a macOS host; metadata complexity; larger CI matrix | Multi-host CI; more artifacts to sign and verify |
+| KMP publication | One coordinate serves Android, JVM, iOS, JS | Metadata complexity; Apple cinterop/link/test requires macOS; larger CI matrix | More artifacts to sign and verify; often a Mac verification job |
 | BOM (`java-platform`) | One version for consumers; no mismatch | Another publication to release in lock-step | Trivial build cost; one more coordinate |
 
 ### 9 · 🎯 When to use / avoid
@@ -1672,7 +1671,7 @@ The historical worst case is `flatDir`, which teams reach for because it looks l
 
 The three mechanisms sit at different points on a fidelity/speed trade-off, and that is the whole decision:
 
-- **`publishToMavenLocal()` + `mavenLocal()`** writes a genuine Maven layout to `~/.m2/repository`, including POM, `.module`, sources/javadoc jars and checksums. Fidelity is near-total; the cost is a publish step per change and the fact that `~/.m2` is machine-global mutable state.
+- **`publishToMavenLocal()` + `mavenLocal()`** writes a genuine Maven layout to `~/.m2/repository`, including the POM, `.module` and attached sources/javadoc artifacts. Fidelity is high, but Maven Local does not exercise a remote repository's upload, checksum or validation path; it is also machine-global mutable state.
 - **Composite builds (`includeBuild`)** substitute a *project* for an external dependency: Gradle matches the included build's `group:name` against the consumer's declared coordinate and swaps in the project. You get incremental compilation, one IDE window, and breakpoints that step into library source. The cost is that the substitution skips the publication pipeline entirely — the same blind spot as a project dependency, but with the ergonomics of a coordinate.
 - **`flatDir`** predates Gradle Module Metadata and exists for legacy binary drops. It has no metadata concept, so it cannot express transitive dependencies at all.
 
@@ -1849,7 +1848,7 @@ The `publishing {}` DSL fixed this by making AGP produce a real `SoftwareCompone
 Two pieces of metadata exist, and understanding why both are published is the key to the whole flow:
 
 - **The POM** is Maven's model. It carries coordinates, human metadata (name, description, url, licenses, developers, scm) and a flat `<dependencies>` list with a single scope per dependency. It is what Maven users, license scanners, and Central's validator read.
-- **Gradle Module Metadata (`.module`)** carries *variants*: each with attributes, capabilities, its own artifact and its own dependency list. This is the only format that can express "the compile classpath gets these dependencies (`api`) and the runtime classpath gets those (`api` + `implementation`)", or "the Android consumer gets the AAR and the JVM consumer gets the JAR". Android's own docs are explicit that with a POM alone you can publish only one artifact, whereas GMM lets consumers see different compile and runtime dependencies based on your `api`/`implementation`/`compileOnly` usage. GMM is published by default.
+- **Gradle Module Metadata (`.module`)** carries *variants*: each with attributes, capabilities, its own artifact and its own dependency list. This is the only format that can express "the compile classpath gets these dependencies (`api`) and the runtime classpath gets those (`api` + `implementation`)", or "the Android consumer gets the AAR and the JVM consumer gets the JAR". A POM can attach classifier artifacts, but it exposes only one default dependency view; GMM lets Gradle select among distinct compile/runtime/platform variants. GMM is published by default.
 
 Central's requirements then define the rest of the payload, and each has a supply-chain rationale: **sources and javadoc jars** so consumers can inspect and navigate what they depend on; **`.md5` and `.sha1` checksums** (mandatory; `.sha256`/`.sha512` optional) for integrity; **a `.asc` PGP signature per file** for provenance; and a POM containing at minimum correct coordinates, `name`, `description`, `url`, license, developer and SCM information. A version ending in `-SNAPSHOT` is reserved and cannot be a release.
 
@@ -1863,7 +1862,7 @@ flowchart TD
     C --> D[generatePomFileForReleasePublication → .pom]
     C --> E[generateMetadataFileForReleasePublication → .module]
     C --> F[bundleReleaseAar → .aar]
-    C --> G[releaseSourcesJar / releaseJavadocJar]
+    C --> G[sourceReleaseJar / javaDocReleaseJar]
     D --> H[signReleasePublication → .asc per file]
     E --> H
     F --> H
@@ -1876,7 +1875,7 @@ Three details matter in practice:
 
 1. **`singleVariant("release")` must exist before the component does.** `components["release"]` is created by AGP during variant configuration, which is *after* the `publishing {}` block in a script is evaluated. That is why the historical idiom wraps the publication in `afterEvaluate { }`. Declaring the publication without it produces `SoftwareComponent with name 'release' not found`.
 2. **`withSourcesJar()` / `withJavadocJar()` register secondary artifacts on the component**, so they are attached to the publication automatically and signed along with everything else. Doing it by hand (`artifact(sourcesJarTask)`) works but is easy to get wrong and bypasses variant metadata.
-3. **Signing signs *tasks' outputs*, not files on disk.** `sign(publishing.publications["release"])` adds a `Sign` task per artifact whose output is the `.asc`; Gradle wires the publish tasks to depend on them. If signing is configured conditionally and the condition is false, publication succeeds *without signatures* and Central rejects it at validation — a very common CI failure.
+3. **Signing signs *publication outputs*, not arbitrary files on disk.** `sign(publishing.publications["release"])` adds one `Sign` task for that publication and produces an `.asc` beside each signable artifact/metadata file; Gradle wires publish tasks to depend on it. If the `sign(...)` call itself is conditional and skipped, publication can succeed unsigned and Central rejects it at validation.
 
 ### 5 · Example
 
@@ -1917,7 +1916,8 @@ afterEvaluate {
                 version = providers.gradleProperty("VERSION_NAME").get()
 
                 pom {
-                    // Everything below is REQUIRED by Central; none of it is optional.
+                    // Central requires name, description, url, licenses, developers and scm.
+                    // inceptionYear, developer email and distribution are useful but optional.
                     name.set("Example Payments Android")
                     description.set("Android SDK for Example Payments checkout and tokenisation.")
                     url.set("https://github.com/example/payments-android")
@@ -1945,20 +1945,20 @@ afterEvaluate {
             }
         }
     }
-}
 
-signing {
-    // CI: base64-free armored key in an env var. Local: fall back to the gpg agent.
-    val signingKey: String? = System.getenv("SIGNING_KEY")
-    val signingPassword: String? = System.getenv("SIGNING_PASSWORD")
-    if (signingKey != null) {
-        useInMemoryPgpKeys(signingKey, signingPassword)
-    } else {
-        useGpgCmd()
+    signing {
+        // CI: base64-free armored key in an env var. Local: fall back to the gpg agent.
+        val signingKey: String? = System.getenv("SIGNING_KEY")
+        val signingPassword: String? = System.getenv("SIGNING_PASSWORD")
+        if (signingKey != null) {
+            useInMemoryPgpKeys(signingKey, signingPassword)
+        } else {
+            useGpgCmd()
+        }
+        // Do NOT make this conditional on a flag that CI might not set:
+        // an unsigned deployment reaches Central and fails validation.
+        sign(publishing.publications["release"])
     }
-    // Do NOT make this conditional on a flag that CI might not set:
-    // an unsigned deployment reaches Central and fails validation.
-    sign(publishing.publications["release"])
 }
 ```
 
@@ -1969,15 +1969,19 @@ gpg --armor --export-secret-keys sdk@example.com | base64 -w0 > key.b64   # stor
 
 ```kotlin
 // …and decode it in the build, so the secret is never a multi-line env var:
-signing {
-    val b64 = System.getenv("SIGNING_KEY_B64")
-    if (b64 != null) {
-        useInMemoryPgpKeys(String(java.util.Base64.getDecoder().decode(b64)),
-                           System.getenv("SIGNING_PASSWORD"))
-    } else {
-        useGpgCmd()
+afterEvaluate {
+    signing {
+        val b64 = System.getenv("SIGNING_KEY_B64")
+        if (b64 != null) {
+            useInMemoryPgpKeys(
+                String(java.util.Base64.getDecoder().decode(b64)),
+                System.getenv("SIGNING_PASSWORD"),
+            )
+        } else {
+            useGpgCmd()
+        }
+        sign(publishing.publications["release"])
     }
-    sign(publishing.publications["release"])
 }
 ```
 
@@ -1999,7 +2003,7 @@ signing {
 - *"`maven-publish` alone can publish an Android library."* It needs a component, and only AGP's `publishing {}` block creates one. Without `singleVariant`/`multipleVariants` there is nothing to publish.
 - *"Signing is a Maven Central formality."* It is provenance for a public supply chain: the `.asc` ties the bytes to a key published on a keyserver. It is the only thing standing between a consumer and a substituted artifact.
 - *"`publishToMavenLocal` succeeding means the release will succeed."* Local publication skips signature verification, checksum requirements, POM completeness validation, and namespace ownership — the four things Central actually checks.
-- *"Dokka is only for documentation."* Its jar is a hard Central requirement; `failOnWarning` also turns undocumented public API into a build failure, which is a free API-quality gate.
+- *"The docs artifact is optional for Kotlin."* Central still requires a `-javadoc.jar`; Dokka is the practical Kotlin generator, and `reportUndocumented = true` plus `failOnWarning = true` can make missing public docs fail the build.
 
 ### 8 · ✅❌ Pros & cons
 
@@ -2108,6 +2112,7 @@ The other repositories differ structurally:
 ```kotlin
 // ── Publishing to Central via the current helper plugin. ────────────────────
 plugins {
+    alias(libs.plugins.android.library)
     id("com.vanniktech.maven.publish") version "0.37.0"
 }
 
@@ -2306,7 +2311,7 @@ flowchart TD
     P --> R[Create GitHub release with notes + AAR]
 ```
 
-The gates run *before* signing deliberately: an ABI break, a failing test, or a lint error should never reach the point where a version number is consumed. Because the Portal deployment is transactional, a validation failure drops the whole bundle and the version is still available — but only if you have not already published a partial set of artifacts, which is why single-task publication (`publishAndReleaseToMavenCentral`) is preferable to a per-artifact upload loop.
+The gates run *before* signing deliberately: an ABI break, a failing test, or a lint error should never reach the point where a version number is consumed. Because a Portal deployment is transactional, a validation failure publishes nothing and the version remains available; the deployment stays `FAILED` until you drop it. A single bundle upload is therefore safer than a per-artifact loop.
 
 ### 5 · Example
 
@@ -2326,51 +2331,65 @@ EOF
 
 gpg --list-secret-keys --keyid-format=long        # note the long KEY_ID
 gpg --keyserver keyserver.ubuntu.com --send-keys <KEY_ID>   # Central must be able to fetch it
-gpg --armor --export-secret-keys <KEY_ID> | base64 -w0      # → SIGNING_KEY_B64 secret
+gpg --armor --export-secret-keys <KEY_ID>                    # → SIGNING_KEY secret
 ```
 
-Store `SIGNING_KEY_B64` and `SIGNING_PASSWORD` as repository secrets. Never commit the exported key.
+Store the complete ASCII-armored output as `SIGNING_KEY`, plus `SIGNING_PASSWORD`, in repository secrets. The vanniktech plugin expects the armored key, not an undecoded base64 string. Never commit it.
 
-**Step 3 — `library/build.gradle.kts`.** Identical in shape to the block in [Maven publishing end to end](#maven-publishing-end-to-end); the differences that matter for a real release are the version source and the metadata completeness:
+**Step 3 — `library/build.gradle.kts`.** Apply vanniktech **0.37.0** alongside `com.android.library`. Its main plugin detects the Android publication, adds sources and javadoc artifacts (using Dokka when applied), configures signing, and owns the Portal tasks:
 
 ```kotlin
-afterEvaluate {
-    publishing {
-        publications {
-            create<MavenPublication>("release") {
-                from(components["release"])
-                groupId = "io.github.exampleorg"                      // the VERIFIED namespace
-                artifactId = "device-analytics-android"
-                // CI passes -PVERSION_NAME from the tag; local builds get a snapshot.
-                version = providers.gradleProperty("VERSION_NAME").orElse("0.0.1-SNAPSHOT").get()
-                pom {
-                    name.set("Device Analytics Android")
-                    description.set("Lightweight, opt-in device analytics for Android apps.")
-                    url.set("https://github.com/exampleorg/device-analytics-android")
-                    inceptionYear.set("2026")
-                    licenses { license {
-                        name.set("The Apache License, Version 2.0")
-                        url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
-                    } }
-                    developers { developer {
-                        id.set("exampleorg"); name.set("Example SDK Team"); email.set("sdk@example.com")
-                    } }
-                    scm {
-                        connection.set("scm:git:https://github.com/exampleorg/device-analytics-android.git")
-                        developerConnection.set("scm:git:ssh://git@github.com/exampleorg/device-analytics-android.git")
-                        url.set("https://github.com/exampleorg/device-analytics-android")
-                        tag.set(providers.gradleProperty("VERSION_NAME").orElse("HEAD").get())
-                    }
-                    issueManagement {
-                        system.set("GitHub Issues")
-                        url.set("https://github.com/exampleorg/device-analytics-android/issues")
-                    }
-                }
-            }
+plugins {
+    alias(libs.plugins.android.library)
+    id("com.vanniktech.maven.publish") version "0.37.0"
+}
+
+android {
+    namespace = "io.github.exampleorg.analytics"
+    compileSdk = 37
+    defaultConfig {
+        minSdk = 23
+        consumerProguardFiles("consumer-rules.pro")
+    }
+}
+
+val releaseVersion = providers.gradleProperty("VERSION_NAME")
+    .orElse("0.0.1-SNAPSHOT")
+
+mavenPublishing {
+    coordinates(
+        "io.github.exampleorg",                            // VERIFIED namespace
+        "device-analytics-android",
+        releaseVersion.get(),
+    )
+    publishToMavenCentral()
+    signAllPublications()
+    pom {
+        name.set("Device Analytics Android")
+        description.set("Lightweight, opt-in device analytics for Android apps.")
+        url.set("https://github.com/exampleorg/device-analytics-android")
+        inceptionYear.set("2026")
+        licenses { license {
+            name.set("The Apache License, Version 2.0")
+            url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
+            distribution.set("repo")
+        } }
+        developers { developer {
+            id.set("exampleorg")
+            name.set("Example SDK Team")
+            email.set("sdk@example.com")
+        } }
+        scm {
+            connection.set("scm:git:https://github.com/exampleorg/device-analytics-android.git")
+            developerConnection.set("scm:git:ssh://git@github.com/exampleorg/device-analytics-android.git")
+            url.set("https://github.com/exampleorg/device-analytics-android")
         }
-        repositories {
-            maven { name = "LocalTest"; url = uri(layout.buildDirectory.dir("local-repo")) }
-        }
+    }
+}
+
+publishing {
+    repositories {
+        maven { name = "LocalTest"; url = uri(layout.buildDirectory.dir("local-repo")) }
     }
 }
 ```
@@ -2381,6 +2400,7 @@ afterEvaluate {
 GROUP=io.github.exampleorg
 POM_ARTIFACT_ID=device-analytics-android
 VERSION_NAME=0.0.1-SNAPSHOT
+mavenCentralDeploymentValidation=PUBLISHED
 ```
 
 **Step 5 — `library/consumer-rules.pro`.** Precise, not broad:
@@ -2404,7 +2424,7 @@ name: Publish to Maven Central
 
 on:
   push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    tags: ['v*.*.*']          # GitHub filters are globs, not regular expressions
 
 permissions:
   contents: write            # needed to create the GitHub release
@@ -2426,7 +2446,10 @@ jobs:
       - uses: gradle/actions/wrapper-validation@v4
 
       - name: Derive version from tag
-        run: echo "VERSION_NAME=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+            { echo "Expected vMAJOR.MINOR.PATCH"; exit 1; }
+          echo "VERSION_NAME=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
       - name: Quality gates (must pass before a version is consumed)
         run: |
@@ -2438,9 +2461,14 @@ jobs:
             -PVERSION_NAME=${{ env.VERSION_NAME }}
 
       - name: Verify the consumer fixture builds minified against the new artifact
+        env:
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }} # PGP passphrase
         run: |
           ./gradlew --no-daemon \
-            :library:publishReleasePublicationToLocalTestRepository \
+            :library:publishAllPublicationsToLocalTestRepository \
+            -PVERSION_NAME=${{ env.VERSION_NAME }}
+          ./gradlew --no-daemon \
             :test-consumer:assembleRelease \
             -PVERSION_NAME=${{ env.VERSION_NAME }}
 
@@ -2448,10 +2476,10 @@ jobs:
         env:
           ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
           ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
-          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY_B64 }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
           ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }}
         run: |
-          ./gradlew --no-daemon --no-configuration-cache \
+          ./gradlew --no-daemon \
             publishAndReleaseToMavenCentral \
             -PVERSION_NAME=${{ env.VERSION_NAME }}
 
@@ -2462,29 +2490,29 @@ jobs:
           files: library/build/outputs/aar/library-release.aar
 ```
 
-**Step 7 — Verify before tagging.**
+**Step 7 — Verify before tagging.** Export the same two in-memory signing properties first when testing a release version; `signAllPublications()` intentionally fails without a signatory (snapshot signing is skipped).
 
 ```bash
 ./gradlew :library:apiCheck
-./gradlew :library:generatePomFileForReleasePublication
+./gradlew :library:generatePomFileForMavenPublication
 grep -E '<(name|description|url|licenses|developers|scm)>' \
-  library/build/publications/release/pom-default.xml     # all six must appear
+  library/build/publications/maven/pom-default.xml       # all six must appear
 
-./gradlew :library:publishReleasePublicationToLocalTestRepository -PVERSION_NAME=1.0.0
+./gradlew :library:publishAllPublicationsToLocalTestRepository -PVERSION_NAME=1.0.0
 find library/build/local-repo -type f | sort
 # .aar  -sources.jar  -javadoc.jar  .pom  .module  (+ .asc, .md5, .sha1)
 
 ./gradlew :test-consumer:assembleRelease -PVERSION_NAME=1.0.0   # minified consumer must build
 ```
 
-**Step 8 — After publication.** Confirm the Portal deployment reads `PUBLISHED`; wait for the Central sync; then resolve from a project with only `mavenCentral()` — no `mavenLocal()`, no local repo — and run the consumer's release build once more.
+**Step 8 — After publication.** Because `mavenCentralDeploymentValidation=PUBLISHED`, the publish task waits for that Portal state. Then resolve from a project with only `mavenCentral()` — no `mavenLocal()`, no local repo — and run the consumer's release build once more.
 
 ### 6 · ⚠️ Caveats & gotchas
 
 - **Tag before you are ready and you have burned the version.** Validation failures drop the deployment without consuming the version, but a *published* bad release cannot be replaced.
 - **`fetch-depth: 0`** matters if you generate release notes or derive a version from `git describe`; the default shallow clone has neither history nor tags.
 - **Pin actions and validate the wrapper.** `gradle/actions/wrapper-validation` prevents a tampered `gradle-wrapper.jar` from running with your signing key in the environment.
-- **`--no-configuration-cache` on publish tasks** is often required because `afterEvaluate`-based publications and signing are not configuration-cache friendly. Verify with your plugin versions rather than assuming.
+- **Do not cargo-cult `--no-configuration-cache`.** The helper plugin avoids the raw `afterEvaluate` block; keep the flag only if your exact AGP/KGP/plugin combination demonstrates a configuration-cache failure.
 - **Secrets are visible to anything the workflow runs.** A tag-triggered workflow with signing secrets should not run untrusted code; never use `pull_request_target` for a publishing job.
 - **Key expiry is a silent time bomb.** A 2-year key expires mid-release-cycle; put the expiry date in the team calendar.
 - **`generate_release_notes: true` produces GitHub's auto-generated notes**, which are commit-derived. They are not a changelog; ship `CHANGELOG.md` as well.
@@ -2522,7 +2550,7 @@ find library/build/local-repo -type f | sort
 ```bash
 # Reproduce the CI pipeline locally, in order, before ever tagging:
 ./gradlew :library:apiCheck :library:lintRelease :library:testReleaseUnitTest
-./gradlew :library:publishReleasePublicationToLocalTestRepository -PVERSION_NAME=1.0.0
+./gradlew :library:publishAllPublicationsToLocalTestRepository -PVERSION_NAME=1.0.0
 ./gradlew :test-consumer:assembleRelease -PVERSION_NAME=1.0.0
 
 # Verify the artifact set and signatures exactly as Central will:
@@ -2559,9 +2587,9 @@ KMP publishing exists to make `implementation("com.example:shared:1.0.0")` corre
 
 The design has three deliberate parts:
 
-- **The root module carries no code**, only metadata. Its `.module` file lists variants with `available-at` records pointing at the per-target modules. This *redirection* is why one coordinate can serve every platform.
-- **Attributes do the matching.** `org.jetbrains.kotlin.platform.type` distinguishes `androidJvm`, `jvm`, `native`, `js`, `wasm`; `native` variants add a target attribute (`iosArm64`, `iosSimulatorArm64`, …). The Android target additionally carries AGP's build-type attribute, which is why `publishLibraryVariants("release")` matters.
-- **Apple targets require a Mac.** Kotlin/Native compilation for Apple platforms uses Xcode toolchains, so a Linux CI runner physically cannot produce `iosArm64` KLibs. The publication is therefore host-dependent, and either you publish everything from macOS or you assemble a publication from multiple hosts.
+- **The root publication is a metadata/control module, not a platform runtime binary.** Its `.module` file lists variants with `available-at` records pointing at per-target modules; its ordinary `shared-<version>.jar` carries common metadata for tooling. This *redirection* is why one coordinate can serve every platform.
+- **Attributes do the matching.** `org.jetbrains.kotlin.platform.type` distinguishes `androidJvm`, `jvm`, `native`, `js`, `wasm`; Native variants add a target attribute (`iosArm64`, `iosSimulatorArm64`, …). Under AGP 9, `com.android.kotlin.multiplatform.library` produces one Android variant, so the legacy `androidTarget { publishLibraryVariants("release") }` call and build-type attribute are gone.
+- **A Mac is required for Apple linking, tests, CocoaPods and Apple cinterop — not for every KLib publication.** Kotlin 2.4 can compile and publish pure-Kotlin Apple KLib target artifacts from Linux or Windows. Use macOS when the module touches Apple toolchains or when you need to prove the final framework/XCFramework actually links and runs.
 
 The Android artifact inside a KMP publication is still an ordinary AAR with all the AAR obligations — resources, manifest, consumer keep rules — so nothing in this chapter's Android sections stops applying.
 
@@ -2573,7 +2601,7 @@ The Android artifact inside a KMP publication is still an ordinary AAR with all 
 com/example/shared/1.0.0/
   shared-1.0.0.module          ← ROOT metadata: the redirection table. Essential.
   shared-1.0.0.pom             ← a stub POM for Maven consumers
-  shared-1.0.0-all.jar         ← common (metadata) klib for IDE/commonMain resolution
+  shared-1.0.0.jar             ← common metadata for tooling; not a platform runtime
 com/example/shared-android/1.0.0/
   shared-android-1.0.0.aar     ← ordinary AAR: res/, manifest, proguard.txt…
   shared-android-1.0.0.module
@@ -2591,9 +2619,10 @@ The root `.module` contains, per target, an entry shaped like:
 {
   "name": "androidApiElements-published",
   "attributes": {
+    "org.gradle.jvm.environment": "android",
+    "org.gradle.libraryelements": "aar",
     "org.gradle.usage": "java-api",
-    "org.jetbrains.kotlin.platform.type": "androidJvm",
-    "com.android.build.api.attributes.BuildTypeAttr": "release"
+    "org.jetbrains.kotlin.platform.type": "androidJvm"
   },
   "available-at": {
     "group": "com.example", "module": "shared-android", "version": "1.0.0"
@@ -2603,7 +2632,7 @@ The root `.module` contains, per target, an entry shaped like:
 
 Resolution is therefore two hops: the consumer asks for `com.example:shared:1.0.0`, Gradle reads the root metadata, matches its own attributes against the variant list, and *re-targets* the dependency at `com.example:shared-android:1.0.0`. Delete or fail to publish the root module and there is nothing to match against — the consumer gets "no matching variant", not "artifact not found".
 
-ABI validation for KMP works through the Kotlin Gradle plugin's `abiValidation` (KGP 2.2+), which by default *infers* the ABI of targets the current host cannot compile, so a Linux CI run does not spuriously fail on Apple targets. Setting `keepLocallyUnsupportedTargets = false` makes it fail instead — the right choice if you want the check to be exhaustive and you run it on macOS.
+ABI validation for KMP works through the Kotlin Gradle plugin's `abiValidation` (KGP 2.2+). Its default `keepLocallyUnsupportedTargets = true` preserves unsupported targets by inference. Set it to `false` only when the selected CI host can generate every required dump and you deliberately want any unsupported target to fail the check.
 
 ### 5 · Example
 
@@ -2611,17 +2640,22 @@ ABI validation for KMP works through the Kotlin Gradle plugin's `abiValidation` 
 // shared/build.gradle.kts
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
-    alias(libs.plugins.android.library)
-    id("maven-publish")
-    id("signing")
+    alias(libs.plugins.android.kotlin.multiplatform.library)
+    id("com.vanniktech.maven.publish") version "0.37.0"
 }
+
+group = "com.example"
+version = providers.gradleProperty("VERSION_NAME")
+    .orElse("0.0.1-SNAPSHOT")
+    .get()
 
 kotlin {
     explicitApi()
 
-    androidTarget {
-        // Without this, no Android variant is published and Android consumers cannot resolve.
-        publishLibraryVariants("release")
+    android {
+        namespace = "com.example.shared"
+        compileSdk = 37
+        minSdk = 23
     }
     jvm()
     iosArm64()
@@ -2642,50 +2676,46 @@ kotlin {
     }
 
     @OptIn(org.jetbrains.kotlin.gradle.dsl.abi.ExperimentalAbiValidation::class)
-    abiValidation {
-        // Keep the check honest on macOS CI; on Linux, inference avoids false failures.
-        keepLocallyUnsupportedTargets.set(System.getProperty("os.name").startsWith("Mac"))
-    }
+    abiValidation() // keepLocallyUnsupportedTargets defaults to true
 }
 
-android {
-    namespace = "com.example.shared"
-    compileSdk = 37
-    defaultConfig { minSdk = 23; consumerProguardFiles("consumer-rules.pro") }
+// The Android-KMP DSL has no defaultConfig. Add consumer rules through its variant API.
+androidComponents.onVariants { variant ->
+    variant.consumerProguardFiles.add(
+        layout.projectDirectory.file("consumer-rules.pro"),
+    )
 }
 
-// The Kotlin plugin creates all publications; you only add POM metadata and signing.
-publishing {
-    publications.withType<MavenPublication>().configureEach {
-        pom {
-            name.set("Example Shared")
-            description.set("Shared domain logic for Example apps.")
+// The Kotlin plugin creates root + target publications. Vanniktech adds sources/docs,
+// signs all of them, and uploads one Central deployment.
+mavenPublishing {
+    publishToMavenCentral()
+    signAllPublications()
+    pom {
+        name.set("Example Shared")
+        description.set("Shared domain logic for Example apps.")
+        url.set("https://github.com/exampleorg/shared")
+        licenses { license {
+            name.set("The Apache License, Version 2.0")
+            url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
+            distribution.set("repo")
+        } }
+        developers { developer { id.set("exampleorg"); name.set("Example Team") } }
+        scm {
+            connection.set("scm:git:https://github.com/exampleorg/shared.git")
+            developerConnection.set("scm:git:ssh://git@github.com/exampleorg/shared.git")
             url.set("https://github.com/exampleorg/shared")
-            licenses { license {
-                name.set("The Apache License, Version 2.0")
-                url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
-            } }
-            developers { developer { id.set("exampleorg"); name.set("Example Team") } }
-            scm {
-                connection.set("scm:git:https://github.com/exampleorg/shared.git")
-                developerConnection.set("scm:git:ssh://git@github.com/exampleorg/shared.git")
-                url.set("https://github.com/exampleorg/shared")
-            }
         }
     }
-}
-
-signing {
-    useInMemoryPgpKeys(System.getenv("SIGNING_KEY"), System.getenv("SIGNING_PASSWORD"))
-    sign(publishing.publications)      // every target's publication, not just one
 }
 ```
 
 ```yaml
-# CI: Apple targets need a Mac. Publish everything from macOS, or split by host.
+# macOS is the safe release host when Apple linking, tests or cinterop are present.
+# A pure-Kotlin KLib-only publication can run on Linux/Windows with Kotlin 2.4.
 jobs:
   publish:
-    runs-on: macos-14          # produces iosArm64/iosX64/iosSimulatorArm64 KLibs
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -2695,7 +2725,7 @@ jobs:
         env:
           ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
           ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
-          ORG_GRADLE_PROJECT_signingInMemoryKey:  ${{ secrets.SIGNING_KEY_B64 }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey:  ${{ secrets.SIGNING_KEY }}
           ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }}
 ```
 
@@ -2704,25 +2734,26 @@ jobs:
 dependencies { implementation("com.example:shared:1.0.0") }
 // Android app  → shared-android-1.0.0.aar
 // JVM service  → shared-jvm-1.0.0.jar
-// iOS via CocoaPods/SPM export → shared-iosarm64-1.0.0.klib
+// Kotlin/Gradle Native consumer → shared-iosarm64-1.0.0.klib
+// CocoaPods/SPM need a separately packaged framework/XCFramework; a Maven KLib is not one.
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
 
-- **Omitting `publishLibraryVariants("release")` publishes no Android variant**, and Android consumers get a variant-matching failure that names attributes rather than the missing call.
+- **Do not combine `org.jetbrains.kotlin.multiplatform` with `com.android.library` on AGP 9.** Use `com.android.kotlin.multiplatform.library`; it creates the single Android publication without `publishLibraryVariants("release")` or a top-level `android {}` block.
 - **Publishing only the target modules and not the root is the classic broken KMP release.** Always verify `<group>/<module>/<version>/<module>-<version>.module` exists at the *root* coordinate.
-- **Apple targets need macOS.** A Linux-only pipeline will publish an incomplete set with no error at publish time; the failure lands on your iOS consumers.
-- **`sign(publishing.publications)` — plural.** Signing only the Android publication leaves the root, JVM and KLib artifacts unsigned, which Central rejects.
-- **KMP + `signing` + the configuration cache has historically been fragile.** Expect to pass `--no-configuration-cache` for publish tasks and verify per plugin version.
+- **Host requirements depend on the output.** Pure-Kotlin Apple KLibs can publish off-Mac; Apple cinterop, CocoaPods tasks, framework/XCFramework linking and Apple tests require macOS. Run at least those verification tasks on a Mac.
+- **Every root and target publication needs sources, docs and signatures for Central.** Raw KMP `maven-publish` does not add javadoc jars; use a helper such as vanniktech or attach explicit placeholder/Dokka jars.
+- **Configuration-cache compatibility is version-specific.** Rehearse the exact KGP/AGP/publishing-plugin combination with `--configuration-cache`; disable it only for a demonstrated publish failure.
 - **Attribute mismatches produce long, unhelpful errors.** The message lists every candidate variant and every attribute; read it bottom-up looking for `platform.type` first.
 - **The Android artifact is a real AAR.** Resources, manifest entries and `consumerProguardFiles` all still apply — a common oversight when the module "feels" like shared Kotlin.
 
 ### 7 · 🧠 Misconceptions
 
 - *"Gradle Module Metadata is optional; the POM is the real thing."* For KMP the root POM is a stub. Every platform decision is in `.module`. Suppressing metadata publication breaks the library entirely.
-- *"`commonMain` code becomes a single artifact everyone uses."* Each target gets its own compiled artifact; `commonMain` is source shared at compile time, not a shipped binary (the `-all.jar` metadata artifact serves IDE/`commonMain` resolution, not runtime).
+- *"`commonMain` code becomes a single runtime artifact everyone uses."* Each target gets its own compiled artifact. The root `shared-<version>.jar` carries common metadata for tooling; it is not an Android/JVM/Native runtime binary.
 - *"KMP replaces the AAR."* The Android target still produces an AAR.
-- *"You can publish Apple targets from Linux with the right flags."* You cannot; Kotlin/Native for Apple platforms requires the Apple toolchain.
+- *"A published iOS KLib is a CocoaPod or Swift package."* It is not. CocoaPods/SPM distribution requires a framework or XCFramework packaging step and Apple-side verification.
 - *"BCV supports KMP the same way it supports JVM."* KLib ABI validation is experimental; KGP's `abiValidation` handles multiplatform more directly, including inference for unsupported hosts.
 
 ### 8 · ✅❌ Pros & cons
@@ -2731,7 +2762,7 @@ dependencies { implementation("com.example:shared:1.0.0") }
 |---|---|---|
 | Consumer experience | One coordinate resolves everywhere | Consumer must pick the right artifact |
 | Metadata | Requires correct `.module`; failures are cryptic | Simple POMs |
-| CI | macOS runner needed for Apple targets; larger matrix | Each platform builds on its natural host |
+| CI | Pure KLibs can cross-publish, but Apple cinterop/link/test still needs macOS; larger matrix | Each platform builds on its natural host |
 | Artifact count | Root + one per target (5–8 typical) — all signed, all validated | One per published platform |
 | ABI validation | KGP `abiValidation` with host inference; KLib support experimental | Mature per-platform tooling |
 | Release size/time | Longer publish; more to verify | Shorter per artifact, more coordination |
@@ -2743,9 +2774,10 @@ dependencies { implementation("com.example:shared:1.0.0") }
 |---|---|---|
 | Domain/networking/persistence logic shared with iOS | KMP publication | Re-implementing per platform |
 | Android-only UI library | Plain AAR | KMP, which adds targets nobody consumes |
-| Shared models used by an Android app and a JVM backend | KMP with `jvm()` + `androidTarget()`, or simply a pure JVM JAR | An Android library, which the backend cannot consume |
-| Apple targets in scope | macOS CI for publishing | A Linux runner producing a silently incomplete release |
-| Strict ABI gating across targets | KGP `abiValidation` on macOS with `keepLocallyUnsupportedTargets = false` | BCV's experimental KLib support |
+| Shared models used by an Android app and a JVM backend | KMP with `jvm()` + Android-KMP `android {}`, or simply a pure JVM JAR | An Android library, which the backend cannot consume |
+| Pure-Kotlin Apple KLib targets only | Linux/Windows publication is viable; still verify an Apple consumer on macOS | Assuming Maven publication proves framework integration |
+| Apple cinterop, CocoaPods, frameworks or tests | macOS CI for those tasks (and often for the release) | Treating a KLib upload as an Apple integration test |
+| Strict ABI gating across targets | KGP `abiValidation`; set `keepLocallyUnsupportedTargets = false` only on a host that can generate every dump | BCV's experimental KLib support |
 | A first KMP release | Publish `-SNAPSHOT` and consume from all three platforms before tagging | Going straight to Central |
 
 ### 10 · 🔍 How to observe it
@@ -2771,6 +2803,7 @@ jq '.variants[] | {name, platform: .attributes["org.jetbrains.kotlin.platform.ty
 - Kotlin — *Binary compatibility validation in the Kotlin Gradle plugin*, incl. `keepLocallyUnsupportedTargets` for multiplatform hosts: <https://kotlinlang.org/docs/gradle-binary-compatibility-validation.html>
 - Kotlin — backward-compatibility guidelines, incl. the experimental KLib validation note: <https://kotlinlang.org/docs/api-guidelines-backward-compatibility.html>
 - Android developers — Gradle Module Metadata and variant-aware dependency management (the mechanism KMP relies on): <https://developer.android.com/build/publish-library/configure-pub-variants>
+- Android developers — AGP 9 Android-KMP library plugin and its single-variant `kotlin { android { … } }` DSL: <https://developer.android.com/kotlin/multiplatform/plugin>
 - Binary compatibility validator — experimental KLib ABI validation support: <https://github.com/Kotlin/binary-compatibility-validator>
 - Related: [22 · KMP and beyond](22-kmp-and-beyond.md).
 
@@ -2794,7 +2827,7 @@ Lint is a **Visitor** over a merged program model, and its design follows from w
 
 - **UAST** (Universal Abstract Syntax Tree) unifies Java and Kotlin so a single detector handles both. `getApplicableUastTypes()` + `createUastHandler()` is a registration mechanism that lets lint visit each file once and dispatch only to the detectors that asked for that node type — an O(files) pass rather than O(files × detectors).
 - **`Scope`** on the `Implementation` declares which inputs a detector needs (`JAVA_FILE_SCOPE`, `RESOURCE_FILE_SCOPE`, `MANIFEST_SCOPE`, `ALL`). Narrow scopes let lint skip whole analysis phases and support incremental, single-file analysis in the IDE.
-- **`Lint-Registry-v2`** as a jar-manifest attribute is how lint discovers your registry without a service loader or classpath scan. It is a single string, and getting it wrong means your checks silently never run.
+- **Service registration** is the current discovery mechanism: the jar contains `META-INF/services/com.android.tools.lint.client.api.IssueRegistry`, whose line names your registry class. Lint 32.3 still accepts the legacy `Lint-Registry-v2` manifest attribute (Backpack uses it), but new checks should follow the service-loader format in the official API guide.
 - **`compileOnly` on `lint-api`** is mandatory because the consumer's lint provides the implementation. Bundling it would put two incompatible copies of the lint API in one classloader.
 - **`lintPublish` vs `lintChecks`** exists because the two use cases are genuinely different: `lintChecks` adds a check to *this* module's own analysis (useful for internal conventions); `lintPublish` packages it for downstream consumers. Most library rules are about *callers*, so `lintPublish` is the one you want — and it is exactly what `D:\Repos\backpack-android\Backpack\build.gradle.kts` does with `lintPublish(project(":backpack-lint"))`.
 
@@ -2802,7 +2835,7 @@ Lint is a **Visitor** over a merged program model, and its design follows from w
 
 ```mermaid
 flowchart LR
-    A[library-lint · JVM module] -->|jar manifest:<br/>Lint-Registry-v2| B[lint.jar]
+    A[library-lint · JVM module] -->|META-INF/services<br/>IssueRegistry entry| B[lint.jar]
     B -->|lintPublish| C[your AAR]
     C --> D[Consumer's compile classpath]
     D --> E[AGP lint task extracts lint.jar]
@@ -2828,17 +2861,20 @@ When the consumer runs `./gradlew lintRelease`, AGP collects `lint.jar` from eve
 plugins { alias(libs.plugins.kotlin.jvm) }
 
 dependencies {
+    // For AGP 9.3, align these aliases to the 32.3.x lint family.
     compileOnly(libs.lint.api)        // com.android.tools.lint:lint-api — provided by the consumer
     compileOnly(libs.lint.checks)     // optional: reuse AGP's detector utilities
     testImplementation(libs.lint)     // com.android.tools.lint:lint
     testImplementation(libs.lint.tests)
     testImplementation(libs.junit)
 }
+```
 
-// The single string that makes the whole thing work. Typos = silently no checks.
-tasks.jar {
-    manifest.attributes["Lint-Registry-v2"] = "com.example.lint.PaymentsIssueRegistry"
-}
+Create this resource file exactly:
+
+```text
+# library-lint/src/main/resources/META-INF/services/com.android.tools.lint.client.api.IssueRegistry
+com.example.lint.PaymentsIssueRegistry
 ```
 
 ```kotlin
@@ -2861,6 +2897,7 @@ import com.android.tools.lint.detector.api.Issue
 import com.android.tools.lint.detector.api.JavaContext
 import com.android.tools.lint.detector.api.Scope
 import com.android.tools.lint.detector.api.Severity
+import com.android.tools.lint.detector.api.SourceCodeScanner
 import com.intellij.psi.PsiMethod
 import org.jetbrains.uast.UCallExpression
 
@@ -2868,14 +2905,20 @@ import org.jetbrains.uast.UCallExpression
  * Reports `PaymentClient.create(activity, …)`, which retains the Context for the
  * client's lifetime and therefore leaks the Activity across configuration changes.
  */
-class ActivityContextDetector : Detector(), Detector.UastScanner {
+class ActivityContextDetector : Detector(), SourceCodeScanner {
 
     // Registering by *method name* lets lint index call sites instead of walking every node.
     override fun getApplicableMethodNames(): List<String> = listOf("create")
 
     override fun visitMethodCall(context: JavaContext, node: UCallExpression, method: PsiMethod) {
-        // Only our own factory, not every `create` in the consumer's code base.
-        if (!context.evaluator.isMemberInClass(method, "com.example.payments.PaymentClient")) return
+        // Kotlin companion methods belong to PaymentClient.Companion unless @JvmStatic.
+        val isFactory =
+            context.evaluator.isMemberInClass(method, "com.example.payments.PaymentClient") ||
+                context.evaluator.isMemberInClass(
+                    method,
+                    "com.example.payments.PaymentClient.Companion",
+                )
+        if (!isFactory) return
 
         val contextArg = node.valueArguments.firstOrNull() ?: return
         val argType = contextArg.getExpressionType() ?: return
@@ -2887,6 +2930,7 @@ class ActivityContextDetector : Detector(), Detector.UastScanner {
         )
         if (!leaksActivity) return
 
+        val argumentSource = contextArg.sourcePsi?.text ?: return
         context.report(
             issue = ISSUE,
             scope = node,
@@ -2896,8 +2940,8 @@ class ActivityContextDetector : Detector(), Detector.UastScanner {
             quickfixData = fix()
                 .name("Use applicationContext")
                 .replace()
-                .text(contextArg.sourcePsi?.text.orEmpty())
-                .with("${contextArg.sourcePsi?.text.orEmpty()}.applicationContext")
+                .text(argumentSource)
+                .with("$argumentSource.applicationContext")
                 .build(),
         )
     }
@@ -2937,7 +2981,7 @@ import com.android.tools.lint.detector.api.Issue
 class PaymentsIssueRegistry : IssueRegistry() {
     override val issues: List<Issue> = listOf(ActivityContextDetector.ISSUE)
     override val api: Int = CURRENT_API
-    override val minApi: Int = 14        // oldest lint API this registry still loads under
+    // minApi defaults to api. Lower it only after testing every claimed lint version.
     override val vendor: Vendor = Vendor(
         vendorName = "Example Payments SDK",
         identifier = "com.example:payments-android",
@@ -2953,7 +2997,6 @@ package com.example.lint
 import com.android.tools.lint.checks.infrastructure.LintDetectorTest
 import com.android.tools.lint.detector.api.Detector
 import com.android.tools.lint.detector.api.Issue
-import org.junit.Test
 
 class ActivityContextDetectorTest : LintDetectorTest() {
 
@@ -2971,8 +3014,8 @@ class ActivityContextDetectorTest : LintDetectorTest() {
         """,
     ).indented()
 
-    @Test
-    fun `reports when an Activity context is passed`() {
+    // LintDetectorTest extends JUnit 3 TestCase: methods must start with "test".
+    fun testReportsWhenActivityContextIsPassed() {
         lint().files(
             paymentClientStub,
             kotlin(
@@ -2988,8 +3031,7 @@ class ActivityContextDetectorTest : LintDetectorTest() {
         ).run().expectErrorCount(1)
     }
 
-    @Test
-    fun `clean when applicationContext is passed`() {
+    fun testCleanWhenApplicationContextIsPassed() {
         lint().files(
             paymentClientStub,
             kotlin(
@@ -3009,9 +3051,9 @@ class ActivityContextDetectorTest : LintDetectorTest() {
 
 ### 6 · ⚠️ Caveats & gotchas
 
-- **A wrong `Lint-Registry-v2` value fails silently.** No error, no checks. Verify with `unzip -p lint.jar META-INF/MANIFEST.MF` and by running lint on a real consumer.
+- **A wrong service entry means no registry is loaded.** Verify the exact service path and class name inside the jar, then run lint on a real consumer. Current lint can log an invalid `lint.jar`, but diagnostics are not a substitute for an end-to-end test.
 - **`compileOnly` for `lint-api` is mandatory.** Using `implementation` bundles the lint API into `lint.jar` and produces classloader conflicts in the consumer's lint run.
-- **The lint API is not stable across AGP versions.** `CURRENT_API` records what you compiled against; `minApi` widens the window. Expect to rebuild the lint module when consumers move several AGP versions.
+- **The lint API is not stable across AGP versions.** `CURRENT_API` records what you compiled against; the default `minApi` is that same value. Lower `minApi` only after a compatibility test matrix proves the detector works on every claimed version.
 - **Severity `ERROR` fails consumer builds** wherever `abortOnError` is on. For a first release, ship at `WARNING` and escalate once you have evidence of low false-positive rates.
 - **A noisy check gets globally disabled**, taking your good checks with it. One wrong report costs more trust than ten correct ones earn.
 - **`Scope.ALL` disables incremental analysis** for that detector and slows every consumer's build. Use the narrowest scope that works.
@@ -3050,9 +3092,10 @@ class ActivityContextDetectorTest : LintDetectorTest() {
 ### 10 · 🔍 How to observe it
 
 ```bash
-# Is the registry attribute correct?
+# Is the service registration correct?
 ./gradlew :library-lint:jar
-unzip -p library-lint/build/libs/library-lint.jar META-INF/MANIFEST.MF | grep Lint-Registry
+unzip -p library-lint/build/libs/library-lint.jar \
+  META-INF/services/com.android.tools.lint.client.api.IssueRegistry
 
 # Did lint.jar make it into the AAR?
 ./gradlew :library:assembleRelease
@@ -3070,7 +3113,8 @@ open test-consumer/build/reports/lint-results-release.html
 
 - Android developers — lint overview, running lint from Gradle, and where reports are written: <https://developer.android.com/studio/write/lint>
 - AndroidX API guidelines — `checks.md` in <https://android.googlesource.com/platform/frameworks/support/+/androidx-main/docs/api_guidelines/> covers shipping lint checks with a library
-- Local evidence: `D:\Repos\backpack-android\backpack-lint\build.gradle.kts` — `kotlin("jvm")`, `compileOnly(libs.lint.api)`, `tasks.jar { manifest { attributes("Lint-Registry-v2" to "net.skyscanner.backpack.lint.IssueRegistry") } }`; and `D:\Repos\backpack-android\Backpack\build.gradle.kts` — `lintPublish(project(":backpack-lint"))`.
+- Current lint API guide — detector, registry and `META-INF/services` registration: <https://googlesamples.github.io/android-custom-lint-rules/api-guide.html>
+- Local evidence: `D:\Repos\backpack-android\backpack-lint\build.gradle.kts` — JVM lint module, `compileOnly(libs.lint.api)`, and the still-supported legacy `Lint-Registry-v2` attribute; `D:\Repos\backpack-android\Backpack\build.gradle.kts` — `lintPublish(project(":backpack-lint"))`.
 - Related: [17 · Testing](17-testing.md) for `LintDetectorTest` in a wider test strategy.
 
 ---
@@ -3495,7 +3539,7 @@ Publishing is where a library's design decisions become permanent, so the patter
 | `publishing { publications { create<MavenPublication> { pom { … } } } }` | 🟡 [Builder](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md#builder) (configuration-block form) | Nested lambdas with a receiver accumulate configuration, then Gradle materialises the artifact | **Builder:** the `MavenPom`/`MavenPublication` receivers · **Product:** the published module · **Director:** the build script. Approximate: there is no product/builder *hierarchy*, only receivers |
 | A `@Deprecated` overload delegating to the new signature | ✅ [Adapter](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#adapter) | The old call shape is converted into the new one so existing callers keep compiling and linking | **Target:** the old signature callers expect · **Adaptee:** the new function · **Adapter:** the deprecated body. Dependency points old → new, never new → old; that direction is what lets the shim be deleted at a major |
 | lint `Detector` + `UElementHandler` over UAST | ✅ [Visitor](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#visitor) | Operations are added to a fixed node hierarchy without modifying the nodes; dispatch is by node type | **Element hierarchy:** UAST nodes in the consumer's source · **Visitor:** your `Detector` · **Traversal:** lint's driver, which visits each file once and dispatches only to detectors that registered for that node type |
-| `IssueRegistry` found via the `Lint-Registry-v2` manifest attribute | 🔴 **Not** a GoF pattern — a plugin registry / extension point | Discovery by manifest key and `URLClassLoader` is a deployment mechanism, not an object-structural pattern | **Key:** the manifest attribute · **Locator:** lint's classloader · **Extension:** your `IssueRegistry`. Mislabelling it "Service Locator" also overstates it — there is no lookup API for clients |
+| `IssueRegistry` found through `META-INF/services` | 🔴 **Not** a GoF pattern — a plugin registry / extension point | Service-provider metadata plus class loading is a deployment mechanism, not an object-structural pattern | **Key:** `META-INF/services/com.android.tools.lint.client.api.IssueRegistry` · **Locator:** lint's loader · **Extension:** your registry. Mislabelling it "Service Locator" overstates it — clients expose no lookup API |
 | The committed `api/*.api` dump | 🟡 [Memento](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#memento) | An externalised snapshot of internal state, held by a third party, used to detect divergence | **Originator:** the compiled public ABI · **Memento:** the `.api` file · **Caretaker:** git + the `apiCheck` task. Approximate: a Memento normally *restores* state; this one is only ever compared |
 | `apiCheck` / `checkKotlinAbi` wired into `check` | 🟡 [Template Method](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#template-method) | A fixed lifecycle (`check`) with plugin-contributed steps that run in a defined order | **Template:** the `check` lifecycle task · **Steps:** `test`, `lint`, `apiCheck`, contributed by plugins. Approximate: expressed as task dependencies rather than overridable methods |
 | The KMP root `.module` redirecting to `shared-android` | 🔴 **Not** [Proxy](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md#proxy), despite "redirection" | A Proxy is an object implementing the same interface as its subject; this is constraint-based selection over a variant table at resolution time | **Query:** the consumer's attribute set · **Table:** the root module's variant list · **Result:** a re-targeted coordinate. No object stands in for another, and nothing exists at runtime |
@@ -3509,7 +3553,7 @@ Publishing is where a library's design decisions become permanent, so the patter
 ## 🎤 Senior-level questions
 
 **1. Why does adding a parameter with a default value break binary compatibility in Kotlin, when the equivalent overload in Java would not?**
-Kotlin compiles a function with defaults into the full-arity method plus a synthetic `name$default` bridge whose signature encodes a bitmask of which parameters were supplied. Callers do not call your function — they call the bridge. Adding a parameter changes both the full-arity descriptor and the bridge descriptor, so every previously compiled call site links against a method that no longer exists (`NoSuchMethodError`). Java's overload resolution happens entirely at the call site and produces a call to a specific, unchanged descriptor, so adding an overload adds a method without invalidating any existing one. The safe Kotlin equivalent is to do exactly what Java does: keep the old function, add a new overload, and let the old one delegate.
+Kotlin emits the full-arity method and, when defaults exist, a synthetic `name$default` method whose descriptor includes bitmasks. Calls that omit defaults use `$default`; calls supplying all arguments use the full method. Adding a parameter changes the new full/default descriptors and, unless a compatibility overload is generated, removes the old descriptor that already-compiled clients invoke (`NoSuchMethodError`). Java's safe comparison is *adding an overload*, which leaves the old method intact. Do the same explicitly, use a correctly preserved `@JvmOverloads` overload, or use Kotlin 2.4's experimental `@IntroducedAt` version-overload support.
 
 **2. Why did AndroidX define beta — not rc — as the stage that promises production suitability?**
 Because the two stages answer different questions. AndroidX treats beta as the point where the API surface is finalised and the artifact is considered suitable for production use; rc exists for a verification period on an already-frozen surface. Putting the production promise at beta rather than rc gives consumers a long window to integrate and report problems *while there is still time to react*, instead of discovering issues in a stage that is meant to be change-free. It also creates honest pressure: shipping beta means committing to the API, so teams cannot use "still in beta" as an excuse to keep churning signatures.
@@ -3527,7 +3571,7 @@ Two different coordinates ship the same fully-qualified classes, so no version-c
 You did not ship `consumerProguardFiles`. Debug builds are not minified, so reflection targets survive; release builds run R8, which cannot see reflective references and removes the class as unreachable. The rule is that keep rules for *your* internals are *your* responsibility, packaged as `proguard.txt` inside the AAR so they apply automatically. Verify by unzipping the AAR and checking `proguard.txt` exists and contains the right keeps, then reproduce with a minified consumer fixture in your own CI — the absence of that fixture is the deeper defect. Keep the rules narrow: a broad `-keep class com.example.**` disables optimisation for your whole package in every consumer's app.
 
 **7. 🔬 Your first KMP release published cleanly from a Linux runner. Android and JVM consumers are fine; the iOS team reports "no matching variant". What happened?**
-Kotlin/Native cannot build Apple targets without the Apple toolchain, so the Linux runner produced and published only the targets it could compile. Nothing failed, because publishing what exists is not an error. Check the repository for `shared-iosarm64` and `shared-iossimulatorarm64` directories, and inspect the root `.module` for `available-at` entries pointing at them. Fix by republishing a new version from a macOS runner (you cannot overwrite the broken one) and by adding a CI assertion that the root metadata contains every expected target before the publish step runs.
+Do not diagnose this from the host alone: Kotlin 2.4 can publish pure-Kotlin Apple KLibs from Linux or Windows. First check that `iosArm64()`/`iosSimulatorArm64()` were declared, that their publications ran, and that the root `.module` contains `available-at` entries for `shared-iosarm64` and `shared-iossimulatorarm64`. If the module uses Apple cinterop or framework/CocoaPods tasks, those steps require macOS and may have been skipped or failed. Publish a new version with the missing target modules, assert the root metadata before release, and run Apple linking/tests on a Mac.
 
 **8. Your library exposes `const val SDK_VERSION = "1.4.0"`. A consumer upgraded to 1.5.0 and their crash reports still say 1.4.0. Why, and what should you have published?**
 `const val` is inlined into the *consumer's* bytecode at their compile time. Their code contains the literal `"1.4.0"` and will until they recompile — and even then only if they recompile the module that references it. `const` is therefore a permanent, unfixable commitment for anything that can change. Publish a `val` (a property with a getter, read at runtime) or a function. Reserve `const` for values that are genuinely immutable forever, and prefer not to use it at all in a public API.
@@ -3536,13 +3580,13 @@ Kotlin/Native cannot build Apple targets without the Apple toolchain, so the Lin
 A behavioural break: same signatures, different semantics. The usual instances are changing which dispatcher a suspend function runs on, changing a returned collection from mutable to immutable, changing a `Flow` from hot to cold or from replaying to not replaying, changing an exception type, changing default parameter *values*, or tightening validation on an input that used to be accepted. ABI tooling is structurally blind to all of it. The gates that catch it are contract tests asserting the documented behaviour (including dispatcher, ordering, and exception type), a sample app built against the new version in CI, and — for anything visual — a screenshot matrix. Prevention is documentation: if the dispatcher is not written down, you cannot claim you did not change it.
 
 **10. You published 1.4.0 to Maven Central twenty minutes ago and discovered the AAR is missing its `consumerProguardFiles`. What are your options?**
-Published Central coordinates are immutable and cannot be replaced or deleted — that immutability is what makes reproducible builds possible, so it is a feature. Your only real option is to publish 1.4.1 immediately, document the defect in the changelog, and if the impact is severe, ask Central to mark 1.4.0 as deprecated/relocated rather than expecting removal. In the Portal flow, this class of mistake is exactly what the validated-but-not-yet-published state exists to prevent: verify the deployment's contents *before* pressing publish, and prefer `publishToMavenCentral` (which stops at validation) over `publishAndReleaseToMavenCentral` for anything you have not automated end to end.
+Published Central coordinates are immutable and cannot be replaced. Publish 1.4.1 immediately, mark 1.4.0 as broken in your changelog/release notes, and steer consumers forward; you cannot edit the already-published POM or AAR into a relocation. The preventable point was `VALIDATED`: for a user-managed deployment, inspect/test the validated bundle before publishing. `publishToMavenCentral` uploads that manual deployment; `publishAndReleaseToMavenCentral` requests automatic publication and, unless configured for `PUBLISHED`, waits only through validation.
 
 **11. Your public API is suspend-based and a large Java consumer needs it. What do you actually publish?**
 Java cannot call a suspend function meaningfully — it compiles to a method taking a `Continuation` and returning `Object`/`COROUTINE_SUSPENDED`. Publish a Kotlin-first suspend API *and* a separate Java-facing surface: methods returning `ListenableFuture` (or `CompletableFuture` if your `minSdk` allows) plus callback overloads that take an `Executor` so the consumer controls the callback thread. Keep the Java surface a thin adapter over the suspend implementation so there is one behaviour, not two. For `Flow`, expose a subscription object with an explicit `cancel()`. Do not solve it with `@JvmStatic`/`@JvmOverloads` alone — those help with shape, not with the coroutine calling convention.
 
 **12. Why is `lintPublish` the right wiring for a library's checks, and what happens to a consumer on a much older AGP?**
-`lintChecks` applies a check to the declaring module's own analysis only; `lintPublish` packages it into the AAR as `lint.jar` so it runs in *consumers'* builds — and consumer misuse is what a library's checks are about. The version story is the trade-off: your registry declares `api = CURRENT_API` (the lint API you compiled against) and a `minApi` floor. A consumer whose lint is older than your `minApi`, or newer than your registry can cope with, is told the check could not be loaded, and the `Vendor`'s `feedbackUrl` is how they find you. That is why the lint module uses `compileOnly` on `lint-api` — the consumer's lint supplies the implementation — and why you rebuild the lint module when the supported AGP range moves.
+`lintChecks` applies a check to the declaring module's analysis only; `lintPublish` packages it into the AAR as `lint.jar` so it runs in consumers' builds. Register the `IssueRegistry` through `META-INF/services` (the legacy `Lint-Registry-v2` attribute is still accepted). `api = CURRENT_API` records the compile-time lint API, and `minApi` defaults to that value; lower it only after testing older lint versions. Incompatible consumers can reject the registry and report its `Vendor` details. `lint-api` remains `compileOnly` because the consumer's lint supplies the runtime.
 
 **13. How should a library treat its `minSdk`, given that raising it breaks nobody's compilation?**
 Raising `minSdk` is a breaking change even though no signature moves: a consumer with a lower `minSdk` can no longer build against you at all, and their alternatives are to fork, pin, or drop users. Treat it as major-only, announce it at least one minor in advance in the changelog, and justify it with something concrete (an API you need, a support burden you are shedding) rather than fashion. The counterweight is honest: supporting an old floor costs you compatibility shims in every feature, so state a policy — for example, "we follow the Play `targetSdk` floor for `compileSdk` and raise `minSdk` only at majors" — and hold to it, because unpredictability is more expensive to consumers than any particular floor.
@@ -3557,8 +3601,8 @@ Raising `minSdk` is a breaking change even though no signature moves: a consumer
 - 🔴 **Never expose `const val`** for anything that can change; it is inlined into consumers' bytecode forever.
 - 🔴 **Ship `consumerProguardFiles`** with narrow keep rules, and prove them with a minified consumer fixture in CI.
 - 🔴 **Never retain an `Activity` `Context`.** Take `Context` and call `applicationContext` yourself; add a lint check if the parameter is easy to get wrong.
-- 🔴 **Publish the root module for KMP**, and publish Apple targets from a macOS runner. Assert the root `.module` lists every expected target before releasing.
-- 🔴 **Sign every publication** (`sign(publishing.publications)`) and supply keys via `useInMemoryPgpKeys` from CI secrets — never a keyring file in the repository.
+- 🔴 **Publish the root module for KMP** and assert its `.module` lists every expected target. Pure Apple KLibs can cross-publish; run Apple cinterop/link/test on macOS.
+- 🔴 **Sign every publication** (`signAllPublications()` with the helper plugin, or the raw signing equivalent) using an armored in-memory CI key — never a keyring file in the repository.
 - 🔴 **Fill in the full POM** — `name`, `description`, `url`, `licenses`, `developers`, `scm` — plus sources and javadoc jars; Central rejects deployments without them.
 - 🔴 **Never attempt to re-publish a released version.** Validate before publishing; fix forward with a new version.
 - 🔴 **Deprecate before you remove**, with `ReplaceWith` that actually compiles, and escalate `WARNING → ERROR → HIDDEN` across releases rather than in one.

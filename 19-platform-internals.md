@@ -42,13 +42,13 @@ The trade-off is **policy placement**. Android pushes mechanism into the kernel 
 | Kernel | scheduler, cgroups/cpusets, page cache, SELinux, drivers | `/dev/binder` driver (upstreamed into mainline Linux), memfd (replaced `/dev/ashmem`, deprecated in Android 11), wakeup sources, PSI, eBPF per-UID network gating |
 | HAL / vendor | camera, audio, sensors, graphics, radio | HIDL 🔵 (Treble, Android 8) is increasingly superseded by **stable AIDL for HALs**; the Binder domain is interface-dependent (`/dev/binder`, `/dev/hwbinder`, or vendor Binder) |
 | Native daemons | `init`, `ueventd`, `servicemanager`, `vold`, `netd`, `installd`, `artd`, `logd`, `lmkd`, `statsd`, `surfaceflinger` | privileged, each with its own SELinux domain; they own the resources `system_server` brokers |
-| Runtime | ART: interpreter, JIT, `dex2oat`, GC, JNI | shipped as an APEX module, updatable via Play system updates |
+| Runtime | ART: interpreter, JIT, `dex2oat`, GC, JNI | shipped as an APEX/Mainline module and independently updatable on supported devices |
 | Framework | `system_server` hosting many framework services | the policy decision point for activities, windows, packages, power, input |
 | Apps | ordinary app processes, usually one default process per package, forked from a Zygote | `ActivityThread` + main `Looper` + a Binder thread pool; many SDK managers are proxies |
 
 Two additions deserve naming because they show up in app-visible symptoms:
 
-- **`logd`** — logging became a userspace daemon in Android 5.0 (previously a kernel `/dev/log` driver). Its ring buffers are finite and per-buffer; a chatty app evicts everyone's history, which is why "the logs stop just before the crash" happens.
+- **`logd`** — logging became a userspace daemon in Android 5.0 (previously a kernel `/dev/log` driver). Its buffers are finite and pruning policy is implementation-dependent; heavy logging can shorten retained history.
 - **Per-UID network gating** — the original "paranoid networking" kernel patch 🔵 refused `socket()` unless the process belonged to the `inet` GID. Modern devices express the same rule as eBPF programs installed by `netd`, which is how data saver, Doze network restrictions and per-app firewalling are enforced without app cooperation.
 
 ```mermaid
@@ -59,11 +59,16 @@ N["Native daemons<br/>init · servicemanager · netd · installd · artd · logd
 A["ART (APEX, updatable)"]
 F["system_server — framework services"]
 P["App process (UID 10xxx)"]
-K --> H --> N --> A --> F
-F --> P
+K --> H
+K --> N
+K --> F
+K --> P
+A --> F
+A --> P
 P -. "Binder transactions" .-> F
 F -. "Binder / HAL IPC" .-> H
-N -. "vsync + buffers" .-> P
+F -. "Binder / native IPC" .-> N
+P -. "buffers + vsync/input channels" .-> N
 ```
 
 ### 5 · Example
@@ -75,7 +80,7 @@ fun platformFingerprint(context: Context): String {
     val platform = "${Build.VERSION.RELEASE}/API ${Build.VERSION.SDK_INT}"
     val abi = Build.SUPPORTED_ABIS.first()                   // primary ABI decides which Zygote forked us
     val uid = Process.myUid()                                // per-app UID assigned by PackageManagerService
-    // hasSystemFeature() is answered by PackageManagerService over Binder, not by a local table.
+    // PackageManager's feature state originates in PMS, though client-side caching may apply.
     val vulkan = context.packageManager
         .hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION)
 
@@ -97,7 +102,7 @@ fun platformFingerprint(context: Context): String {
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros of the layered design | ❌ Costs |
 |---|---|
-| Kernel-enforced isolation has low marginal overhead and cannot be bypassed by app code | Every cross-layer call is a context switch you cannot see in Java code |
+| Kernel-enforced isolation has low marginal overhead and cannot be bypassed by app code | Cross-process layer calls add context switches you cannot see in Java source |
 | Treble + Mainline let security and runtime fixes ship without an OEM release | Behaviour becomes a matrix of platform × module × vendor versions |
 | Policy in userspace can be app-aware (`lmkd` knows what "foreground" means) | Policy daemons are OEM-customisable, so field behaviour differs from the emulator |
 | One process model for apps and system code makes tooling uniform | Debugging crosses four toolchains: `dumpsys`, Perfetto, `logcat`, AOSP source |
@@ -111,7 +116,7 @@ fun platformFingerprint(context: Context): String {
 | Writing a diagnostic that ships to a small internal audience | Shipping reflection into hidden APIs to production 🔴 |
 
 ### 10 · 🔍 How to observe it
-- `adb shell service list` — every registered Binder service; the framework's public surface, one line each.
+- `adb shell service list` — registered Binder services, including internal/non-SDK ones; presence is not an app API contract.
 - `adb shell ps -A -o PID,USER,NAME` — Zygote, `system_server`, daemons and every app process with its UID.
 - `adb shell getprop | grep -E "ro.build|dalvik.vm"` — platform build and runtime configuration in one shot.
 - Perfetto with the `sched`, `binder_driver`, `gfx`, `am` and `dalvik` categories shows all layers on one timeline.
@@ -150,7 +155,7 @@ Starting a runtime from scratch per app would mean mapping ART, loading and veri
 
 **Copy-on-write is the whole budget.** A freshly forked app process shares framework heap and mapped code with the Zygote; those pages count fully in RSS but are divided across sharers in PSS. A write to a preloaded page creates a private copy for that process; it remains unshared while that private page stays mapped.
 
-**USAP** ✅ — the Zygote can keep a pool of pre-forked processes that have already done the app-independent part of startup, so a launch skips the fork and part of the specialisation. It is configuration-gated (`dalvik.vm.usap_pool_enabled`), so never *assume* it on a given device.
+**USAP** ✅ — the Zygote can keep a pool of pre-forked processes that have done app-independent setup, so a launch avoids a synchronous fork but still performs app-specific specialization. It is configuration-gated (`dalvik.vm.usap_pool_enabled`), so never assume it on a device.
 
 **WebView Zygote** ✅ — a specialised Zygote that preloads WebView code and resources and forks WebView renderer processes. Its clean pages are shared among those renderer processes; it does not make the host apps' own processes share all WebView state.
 
@@ -184,7 +189,7 @@ class CheckoutApp : Application() {
         val processName = getProcessName() // API 28+; this guide targets current Android.
         val isMainProcess = processName == packageName
 
-        // Crash reporting belongs in every process — a crash in :work is still your crash.
+        // Install process-aware crash reporting wherever you require coverage.
         CrashReporter.install(this, processName)
 
         if (!isMainProcess) return   // the rest is main-process-only
@@ -198,8 +203,9 @@ class CheckoutApp : Application() {
 
 ### 6 · ⚠️ Caveats & gotchas
 - **`ContentProvider.onCreate()` runs before `Application.onCreate()`.** Libraries that "need no initialisation" usually ship an auto-init provider; they are on your startup path whether you call them or not. Remove them with a `tools:node="remove"` manifest merge and initialise explicitly (App Startup) when you need the milliseconds.
+- Do not hardcode boot-image paths. Android 17 ART Service documentation includes system artifacts under `/system/framework` and generated artifacts under `/data/misc/apexdata/com.android.art/dalvik-cache`; exact names/locations follow ART-module and device configuration.
 - Mutating data on a shared COW page creates a private page: the memory cost can exceed the size of the field because copying happens at page granularity.
-- Zygote preloads the **framework's** classes, never yours. Baseline Profiles (see [ART: dex & compilation](#art-dex--compilation)) are the lever for your own code.
+- The primary system Zygote preloads framework code, not an ordinary app's classes. App-Zygote/specialized-process cases are exceptions; Baseline Profiles are the normal lever for app code.
 - A process that is force-stopped or killed loses everything in memory; the next launch is a full cold start, including provider init.
 - Do not call `fork()` from app native code and assume a safe child runtime: ART and libraries are multithreaded, and only the platform's Zygote path performs the required coordination.
 
@@ -212,7 +218,7 @@ class CheckoutApp : Application() {
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros of Zygote + COW | ❌ Costs |
 |---|---|
-| Framework classes and resources are loaded once for the whole device | Preload list is fixed at build time; your classes never benefit |
+| Each relevant Zygote preloads common classes/resources once for its children | Multiple ABIs/specialized Zygotes exist; ordinary app classes are not in the system preload |
 | App start is a fork, not a runtime bootstrap — milliseconds, not seconds | Fork-safety constrains the runtime (single-threaded fork, daemon restart) |
 | Shared clean pages keep per-app PSS far below RSS | A write creates a private page for as long as that copy remains resident/mapped |
 | USAP/WebView Zygote extend the same trick to more of the launch path | Device-dependent; cannot be relied on in measurements |
@@ -260,7 +266,7 @@ The trade-off is **consistency versus contention**. One process provides shared 
 | `ActivityManagerService` | process records, `oom_score_adj`, services, broadcasts, providers, ANR detection | cold starts, background limits, "process died", ANR dialogs |
 | `ActivityTaskManagerService` | activities, tasks, back stack, recents, launch transactions | `startActivity` latency and task/launch-mode behaviour |
 | `WindowManagerService` | windows, surfaces, focus, insets, rotation, transitions | edge-to-edge insets, IME behaviour, "window not focused" input loss |
-| `PackageManagerService` | parsed packages, signatures, permissions, components, package visibility | install/update behaviour, `<queries>` filtering, resolve failures |
+| `PackageManagerService` | parsed packages, signing state, components, package visibility; coordinates permission/package policy services | install/update behaviour, `<queries>` filtering, resolve failures |
 | `PowerManagerService` | wakefulness, wakelocks and screen state; coordinates with `DeviceIdleController` and thermal services | wakelock accounting, screen-off behaviour, power-policy interactions |
 | `InputManagerService` | `InputReader`/`InputDispatcher`, input channels, focus-based targeting | touch delivery and the 5-second input-dispatch ANR |
 | `NotificationManagerService` | posting, ranking, channels, DND, listeners | channel policy, rate limiting, notification drops |
@@ -346,7 +352,7 @@ class AppListViewModel(private val pm: PackageManager) : ViewModel() {
 
 ## Binder
 
-🟢 **Do this:** treat Binder as a **control channel** — identifiers, commands, file descriptors — and never as a data channel.
+🟢 **Do this:** treat Binder as a **control channel** for small arguments, identifiers, commands and file descriptors — not as a bulk-data channel.
 
 ### 1 · In one line
 Binder is object-oriented, kernel-mediated IPC that stamps incoming calls with a **verified caller identity**, tracks cross-process object references and death, dispatches remote calls on Binder threads, applies priority inheritance to synchronous transactions, and copies payloads once into a fixed per-process transaction mapping.
@@ -397,8 +403,8 @@ KERNEL  /dev/binder
  2  Look up the target node from the handle in the proxy.
  3  Stamp the transaction with the caller's real UID/PID (unforgeable).
  4  copy_from_user() the Parcel ONCE, directly into the TARGET process's
-    mmap'ed transaction buffer  ← the ~1 MB region, shared by every in-flight
-    transaction in that process. Too big, or too much already in flight,
+    mmap'ed transaction buffer  ← AOSP maps 1 MiB − 2 pages, shared by live
+    transactions in that process. Too big, or too much already in flight,
     and the transaction is rejected here → TransactionTooLargeException.
  5  Pick a free thread from the target's Binder thread pool
     (none free ⇒ queue). For a synchronous call, apply priority inheritance.
@@ -423,7 +429,7 @@ APP PROCESS
 
 **Where the mapping applies:** a request occupies the target's transaction arena; a reply occupies the caller's. Each arena is shared by that process's live Binder allocations, so either direction can fail under aggregate pressure. `TransactionTooLargeException` does not reliably tell the caller whether the request or reply was the oversized side.
 
-**Why `onSaveInstanceState` is the usual crime scene.** When an Activity is stopped, rotated or backgrounded, `ActivityThread` marshals your `Bundle` and sends it to `system_server`, which retains it so it can restore your Activity after a process death. `system_server` is *also* receiving transactions from every other app. Your bitmap or 4,000-element `Parcelable` list is copied into that shared buffer — and rejected. The stack trace points at `ActivityThread`, not at the `putParcelableArrayList` call that happened seconds earlier, and `logcat` shows `!!! FAILED BINDER TRANSACTION !!!` from the `JavaBinder` tag.
+**Why `onSaveInstanceState` is a common crime scene.** When an Activity is stopped, rotated or backgrounded, `ActivityThread` marshals its state to `system_server` for later restoration. A large bitmap/list can consume the shared transaction arena and be rejected, often far from the earlier `put...` call that built the Bundle.
 
 **Oneway.** `flags = FLAG_ONEWAY` makes the call fire-and-forget: the caller returns once the driver accepts the transaction, and there is no reply. It is *not* delivery insurance — the target may be frozen, dead, or out of async allowance — and AIDL/Binder guarantees that asynchronous calls to the same node are delivered serially, so a slow handler backs up that node's queue.
 
@@ -439,7 +445,7 @@ sequenceDiagram
     M->>P: getOrderSummary("A-4471")
     P->>P: Parcel: token + args
     P->>K: transact(code, data, reply, 0) — blocks
-    K->>K: stamp UID/PID · single copy into target's ~1 MB buffer
+    K->>K: stamp UID/PID · single copy into target transaction arena
     K->>T: dispatch + priority inheritance
     T->>S: onTransact → enforceInterface → getCallingUid check
     S-->>K: reply Parcel
@@ -449,8 +455,7 @@ sequenceDiagram
 
 ### 5 · Example
 ```kotlin
-// A bound-service client that survives the server process dying — the normal case,
-// because the server is subject to exactly the same lmkd policy your app is.
+// A bound-service client that can recover when the remote service process dies.
 class OrderServiceClient(private val context: Context) {
 
     @Volatile private var service: IOrderService? = null
@@ -483,7 +488,7 @@ class OrderServiceClient(private val context: Context) {
 ```
 
 ```kotlin
-// ❌ Broken: the saved state is marshalled through the shared ~1 MB buffer.
+// ❌ Broken: saved state is marshalled through the shared Binder transaction arena.
 override fun onSaveInstanceState(outState: Bundle) {
     super.onSaveInstanceState(outState)
     outState.putParcelableArrayList("orders", ArrayList(viewModel.loadedOrders)) // hundreds of rows
@@ -511,18 +516,18 @@ override fun onSaveInstanceState(outState: Bundle) {
 ### 7 · 🧠 Misconceptions
 - *"Binder is just serialisation."* Serialisation is the smallest part. Identity, refcounting, death notification, fd translation and thread dispatch are the reasons it exists.
 - *"`oneway` avoids the buffer."* It uses the same transaction arena, with separate async-space accounting initially set to half the arena.
-- *"The limit is 1 MB per transaction."* It is ~1 MB per **process**, shared. Your 300 KB `Bundle` fails when the process is busy and succeeds when it is not.
+- *"The limit is 1 MB per transaction."* AOSP maps **1 MiB minus two pages per process**, shared by live allocations. There is no universally safe payload threshold below that mapping size.
 - *"`DeadObjectException` proves the server process died."* Usually that is the cause, but the API also uses it for some low-level Binder failures; recover by discarding the proxy and rebinding where appropriate.
-- *"A UID can be spoofed over Binder."* It cannot — the driver stamps it. The mistake is *not asking*: an exported service that never calls `getCallingUid()`/`checkCallingPermission()` is open to every app on the device.
+- *"A UID can be spoofed over Binder."* It cannot — the driver stamps it. The mistake is not enforcing policy: an exported service with no manifest permission or method-level check is broadly callable.
 
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Costs |
 |---|---|
-| Unforgeable per-call identity ⇒ the whole permission model is cheap | Every service must actually perform the check |
+| Unforgeable per-call identity makes authorization inexpensive | Each privileged surface must actually enforce its manifest/method policy |
 | One payload copy and synchronous priority inheritance reduce IPC overhead | Latency depends on payload, scheduling, locks and server work; measure it rather than quoting a universal microsecond figure |
 | Refcounting and `linkToDeath` remove heartbeat protocols | Clients must implement rebinding paths |
 | Standard Binder dispatch pool avoids a custom transport loop | The pool is bounded and configurable; service code still owns synchronization and can stall every caller |
-| File descriptors and shared memory pass through cleanly | Encourages the belief that large data can pass too — it cannot |
+| File descriptors and shared memory pass through cleanly | Encourages unsafe direct transfer of bulk payloads through the bounded arena |
 
 ### 9 · 🎯 When to use / avoid
 | Use Binder/AIDL when… | Use something else when… |
@@ -551,10 +556,10 @@ override fun onSaveInstanceState(outState: Bundle) {
 🟢 **Do this:** ship a Baseline Profile, and state the `CompilationMode` next to every startup number you quote.
 
 ### 1 · In one line
-ART executes **dex**, whose 16-bit method-reference index caps one dex file at **65,536 method references**, and compiles it with a **hybrid of interpretation, JIT and profile-guided AOT** — a design that exists because pure JIT was slow to warm up and pure AOT made every install and OTA painful.
+ART executes **dex**, whose common 16-bit method-reference operands constrain one dex file to **65,536 method references**, and combines interpretation, JIT and profile-guided AOT to balance install cost, storage, warm-up and steady-state speed.
 
 ### 2 · The problem it solves
-Two failure modes, historically real. **Dalvik** (through Android 4.4) interpreted everything and later added a trace JIT: every launch re-warmed, and steady-state performance trailed native code badly. **ART 5.0** swung to full AOT at install: `dex2oat` compiled the entire app up front, so apps ran fast — and installs took minutes, OTAs showed the infamous "Optimising apps 1 of 312" screen for a quarter of an hour, and compiled code consumed hundreds of megabytes of storage for code that was never executed. Neither extreme is acceptable on a device with limited flash, limited battery and users who install dozens of apps.
+Historically, **Dalvik** added a trace JIT to interpretation, paying warm-up again in each process. Android 5/6 ART instead emphasized install/OTA-time AOT with `dex2oat`, improving early execution at the cost of longer package/OTA optimization and more compiled-code storage. Android 7 introduced the current interpreter + JIT + profile-guided AOT direction to avoid paying either cost for all code.
 
 ### 3 · Why it was designed this way
 The compromise, introduced in Android 7.0 and refined since, is to **compile selected hot code**. Other code remains dex and can be interpreted. The JIT compiles hot methods in-process and records usage in a profile; install-time or background dexopt can later run `dex2oat` against profiles so future processes start with selected methods already native. **Baseline Profiles** supply useful selections before organic usage exists. Whether compilation finishes before the first launch depends on the installer and platform path, so a shipped profile is not a universal promise of install-time AOT.
@@ -577,8 +582,8 @@ The compromise, introduced in Android 7.0 and refined since, is to **compile sel
 
 ```text
 INSTALL
-  dex2oat runs with the installer's filter. With no profile this is typically
-  'verify': .vdex is written, no native code exists yet.
+  ART applies the install scenario's filter. With no usable profile, a
+  speed-profile request can fall back to verification/no app AOT.
 
 FIRST COLD START (no profile, no .odex)
   ART interprets loadCart() bytecode. Correct, and markedly slower than compiled code.
@@ -588,13 +593,13 @@ RUNNING (method becomes hot)
   THIS process run native code. The profile daemon records the method as hot in
   /data/misc/profiles/cur/<userId>/<pkg>/primary.prof   (the current profile).
 
-BACKGROUND DEXOPT (device idle + charging)
+BACKGROUND DEXOPT (under one common idle/charging policy)
   dex2oat re-runs with -m speed-profile, reading primary.prof, and compiles the
   profiled methods only → updated .odex/.vdex and, when used, an .art image.
 
 NEXT COLD START
   The .odex is mmap'ed; loadCart() is native from the first invocation.
-  The interpreted and JIT-warm-up phases are skipped for every profiled method.
+  Selected methods that were successfully AOT-compiled skip interpretation/JIT warm-up.
 ```
 
 **How a shipped Baseline Profile short-circuits warm-up.** It lists startup-critical classes and methods, is generated with `BaselineProfileRule`, and is packaged in the APK/AAB under `assets/dexopt/`. When the installer/platform consumes and compiles it before launch, those paths skip interpretation and JIT warm-up immediately. Other paths (including some sideload, older-platform or ProfileInstaller flows) can defer compilation until after installation/background dexopt. Play can also supply aggregated **Cloud Profiles** once field data exists.
@@ -611,7 +616,7 @@ class CheckoutStartupBenchmark {
     // Worst case for a user who just installed and has no profile at all.
     @Test fun startupNoCompilation() = measureStartup(CompilationMode.None())
 
-    // What a user with a shipped Baseline Profile actually gets.
+    // The condition where the shipped Baseline Profile has been compiled.
     @Test fun startupWithBaselineProfile() =
         measureStartup(CompilationMode.Partial(baselineProfileMode = BaselineProfileMode.Require))
 
@@ -632,13 +637,13 @@ class CheckoutStartupBenchmark {
 - **Debug builds are not representative.** Their packaging, shrinking, runtime flags and instrumentation differ from release builds. Never quote a production startup number from one.
 - `pm compile`/`cmd package compile` **changes device state**. `--reset` restores an install-like state, but the platform may immediately reuse a supplied or cloud profile; it does not necessarily mean “all code is uncompiled.”
 - Background dexopt scheduling is platform- and device-policy-dependent (commonly constrained by idle/charging conditions). Do not assign a portable “one day” convergence time.
-- MultiDex is a *reference* limit, not a size limit: adding a small library that calls a lot of framework API can push you over. Fixing it with `multiDexEnabled` hides a code-size problem R8 should be solving.
+- MultiDex is a *reference* limit, not a byte-size limit. Enabling it solves the format ceiling but does not remove excess code/startup cost; shrink with R8 and audit dependencies where practical.
 - Reflection adds lookup/invocation overhead and impedes R8/static analysis, but reflected methods can still be JIT-compiled and recorded in runtime profiles. Dynamically loaded code may simply lack coverage in the profile shipped with the base app.
 
 ### 7 · 🧠 Misconceptions
 - *"ART is AOT."* / *"ART is JIT."* It is interpreter + JIT + profile-guided AOT, simultaneously, in proportions that change over the app's life on that device.
 - *"Baseline Profiles compile the app."* They *seed the profile* that dexopt compiles from, targeting startup and other critical paths — not the whole app.
-- *"The 64K limit is 64K methods in my code."* It is 64K method **references** per dex file, including every framework and library method you call.
+- *"The 64K limit is 64K methods in my code."* It is 65,536 distinct method **references** per dex file, including referenced library/framework methods.
 - *"MultiDex slows startup."* On modern runtimes the dex split itself is not the cost; the legacy support-library path on ancient devices was. Excess code is the real cost.
 - *"An app is either compiled or not."* Compilation is per-method and per-split, and it changes over time.
 
@@ -646,10 +651,10 @@ class CheckoutStartupBenchmark {
 | ✅ Pros of the hybrid design | ❌ Costs |
 |---|---|
 | Install avoids mandatory full-app AOT | Uncompiled paths still pay interpretation/JIT warm-up |
-| Storage is spent only on code that actually runs | Performance is device- and history-dependent — hard to benchmark honestly |
+| `speed-profile` focuses native-code storage on profile-selected paths | Performance is device- and history-dependent — hard to benchmark honestly |
 | JIT can specialise on real usage; profiles persist that knowledge | Requires a benchmarking discipline (`CompilationMode`) most teams skip |
 | Baseline Profiles can put day-one users on compiled hot paths | Benefit depends on installer/platform compilation; profiles must track code changes |
-| ART ships as a Mainline module, so improvements reach old platforms | Behaviour differs by ART module version, not just platform version |
+| ART Mainline updates can improve supported devices without a full OS release | Behaviour differs by ART module version, not just platform version |
 
 ### 9 · 🎯 When to use / avoid
 | Do this | Instead of |
@@ -676,10 +681,10 @@ class CheckoutStartupBenchmark {
 
 ## ART memory & garbage collection
 
-🟢 **Do this:** cut allocation *rate* on hot paths. It is the only GC lever an app author actually has.
+🟢 **Do this:** cut allocation *rate* on hot paths. It is the most reliable GC lever an app author controls.
 
 ### 1 · In one line
-ART can satisfy eligible small allocations by bumping a pointer in a thread-local buffer and uses collectors whose exact algorithm depends on the **ART Mainline module and device configuration** — Concurrent Copying became the default in Android 8, generational CC in Android 10, and Android 16 QPR2 introduced **Generational Concurrent Mark-Compact (CMC)**.
+ART can satisfy eligible small allocations by bumping a pointer in a thread-local buffer, enforces a managed-heap growth limit, and uses collectors selected by the **ART Mainline module and device configuration** — Concurrent Copying became the default in Android 8, generational CC in Android 10, and Android 16 QPR2 introduced **Generational Concurrent Mark-Compact (CMC)**.
 
 ### 2 · The problem it solves
 Dalvik's non-moving collectors could impose long pauses and leave fragmented heaps in long-lived processes. Reducing allocation pressure helps, but the runtime still needs bounded pauses and a way to reclaim fragmented space on interactive devices.
@@ -695,7 +700,7 @@ Two goals pull against each other. **Compaction** removes fragmentation by movin
 
 | Space | Contents | Collected? |
 |---|---|---|
-| Image space | the boot image (`boot.art`): pre-resolved framework classes/strings | no — clean, file-backed, shared by every process |
+| Image space | the boot image (`boot.art`): pre-resolved framework classes/strings | no — clean, file-backed, shared by ART processes that map that image |
 | Zygote space | objects allocated before the fork | non-moving and normally retained/shared copy-on-write; writes create private pages |
 | Main allocation space | your objects (region-based for the copying/compacting collectors) | yes — this is where GC happens |
 | Large object space | large allocations, notably big primitive arrays | yes, but not compacted the same way |
@@ -704,15 +709,15 @@ Two goals pull against each other. **Compaction** removes fragmentation by movin
 
 **Fast-path allocation is a pointer bump.** Eligible small objects can be allocated from a thread's **TLAB** (thread-local allocation buffer) by advancing a pointer. Large objects, special spaces and TLAB refills take other paths; crossing the heap's target footprint can trigger collection.
 
-**Objects move — so JNI cannot hold pointers.** A `jobject` handed to native code is an **indirect reference** into a table the runtime updates when it relocates the object; that is why you must call `NewGlobalRef` to keep something across JNI calls, why local references are only valid inside the current native frame, and why leaking them eventually aborts the process with a reference-table overflow. `GetPrimitiveArrayCritical` exists to get a raw pointer for a short window and either pins the array or hands back a copy — hold it too long and you delay every collection.
+**Objects move — so JNI cannot retain raw heap pointers.** A `jobject` is an indirect reference the runtime can keep valid across relocation. Use `NewGlobalRef` for lifetime beyond the current native call/frame. `GetPrimitiveArrayCritical` may pin or copy; the JNI contract forbids blocking/long critical sections because they can impede collector progress.
 
 **Triggers and pauses.** Collection can start when allocation crosses the current target footprint, during background compaction policy, or after an explicit request (`System.gc()` is advisory, never a fix). Concurrent collectors still have stop-the-world phases such as thread transitions/root work; their duration and mechanism depend on the active collector 🟡. Allocation bursts also consume GC CPU concurrently with rendering.
 
 **Why `OutOfMemoryError` happens on a device with free RAM.** Three independent reasons:
 
-1. **A per-app ceiling.** `dalvik.vm.heapgrowthlimit` bounds the normal heap (`ActivityManager.getMemoryClass()`, in MB); `android:largeHeap="true"` raises it to `dalvik.vm.heapsize` (`getLargeMemoryClass()`). System RAM is irrelevant to this ceiling.
+1. **A per-app ceiling.** `dalvik.vm.heapgrowthlimit` bounds the normal heap (`ActivityManager.getMemoryClass()`, in MB); `android:largeHeap="true"` raises its class (`getLargeMemoryClass()`). Free RAM at one instant does not raise that configured limit.
 2. **Contiguity.** A single large array needs a contiguous run in the large-object space.
-3. **The wrong heap.** Native and graphics allocations do not consume the managed heap. Since Android 8.0/API 26, software `Bitmap` pixel data is allocated in native memory; hardware bitmaps use graphics/hardware buffers. A process can therefore have a modest Java heap but a large total footprint.
+3. **The wrong heap.** Native and graphics allocations do not consume the managed heap. Since Android 8.0/API 26, software `Bitmap` pixels are native allocations; `Bitmap.Config.HARDWARE` was also added in API 26 and uses graphics/hardware buffers. A process can therefore have a modest Java heap but a large total footprint.
 
 ### 5 · Example
 ```kotlin
@@ -729,7 +734,7 @@ class SparklineViewBad(context: Context) : View(context) {
     }
 }
 
-// ✅ Allocate once; mutate in place. Object churn on the frame path drops to zero.
+// ✅ Allocate these objects once; mutate them in place.
 class SparklineView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val path = Path()
@@ -743,7 +748,7 @@ class SparklineView(context: Context) : View(context) {
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
-- **A frozen process cannot GC.** Cached apps are frozen (see [OS-side memory management](#os-side-memory-management)); their threads do not run, so no collection happens until they are unfrozen — which is why the system may request a GC just before freezing.
+- **A frozen process cannot GC.** If an eligible cached process is frozen (device/configuration dependent), its threads do not run, so collection waits for unfreeze; the system may request GC/compaction beforehand.
 - `largeHeap` 🔺 raises the ceiling and can increase collection/working-set cost; a larger resident process is also less attractive under memory pressure. It is a stopgap for a measured large working set, not a leak fix.
 - Java heap is not the process. `Runtime.maxMemory()` tells you nothing about native, graphics or code memory, and cannot predict a low-memory kill.
 - Weak/soft references are not a cache design. Soft references are cleared unpredictably; an LRU bounded by bytes (`LruCache`) is the honest tool.
@@ -752,7 +757,7 @@ class SparklineView(context: Context) : View(context) {
 ### 7 · 🧠 Misconceptions
 - *"`System.gc()` frees memory."* It requests a collection. It cannot reclaim anything reachable, and calling it on the frame path adds a pause you asked for.
 - *"Free device RAM means my app cannot OOM."* The ceiling is per-app; see block 4.
-- *"A moving collector means addresses change under JNI."* Only through indirect references, which is exactly why the JNI contract is what it is. Raw pointers into the heap are never valid across a GC point.
+- *"A moving collector means JNI references break."* Proper JNI references remain valid; a raw heap pointer has no cross-GC guarantee unless the specific JNI operation pins/protects it.
 - *"Every Android version uses the same collector."* ART is Mainline; the collector follows the module.
 - *"GC pauses are the only cost."* Concurrent marking/relocation also consumes CPU and memory bandwidth, and some collectors add barriers; either pauses or concurrent contention can miss a frame.
 
@@ -763,7 +768,7 @@ class SparklineView(context: Context) : View(context) {
 | Compaction reduces fragmentation-driven allocation failures | Mechanism-dependent overhead: CC uses read barriers; CMC uses different relocation/fault machinery |
 | Mostly concurrent work reduces stop-the-world time | Pauses still exist, and GC threads contend for CPU/memory bandwidth |
 | Generational focus reclaims most garbage cheaply | More heap metadata and more complex failure analysis |
-| Shipping as a Mainline module means old devices get new collectors | "Which GC do I have?" is now a real question |
+| Mainline can deliver collector changes to supported devices without a full OS update | "Which GC do I have?" is now a real question |
 
 ### 9 · 🎯 When to use / avoid
 | Do this | Instead of |
@@ -811,7 +816,7 @@ The design separates **mechanism** (kernel: cgroups, PSI, zram, the cgroup freez
 | **PSS** | private pages + each shared page divided by the number of sharers | proportional attribution and diagnostics such as `dumpsys meminfo` |
 | **USS** | private resident pages only | an estimate of uniquely resident footprint, not an exact “bytes reclaimed on kill” value |
 
-Because every app process shares the Zygote's preloaded pages and the ART boot image, RSS double-counts tens of megabytes across every app on the device; PSS exists to make the accounting add up to the device's real usage.
+Because app processes share Zygote/ART pages, summing their RSS double-counts shared residency. PSS divides shared pages for proportional attribution.
 
 **zram is swap.** Cold anonymous pages can be compressed into a RAM-backed block device; compression ratio depends on the data and selected algorithm, so there is no portable “2–3×” figure. Faulting a zram page normally costs decompression; devices may additionally enable recompression or zram writeback, in which case I/O is possible. Clean file-backed pages can instead be dropped and later reread.
 
@@ -847,12 +852,12 @@ flowchart LR
 FG["foreground · 0"] --> VIS["visible · 100"] --> PER["perceptible · 200"] --> SVC["service · 500"] --> PREV["home 600 / previous 700"] --> CACHED["cached · 900–999"]
 CACHED --> FRZ["frozen cgroup<br/>(≈10 s after cached, Android 14+)"]
 FRZ --> ZR["cold anonymous pages may move ↔ zram"]
-CACHED --> LMK["lmkd (PSI) kills highest score first"]
+CACHED --> LMK["lmkd (PSI): choose an eligible high-adj victim"]
 ```
 
 ### 5 · Example
 ```kotlin
-// The process-level view of memory, the way lmkd sees it. Java heap alone answers nothing.
+// A process-level memory diagnostic. Java heap alone does not describe total footprint.
 fun memorySnapshot(): String {
     val info = Debug.MemoryInfo()
     Debug.getMemoryInfo(info)
@@ -867,13 +872,13 @@ fun memorySnapshot(): String {
         append("native=${stat("summary.native-heap")}kB ")    // software Bitmap pixels moved native in API 26
         append("graphics=${stat("summary.graphics")}kB ")     // GL/EGL buffers, textures
         append("code=${stat("summary.code")}kB ")             // mapped dex/odex/so — file-backed
-        append("swap=${stat("summary.total-swap")}kB")        // pages pushed into zram
+        append("swap=${stat("summary.total-swap")}kB")        // swap attribution; normally zram
     }
 }
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
-- **No notification precedes a kill.** Design for `SavedStateHandle` + durable storage; treat in-memory singletons as caches, never as state.
+- **No reliable notification precedes a kill.** A trim callback may arrive earlier or not at all; treat in-memory singletons as caches and persist required state independently.
 - Graphics/native allocations contribute to process/system pressure without consuming the managed heap, so a bitmap-heavy app can have a small Java heap and a large total footprint.
 - `onTrimMemory` levels are advisory and delivery changed with the freezer: an app that is about to be frozen may receive `TRIM_MEMORY_UI_HIDDEN` and nothing else.
 - OEM "memory managers" layer proprietary killing on top of AOSP. Field behaviour on some vendors is far more aggressive than the emulator.
@@ -883,14 +888,14 @@ fun memorySnapshot(): String {
 - *"No Java crash means the app was not killed."* Low-memory and other SIGKILL exits produce no Java exception. Use `getHistoricalProcessExitReasons(...)` to classify the exit rather than assuming the cause.
 - *"`lmkd` always kills the biggest process."* Eligibility is driven first by `oom_score_adj`/pressure policy; an optional current-AOSP mode considers resident size among eligible tasks.
 - *"Freezing is a kill."* It is the opposite — the system chose to keep you in RAM. But your threads are stopped.
-- *"RSS is my memory."* RSS counts the whole Zygote-shared boot image. Use PSS to attribute, USS to estimate what a kill returns.
-- *"A foreground service makes me safe."* It moves you to ~200. It is a strong hint, not immortality.
+- *"RSS is my attributable memory."* RSS counts shared pages in full. Use PSS for proportional attribution and USS only as an estimate of unique residency, not guaranteed reclaim.
+- *"A foreground service makes me safe."* It commonly moves a process near the perceptible landmark, subject to state/policy. That is protection, not immortality.
 
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros of the design | ❌ Costs |
 |---|---|
 | Foreground/visible processes receive strong protection | Protection is not immortality; processes can still die for memory or other reasons |
-| Warm app switching on 2–4 GB devices | Developers must implement state restoration correctly, always |
+| Warm app switching on memory-constrained devices | Developers must implement state restoration correctly, always |
 | PSI-driven kills react to real stalls, not free-page guesses | Requires kernel PSI support; older devices fall back to `vmpressure` |
 | Freezing preserves warm processes while stopping background CPU drain | Background timers, sockets and IPC to cached peers stop working |
 | zram trades CPU for RAM; writeback is optional and configurable | Compression/decompression costs CPU, and enabled writeback also costs I/O/endurance |
@@ -942,7 +947,7 @@ Three constraints. **(a)** The display consumes frames on a cadence, so producti
 | Traversal | `ViewRootImpl.performTraversals` | `measure()` → `layout()` → `draw()`; `draw()` records into `RenderNode` display lists (Compose records the same way after recomposition, which is dispatched on the Choreographer via `AndroidUiDispatcher`) |
 | Sync | main + RenderThread | `syncAndDrawFrame` synchronizes the display-list tree and RenderThread state; it can itself wait rather than always returning immediately |
 | HWUI | RenderThread | Skia translates display lists into GL/Vulkan commands; a buffer is dequeued from the `BufferQueue` |
-| GPU | driver | executes commands asynchronously; the producer's acquire fence signals when writes are complete |
+| GPU | driver | executes commands asynchronously; the producer-provided acquire fence signals when writes are complete |
 | Queue | RenderThread/`Surface` | queues the buffer plus its acquire fence into the `BufferQueue` |
 | Compositor phase | SurfaceFlinger | latches eligible buffers for layers against its composition deadline |
 | Composition | SurfaceFlinger + HWC | HWC assigns **device composition** where supported or requests **client composition** by SurfaceFlinger; overlays still consume planes, bandwidth and power |
@@ -969,14 +974,14 @@ T ≈ 3–10 ms  RenderThread: dequeueBuffer(); Skia → GL/Vulkan; queueBuffer(
              with an acquire fence that may still be unsignalled
                                     ↑ JANK #2: too many draw calls/layers, expensive shaders,
                                       large texture uploads, dequeue blocked (no free buffer)
-T ≈ 10–13 ms GPU executes; signals the producer's acquire fence
+T ≈ 10–13 ms GPU executes; signals the producer-provided acquire fence
                                     ↑ JANK #3: GPU-bound frame, or the GPU is throttled/thermal
 T ≈ 14 ms    VSYNC-sf → SurfaceFlinger latches the newest buffer of each layer
              HWC: overlay-capable layers go to hardware planes;
              the rest fall back to GPU (client) composition
                                     ↑ JANK #4: too many layers, unsupported formats/blending,
                                       so SurfaceFlinger must composite on the GPU
-T ≈ 16.67 ms Present. ✅  If the buffer was not queued before VSYNC-sf latched,
+T ≈ 16.67 ms Present. ✅  If the buffer was not ready for the compositor's latch,
              the previous frame is re-presented → a dropped frame the user sees.
              After consumers finish, a release fence allows the slot to be reused.
 ```
@@ -986,7 +991,7 @@ T ≈ 16.67 ms Present. ✅  If the buffer was not queued before VSYNC-sf latche
 | Long `Choreographer#doFrame` / `performTraversals` slice | main thread | flatten layouts, defer work, move I/O and IPC off the UI thread |
 | Main thread short, long `DrawFrame` on RenderThread | HWUI/GPU | fewer layers and overdraw, cheaper shaders, smaller textures |
 | RenderThread blocked in `dequeueBuffer` | back-pressure | the consumer (SurfaceFlinger) is behind — often GPU composition |
-| Long SurfaceFlinger composition slice | HWC fell back to client composition | reduce layer count, avoid unnecessary `SurfaceView`/blur/rounded-corner layers |
+| Long SurfaceFlinger/composition work | client composition, HWC/display or layer-state cost | inspect composition type/fences; simplify separately composed layers/effects where evidence points |
 | Frame Timeline shows the deadline missed with all app slices short | scheduler/thermal | check CPU frequency, cpuset placement and thermal tracks |
 
 ### 5 · Example
@@ -1021,7 +1026,7 @@ class FrameStageReporter(private val budgetMs: Float) : Window.OnFrameMetricsAva
     }
 }
 
-// Registration: a background Handler, so the reporting does not itself cost frames.
+// Registration on a background Handler minimizes reporting work on the UI thread.
 private val metricsThread = HandlerThread("frame-metrics").apply { start() }
 
 override fun onStart() {
@@ -1036,9 +1041,9 @@ override fun onStop() {
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
-- **A "long frame" is not automatically the main thread's fault** — four independent stages can miss the deadline, and only one of them is visible in a main-thread stack trace.
+- **A "long frame" is not automatically the main thread's fault** — app, RenderThread/GPU and compositor/display stages can each be late, and most are absent from a main-thread stack.
 - A `SurfaceView` creates a separately composed layer and can affect HWC planning. A `TextureView` instead feeds a texture into the app's UI layer; it has copy/offscreen costs but is not a separate window layer like `SurfaceView`.
-- `View.setLayerType(LAYER_TYPE_HARDWARE, …)` allocates an offscreen buffer per view; correct during an animation, a leak of GPU memory when left on.
+- `View.setLayerType(LAYER_TYPE_HARDWARE, …)` can retain an offscreen hardware layer; useful for some animations, but a persistent GPU-memory/update cost when left on without evidence.
 - At 120 Hz presents are 8.33 ms apart and app deadlines are tighter, even though pipeline stages overlap. Code that met 60 Hz deadlines may miss at high refresh.
 - Frame timing measured with the profiler attached, or on a debug build, is not the frame timing users get.
 
@@ -1052,8 +1057,8 @@ override fun onStop() {
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Costs |
 |---|---|
-| vsync pacing removes tearing and irregular delivery | Everything is deadline-bound: no stage may overrun, ever |
-| RenderThread isolates GPU stalls from input handling | Two threads and two processes to reason about per frame |
+| vsync pacing and buffered composition improve tear-free frame pacing | Missing a stage deadline can defer presentation even when other stages were short |
+| RenderThread reduces coupling between scene recording and GPU submission | Synchronization/back-pressure can still reach the UI thread |
 | HWC device composition can avoid some GPU client-composition work | Overlay planes and formats are limited; layer stacks can require GPU composition |
 | Multiple buffers keep producer and consumer pipelined | More queued work can add latency and still cannot hide sustained slowness |
 | `FrameMetrics` / Frame Timeline give per-stage attribution | Requires actually collecting it — none of it is on by default |
@@ -1100,7 +1105,7 @@ Centralising in `system_server` puts targeting next to the authoritative window 
 ```text
 /dev/input/event*  ──►  EventHub  ──►  InputReader thread
                                           │  maps raw evdev codes through key layout/
-                                          │  character maps; builds MotionEvent/KeyEvent
+                                          │  character maps; emits normalized motion/key entries
                                           ▼
                                     InputDispatcher thread
                                           │  touch → the window under the pointer
@@ -1122,8 +1127,8 @@ APP PROCESS   InputEventReceiver ──► ViewRootImpl input stage chain ──
 
 ### 5 · Example
 ```kotlin
-// ✅ Consume the whole history: at 120 Hz a fast swipe delivers several samples per frame.
-// Drawing only the final point loses them and the stroke visibly corners.
+// ✅ Consume history when present: high-rate touch sources can provide several samples
+// in one callback. Drawing only the final point discards those intermediate coordinates.
 class InkView(context: Context) : View(context) {
 
     private val path = Path()
@@ -1144,7 +1149,8 @@ class InkView(context: Context) : View(context) {
             invalidate()                                     // schedules a traversal on the next vsync
             true
         }
-        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { performClick(); true }
+        MotionEvent.ACTION_UP -> { performClick(); true }
+        MotionEvent.ACTION_CANCEL -> true
         else -> super.onTouchEvent(event)
     }
 
@@ -1153,10 +1159,10 @@ class InkView(context: Context) : View(context) {
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
-- **Returning `false` from `ACTION_DOWN` forfeits the gesture** — you will never see the `MOVE`/`UP`. The single most common "my touch handler doesn't fire" cause.
+- **If this View returns `false` from `ACTION_DOWN`, it normally forfeits that gesture** and will not receive its later `MOVE`/`UP`.
 - Never retain a `MotionEvent` past the handler; it is recycled. Use `MotionEvent.obtain(event)` if you must keep it.
-- Touch targets below 48 dp fail accessibility and feel broken; use `TouchDelegate` (Views) or padding/`minimumInteractiveComponentSize` (Compose) rather than shrinking hit tests.
-- System gesture insets (back/home edges) claim screen edges. A horizontal swipe near an edge belongs to the system unless you explicitly request exclusion.
+- Touch targets below the recommended 48 dp are difficult for many users; use `TouchDelegate` (Views) or padding/`minimumInteractiveComponentSize` (Compose).
+- Under gesture navigation, edge gestures have system priority unless a permitted exclusion region applies; exclusion is limited and should be rare.
 - An ANR trace's main-thread stack shows *where the thread is now*. The cause may be an earlier message, a lock holder, or a blocked Binder call into a busy `system_server`.
 
 ### 7 · 🧠 Misconceptions
@@ -1169,14 +1175,14 @@ class InkView(context: Context) : View(context) {
 | ✅ Pros | ❌ Costs |
 |---|---|
 | Targeting lives with authoritative window state — apps cannot steal input | Focus/overlay bugs must be debugged in `dumpsys input`/`window`, not in your app |
-| Per-window channels give flow control and precise attribution | Any main-thread stall becomes an ANR with your package's name on it |
+| Per-window channels give flow control and precise attribution | A prolonged main-thread stall can become an input ANR attributed to your window |
 | Batching can amortize high-rate motion delivery | Paths that assume batching or ignore available history behave inconsistently |
-| The 5 s timeout converts "frozen app" into an actionable, reportable event | The reported cause is often a symptom, not the culprit |
+| The default 5 s timeout converts an unresponsive connection into a reportable event | The reported waiting event is often a symptom, not the root cause |
 
 ### 9 · 🎯 When to use / avoid
 | Do this | Instead of |
 |---|---|
-| Do work in the handler only if it is trivially bounded; otherwise post to a coroutine | Network, disk or IPC inside `onTouchEvent`/`onClick` 🔴 |
+| Do work in the handler only if it is trivially bounded; otherwise offload appropriately | Blocking network/disk or unbounded synchronous IPC inside `onTouchEvent`/`onClick` 🔴 |
 | Use `historySize` for anything drawn from a gesture path | Sampling only the latest coordinate |
 | Use `GestureDetector`/`ViewConfiguration` thresholds | Hand-rolled slop and fling constants |
 | Instrument main-thread stalls (see [15 · Crash, ANR & Observability](15-crash-anr-and-observability.md)) | Waiting for Play Vitals to tell you |
@@ -1200,13 +1206,13 @@ class InkView(context: Context) : View(context) {
 🟢 **Do this:** remember that the main thread is normally **asleep in `epoll_wait`** — everything it does is a wake-up you can account for.
 
 ### 1 · In one line
-A `Looper` is not a spin loop: `MessageQueue.next()` blocks in `nativePollOnce`, which is an **`epoll_wait`** over an eventfd plus registered file descriptors (vsync, input channel), so posting a message is an `eventfd` write and a wake — and **sync barriers** are how frame work jumps the queue.
+A `Looper` is not a spin loop: `MessageQueue.next()` blocks through native `epoll_wait` on a wake eventfd plus registered descriptors. Enqueuing writes the eventfd only when the poller must wake; sync barriers let asynchronous frame work overtake queued synchronous messages.
 
 ### 2 · The problem it solves
 A UI thread must service several fundamentally different sources — timed messages from Java, vsync signals from the display, input from a socket — with low latency and *zero* CPU while idle. Polling in a loop would burn battery; one blocking read per source would need a thread per source and reintroduce all the locking the single-threaded UI model exists to avoid.
 
 ### 3 · Why it was designed this way
-The single-threaded UI model buys the framework enormous simplification: no locks around view state, no reentrancy on the view tree, a natural ordering for lifecycle callbacks. To make it viable, the wait must be **multiplexed** (one thread, many sources) and **priority-aware** (a frame must not queue behind a hundred ordinary messages). `epoll` provides the first; **sync barriers** provide the second — a barrier blocks ordinary messages while letting *asynchronous* ones through, so `Choreographer`'s traversal runs at the head of the queue no matter how much work was posted before it.
+The single-threaded UI model avoids general cross-thread locking around view mutation and gives lifecycle/input work a serial order. The wait must be multiplexed, and frame scheduling needs ordering beyond plain FIFO. `epoll` provides the first; a sync barrier blocks synchronous messages while allowing eligible asynchronous messages through. It cannot preempt the callback already running, and other asynchronous work can still precede traversal.
 
 ### 4 · 🏗️ How it works internally
 
@@ -1215,11 +1221,11 @@ The single-threaded UI model buys the framework enormous simplification: no lock
 | `Looper.loop()` | `for (;;) { msg = queue.next(); msg.target.dispatchMessage(msg) }` |
 | `MessageQueue.next()` | computes the timeout to the next due message, then calls `nativePollOnce(ptr, timeoutMs)` |
 | `nativePollOnce` | native `Looper::pollOnce` → **`epoll_wait`** on an eventfd (the wake fd) plus every registered fd |
-| Registered fds on the main thread | the **input channel** socket and the **`DisplayEventReceiver`** vsync fd — which is why input and frames are delivered without a Java message being posted |
+| Registered fds on a windowed app main thread | input-channel and `DisplayEventReceiver` descriptors, among others; native readiness drives delivery |
 | `enqueueMessage` | inserts by `when` (timestamp order); if the queue was blocked, calls `nativeWake` → `write()` to the eventfd |
 | Binder transactions | arrive on **Binder threads**, not here; `ApplicationThread` posts them onto the main `Handler` so lifecycle callbacks run on the UI thread |
 | `postSyncBarrier()` | inserts a message with a **null target**; `next()` then skips synchronous messages and returns the first **asynchronous** one until the barrier is removed |
-| `Choreographer` | posts its frame callback asynchronously behind a barrier, so traversal jumps ahead of already-queued work |
+| `Choreographer` / `ViewRootImpl` | frame delivery uses asynchronous messages/callback queues; ViewRoot traversal is scheduled with a sync barrier so queued synchronous work cannot pass it |
 | `IdleHandler` | runs only when the queue is empty *or* the next message is not yet due — on a busy thread it may never run |
 
 Three consequences that explain real bugs:
@@ -1250,7 +1256,7 @@ object MainThreadStallWatcher {
                 line.startsWith("<<<<< Finished") -> {      // …and it just finished
                     val elapsed = SystemClock.uptimeMillis() - startedAtMs
                     if (elapsed >= STALL_THRESHOLD_MS) {
-                        // 300 ms ≈ 18 dropped frames at 60 Hz, and 6 % of the input ANR budget.
+                        // 300 ms spans about 18 frame intervals at 60 Hz and 6% of 5 seconds.
                         Log.w("Stall", "main thread blocked ${elapsed}ms by $current")
                     }
                     current = null
@@ -1265,7 +1271,7 @@ object MainThreadStallWatcher {
 - `setMessageLogging` costs a string concatenation per message — never ship it enabled.
 - `IdleHandler` is not "later": on a busy main thread idle may never arrive, so deferred initialisation hidden behind it can be delayed indefinitely.
 - Posting a sync barrier without removing it wedges the thread for all synchronous messages; the API for doing so is not public for good reason.
-- Delayed messages hold a reference to their `Handler`, which usually references a `View`/`Activity`. A 30-second `postDelayed` is a 30-second leak of that whole tree.
+- Delayed messages retain their `Handler` and callback. If either captures an Activity/View tree, the delay extends that graph's lifetime.
 - `Looper.myQueue()` on a thread with no Looper throws; worker threads need `Looper.prepare()` (or, far better, a coroutine dispatcher — see [13 · Concurrency & Background Work](13-concurrency-and-background-work.md)).
 
 ### 7 · 🧠 Misconceptions
@@ -1286,13 +1292,13 @@ object MainThreadStallWatcher {
 | Do this | Instead of |
 |---|---|
 | Use coroutines with `Dispatchers.Main` for UI work and `Default`/`IO` for the rest | `Handler.post {}` as a "make it fast" reflex 🔺 |
-| `removeCallbacksAndMessages(null)` in `onDestroy` for any delayed work | Long `postDelayed` chains holding view references |
+| Cancel owned callbacks/jobs with lifecycle cleanup (use `removeCallbacksAndMessages` only on a Handler you own) | Long `postDelayed` chains holding view references |
 | Keep individual main-thread messages under a few milliseconds | Batching "one big init" onto the main thread at startup |
 | `WorkManager` for anything that must survive the process | `postDelayed` for background scheduling 🔴 |
 
 ### 10 · 🔍 How to observe it
 - Perfetto/`atrace` `view` + `sched`: each main-thread message appears as a slice; long ones are visually obvious.
-- `adb shell dumpsys activity <pkg>` includes pending message counts for the app's `Handler`s 🟡.
+- `adb shell dumpsys activity <pkg>` shows framework process/activity state, but it does not provide a stable inventory of arbitrary app `Handler` queues.
 - StrictMode (`detectCustomSlowCalls`, `detectDiskReads`) with `penaltyLog` catches main-thread offenders in development.
 - The `MainThreadStallWatcher` above in debug builds; `JankStats` in the field.
 
@@ -1308,7 +1314,7 @@ object MainThreadStallWatcher {
 🟢 **Do this:** store app data in your own directory, and reach everything else through a **URI** you were granted.
 
 ### 1 · In one line
-Android encrypts per file with **file-based encryption**, splitting each app's data into **credential-encrypted (CE)** storage that only exists after the user unlocks and **device-encrypted (DE)** storage available during **Direct Boot**; app-private data lives under `/data/user/<id>/<pkg>` isolated by UID and SELinux, and shared storage has been progressively replaced by mediated `content://` URIs.
+Android uses **file-based encryption**, splitting app data into **credential-encrypted (CE)** storage whose keys are unavailable until unlock and **device-encrypted (DE)** storage available during **Direct Boot**; app-private paths are isolated by UID/SELinux, while shared content is increasingly mediated through `MediaStore`, SAF and URI grants.
 
 ### 2 · The problem it solves
 Full-disk encryption forced an unpleasant choice: until the user typed their PIN, *nothing* worked — no alarms, no accessibility services, no incoming calls beyond the emergency dialler. Meanwhile the old shared `/sdcard` model gave any app with one broad permission the ability to read every other app's photos, documents and downloads, and to leave orphaned files behind forever.
@@ -1323,12 +1329,12 @@ FBE (Android 7.0; **required on devices launching with Android 10+**) encrypts f
 | CE storage | `/data/user/<userId>/<pkg>` (`/data/data/<pkg>` is the user-0 alias) — the default for `Context` file APIs; keys unlocked at first credential entry |
 | DE storage | `/data/user_de/<userId>/<pkg>` — reached via `createDeviceProtectedStorageContext()`; available in Direct Boot |
 | Direct Boot | components marked `android:directBootAware="true"` may run before unlock; `ACTION_LOCKED_BOOT_COMPLETED` fires first, `ACTION_BOOT_COMPLETED` after unlock; `UserManager.isUserUnlocked()` tells you where you are |
-| Isolation | one UID per app + SELinux `untrusted_app` domain; from Android 11 each app also gets a mount namespace that hides other apps' data directories |
-| Shared storage | `sdcardfs` 🔵 (a kernel shim) was replaced by **FUSE + MediaProvider** in Android 11, so shared-storage access passes through a userspace mediator that can enforce per-app policy |
-| Scoped storage | enforced from API 30: an app sees its own media and its own app-specific directories; other files require `MediaStore` queries, SAF, or a granted URI |
+| Isolation | normal apps get an app UID plus an SELinux app context/MLS categories; mount namespaces and filesystem policy hide other apps' private data |
+| Shared storage | Android 11 reintroduced **FUSE + MediaProvider** and deprecated `sdcardfs`; new Android 11 devices with kernel 5.4+ cannot use `sdcardfs`, while some upgraded devices can layer FUSE over it |
+| Scoped storage | enforced for target API 30+: app-specific directories remain private; shared media is accessed through `MediaStore`/app permissions, and arbitrary user-chosen documents through SAF or a granted URI |
 | Grants | `FileProvider` + `FLAG_GRANT_READ_URI_PERMISSION` for outgoing shares; `ContentResolver.takePersistableUriPermission(...)` to keep an incoming SAF grant across reboots |
 
-**Why paths are being retired.** A `content://` URI carries an authority, a document identity and — critically — a *grant* that the system checks on every `openFileDescriptor`. It works across user profiles, across cloud document providers that have no path at all, and it can be revoked. A raw path carries none of that, and on a FUSE-mediated volume it is also slower than the file descriptor you would have obtained anyway.
+**Why paths are being retired.** A `content://` URI carries an authority, document identity and a grant checked when the provider opens it. It works across profiles and cloud providers that have no filesystem path and can be revoked. FUSE/path performance is workload- and device-dependent: random shared-storage I/O can pay mediation overhead, while tuned sequential or passthrough paths may be comparable.
 
 ### 5 · Example
 ```kotlin
@@ -1349,36 +1355,40 @@ class DirectBootReadyPrefs(context: Context) {
 
 class DocumentPicker(private val activity: ComponentActivity) {
 
+    private val state = activity.getSharedPreferences("document_picker", Context.MODE_PRIVATE)
+
     private val openDocument = activity.registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
         if (uri == null) return@registerForActivityResult
-        // Without this, the grant dies with the Activity and the URI fails after a restart.
+        // A temporary grant does not necessarily end with this Activity, but it is not
+        // durable. Persist both the permission and the URI needed to use it later.
         activity.contentResolver.takePersistableUriPermission(
             uri,
             Intent.FLAG_GRANT_READ_URI_PERMISSION,
         )
-        importedUri = uri
+        state.edit { putString(KEY_IMPORTED_URI, uri.toString()) }
     }
 
     fun pickCsv() = openDocument.launch(arrayOf("text/csv", "text/comma-separated-values"))
 
     // Read through the resolver — never through a reconstructed file path.
-    fun readImported(context: Context): String? = importedUri?.let { uri ->
-        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-    }
+    fun readImported(context: Context): String? =
+        state.getString(KEY_IMPORTED_URI, null)?.let(Uri::parse)?.let { uri ->
+            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+        }
 
-    private var importedUri: Uri? = null
+    private companion object { const val KEY_IMPORTED_URI = "imported_uri" }
 }
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
-- **CE storage does not exist before unlock.** A `directBootAware` receiver that touches the default `Context`'s files fails at boot — and the failure only reproduces on a device that has been rebooted and not unlocked.
-- A SAF URI without `takePersistableUriPermission` becomes a `SecurityException` after the process dies; taking it is the difference between "works in testing" and "works next week".
+- **CE files exist while locked, but their keys are unavailable.** A `directBootAware` component must use a device-protected `Context` until `UserManager.isUserUnlocked()` is true.
+- A temporary SAF grant can outlive an Activity/task in some flows but is not durable across all lifecycle/reboot cases. For long-term access, take a persistable grant **and** store the URI; the provider/user can still revoke or remove the document.
 - Never persist a `file://` path derived from a URI. The document may live in a cloud provider, another profile, or be renamed.
 - `MANAGE_EXTERNAL_STORAGE` (All files access) is policy-restricted on Play and rejected for most app categories — design for scoped storage rather than requesting it.
 - Cache directories are reclaimed by the system under storage pressure without warning; never keep anything you cannot recreate in `cacheDir`.
-- Encryption at rest protects a powered-off or locked device. It does nothing about a rooted device or an attacker with your unlocked screen — see [18 · Security & Privacy](18-security-and-privacy.md).
+- Encryption at rest protects the locked-device threat model. Once your process can decrypt data, compromise of that process/session can expose plaintext — see [18 · Security & Privacy](18-security-and-privacy.md).
 
 ### 7 · 🧠 Misconceptions
 - *"Encrypted means unreadable while running."* Once the user unlocks, CE data is transparently readable **by your UID**. FBE protects across the lock boundary, not against your own process.
@@ -1393,7 +1403,7 @@ class DocumentPicker(private val activity: ComponentActivity) {
 | Per-file keys make CE/DE and per-user separation possible | Two storage areas to reason about, and a lifecycle event between them |
 | Direct Boot keeps alarms, accessibility and calls working before unlock | `directBootAware` components must be written against DE-only data |
 | URI grants are scoped, revocable and provider-agnostic | More ceremony than opening a path, and grants must be persisted deliberately |
-| FUSE + MediaProvider allow policy changes without a kernel change | Mediated I/O is slower than raw paths for large sequential work 🟡 |
+| FUSE + MediaProvider allow policy changes without a kernel change | Performance varies by workload/device; random mediated I/O can be slower, while passthrough/sequential paths may be close 🟡 |
 | App data isolation hides other apps' directories entirely | Debugging tools that assumed a global view stopped working |
 
 ### 9 · 🎯 When to use / avoid
@@ -1408,8 +1418,8 @@ class DocumentPicker(private val activity: ComponentActivity) {
 ### 10 · 🔍 How to observe it
 - `adb shell run-as <pkg> ls -l /data/user/0/<pkg>` — your CE tree; add `/data/user_de/0/<pkg>` for DE.
 - `adb shell dumpsys package <pkg> | grep -E "dataDir|legacy"` — the resolved data directories.
-- `adb shell dumpsys activity providers` and `dumpsys content` for provider/grant state 🟡.
-- `adb shell sm list-volumes` for volume state; `adb shell cmd media_projection`-style service dumps for MediaProvider are vendor-dependent.
+- `adb shell dumpsys activity providers` and `dumpsys content` can expose provider/grant state; fields and permissions vary by build 🟡.
+- `adb shell sm list-volumes` for storage-volume state; MediaProvider package/service diagnostics vary by release and device.
 - Reboot without unlocking, then `adb logcat`, to test Direct Boot paths for real.
 
 ### 11 · 📚 References
@@ -1424,13 +1434,13 @@ class DocumentPicker(private val activity: ComponentActivity) {
 🟢 **Do this:** record the thermal state and CPU placement next to every performance number, or the number means nothing.
 
 ### 1 · In one line
-The device's default state is **suspended**; wakelocks are what prevent that, **Doze** and **app standby buckets** batch what apps are allowed to do while idle, **big.LITTLE placement via cpusets** decides which cores your threads actually get, and **thermal throttling** silently changes the answer to "how fast is this device?".
+Android suspends the SoC aggressively when idle; wakelocks delay suspend, Doze and standby buckets defer/batch app work, device-specific scheduler/cgroup policy influences CPU placement, and thermal throttling changes performance over time.
 
 ### 2 · The problem it solves
-A phone spends most of its life with the screen off and must still deliver messages, alarms and sync — while losing perhaps 1 % of its battery per hour. Left alone, dozens of apps each with a timer would keep the CPU and modem awake permanently. Meanwhile, a benchmark that ignores core placement and heat produces numbers that cannot be reproduced and that mis-rank optimisations.
+A phone spends much of its life with the screen off but must still deliver messages, alarms and scheduled work with low standby drain. Uncoordinated timers would repeatedly wake the CPU/modem. A benchmark that ignores placement, clocks and heat is likewise difficult to reproduce.
 
 ### 3 · Why it was designed this way
-Android inverts the desktop default: instead of "run unless idle", the kernel **suspends aggressively** and something must explicitly hold it awake. Wakelocks make that explicit and, crucially, **attributable** — every wakelock has an owner, so battery blame is computable. Doze and standby buckets then add a second layer: even code that is allowed to run gets **batched** into maintenance windows, so ten apps' wakeups become one. Core placement is a scheduling policy — background work is confined to little cores via cpusets so it cannot steal the power budget from the foreground — and thermal throttling is a hardware reality the platform exposes (`getThermalHeadroom`) rather than hides, so apps can degrade gracefully instead of being throttled mid-frame.
+Android suspends aggressively when no wakeup source requires the SoC to remain active. Wakelocks make userspace requests attributable by UID. Doze and standby policy then batch/defer eligible work. CPU placement and frequency are device policy (scheduler, task profiles/cgroups, topology and OEM tuning), not a universal “background equals little cores” rule. Thermal APIs expose enough state for apps to reduce sustained work before severe throttling.
 
 ### 4 · 🏗️ How it works internally
 
@@ -1438,18 +1448,18 @@ Android inverts the desktop default: instead of "run unless idle", the kernel **
 |---|---|
 | Kernel | autosleep: with no active **wakeup source**, the kernel suspends. Wakeup sources are held by drivers and, on behalf of userspace, by `PowerManagerService` |
 | Framework wakelock | `PowerManager.WakeLock` (`PARTIAL_WAKE_LOCK` keeps the CPU alive with the screen off); PMS holds a kernel wakeup source while any userspace lock is held, and attributes time to the holding UID |
-| Doze | after the screen is off, unplugged and stationary, the device enters progressively deeper idle: jobs, alarms, network and wakelocks are deferred, released in periodic **maintenance windows** whose spacing grows |
+| Doze | under screen-off, unplugged idle conditions the device enters light/deep idle according to platform/device policy; jobs, ordinary alarms, network and app wakelock activity are restricted, with maintenance windows |
 | App standby buckets | `ACTIVE` → `WORKING_SET` → `FREQUENT` → `RARE` → `RESTRICTED`, assigned from usage; the bucket caps job/alarm frequency (`UsageStatsManager.getAppStandbyBucket()`) |
-| CPU frequency | governors (`schedutil` with EAS on modern devices) raise frequency in response to scheduler load — a short burst may complete before the governor ever ramps up |
-| Core placement | cgroups/cpusets: the `background` cpuset is typically restricted to little cores. `Process.setThreadPriority(THREAD_PRIORITY_BACKGROUND)` moves a thread there, and it also applies to whole cached processes |
-| Thermal | `PowerManager.getThermalHeadroom(forecastSeconds)` returns a normalised forecast (1.0 = at the throttling limit); `addThermalStatusListener` reports `THERMAL_STATUS_*` from `NONE` to `SHUTDOWN` |
+| CPU frequency | governor/EAS behavior is device-specific; load, boost policy and thermals influence frequency, so short bursts may see different clocks |
+| Core placement | task profiles/cgroups/cpusets can restrict process/thread groups. `Process.setThreadPriority(THREAD_PRIORITY_BACKGROUND)` changes Linux niceness; it does **not by itself** move the thread to a cpuset |
+| Thermal | `getThermalHeadroom(forecastSeconds)` returns a forecast where **1.0 is the severe-throttling threshold** and values may exceed 1.0; listeners report `THERMAL_STATUS_*` |
 
-**Why a benchmark pinned to a little core lies.** A worker thread set to background priority, or any thread in a cached process, is placed in a cpuset that may exclude the big cores entirely. The same code measured on the main thread of a foreground app can be **several times faster** — not because the code changed, but because the scheduler allowed different silicon to run it. The same trap applies in reverse to thermals: the first iterations of a benchmark run on a cool device at boost clocks, and the last ones run throttled. Neither number is "the" number.
+**Why placement and heat invalidate comparisons.** Niceness, scheduling group/cpuset, core topology, clocks and thermal state are separate variables. A background-priority thread merely has a less favorable nice value unless system policy also changes its task profile. Compare traces and repeated measurements under controlled foreground/thermal conditions rather than attributing a result to “big” or “little” cores by assumption.
 
 ### 5 · Example
 ```kotlin
-// A wakelock that cannot leak, plus thermal-aware degradation. Both patterns are about
-// giving the platform what it needs to attribute and to protect the device.
+// WorkManager owns the execution wakelock for doWork(); do not acquire a redundant one.
+// Sample thermal headroom at coarse work-unit boundaries and back off when needed.
 class OfflineExportWorker(
     appContext: Context,
     params: WorkerParameters,
@@ -1457,47 +1467,46 @@ class OfflineExportWorker(
 
     override suspend fun doWork(): Result {
         val power = applicationContext.getSystemService(PowerManager::class.java)
+        var lastThermalSampleAtMs: Long? = null
+        var headroom = Float.NaN
 
-        // WorkManager already holds a wakelock for the duration of doWork(); an explicit
-        // one is only for work that escapes that scope. Always timeout, always release.
-        val lock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "export:encode")
-        lock.acquire(EXPORT_TIMEOUT_MS)
-        try {
-            for (chunk in chunks()) {
-                if (isStopped) return Result.retry()
+        for (chunk in chunks()) {
+            if (isStopped) return Result.retry()
 
-                // getThermalHeadroom: 0.0 = cold, 1.0 = at the throttling threshold.
-                // Poll no more than about once per second; it can return NaN otherwise. 🟡
-                val headroom = if (Build.VERSION.SDK_INT >= 30) {
+            // Official API contract: calls more frequent than once per second can return NaN.
+            // 1.0 is the severe-throttling threshold; values can be greater than 1.0.
+            val nowMs = SystemClock.elapsedRealtime()
+            if (lastThermalSampleAtMs == null ||
+                nowMs - lastThermalSampleAtMs!! >= THERMAL_SAMPLE_INTERVAL_MS
+            ) {
+                headroom = if (Build.VERSION.SDK_INT >= 30) {
                     power.getThermalHeadroom(FORECAST_SECONDS)
                 } else Float.NaN
-
-                if (!headroom.isNaN() && headroom > 0.85f) {
-                    // Back off before the device throttles us mid-encode: finishing slower
-                    // beats being throttled into missing the deadline entirely.
-                    return Result.retry()
-                }
-                encode(chunk)
+                lastThermalSampleAtMs = nowMs
             }
-            return Result.success()
-        } finally {
-            if (lock.isHeld) lock.release()   // the finally is the whole point
+
+            if (!headroom.isNaN() && headroom > 0.85f) {
+                // 0.85 is this app's early-backoff policy, not a platform threshold.
+                return Result.retry() // configure an appropriate WorkManager backoff policy
+            }
+            encode(chunk)
         }
+        return Result.success()
     }
 
     private companion object {
-        const val EXPORT_TIMEOUT_MS = 10 * 60 * 1000L
         const val FORECAST_SECONDS = 10
+        const val THERMAL_SAMPLE_INTERVAL_MS = 1_000L
     }
 }
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
 - A wakelock keeps the **CPU** awake. It does not stop `lmkd` from killing you, does not exempt you from Doze deferral, and does not keep the network up.
-- `getThermalHeadroom` is a *forecast*, and polling it aggressively is both wasteful and self-defeating (it may return `NaN`). Sample it at the boundaries of work units.
+- `getThermalHeadroom` is a forecast. The API documents `NaN` when called more often than about once per second; sample at coarse work-unit boundaries.
 - A device on a charger never enters Doze, so background behaviour tested on a plugged-in desk device is not the behaviour users get. Force it with `dumpsys deviceidle`.
 - Standby buckets are invisible until they bite: an app the user opens rarely lands in `RARE`/`RESTRICTED` and its jobs are throttled far below what testing showed.
-- Benchmark threads must run at foreground priority in a foreground process, or the cpuset makes the measurement meaningless. Macrobenchmark's device setup exists for exactly this reason.
+- Record process state, thread niceness, actual CPU scheduling/frequency and thermal state for benchmarks. Running foreground removes one major confounder but does not pin a universal cpuset or clock.
 
 ### 7 · 🧠 Misconceptions
 - *"Doze only blocks network."* It defers alarms, jobs, syncs and wakelocks too; network is just the most noticed.
@@ -1509,11 +1518,11 @@ class OfflineExportWorker(
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Costs |
 |---|---|
-| Suspend-by-default plus batching gives multi-day standby | Background code must be written to be deferrable |
+| Aggressive suspend plus batching enables low standby drain | Background code must be written to be deferrable |
 | Wakelocks make battery blame attributable per UID | A leaked wakelock is one of the most damaging bugs you can ship |
 | Standby buckets adapt limits to real usage | Behaviour varies per user and is hard to reproduce |
 | Thermal APIs let apps degrade deliberately | Requires designing a degraded mode at all |
-| cpusets protect foreground responsiveness | Background benchmarks are misleading unless placement is controlled |
+| Task profiles/cpusets can protect foreground responsiveness | Policy varies by device; background benchmarks need observed placement |
 
 ### 9 · 🎯 When to use / avoid
 | Use | Instead of |
@@ -1540,10 +1549,10 @@ class OfflineExportWorker(
 
 ## Security enforcement
 
-🟢 **Do this:** check the caller at every process boundary you expose — the kernel tells you who it is, but only if you ask.
+🟢 **Do this:** protect exported components declaratively, and validate caller identity/permission inside every exported Binder method before clearing identity.
 
 ### 1 · In one line
-Enforcement is layered: a **Linux UID** per app and **SELinux domain** in the kernel, a **seccomp** syscall filter on every app process, **verified boot/dm-verity** under the whole system, hardware-backed keys in **KeyMint** (TEE) or **StrongBox**, and — for everything the framework brokers — a check inside `system_server` that combines the Binder caller's UID with the package's granted permissions and its **AppOps** state.
+Enforcement is layered: normal apps run under app UIDs and SELinux domains with seccomp filters; verified boot protects the OS chain; Android Keystore can use KeyMint in a TEE or StrongBox; framework services combine Binder caller identity with permissions, AppOps and operation-specific policy.
 
 ### 2 · The problem it solves
 Every app on the device is potentially hostile, may be updated by someone else's release process, and runs code you never reviewed. There is no administrator to consult, no per-app VM, and no acceptable per-call security interpreter budget. Enforcement must therefore be cheap, mandatory and impossible for the calling app to influence.
@@ -1555,18 +1564,18 @@ The layering is deliberate defence in depth, and each layer answers a different 
 
 | Layer | Detail |
 |---|---|
-| UID / GID | each package gets an appId from 10000 upwards; the effective UID is `userId × 100000 + appId`, which is how work profiles and secondary users are isolated by the same mechanism. Some permissions still map to supplementary GIDs (e.g. `INTERNET` → the `inet` group) |
+| UID / GID | normally each installed package gets an appId from 10000 upward; effective UID is `userId × 100000 + appId`. Multi-process packages share it, legacy shared-UID packages are an exception, and isolated processes receive separate ephemeral identities |
 | SELinux | every process runs in a domain (`untrusted_app`, `priv_app`, `platform_app`, `isolated_app` for `android:isolatedProcess`); every file and service has a type; the policy is mandatory and applies to root |
 | seccomp | the Zygote installs a syscall filter during specialisation, so app processes cannot reach syscalls the platform never intends them to use |
 | Verified boot | AVB validates the boot chain; **dm-verity** verifies system/vendor blocks against a signed hash tree *as they are read*, with rollback protection |
-| Keystore / KeyMint | keys are generated and used **inside the TEE**; the app receives a handle, never the key material. `setIsStrongBoxBacked(true)` requests a discrete secure element. Key attestation lets a server verify the key's provenance and the device's state |
+| Keystore / KeyMint | hardware-backed keys are generated/used inside a TEE or StrongBox and expose handles rather than key material; support/security level must be queried. `setIsStrongBoxBacked(true)` requests StrongBox and can fail when unavailable |
 | Framework check | described below |
 
 **How a permission is actually checked** — `ACCESS_FINE_LOCATION` is representative:
 
 ```text
 App: fusedLocationClient.requestLocationUpdates(...)
-  └─ client-side Context.checkSelfPermission() may pre-check (a local cache read — advisory only)
+  └─ client-side Context.checkSelfPermission() may pre-check (advisory only)
   └─ Binder transaction into system_server
          └─ driver stamps caller UID/PID  ← unforgeable
          └─ service: checkPermission("android.permission.ACCESS_FINE_LOCATION", pid, uid)
@@ -1626,9 +1635,9 @@ class ReceiptService : Service() {
 ### 6 · ⚠️ Caveats & gotchas
 - **A granted permission is not the end of the check.** AppOps, foreground state, roles, device policy and package visibility can each deny an operation that `checkSelfPermission` says is granted.
 - Hardware-backed keys protect **key material**, not the plaintext you decrypt into your own heap. An attacker running as your UID sees the plaintext.
-- Root or an unlocked bootloader invalidates most local guarantees. Server-side authorisation and Play Integrity are the answer to a compromised client — never a client-side check.
+- Rooted/modified software or an unlocked boot chain can weaken device integrity and attestation, but unlocking alone is not the same as granting every app root. Treat a compromised client as untrusted and enforce consequential authorization on a server.
 - `getPackagesForUid` can return several packages (shared UID 🔵 or the same UID reused); check membership, do not take `[0]`.
-- An exported component with no permission and no caller check is reachable by every app on the device — including `<intent-filter>`-carrying activities and receivers you forgot were exported by default.
+- An exported component with no manifest permission or operation-specific authorization is reachable by other apps. Binder caller identity is available inside incoming Binder calls; asynchronous component callbacks delivered by the framework must rely on manifest/API-specific identity mechanisms instead.
 
 ### 7 · 🧠 Misconceptions
 - *"Permissions are the sandbox."* The sandbox exists first; permissions are narrow, revocable exceptions granted on top of it.
@@ -1640,16 +1649,16 @@ class ReceiptService : Service() {
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Costs |
 |---|---|
-| Kernel enforcement is essentially free at runtime | Denials surface as opaque `SecurityException`s or EACCES far from the cause |
+| Kernel enforcement has low marginal overhead and is mandatory | Denials surface as opaque `SecurityException`s or EACCES far from the cause |
 | Layers fail independently: one bypass is rarely sufficient | Diagnosis spans UID, SELinux, seccomp, AppOps and package visibility |
-| Per-call Binder identity makes framework authorisation exact | Every exported surface must implement its own check |
-| Hardware-backed keys resist extraction even on a rooted device | Availability and attestation quality vary by device |
-| Verified boot anchors the whole chain | Users who unlock the bootloader step outside the model |
+| Per-call Binder identity enables precise service-side authorization | Exported surfaces still need manifest and/or operation-specific checks |
+| Hardware-backed key material resists extraction from the app/OS | A compromised client may still invoke allowed key operations; availability and attestation vary |
+| Verified boot anchors measured OS integrity | Unlocking permits alternate software and changes the trust/attestation model |
 
 ### 9 · 🎯 When to use / avoid
 | Do this | Instead of |
 |---|---|
-| Check `getCallingUid()`/`checkCallingPermission()` in every exported component | Assuming an exported service is "internal" because only you call it 🔴 |
+| Protect exported components with manifest permissions; check `getCallingUid()`/permissions in exported Binder methods | Assuming an exported service is internal because only your app normally calls it 🔴 |
 | Define a `signature`-level permission for app-to-app APIs within your own suite | Ad-hoc package-name checks alone (package names are not identities; signatures are) |
 | Clear the calling identity only after authorisation, and restore in `finally` | `clearCallingIdentity()` at the top of a method 🔴 |
 | Enforce authorisation on your server | Trusting a client-side check for anything that matters |
@@ -1674,30 +1683,30 @@ class ReceiptService : Service() {
 🟢 **Do this:** test install, update and restore as three separate flows — they are not the same code path and they fail differently.
 
 ### 1 · In one line
-An app ships as an **AAB** from which Play generates **split APKs**, install runs as a staged **`PackageInstaller` session** that `PackageManagerService` parses and signature-verifies before `dex2oat` prepares the code — and **updating an installed app kills its running processes**, because the code underneath them has been replaced.
+For Play delivery, an **AAB** is turned into device-specific split APKs. Installation uses a transactional `PackageInstaller` session that PackageManager validates and commits; an update kills the package's running processes so they cannot continue with stale code/resources and package state.
 
 ### 2 · The problem it solves
 A single universal APK carries every density, every ABI and every language for every device, so users download tens of megabytes they can never use, and developers cannot ship optional features without paying for them on every install. Installation also has to be *transactional*: a device that loses power mid-install must not end up with a half-written app, and a package whose signature does not match the installed one must never silently replace it.
 
 ### 3 · Why it was designed this way
-Splits move the packaging decision from build time to **delivery time**: Play generates per-device APK sets from one upload, so the density/ABI/language selection happens where the device is known. Sessions make installation transactional — bytes are staged, validated, and committed atomically — which is also what makes multi-APK (base + splits) installs coherent, since a split is meaningless without its base. The **process kill on update** is not an implementation shortcut: the old process has the previous APK's dex and resources mapped, and letting it continue after the file is replaced yields precisely the class-not-found and missing-resource crashes that used to be common.
+Splits move packaging decisions to **delivery time**: Play generates a device-specific APK set from one upload. Sessions stage, validate and atomically commit a coherent base+split set. On update, existing mappings may continue to refer to old inodes, but keeping the process alive would mix old code/resources and in-memory package state with the newly installed version. PackageManager therefore kills the package and lets the next component start cleanly.
 
 ### 4 · 🏗️ How it works internally
 
 | Step | What happens |
 |---|---|
 | Build | AGP produces an **AAB**; Play (or `bundletool`) derives **base + config splits** (density, ABI, language), **feature modules** and **asset packs** |
-| Session | `PackageInstaller.createSession(...)` → `openWrite()` streams each APK → `commit()`. Bytes are staged in an install-session directory, never in place 🟡 |
+| Session | `PackageInstaller.createSession(...)` → `openWrite()` streams APKs → `commit()`. Transactional staging is guaranteed; the concrete staging path/layout is an implementation detail 🟡 |
 | Parse | PMS parses the manifests of base and splits, reconciles them, and rejects mismatched or inconsistent sets |
-| Verify | APK Signature Scheme v2/v3/v4 verification; an update must match the installed signing identity (or a v3 rotation proof); Play Protect and, from Android 16 QPR2, **developer verification** may also gate the install |
-| Policy | `minSdk`/`targetSdk` gates apply — Play requires **API 36+** for new apps and updates from 31 Aug 2026 |
-| Prepare code | `dexopt` runs through `installd`/`artd` using the shipped Baseline Profile if present |
+| Verify | APK signing is verified and updates must match the installed identity (or accepted rotation lineage). Android 16 QPR2 added **developer-verification** APIs/testing; announced regional enforcement begins in September 2026 |
+| Policy | `minSdk`/`targetSdk` gates apply — from 31 Aug 2026, Play requires phone/tablet new apps and updates to target **API 36+** (other form factors have separate floors) |
+| Prepare code | ART/PackageManager prepares code according to the install scenario; a supplied profile can guide compilation when the installer/platform consumes it |
 | Commit | appId assigned (or preserved), permissions reconciled, data directories created, `ACTION_PACKAGE_ADDED` / `ACTION_PACKAGE_REPLACED` broadcast |
 | Update | every process of the package is killed; components restart cold on next use |
 
 **Splits at runtime.** A feature module's code is **not present** until it is installed, so `Class.forName`/direct references into it fail on a device that never downloaded it. `SplitInstallManager` requests it, and `installedModules` is the honest way to ask what is actually there. Config splits are transparent — but they are also why "it works on my device" can hide a missing-language or missing-ABI bug.
 
-**What an update does to a running app.** The process is killed, so anything in memory is gone; a `Service` doing work is stopped; a foreground notification disappears; pending `Handler` work never runs. Combined with `lmkd` and the freezer, this is the third independent reason your process can vanish without an exception.
+**What an update does to a running app.** The process is killed, so in-memory state and pending `Handler` work disappear and running services stop. Foreground-service notification/restart details follow service/system policy; do not assume continuity across replacement.
 
 ### 5 · Example
 ```kotlin
@@ -1717,18 +1726,34 @@ class CheckoutLauncher(private val context: Context) {
             .addModule(MODULE_CHECKOUT)
             .build()
 
-        splitInstallManager.registerListener { state ->
-            when (state.status()) {
-                SplitInstallSessionStatus.DOWNLOADING ->
-                    onProgress((100 * state.bytesDownloaded() / state.totalBytesToDownload()).toInt())
-                SplitInstallSessionStatus.INSTALLED -> onReady()
-                SplitInstallSessionStatus.FAILED -> onFailed()
-                else -> Unit
+        val listener = object : SplitInstallStateUpdatedListener {
+            override fun onStateUpdate(state: SplitInstallSessionState) {
+                if (MODULE_CHECKOUT !in state.moduleNames()) return
+                when (state.status()) {
+                    SplitInstallSessionStatus.DOWNLOADING -> {
+                        val total = state.totalBytesToDownload()
+                        if (total > 0) onProgress((100 * state.bytesDownloaded() / total).toInt())
+                    }
+                    SplitInstallSessionStatus.INSTALLED -> {
+                        splitInstallManager.unregisterListener(this)
+                        onReady()
+                    }
+                    SplitInstallSessionStatus.FAILED,
+                    SplitInstallSessionStatus.CANCELED -> {
+                        splitInstallManager.unregisterListener(this)
+                        onFailed()
+                    }
+                    else -> Unit
+                }
             }
         }
+        splitInstallManager.registerListener(listener)
 
         splitInstallManager.startInstall(request)
-            .addOnFailureListener { onFailed() }        // no network, no storage, user declined
+            .addOnFailureListener {
+                splitInstallManager.unregisterListener(listener)
+                onFailed()
+            }
     }
 
     private companion object { const val MODULE_CHECKOUT = "checkout" }
@@ -1741,13 +1766,13 @@ class CheckoutLauncher(private val context: Context) {
 - Dynamic feature code is absent until installed, and the confirmation flow can require user interaction (large downloads over mobile data).
 - Package visibility (`<queries>`) filters what `PackageManager` will tell you; missing entries look like "the app is not installed".
 - `INSTALL_FAILED_UPDATE_INCOMPATIBLE` almost always means a signing-identity mismatch — a different keystore or a debug build over a release install.
-- `adb install-multiple`/`bundletool build-apks --connected-device` is the only faithful way to test a split configuration; a universal APK is not what users receive.
+- Test device-specific APK sets with `bundletool`/`adb install-multiple` (and Play test tracks where appropriate); a universal APK alone is not representative of Play delivery.
 
 ### 7 · 🧠 Misconceptions
 - *"Users install my APK."* Play installs a *set of split APKs* derived from your AAB for that specific device.
 - *"An update is seamless."* It is a process kill plus a cold start, with new code and new resources.
 - *"Feature modules are lazy imports."* They are downloads that can fail, be declined, or be removed later.
-- *"Signature verification happens once at install."* dm-verity verifies system blocks continuously, and `PackageManager` re-checks signing identity on every update.
+- *"Signing identity is checked only on the first install."* PackageManager verifies every install/update and requires the installed identity or an accepted rotation lineage. Verified-boot integrity is a separate mechanism.
 - *"`targetSdk` is a compatibility hint."* It selects enforced behaviour, and Play sets a hard floor for what you may publish.
 
 ### 8 · ✅❌ Pros & cons
@@ -1756,7 +1781,7 @@ class CheckoutLauncher(private val context: Context) {
 | Splits cut download and install size substantially | "What the user actually installed" differs from what you build locally |
 | Sessions make install atomic and multi-APK-coherent | More moving parts to reason about when an install fails |
 | Signature and rotation rules make hijacking an installed app hard | Key management mistakes are unrecoverable |
-| Install-time dexopt with a Baseline Profile makes the first launch fast | Install takes longer; profiles must be maintained |
+| A consumed Baseline Profile can compile critical paths before early launches | Timing depends on installer/platform; compilation costs time and profiles need maintenance |
 | Feature modules keep rarely used code off most devices | Every call site needs an availability path |
 
 ### 9 · 🎯 When to use / avoid
@@ -1793,7 +1818,7 @@ Four tools answer almost every internals question: **`adb shell service list` / 
 Platform behaviour is version-, vendor- and configuration-dependent, and second-hand explanations (including blog posts and this chapter) go stale. Without a way to check, teams argue from memory and ship fixes for problems they never confirmed.
 
 ### 3 · Why it was designed this way
-Android's diagnostic surface exists mostly for the platform's own developers, which is why it is powerful, unstable and undocumented in places. `dumpsys` is a Binder call into each service's `dump()` method — the same services apps talk to — so its output is exactly the service's own view of the world. Perfetto records from the kernel's ftrace ring buffer plus in-process `atrace` markers, which is why it can put your main thread, the RenderThread, `system_server` and SurfaceFlinger on one timeline with a shared clock.
+Android's diagnostic surface exists mostly for platform/device developers, so it is powerful but often unstable. `dumpsys` invokes each service's dump implementation, exposing that service's current view. Perfetto combines ftrace, atrace/TrackEvent and other data sources on a common clock, allowing app, RenderThread, `system_server`, GPU-related and SurfaceFlinger evidence to be correlated.
 
 ### 4 · 🏗️ How it works internally
 
@@ -1823,21 +1848,28 @@ adb pull /data/misc/perfetto-traces/trace.pftrace
 
 ### 5 · Example
 ```kotlin
-// Your own trace sections land on the same Perfetto timeline as framework slices,
-// which is what makes "my work" and "the frame it delayed" visible together.
-// androidx.tracing:tracing-ktx — trace() is a no-op when tracing is not active.
+// A suspend function can resume on another thread, so use an async trace section.
+// A thread-local trace { } section must begin/end on the same thread.
 class CartRepository(private val api: CartApi, private val dao: CartDao) {
+    private val nextTraceCookie = AtomicInteger()
 
-    suspend fun refresh(cartId: String): Cart = trace("CartRepository.refresh") {
-        val remote = trace("CartRepository.fetch") { api.fetchCart(cartId) }
-        trace("CartRepository.persist") { dao.upsert(remote.toEntity()) }
-        remote.toDomain()
+    suspend fun refresh(cartId: String): Cart {
+        val cookie = nextTraceCookie.incrementAndGet()
+        Trace.beginAsyncSection("CartRepository.refresh", cookie)
+        return try {
+            val remote = api.fetchCart(cartId)
+            dao.upsert(remote.toEntity())
+            remote.toDomain()
+        } finally {
+            Trace.endAsyncSection("CartRepository.refresh", cookie)
+        }
     }
 }
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
 - **`dumpsys` output is not an API.** Field names and formats change between releases; never parse it in shipping code.
+- Synchronous `trace {}`/begin-end sections are thread-local. Use paired async sections with a collision-safe cookie for work that can suspend or cross threads.
 - Some data needs `userdebug`/root: `/sys/kernel/debug/binder/`, several `procstats` details, and most kernel tracing beyond the standard categories.
 - Long Perfetto captures produce enormous traces; use 10–20 s windows around a reproduced symptom instead.
 - AOSP `main` is not what is on the device. Check the branch that matches the device's build, and remember Mainline modules ship independently.
@@ -1881,21 +1913,21 @@ This section *is* block 10 for the whole chapter — every table above is the ob
 
 | Term | Precise definition | Why the distinction matters |
 |---|---|---|
-| **Interpreted** | ART executes a method's dex bytecode directly, with no native code generated for it. | The correctness baseline and the slowest mode; a fresh install with no profile runs startup code this way. |
-| **JIT** | ART compiles a method to native code **in-process, at runtime**, after it is observed to be hot, and records it in the app's profile. | Speeds up the current process only; its lasting value is the profile it leaves behind. |
-| **AOT** | `dex2oat` compiles selected methods to native code **before execution**, writing `.odex`/`.vdex`/`.art`, driven by a compilation filter and (usually) a profile. | Startup-critical code can be native on first launch — but only if a profile selected it. "The app is AOT-compiled" is never true of the whole app in normal operation. |
-| **RSS** | Resident Set Size: every physical page currently mapped by the process, each counted **in full**. | Double-counts Zygote-shared pages across every app; useless for attributing memory to one app. |
-| **PSS** | Proportional Set Size: private pages + Σ(shared page ÷ number of sharers). | The system's attribution metric — what `dumpsys meminfo`, `lmkd` reasoning and Play Vitals are based on. |
-| **USS** | Unique Set Size: private pages only. | The honest estimate of what killing this process would return to the system. |
-| **Process** | An OS-level address space with its own UID, `oom_score_adj`, ART heap and Binder thread pool; created by forking the Zygote. | The unit of isolation, of memory accounting and of **death**. |
-| **Thread** | A schedulable execution context inside a process, sharing its heap; subject to cgroup/cpuset placement and priority. | The unit of concurrency and of CPU scheduling — a "background" thread may be confined to little cores. |
+| **Interpreted** | ART executes a method's dex bytecode without AOT/JIT code for that method. | The correctness baseline; uncompiled paths may start here, but a fresh install can already have installer-supplied profile compilation. |
+| **JIT** | ART compiles selected hot methods to native code in the current process at runtime; runtime usage can also be recorded in the app profile. | JIT code dies with the process, while profile data can guide later AOT compilation. |
+| **AOT** | `dex2oat` compiles selected methods to native code before that process executes them, producing OAT/ODEX plus VDEX and optionally an app image. | Startup-critical code can be native on first launch only when the install path has compiled an applicable profile; compilation remains per-method/per-split. |
+| **RSS** | Resident Set Size: resident pages mapped by the process, each counted in full. | Useful for residency, but double-counts shared Zygote/boot-image pages and is poor attribution. |
+| **PSS** | Proportional Set Size: private resident pages plus each shared resident page divided among sharers. | A proportional diagnostic/attribution metric reported by `dumpsys meminfo`; it is not LMKD's primary victim-selection key. |
+| **USS** | Unique Set Size: private resident pages. | Approximates uniquely resident footprint; killing a process does not make it an exact reclaim guarantee. |
+| **Process** | An OS address space with process credentials, `oom_score_adj`, an ART heap (for managed app code) and Binder state; ordinary app processes are forked from a Zygote. | The unit of scheduling/accounting/death; packages can use multiple processes and legacy packages can share a UID. |
+| **Thread** | A schedulable execution context inside a process, sharing its address space; subject to niceness, scheduler policy and any assigned task profile/cpuset. | Priority and CPU placement are separate, device-specific controls; setting background niceness alone does not move a thread to little cores. |
 | **Task** | A **framework** concept: an ordered stack of activities that the user perceives as one journey, managed by `ActivityTaskManagerService`. Nothing to do with an OS task. | Overloaded term: in Linux docs "task" means a thread. On Android, "task" means the back stack in Recents. |
 | **Binder node / proxy** | The **node** is the object living in the server process; the **proxy** (`BinderProxy`) is the client-side handle to it, valid only in the process that received it. | Explains why you cannot pass a proxy through a non-Binder channel, and why `linkToDeath` is per-proxy. |
-| **Transaction** | One request+reply pair through the Binder driver, copied into the receiving process's shared buffer. | The unit the ~1 MB limit applies to — collectively, not individually. |
+| **Transaction** | One Binder call routed by the driver; synchronous calls have a reply, oneway calls do not. Requests and replies use the destination process's transaction arena. | The ~1 MiB−2-pages mapping is shared by live allocations in each process, not granted independently to every call. |
 | **CE / DE storage** | Credential-Encrypted data is decryptable only after the user unlocks; Device-Encrypted data is available from boot. | Determines what a `directBootAware` component may touch before first unlock. |
 | **Kernel wakeup source vs partial wakelock** | The kernel suspends when no **wakeup source** is active; a `PARTIAL_WAKE_LOCK` is a userspace request that makes `PowerManagerService` hold one on your behalf, attributed to your UID. | "Wakelock" in a battery report means the attributed userspace lock, not the kernel primitive. |
-| **`oom_score_adj`** | The current kernel interface, −1000…1000, written by AMS to `/proc/<pid>/oom_score_adj`; higher = killed sooner. | The obsolete `oom_adj` (−17…15) still appears in old posts and tooling; the scales are different. |
-| **zram** | A compressed block device in RAM used as swap for anonymous pages. | Android has "swap" in the `dumpsys` sense without any disk paging — pages get smaller, not evicted. |
+| **`oom_score_adj`** | The current kernel adjustment range, −1000…1000, written by AMS to `/proc/<pid>/oom_score_adj`; higher means more eligible under pressure. | It is a policy landmark, not a deterministic kill order by itself. The obsolete `oom_adj` used a different −17…15 scale. |
+| **zram** | A compressed block device normally kept in RAM and used as swap for anonymous pages. | Most faults cost decompression, but optional device-configured zram writeback means “never touches flash” is too absolute. |
 | **Jank vs ANR vs process death** | Jank = a frame missed its present deadline. ANR = an input/broadcast/service timeout detected by the framework. Process death = SIGKILL from `lmkd`/an update, with no exception at all. | Three different tools, three different owners; conflating them sends teams to the wrong evidence. |
 | **HAL vs driver** | The **driver** is kernel code owning the hardware; the **HAL** is a userspace, vendor-implemented interface (AIDL/HIDL 🔵) the framework talks to. | Explains why camera/audio/sensor behaviour can differ per OEM on the same Android version. |
 
@@ -1919,7 +1951,7 @@ classDiagram
 | Component | Pattern | Why it qualifies | Participants & wiring |
 |---|---|---|---|
 | AIDL `Stub` / `Proxy` | [Proxy](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md) ✅ canonical | The client calls a local object that stands in for a remote one, with an identical interface, and forwards the call. | Subject = the AIDL interface · Proxy = generated `Proxy` (owns a `BinderProxy`) · RealSubject = the service behind `Stub` · Transport = `/dev/binder`. Dependency direction: client → interface ← service. |
-| Framework permission checks at the Binder boundary | [Protection Proxy](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md) ✅ canonical | The stand-in performs access control before delegating to the real operation. | Guard = the service method's `checkPermission`/`noteOp` prologue · Subject = the privileged operation · Client = the calling UID · Policy = PermissionManagerService + AppOps + SELinux. |
+| Framework permission checks at the Binder boundary | [Protection Proxy](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md) 🟡 approximate | Access is checked before a privileged operation, which resembles Protection Proxy, but the check commonly lives in Stub dispatch/service implementation rather than the client-side stand-in. | Guard = service dispatch/method permission + AppOps checks · Subject = privileged operation · Client = calling UID · Kernel MAC remains a separate layer. |
 | `getSystemService()` + `SystemServiceRegistry` | [Facade](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md) ✅ canonical over IPC | `ActivityManager`, `PowerManager`, `PackageManager` present a small, local-looking API over a Parcel/Binder protocol. | Facade = the manager class in your process · Subsystem = the framework service + driver · Client = app code. The facade *owns* the `BinderProxy`; the app never sees it. |
 | `ServiceManager` name lookup | [Service Locator](https://github.com/sachin2dehury/android-design-patterns/blob/main/06-architectural-patterns.md) 🟡 approximate | A central registry resolves a name to a capability. It is **not** dependency injection: the caller pulls, and the dependency direction is app → locator. | Locator = `servicemanager` (Binder handle 0) · Key = service name · Service = the node · Client = the manager façade. |
 | `Handler` + `Message` | [Command](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md) ✅ canonical | Work is packaged as an object, queued, and executed later by a receiver on another thread. | Command = `Message`/`Runnable` · Invoker = `MessageQueue`/`Looper` · Receiver = the target `Handler` · Client = whoever posted. |
@@ -1931,50 +1963,50 @@ classDiagram
 | Zygote fork | [Prototype](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md) 🟡 approximate | A fully initialised template is copied to make new instances — but the copy is OS `fork()` with copy-on-write, not a `clone()` method on an object. | Prototype = the Zygote process · Copy = the app process · Shared state = preloaded pages · Specialiser = the Zygote/AMS protocol. |
 | `PackageInstaller.Session` | [Builder](https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md) 🟡 approximate | Parts are staged incrementally and the product is produced on `commit()`; it is really a transactional unit-of-work with builder ergonomics. | Builder = the session · Parts = written APKs · Director = the installing app/Play · Committer = PMS + `installd`/`artd`. |
 | `BitmapFactory` | **not** the GoF Factory Method 🔴 | It is a **static factory façade**: no subclass overrides a creation method to vary the product. | Static creator = `BitmapFactory` · Product = `Bitmap` · Configuration = `BitmapFactory.Options`. |
-| `Binder` | **not** the GoF Adapter, despite "wrapping" IPC 🔴 | It does not adapt one interface to another incompatible one; it *is* the transport, with identity and lifetime semantics an Adapter has no notion of. | See the Proxy row — Proxy is the correct classification. |
+| `Binder` | **not** the GoF Adapter, despite "wrapping" IPC 🔴 | Binder is the endpoint/transport and lifetime/identity model; it does not convert one incompatible domain interface into another. | The generated AIDL client object is a **Proxy**; `Binder`/`BinderProxy` supply the IPC substrate. |
 
 ---
 
 ## 🎤 Senior-level questions
 
 **Q1 · Why did Android invent Binder instead of using pipes, sockets or System V IPC?**
-**A.** Because the framework's entire security model needs an unforgeable per-call caller identity, and POSIX IPC has none — you would have to build authentication in userspace, where a caller can lie. Binder also gives cross-process reference counting and death notification (so handles cannot dangle when a process is killed, which happens constantly on Android), a kernel-managed server thread pool with **priority inheritance** so a UI-priority caller is not stuck behind a low-priority server thread, and a **single copy** into the receiver's mapped buffer instead of the two copies a socket costs. The price is a fixed, shared ~1 MB buffer per process — which is the direct cause of `TransactionTooLargeException`.
+**A.** Local sockets can expose peer credentials, but Binder integrates identity into every transaction and adds transferable object handles, kernel-tracked reference/death semantics, fd translation, standard thread dispatch and synchronous priority inheritance. Its payload path uses one copy into a driver-managed target mapping rather than the conventional socket double copy. The trade-off is a fixed AOSP transaction mapping of **1 MiB minus two pages per process**, shared by live request/reply allocations, so large or concurrent traffic can surface as `TransactionTooLargeException`.
 
 **Q2 · Why fork from a Zygote instead of starting a runtime per app?**
-**A.** Because loading the runtime, verifying and initialising thousands of framework classes, decoding framework resources and linking native libraries costs far too much to repeat per app — and, critically, the *result* would not be shared. Forking gives both: the child starts with all of it already done, and Linux keeps the pages **physically shared copy-on-write** until someone writes. The cost is the fork-safety discipline: the Zygote must fork while effectively single-threaded (ART stops its daemon threads around the fork), and every write to a preloaded object permanently un-shares a page.
+**A.** Because loading the runtime, verifying/initializing framework classes, decoding resources and linking common libraries is expensive to repeat and would not share initialized memory. Forking gives both: clean pages remain physically shared copy-on-write until a process writes them. The cost is fork-safety discipline, and a write creates a private page for that process while the copy remains mapped.
 
 **Q3 · Why is ART a hybrid of interpreter, JIT and AOT rather than one of them?**
-**A.** Both pure designs were tried and both failed in production. Dalvik's interpreter+trace-JIT re-warmed on every launch and never reached good steady-state performance. ART 5.0's full AOT at install produced fast code but made installs and OTAs punishingly slow ("optimising app 1 of 312") and wasted storage on code that never ran. Compiling only what profiles prove hot gets most of the benefit for a fraction of the cost — and Baseline Profiles patch the remaining hole, which is that a fresh install has no profile yet.
+**A.** Dalvik's interpreter/trace-JIT paid warm-up repeatedly; Android 5/6 ART emphasized install-time AOT, increasing install/OTA time and code storage. Android 7 introduced interpreter + JIT + profile-guided AOT so compilation follows observed hot paths. Baseline Profiles supply selections before organic usage exists, but the installer/platform must still compile them; exact first-launch timing depends on the delivery path.
 
 **Q4 · A user reports "the app restarted itself" but there is no crash in Crashlytics. What happened and how do you prove it?**
-**A.** Almost certainly SIGKILL: `lmkd` reclaimed a cached process, an app update replaced the code, or the user force-stopped it. None of those produce an exception, so no crash reporter can see them. Prove it with `ActivityManager.getHistoricalProcessExitReasons(...)` on the next launch — `REASON_LOW_MEMORY`, `REASON_SIGNALED`, `REASON_USER_REQUESTED` — and correlate with the process's PSS at exit. The fix is never "prevent the kill"; it is to restore state from `SavedStateHandle` plus durable storage.
+**A.** Do not infer a cause from the missing Java crash. The process may have been low-memory killed, signaled, updated, force-stopped, terminated natively, or lost with a reboot. Query `ActivityManager.getHistoricalProcessExitReasons(...)` on the next launch and inspect reason/description/trace and recorded PSS/RSS where available. Regardless, restore UI state from saved state and user-authored data from durable storage.
 
 **Q5 · Production shows `TransactionTooLargeException` only during rotation and backgrounding. Diagnose it.**
-**A.** `onSaveInstanceState`'s `Bundle` is marshalled through Binder to `system_server`, which holds it for restoration. The ~1 MB buffer is **per process and shared across all in-flight transactions**, so a Bundle that fits on an idle device fails on a busy one — which is why it is intermittent and why it only appears on lifecycle transitions. Look for `!!! FAILED BINDER TRANSACTION !!!` in logcat just before it. Fix by saving identifiers and scroll positions only, and rehydrating from Room/DataStore.
+**A.** `onSaveInstanceState`'s `Bundle` is marshalled through Binder to `system_server` for restoration state. The AOSP transaction mapping is **1 MiB minus two pages per process and shared by live allocations**, so failure can be intermittent; lifecycle transitions are a common point where oversized state is finally marshalled. Look for failed-Binder-transaction logs, then save identifiers/positions and rehydrate durable data.
 
 **Q6 · Perfetto shows dropped frames but the main thread looks idle. Where do you look?**
 **A.** At the other three stages. RenderThread may be blocked in `dequeueBuffer` (back-pressure from SurfaceFlinger), the GPU may be the bottleneck (long fence wait, expensive shaders, big texture uploads), or HWC may have fallen back to **client composition** because the layer stack got too complex — which shows up as a long SurfaceFlinger slice, not as app work. Check the Frame Timeline track for whether the app or SurfaceFlinger missed its deadline, then the `freq`/thermal tracks before concluding anything about app code.
 
 **Q7 · An app's background timer stops firing but the app resumes instantly when opened. What is happening?**
-**A.** The cached-app freezer. Since Android 11 cached processes are moved to a frozen cgroup — in Android 14 about 10 seconds after entering the cached state — so their threads get no CPU at all: no `Handler` callbacks, no coroutine resumptions, no GC. The process stays resident, which is why resuming is fast. The system also terminates the app's TCP sockets when all of its processes are frozen, so long-lived connections die. Durable background work belongs in `WorkManager`/`JobScheduler`, which unfreeze the app to run.
+**A.** It may be the cached-app freezer. Android 11 introduced support, but enablement/exemptions are device-configurable; Android 14 documents freezing eligible cached apps after about 10 seconds. Frozen threads run no callbacks/coroutines/GC, while lifecycle/job work unfreezes the app. When all processes are frozen, TCP sockets are terminated. Durable work belongs in `WorkManager`/`JobScheduler`.
 
 **Q8 · Why can an app get `OutOfMemoryError` on a device with 3 GB free?**
-**A.** The Java heap has a per-app ceiling (`dalvik.vm.heapgrowthlimit`, surfaced as `ActivityManager.getMemoryClass()`), entirely unrelated to free system RAM. On top of that, a single large array needs a contiguous run, and Bitmap pixel data has lived on the **native** heap since Android 8 — so a process can be huge in `dumpsys meminfo` while its Java heap is fine, or die of OOM with a modest PSS. `largeHeap` raises the ceiling, lengthens collections and makes you a fatter `lmkd` target; it is a stopgap, not a fix.
+**A.** The managed heap has an app-class ceiling (`getMemoryClass()`), and a large allocation may require a contiguous region. Since Android 8.0/API 26, software Bitmap pixels are native allocations; hardware bitmaps use hardware/graphics buffers. Free system RAM therefore does not guarantee a particular managed/native allocation succeeds. `largeHeap` raises the managed ceiling and can enlarge GC/working-set cost; it is not a leak fix.
 
 **Q9 · Your app ANRs on input dispatch, and the ANR trace's main thread is sitting in `BinderProxy.transactNative`. Whose bug is it?**
-**A.** Possibly not yours. The main thread is blocked waiting for a reply from a framework service — if `system_server` is contended (a package scan, a broadcast storm, a WMS transition backlog), every app blocked on a synchronous transaction is a candidate for the same ANR. Confirm by checking whether other apps ANRed in the same window and whether `Watchdog` logged anything. Your remaining responsibility is real, though: that call should not have been on the main thread in the first place.
+**A.** The blocked service may be the root bottleneck: correlate the server Binder thread, locks, concurrent ANRs and Watchdog/system-server evidence. But the app still owns avoidable blocking on its main thread; move or cache the operation where the API permits rather than assuming every framework call can safely be relocated.
 
 **Q10 · A microbenchmark says a function takes 4 ms; in the app it takes 1 ms. Why?**
-**A.** Core placement and clocks. A background-priority thread — or any thread in a background cpuset — is typically confined to little cores, while the same code on a foreground app's main thread can run on a big core at a much higher frequency. Add governor ramp-up (short bursts may finish before the frequency rises) and thermal throttling (late iterations run slower than early ones), and any measurement that does not control priority, cpuset, charging state and temperature is noise. This is precisely what Macrobenchmark's device setup exists to control.
+**A.** Scheduling state and thermals differ. Background niceness lowers scheduling priority but does not itself select a cpuset; system task profiles may separately restrict CPUs. Frequency/boost policy, actual core placement and heat can all change across runs. Record them in Perfetto, run the app foreground, stabilize the device, and report the benchmark's compilation/process conditions rather than assuming a “little-core” cause.
 
 **Q11 · Why does an app update kill the running process, and what breaks because of it?**
-**A.** The running process has the *old* APK's dex and resources mapped; leaving it alive after the file is replaced yields class-not-found and missing-resource failures. So `PackageManagerService` kills every process of the package on update. What breaks is anything that assumed continuity: in-memory state, a running `Service` with a foreground notification, pending `Handler` work, and any open file descriptor to the old APK. It is the third independent reason (with `lmkd` kills and the freezer) that your process may vanish without an exception.
+**A.** The process has old code/resources and in-memory package state. Even if old mapped files remain readable, continuing would mix two installed versions, so PackageManager kills the package and the next component starts against the new set. In-memory state, services and pending work disappear without `onDestroy`; durable state and idempotent restart behavior are required.
 
 **Q12 · An exported bound service in your app is being used by another app you did not authorise. What went wrong and how do you fix it?**
 **A.** The service was exported without a caller check. Binder *offers* the caller's UID, but nothing enforces that you look at it. Fix by declaring a `signature`-level permission and calling `checkCallingPermission()` in every method, verifying the calling package set with `getPackagesForUid()`, and only then using `clearCallingIdentity()`/`restoreCallingIdentity()` around your own privileged work — in that order. Clearing the identity before authorising is how you build a confused deputy that lends your permissions to every app on the device.
 
 **Q13 · Why did Android move from file paths to `content://` URIs for shared data?**
-**A.** A path implies ambient authority over everything reachable from it and cannot express "this file, for this app, revocably". A URI carries an authority, a document identity and a **grant** the system checks on every open, works across user profiles and cloud document providers that have no path at all, and can be revoked. Scoped storage plus FUSE/MediaProvider then made that the only route to other apps' media, which also closed the "one permission reads everyone's photos" hole that the old `/sdcard` model left open.
+**A.** A path cannot itself express “this document, for this app, revocably.” A content URI identifies provider-owned content and can be paired with a scoped grant, works across profiles/cloud providers and can be revoked. Scoped storage routes shared media through MediaStore permissions/policy and arbitrary documents through SAF/grants; direct-path exceptions do not restore the old ambient `/sdcard` authority model.
 
 **Q14 · How would you determine which garbage collector is actually running on a user's device — and why is the question not silly?**
 **A.** Read `logcat -s art`: the GC lines name the collector and the cause. It is not silly because ART ships as a **Mainline module**, so the collector follows the ART module version rather than the platform release — Concurrent Copying has been the default since Android 8, generational since Android 10, and a **Generational Concurrent Mark-Compact** collector arrived in Android 16 QPR2. Any statement of the form "Android *N* uses collector *X*" is now only approximately true.
@@ -1983,17 +2015,17 @@ classDiagram
 
 ## ✅ Best practices checklist
 
-- 🔴 Treat every framework manager call as potential IPC into `system_server`; never put one in `onBindViewHolder`, `onDraw`, or a per-frame loop.
+- 🔴 Treat an uncached framework manager call as potential IPC until verified; do not issue synchronous remote queries from `onBindViewHolder`, `onDraw`, or a per-frame loop.
 - 🔴 Keep `Bundle`/`onSaveInstanceState` payloads to identifiers, scroll positions and small primitives — never bitmaps, lists of `Parcelable`s, or nested state graphs.
-- 🔴 Handle `DeadObjectException` and `linkToDeath` on every bound-service client; a remote process dying is normal, not exceptional.
-- 🔴 Check the caller in every exported component (`checkCallingPermission`, `getCallingUid`, `getPackagesForUid`) **before** any `clearCallingIdentity()`, and always restore it in a `finally`.
+- 🔴 For remote bound services where reconnection matters, handle `DeadObjectException` and use `linkToDeath`/service callbacks; local binders and one-shot calls need different handling.
+- 🔴 Protect exported components with manifest/API-specific permissions; inside exported Binder methods, validate the incoming UID/permission **before** `clearCallingIdentity()`, and restore in `finally`.
 - 🔴 Design for process death: `SavedStateHandle`/`rememberSaveable` for UI state, durable storage for anything the user authored, and no reliance on statics surviving.
-- 🔴 Never retain a dispatched `MotionEvent`, `Message` or `Parcel` — they are pooled and recycled after dispatch.
+- 🔴 Never retain a framework-dispatched `MotionEvent`, or read a `Message`/`Parcel` after it has been recycled; copy/obtain your own instance when ownership must outlive dispatch.
 - 🔴 Release wakelocks in `finally`, always with a timeout, and prefer `WorkManager` constraints to holding one at all.
 - 🔴 Use `FileProvider` + a URI grant to share files; passing a `file://` URI throws, and reconstructing a path from a `content://` URI is wrong even when it appears to work.
 - 🔴 Do not use hidden APIs or reflection into `frameworks/base`; non-SDK restrictions will break it and the platform owes you nothing.
 - 🟠 Ship a Baseline Profile for startup and your top scroll path, and regenerate it when those paths change materially.
-- 🟠 State the `CompilationMode` alongside every startup measurement, and reset device compilation state (`cmd package compile --reset`) before a benchmark run.
+- 🟠 State `CompilationMode` with every startup result and let Macrobenchmark establish it; manual `pm compile --reset` restores install-like state and may reapply supplied/cloud profiles.
 - 🟠 Measure memory as PSS with the native, graphics and code lines — not as Java heap alone — and classify field restarts with `ApplicationExitInfo`.
 - 🟠 Attribute jank per stage (`gfxinfo framestats`, Perfetto Frame Timeline) before changing any UI code; the main thread is only one of four suspects.
 - 🟠 Keep individual main-thread messages to a few milliseconds; use coroutines for offloading rather than `Handler.post {}` as a reflex.
