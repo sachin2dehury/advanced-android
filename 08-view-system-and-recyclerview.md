@@ -21,75 +21,32 @@ Choreographer --> traversal
 
 **In one line:** The View system is a retained tree that measures, lays out, and draws on the main thread through ViewRootImpl and Choreographer.
 
-### The problem it solves
-- Most production apps still contain View-based screens, RecyclerViews, XML, WebView, or hybrid migration seams.
-- The View system exposes low-level measurement, drawing, input, and recycling costs that Compose intentionally abstracts.
-- Understanding this topic lets you maintain legacy code and migrate without performance regressions.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Views and holders are retained/recycled instead of constantly allocated. |
-| Frame deadline | Measure/layout/draw/bind must finish inside the vsync budget. |
-| Process lifecycle | View state must save/restore through hierarchy state and owners. |
-| Security sandbox | WebView, URI loading, and accessibility expose user/data boundaries. |
-| Fragmentation | AndroidX widgets fix/extend behavior outside platform releases. |
-
 ### 🏗️ How it works internally
 - MeasureSpec packs mode and size into an Int: EXACTLY, AT_MOST, UNSPECIFIED.
 - Nested weighted LinearLayouts and RelativeLayouts can trigger double or cascading measurement; ConstraintLayout flattens hierarchy but solving constraints still costs.
 - requestLayout bubbles layout dirtiness; invalidate redraws pixels; postInvalidate is thread-safe invalidation.
 - Hardware acceleration records display lists in RenderNodes; setLayerType can trade GPU memory for animation speed.
 - ViewStub, merge, and include reduce inflation/hierarchy cost when used deliberately.
-- The main thread owns the mutable View tree; violating thread confinement causes undefined UI behavior.
-- Invalidation and layout requests schedule traversals through ViewRootImpl and Choreographer.
-- Reuse systems are only correct if binding/state reset is complete and immutable snapshots are respected.
 
-### Internal mechanics table
-| Mechanic | Why it matters | Observation |
-|---|---|---|
-| MeasureSpec packs mode and size into | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Nested weighted LinearLayouts and Re | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| requestLayout bubbles layout dirtine | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Hardware acceleration records displa | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| ViewStub, merge, and include reduce  | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
+### MeasureSpec bit-packing and weighted LinearLayout double-measurement trace
+
+`MeasureSpec` encodes both a mode and a size into one 32-bit `Int`: the top 2 bits are the mode (`EXACTLY`=0b10, `AT_MOST`=0b01, `UNSPECIFIED`=0b00) and the lower 30 bits are the pixel size. Parent ViewGroups create MeasureSpecs and pass them to children via `child.measure(widthMeasureSpec, heightMeasureSpec)`.
+
+**Worked trace — `LinearLayout` with two `layout_weight="1"` children, parent is 360 dp wide at 3 density = 1080px:**
+
+1. `LinearLayout.onMeasure` is called with `EXACTLY 1080`.
+2. **First pass (shrink pass):** every child with `layout_weight > 0` and `layout_width = 0dp` is measured with `EXACTLY 0` to claim zero width first. Children without weight are measured normally.
+3. Remaining space = 1080 − 0 − 0 = 1080 px. Each child's share = 1080 × (1/2) = 540 px.
+4. **Second pass (distribution pass):** the two weighted children are measured again, this time with `EXACTLY 540`. This is the double measurement.
+5. If those children are themselves `LinearLayout` with more weighted children, steps 2–4 repeat recursively — measurement cost grows multiplicatively.
+6. `ConstraintLayout` avoids this: it solves constraints algebraically in one pass using a linear constraint solver, so nesting ConstraintLayouts does not multiply traversal depth the way weighted `LinearLayout` nesting does.
+
+**Observation:** open Layout Inspector → Layout → click "Measure counts"; any count > 1 on a subtree node is a double-measure. `Perfetto` with the `ViewRootImpl.performTraversals` track shows total traversal time per frame.
 
 ### Example
 ```kotlin
 override fun onMeasure(w:Int,h:Int){ setMeasuredDimension(resolveSize(idealW,w), resolveSize(idealH,h)) }
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not allocate in hot draw/bind paths.
-- Do not nest RecyclerView inside ScrollView; use one scrolling parent or ConcatAdapter.
-- Do not keep Fragment bindings after onDestroyView.
-- Do not assume generated/codegen libraries are free; check build time and generated equality.
-- Accessibility and RTL are correctness, not polish.
-
-### 🧠 Misconceptions
-- “Views are obsolete.” Hybrid apps and platform widgets make View knowledge necessary.
-- “RecyclerView recycles automatically, so binding bugs are impossible.” Reuse makes stale state more likely if bind is incomplete.
-- “Hardware acceleration makes drawing free.” Display-list recording, invalidation, upload, and overdraw still cost frames.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Mature, debuggable, interoperable | Mutable retained tree can leak and go stale |
-| RecyclerView scales huge lists | Many cache/diff/layout sharp edges |
-| Incremental Compose migration possible | Two UI runtimes complicate lifecycle/theming |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use Views for legacy screens, WebView/Map/camera, and maintained RecyclerViews | Avoid new complex screens in Views when Compose fits |
-| Use RecyclerView/ListAdapter for View lists | Avoid ScrollView-wrapped lists and notifyDataSetChanged reflexes |
-| Use interop as strangler-fig migration | Avoid permanent random mixtures without ownership rules |
-
-### 🔍 How to observe it
-- Layout Inspector for hierarchy and Compose/View boundaries.
-- Perfetto and `dumpsys gfxinfo` for frame deadlines.
-- RecyclerView create/bind counters for reuse health.
-- LeakCanary and Accessibility Scanner for lifecycle/accessibility failures.
 
 ### 📚 References
 - <https://developer.android.com/guide/topics/ui/how-android-draws>
@@ -102,75 +59,49 @@ override fun onMeasure(w:Int,h:Int){ setMeasuredDimension(resolveSize(idealW,w),
 
 **In one line:** Custom Views are contracts with measuring, drawing, state saving, touch dispatch, and accessibility.
 
-### The problem it solves
-- Most production apps still contain View-based screens, RecyclerViews, XML, WebView, or hybrid migration seams.
-- The View system exposes low-level measurement, drawing, input, and recycling costs that Compose intentionally abstracts.
-- Understanding this topic lets you maintain legacy code and migrate without performance regressions.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Views and holders are retained/recycled instead of constantly allocated. |
-| Frame deadline | Measure/layout/draw/bind must finish inside the vsync budget. |
-| Process lifecycle | View state must save/restore through hierarchy state and owners. |
-| Security sandbox | WebView, URI loading, and accessibility expose user/data boundaries. |
-| Fragmentation | AndroidX widgets fix/extend behavior outside platform releases. |
-
 ### 🏗️ How it works internally
 - onMeasure must call setMeasuredDimension; onLayout positions children in ViewGroups; onDraw draws only.
 - Custom attrs live in attrs.xml; obtainStyledAttributes resolves theme/style/XML and must be recycled.
 - View hierarchy saved state requires a stable android:id and BaseSavedState wrapping super state.
 - Touch dispatch goes dispatchTouchEvent down, onInterceptTouchEvent at ViewGroups, then onTouchEvent bubbles up.
 - GestureDetector and ViewConfiguration touch slop prevent accidental gesture theft; ViewCompat accessibility fills semantic gaps.
-- The main thread owns the mutable View tree; violating thread confinement causes undefined UI behavior.
-- Invalidation and layout requests schedule traversals through ViewRootImpl and Choreographer.
-- Reuse systems are only correct if binding/state reset is complete and immutable snapshots are respected.
 
-### Internal mechanics table
-| Mechanic | Why it matters | Observation |
-|---|---|---|
-| onMeasure must call setMeasuredDimen | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Custom attrs live in attrs.xml; obta | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| View hierarchy saved state requires  | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Touch dispatch goes dispatchTouchEve | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| GestureDetector and ViewConfiguratio | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
+### Touch dispatch walkthrough: scroll inside scroll conflict
+
+**Scenario:** a horizontal `RecyclerView` (carousel) is inside a vertical `NestedScrollView`. The user swipes diagonally — which one scrolls?
+
+**Dispatch sequence for `ACTION_DOWN`:**
+1. `NestedScrollView.dispatchTouchEvent` → calls `onInterceptTouchEvent`. Returns `false` for `DOWN` (waits to see direction).
+2. `RecyclerView.dispatchTouchEvent` → calls `RecyclerView.onInterceptTouchEvent`. Returns `false` for `DOWN`.
+3. `RecyclerView.onTouchEvent` receives `DOWN`, saves the pointer start position.
+
+**On `ACTION_MOVE` (horizontal delta > touch slop):**
+4. `NestedScrollView.onInterceptTouchEvent` computes vertical delta < touch slop → returns `false`.
+5. `RecyclerView.onInterceptTouchEvent` computes horizontal delta > touch slop → calls `parent.requestDisallowInterceptTouchEvent(true)`. This sets a flag on every ancestor so their `onInterceptTouchEvent` is skipped for the remainder of this gesture.
+6. `RecyclerView` now owns the gesture and scrolls horizontally.
+
+**On `ACTION_MOVE` (vertical delta > touch slop, before horizontal slop crossed):**
+4. `NestedScrollView.onInterceptTouchEvent` computes vertical delta > slop → returns `true`. `NestedScrollView` steals the event stream; `RecyclerView` receives a synthetic `ACTION_CANCEL`.
+5. `NestedScrollView.onTouchEvent` scrolls vertically.
+
+**`requestDisallowInterceptTouchEvent` is the escape hatch:** when `RecyclerView` calls it, every ancestor sets an internal `FLAG_DISALLOW_INTERCEPT` bit. This bit is cleared on `ACTION_UP` or `ACTION_CANCEL`, resetting the chain for the next gesture.
+
+```kotlin
+// Child custom view that needs to own horizontal swipe inside a vertical parent:
+override fun onTouchEvent(e: MotionEvent): Boolean {
+    when (e.actionMasked) {
+        MotionEvent.ACTION_DOWN -> parent.requestDisallowInterceptTouchEvent(true)
+        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+            parent.requestDisallowInterceptTouchEvent(false)
+    }
+    return gestureDetector.onTouchEvent(e)
+}
+```
 
 ### Example
 ```kotlin
 override fun onTouchEvent(e: MotionEvent): Boolean { if(e.action==ACTION_DOWN) parent.requestDisallowInterceptTouchEvent(true); return true }
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not allocate in hot draw/bind paths.
-- Do not nest RecyclerView inside ScrollView; use one scrolling parent or ConcatAdapter.
-- Do not keep Fragment bindings after onDestroyView.
-- Do not assume generated/codegen libraries are free; check build time and generated equality.
-- Accessibility and RTL are correctness, not polish.
-
-### 🧠 Misconceptions
-- “Views are obsolete.” Hybrid apps and platform widgets make View knowledge necessary.
-- “RecyclerView recycles automatically, so binding bugs are impossible.” Reuse makes stale state more likely if bind is incomplete.
-- “Hardware acceleration makes drawing free.” Display-list recording, invalidation, upload, and overdraw still cost frames.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Mature, debuggable, interoperable | Mutable retained tree can leak and go stale |
-| RecyclerView scales huge lists | Many cache/diff/layout sharp edges |
-| Incremental Compose migration possible | Two UI runtimes complicate lifecycle/theming |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use Views for legacy screens, WebView/Map/camera, and maintained RecyclerViews | Avoid new complex screens in Views when Compose fits |
-| Use RecyclerView/ListAdapter for View lists | Avoid ScrollView-wrapped lists and notifyDataSetChanged reflexes |
-| Use interop as strangler-fig migration | Avoid permanent random mixtures without ownership rules |
-
-### 🔍 How to observe it
-- Layout Inspector for hierarchy and Compose/View boundaries.
-- Perfetto and `dumpsys gfxinfo` for frame deadlines.
-- RecyclerView create/bind counters for reuse health.
-- LeakCanary and Accessibility Scanner for lifecycle/accessibility failures.
 
 ### 📚 References
 - <https://developer.android.com/develop/ui/views/layout/custom-views/custom-drawing>
@@ -183,75 +114,52 @@ override fun onTouchEvent(e: MotionEvent): Boolean { if(e.action==ACTION_DOWN) p
 
 **In one line:** Binding evolved from unsafe runtime lookup to generated type safety to declarative state.
 
-### The problem it solves
-- Most production apps still contain View-based screens, RecyclerViews, XML, WebView, or hybrid migration seams.
-- The View system exposes low-level measurement, drawing, input, and recycling costs that Compose intentionally abstracts.
-- Understanding this topic lets you maintain legacy code and migrate without performance regressions.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Views and holders are retained/recycled instead of constantly allocated. |
-| Frame deadline | Measure/layout/draw/bind must finish inside the vsync budget. |
-| Process lifecycle | View state must save/restore through hierarchy state and owners. |
-| Security sandbox | WebView, URI loading, and accessibility expose user/data boundaries. |
-| Fragmentation | AndroidX widgets fix/extend behavior outside platform releases. |
-
 ### 🏗️ How it works internally
 - findViewById solved ID lookup but caused casts, nulls, and boilerplate.
 - View Binding generates *Binding classes, handles include/merge, and is the recommended View-era default.
 - Fragment binding leak pattern: keep _binding nullable and clear it in onDestroyView.
 - 🔵 Data Binding uses <layout>, expressions, BindingAdapter, two-way binding; Google now generally discourages new use due to KAPT build cost, opaque errors, and logic in XML.
 - 🔴 Kotlin synthetics are removed; Compose removes lookup by making UI a function of state.
-- The main thread owns the mutable View tree; violating thread confinement causes undefined UI behavior.
-- Invalidation and layout requests schedule traversals through ViewRootImpl and Choreographer.
-- Reuse systems are only correct if binding/state reset is complete and immutable snapshots are respected.
 
-### Internal mechanics table
-| Mechanic | Why it matters | Observation |
-|---|---|---|
-| findViewById solved ID lookup but ca | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| View Binding generates *Binding clas | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Fragment binding leak pattern | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Data Binding uses <layout>, expressi | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Kotlin synthetics are removed/deprec | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
+### ViewBinding leak: broken → fixed
+
+Fragment views are destroyed before the Fragment itself when the Fragment goes on the back stack. Holding the binding past `onDestroyView` keeps a reference to the destroyed view tree, preventing GC.
+
+```kotlin
+// ❌ Broken — binding outlives the view
+class ItemFragment : Fragment(R.layout.fragment_item) {
+    private lateinit var binding: FragmentItemBinding  // strong reference, never cleared
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        binding = FragmentItemBinding.bind(view)
+        binding.title.text = "Hello"
+    }
+    // No onDestroyView — binding keeps view tree alive until Fragment is destroyed
+}
+
+// ✅ Fixed — binding cleared in onDestroyView
+class ItemFragment : Fragment(R.layout.fragment_item) {
+    private var _binding: FragmentItemBinding? = null
+    private val binding get() = checkNotNull(_binding)
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        _binding = FragmentItemBinding.bind(view)
+        binding.title.text = "Hello"
+    }
+
+    override fun onDestroyView() {
+        _binding = null   // ← releases view tree; Fragment object itself lives on
+        super.onDestroyView()
+    }
+}
+```
+
+**Why this matters:** LeakCanary will report `FragmentItemBinding → TextView → Context` as a leak after back-stack navigation. The root cause is `_binding` (or any view reference) captured in a property that outlives `onDestroyView`.
 
 ### Example
 ```kotlin
 private var _binding: ScreenBinding? = null; override fun onDestroyView(){ _binding=null; super.onDestroyView() }
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not allocate in hot draw/bind paths.
-- Do not nest RecyclerView inside ScrollView; use one scrolling parent or ConcatAdapter.
-- Do not keep Fragment bindings after onDestroyView.
-- Do not assume generated/codegen libraries are free; check build time and generated equality.
-- Accessibility and RTL are correctness, not polish.
-
-### 🧠 Misconceptions
-- “Views are obsolete.” Hybrid apps and platform widgets make View knowledge necessary.
-- “RecyclerView recycles automatically, so binding bugs are impossible.” Reuse makes stale state more likely if bind is incomplete.
-- “Hardware acceleration makes drawing free.” Display-list recording, invalidation, upload, and overdraw still cost frames.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Mature, debuggable, interoperable | Mutable retained tree can leak and go stale |
-| RecyclerView scales huge lists | Many cache/diff/layout sharp edges |
-| Incremental Compose migration possible | Two UI runtimes complicate lifecycle/theming |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use Views for legacy screens, WebView/Map/camera, and maintained RecyclerViews | Avoid new complex screens in Views when Compose fits |
-| Use RecyclerView/ListAdapter for View lists | Avoid ScrollView-wrapped lists and notifyDataSetChanged reflexes |
-| Use interop as strangler-fig migration | Avoid permanent random mixtures without ownership rules |
-
-### 🔍 How to observe it
-- Layout Inspector for hierarchy and Compose/View boundaries.
-- Perfetto and `dumpsys gfxinfo` for frame deadlines.
-- RecyclerView create/bind counters for reuse health.
-- LeakCanary and Accessibility Scanner for lifecycle/accessibility failures.
 
 ### 📚 References
 - <https://developer.android.com/topic/libraries/view-binding>
@@ -264,75 +172,61 @@ private var _binding: ScreenBinding? = null; override fun onDestroyView(){ _bind
 
 **In one line:** RecyclerView separates Adapter, LayoutManager, Recycler, pool, animator, and decorations to scroll huge lists.
 
-### The problem it solves
-- Most production apps still contain View-based screens, RecyclerViews, XML, WebView, or hybrid migration seams.
-- The View system exposes low-level measurement, drawing, input, and recycling costs that Compose intentionally abstracts.
-- Understanding this topic lets you maintain legacy code and migrate without performance regressions.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Views and holders are retained/recycled instead of constantly allocated. |
-| Frame deadline | Measure/layout/draw/bind must finish inside the vsync budget. |
-| Process lifecycle | View state must save/restore through hierarchy state and owners. |
-| Security sandbox | WebView, URI loading, and accessibility expose user/data boundaries. |
-| Fragmentation | AndroidX widgets fix/extend behavior outside platform releases. |
-
 ### 🏗️ How it works internally
 - Architecture: Adapter ↔ LayoutManager ↔ ItemAnimator ↔ Recycler ↔ RecycledViewPool ↔ ItemDecoration.
 - Four-level cache: attached/changed scrap, mCachedViews default 2 position-keyed no rebind, ViewCacheExtension, RecycledViewPool type-keyed requires rebind.
 - onCreateViewHolder inflates rarely; onBindViewHolder must fully reset state; payloads enable partial bind.
 - Stable IDs, item view types, setHasFixedSize, setItemViewCacheSize, GapWorker prefetch, and setInitialPrefetchItemCount tune reuse.
 - DiffUtil uses Myers diff; areItemsTheSame is identity, areContentsTheSame visual equality, getChangePayload partial updates; mutating lists in place breaks diffs.
-- The main thread owns the mutable View tree; violating thread confinement causes undefined UI behavior.
-- Invalidation and layout requests schedule traversals through ViewRootImpl and Choreographer.
-- Reuse systems are only correct if binding/state reset is complete and immutable snapshots are respected.
 
-### Internal mechanics table
-| Mechanic | Why it matters | Observation |
-|---|---|---|
-| Architecture | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Four-level cache | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| onCreateViewHolder inflates rarely;  | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Stable IDs, item view types, setHasF | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| DiffUtil uses Myers diff; areItemsTh | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
+### RecyclerView item cache trace: one item scrolling off and back
+
+**Setup:** `LinearLayoutManager`, vertical scroll, 20 items visible. User scrolls item at position 5 off the top.
+
+1. **LayoutManager asks Recycler for position 5's holder** during pre-layout. It's in `mAttachedScrap` (still attached while layout is happening). No rebind needed.
+2. **After layout completes**, position 5 is now off screen. `Recycler.recycleViewHolderInternal` checks `mCachedViews`.
+3. `mCachedViews` has capacity 2 (default). If below capacity, the holder is added with its **position** as the key. **`onBindViewHolder` is NOT called** when later retrieved by the same position.
+4. **User scrolls back.** `LayoutManager` requests position 5. Recycler finds it in `mCachedViews[position=5]`. Returns it directly — **`onBindViewHolder` does NOT run**. This is the no-rebind fast path.
+5. If the user had scrolled further and pushed position 5 out of `mCachedViews` (eviction happens FIFO), the holder moves to `RecycledViewPool` keyed by **`viewType`**. Any pooled holder from the same type can be returned. **`onBindViewHolder` MUST run.**
+6. If the pool is empty, `onCreateViewHolder` inflates a new holder.
+
+| Cache tier | Key | `onBind`? | Notes |
+|---|---|---|---|
+| attached/changed scrap | holder reference | no | In-layout predictive animation |
+| `mCachedViews` (size 2) | position | no | Recently offscreen; exact position match |
+| `ViewCacheExtension` | app-defined | app-defined | Rare specialist use |
+| `RecycledViewPool` | viewType | **yes** | Cross-list sharing; must rebind |
+
+**Diagnostic:** enable `RecyclerView.setDebugAssertionsEnabled(true)` in debug builds; add a counter in `onBindViewHolder` — if it fires for items that never left the screen, check for redundant `notifyDataSetChanged` calls.
+
+### DiffUtil in-place mutation bug: broken → fixed
+
+```kotlin
+data class Item(val id: Long, var name: String)  // ← mutable field
+
+// ❌ Broken — mutating the existing list item before submitting
+val items = currentList.toMutableList()
+items[3] = items[3].copy()           // still the same object in the old snapshot
+items[3].name = "Updated"            // mutates the object in BOTH old and new snapshots
+adapter.submitList(items)
+// DiffUtil sees: areContentsTheSame(old[3], new[3]) → old[3] and new[3] ARE THE SAME OBJECT
+// → returns true → no update dispatched → row 3 stays stale on screen
+
+// ✅ Fixed — immutable item, new list, new object
+data class Item(val id: Long, val name: String)  // ← immutable
+
+val newItems = currentList.map { if (it.id == targetId) it.copy(name = "Updated") else it }
+adapter.submitList(newItems)
+// DiffUtil: areItemsTheSame(id == id) → true; areContentsTheSame("Old" != "Updated") → false
+// → dispatches notifyItemChanged for position 3 → row updates correctly
+```
+
+**Root cause:** `DiffUtil` compares the object references (and their state) captured at the moment `submitList` calls the background diff. If you mutate the original item object, both the "old snapshot" reference and the "new list" reference point to the same mutated object, so `areContentsTheSame` always sees identical state.
 
 ### Example
 ```kotlin
 class A: ListAdapter<Row,VH>(DIFF){ override fun onBindViewHolder(h:VH,p:Int,payloads:MutableList<Any>){ if(payloads.isEmpty()) h.bind(getItem(p)) else h.bindPayload(payloads) } }
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not allocate in hot draw/bind paths.
-- Do not nest RecyclerView inside ScrollView; use one scrolling parent or ConcatAdapter.
-- Do not keep Fragment bindings after onDestroyView.
-- Do not assume generated/codegen libraries are free; check build time and generated equality.
-- Accessibility and RTL are correctness, not polish.
-
-### 🧠 Misconceptions
-- “Views are obsolete.” Hybrid apps and platform widgets make View knowledge necessary.
-- “RecyclerView recycles automatically, so binding bugs are impossible.” Reuse makes stale state more likely if bind is incomplete.
-- “Hardware acceleration makes drawing free.” Display-list recording, invalidation, upload, and overdraw still cost frames.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Mature, debuggable, interoperable | Mutable retained tree can leak and go stale |
-| RecyclerView scales huge lists | Many cache/diff/layout sharp edges |
-| Incremental Compose migration possible | Two UI runtimes complicate lifecycle/theming |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use Views for legacy screens, WebView/Map/camera, and maintained RecyclerViews | Avoid new complex screens in Views when Compose fits |
-| Use RecyclerView/ListAdapter for View lists | Avoid ScrollView-wrapped lists and notifyDataSetChanged reflexes |
-| Use interop as strangler-fig migration | Avoid permanent random mixtures without ownership rules |
-
-### 🔍 How to observe it
-- Layout Inspector for hierarchy and Compose/View boundaries.
-- Perfetto and `dumpsys gfxinfo` for frame deadlines.
-- RecyclerView create/bind counters for reuse health.
-- LeakCanary and Accessibility Scanner for lifecycle/accessibility failures.
 
 ### 📚 References
 - <https://developer.android.com/reference/androidx/recyclerview/widget/DiffUtil>
@@ -345,75 +239,17 @@ class A: ListAdapter<Row,VH>(DIFF){ override fun onBindViewHolder(h:VH,p:Int,pay
 
 **In one line:** Epoxy gave View apps declarative models, generated adapters, diffing, heterogeneous lists, and carousels before Compose.
 
-### The problem it solves
-- Most production apps still contain View-based screens, RecyclerViews, XML, WebView, or hybrid migration seams.
-- The View system exposes low-level measurement, drawing, input, and recycling costs that Compose intentionally abstracts.
-- Understanding this topic lets you maintain legacy code and migrate without performance regressions.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Views and holders are retained/recycled instead of constantly allocated. |
-| Frame deadline | Measure/layout/draw/bind must finish inside the vsync budget. |
-| Process lifecycle | View state must save/restore through hierarchy state and owners. |
-| Security sandbox | WebView, URI loading, and accessibility expose user/data boundaries. |
-| Fragmentation | AndroidX widgets fix/extend behavior outside platform releases. |
-
 ### 🏗️ How it works internally
 - EpoxyController.buildModels declares row models; @EpoxyModelClass/codegen creates typed models and equality.
 - EpoxyRecyclerView is RecyclerView underneath, so pools, nested carousel prefetch, and bind costs still matter.
 - KSP is recommended by Epoxy docs over KAPT, but any codegen adds build surface.
 - 2026 verdict: maintain existing Epoxy-heavy codebases; prefer Compose lazy lists for new Compose-first UI.
 - Web verification: GitHub project remains available with activity, but it is no longer the center of modern Android UI guidance.
-- The main thread owns the mutable View tree; violating thread confinement causes undefined UI behavior.
-- Invalidation and layout requests schedule traversals through ViewRootImpl and Choreographer.
-- Reuse systems are only correct if binding/state reset is complete and immutable snapshots are respected.
-
-### Internal mechanics table
-| Mechanic | Why it matters | Observation |
-|---|---|---|
-| EpoxyController.buildModels declares | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| EpoxyRecyclerView is RecyclerView un | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| KSP is recommended by Epoxy docs ove | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| 2026 verdict | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Web verification | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
 
 ### Example
 ```kotlin
 class C: EpoxyController(){ override fun buildModels(){ loadingRow { id("loading") } } }
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not allocate in hot draw/bind paths.
-- Do not nest RecyclerView inside ScrollView; use one scrolling parent or ConcatAdapter.
-- Do not keep Fragment bindings after onDestroyView.
-- Do not assume generated/codegen libraries are free; check build time and generated equality.
-- Accessibility and RTL are correctness, not polish.
-
-### 🧠 Misconceptions
-- “Views are obsolete.” Hybrid apps and platform widgets make View knowledge necessary.
-- “RecyclerView recycles automatically, so binding bugs are impossible.” Reuse makes stale state more likely if bind is incomplete.
-- “Hardware acceleration makes drawing free.” Display-list recording, invalidation, upload, and overdraw still cost frames.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Mature, debuggable, interoperable | Mutable retained tree can leak and go stale |
-| RecyclerView scales huge lists | Many cache/diff/layout sharp edges |
-| Incremental Compose migration possible | Two UI runtimes complicate lifecycle/theming |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use Views for legacy screens, WebView/Map/camera, and maintained RecyclerViews | Avoid new complex screens in Views when Compose fits |
-| Use RecyclerView/ListAdapter for View lists | Avoid ScrollView-wrapped lists and notifyDataSetChanged reflexes |
-| Use interop as strangler-fig migration | Avoid permanent random mixtures without ownership rules |
-
-### 🔍 How to observe it
-- Layout Inspector for hierarchy and Compose/View boundaries.
-- Perfetto and `dumpsys gfxinfo` for frame deadlines.
-- RecyclerView create/bind counters for reuse health.
-- LeakCanary and Accessibility Scanner for lifecycle/accessibility failures.
 
 ### 📚 References
 - <https://github.com/airbnb/epoxy>
@@ -426,75 +262,17 @@ class C: EpoxyController(){ override fun buildModels(){ loadingRow { id("loading
 
 **In one line:** Lottie renders Bodymovin JSON from After Effects as runtime vector animation in Views and Compose.
 
-### The problem it solves
-- Most production apps still contain View-based screens, RecyclerViews, XML, WebView, or hybrid migration seams.
-- The View system exposes low-level measurement, drawing, input, and recycling costs that Compose intentionally abstracts.
-- Understanding this topic lets you maintain legacy code and migrate without performance regressions.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Views and holders are retained/recycled instead of constantly allocated. |
-| Frame deadline | Measure/layout/draw/bind must finish inside the vsync budget. |
-| Process lifecycle | View state must save/restore through hierarchy state and owners. |
-| Security sandbox | WebView, URI loading, and accessibility expose user/data boundaries. |
-| Fragmentation | AndroidX widgets fix/extend behavior outside platform releases. |
-
 ### 🏗️ How it works internally
 - Internals: parses composition JSON into layers, shapes, masks, keyframes, images, then renders Canvas operations.
 - LottieAnimationView is View API; LottieAnimation/rememberLottieComposition is Compose API.
 - Caching compositions avoids parse work; large JSON, many paths/layers, merge paths, masks, images, and software layers can jank.
 - Prefer AnimatedVectorDrawable for small icon morphs and Compose/View property animations for simple UI motion.
 - Memory review includes JSON size, image assets, layer count, and repeated looping cost.
-- The main thread owns the mutable View tree; violating thread confinement causes undefined UI behavior.
-- Invalidation and layout requests schedule traversals through ViewRootImpl and Choreographer.
-- Reuse systems are only correct if binding/state reset is complete and immutable snapshots are respected.
-
-### Internal mechanics table
-| Mechanic | Why it matters | Observation |
-|---|---|---|
-| Internals | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| LottieAnimationView is View API; Lot | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Caching compositions avoids parse wo | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Prefer AnimatedVectorDrawable for sm | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Memory review includes JSON size, im | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
 
 ### Example
 ```kotlin
 val comp by rememberLottieComposition(LottieCompositionSpec.RawRes(R.raw.success)); LottieAnimation(comp)
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not allocate in hot draw/bind paths.
-- Do not nest RecyclerView inside ScrollView; use one scrolling parent or ConcatAdapter.
-- Do not keep Fragment bindings after onDestroyView.
-- Do not assume generated/codegen libraries are free; check build time and generated equality.
-- Accessibility and RTL are correctness, not polish.
-
-### 🧠 Misconceptions
-- “Views are obsolete.” Hybrid apps and platform widgets make View knowledge necessary.
-- “RecyclerView recycles automatically, so binding bugs are impossible.” Reuse makes stale state more likely if bind is incomplete.
-- “Hardware acceleration makes drawing free.” Display-list recording, invalidation, upload, and overdraw still cost frames.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Mature, debuggable, interoperable | Mutable retained tree can leak and go stale |
-| RecyclerView scales huge lists | Many cache/diff/layout sharp edges |
-| Incremental Compose migration possible | Two UI runtimes complicate lifecycle/theming |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use Views for legacy screens, WebView/Map/camera, and maintained RecyclerViews | Avoid new complex screens in Views when Compose fits |
-| Use RecyclerView/ListAdapter for View lists | Avoid ScrollView-wrapped lists and notifyDataSetChanged reflexes |
-| Use interop as strangler-fig migration | Avoid permanent random mixtures without ownership rules |
-
-### 🔍 How to observe it
-- Layout Inspector for hierarchy and Compose/View boundaries.
-- Perfetto and `dumpsys gfxinfo` for frame deadlines.
-- RecyclerView create/bind counters for reuse health.
-- LeakCanary and Accessibility Scanner for lifecycle/accessibility failures.
 
 ### 📚 References
 - <https://github.com/airbnb/lottie-android>
@@ -507,75 +285,71 @@ val comp by rememberLottieComposition(LottieCompositionSpec.RawRes(R.raw.success
 
 **In one line:** ViewPager2, MotionLayout, CoordinatorLayout, Snackbar/Toast, SwipeRefreshLayout, and WebView are common migration boundaries.
 
-### The problem it solves
-- Most production apps still contain View-based screens, RecyclerViews, XML, WebView, or hybrid migration seams.
-- The View system exposes low-level measurement, drawing, input, and recycling costs that Compose intentionally abstracts.
-- Understanding this topic lets you maintain legacy code and migrate without performance regressions.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Views and holders are retained/recycled instead of constantly allocated. |
-| Frame deadline | Measure/layout/draw/bind must finish inside the vsync budget. |
-| Process lifecycle | View state must save/restore through hierarchy state and owners. |
-| Security sandbox | WebView, URI loading, and accessibility expose user/data boundaries. |
-| Fragmentation | AndroidX widgets fix/extend behavior outside platform releases. |
-
 ### 🏗️ How it works internally
 - ViewPager2 is built on RecyclerView; ViewPager is historical.
 - MotionLayout is ConstraintLayout plus progress/keyframes; great for complex View motion but not simple fades.
 - CoordinatorLayout Behavior and AppBarLayout coordinate nested scrolling; powerful and opaque.
 - Snackbar is in-app/actionable; Toast is restricted on API 30+ and not for critical state.
 - WebView is Chromium in your app: process/security/evaluateJavascript/WebViewAssetLoader/Safe Browsing matter.
-- The main thread owns the mutable View tree; violating thread confinement causes undefined UI behavior.
-- Invalidation and layout requests schedule traversals through ViewRootImpl and Choreographer.
-- Reuse systems are only correct if binding/state reset is complete and immutable snapshots are respected.
 
-### Internal mechanics table
-| Mechanic | Why it matters | Observation |
-|---|---|---|
-| ViewPager2 is built on RecyclerView; | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| MotionLayout is ConstraintLayout plu | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| CoordinatorLayout Behavior and AppBa | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Snackbar is in-app/actionable; Toast | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| WebView is Chromium in your app | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
+### ViewStub and ConstraintLayout flattening: before/after
+
+**Problem:** an error state in a list item is always inflated even when hidden, and a nested `LinearLayout` inside `RelativeLayout` doubles measure passes.
+
+```xml
+<!-- ❌ Before: always inflates error view; nested layout causes extra measure pass -->
+<RelativeLayout ...>
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+        <ImageView android:id="@+id/icon" ... />
+        <TextView android:id="@+id/title" ... />
+    </LinearLayout>
+    <TextView
+        android:id="@+id/error"
+        android:visibility="gone"     <!-- inflated but hidden: still costs inflate time -->
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_below="@id/title" />
+</RelativeLayout>
+
+<!-- ✅ After: flat ConstraintLayout; ViewStub defers error inflation -->
+<androidx.constraintlayout.widget.ConstraintLayout ...>
+    <ImageView
+        android:id="@+id/icon"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" ... />
+    <TextView
+        android:id="@+id/title"
+        app:layout_constraintStart_toEndOf="@id/icon"
+        app:layout_constraintTop_toTopOf="parent" ... />
+    <ViewStub
+        android:id="@+id/error_stub"
+        android:layout="@layout/item_error_state"
+        app:layout_constraintTop_toBottomOf="@id/title"
+        app:layout_constraintStart_toStartOf="parent" ... />
+</androidx.constraintlayout.widget.ConstraintLayout>
+```
+
+```kotlin
+// Inflate ViewStub only when error state is actually needed
+binding.errorStub.setOnInflateListener { _, inflated ->
+    val errorView = ItemErrorStateBinding.bind(inflated)
+    errorView.message.text = "Failed to load"
+}
+binding.errorStub.inflate()   // called only on error; zero cost on happy path
+```
+
+**Hierarchy depth before:** `RelativeLayout` → `LinearLayout` → `ImageView` + `TextView` + `TextView` (3 levels, double-measure on `LinearLayout` because `RelativeLayout` measures twice).  
+**Hierarchy depth after:** `ConstraintLayout` → `ImageView` + `TextView` + stub placeholder (2 levels, single-pass constraint solve, error view never allocated on happy path).
+
+**Observation:** use Layout Inspector → "View count" and "Measure count" tabs; Perfetto `View.measure` trace events show measure count per traversal.
 
 ### Example
 ```kotlin
 webView.settings.javaScriptEnabled = false; WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not allocate in hot draw/bind paths.
-- Do not nest RecyclerView inside ScrollView; use one scrolling parent or ConcatAdapter.
-- Do not keep Fragment bindings after onDestroyView.
-- Do not assume generated/codegen libraries are free; check build time and generated equality.
-- Accessibility and RTL are correctness, not polish.
-
-### 🧠 Misconceptions
-- “Views are obsolete.” Hybrid apps and platform widgets make View knowledge necessary.
-- “RecyclerView recycles automatically, so binding bugs are impossible.” Reuse makes stale state more likely if bind is incomplete.
-- “Hardware acceleration makes drawing free.” Display-list recording, invalidation, upload, and overdraw still cost frames.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Mature, debuggable, interoperable | Mutable retained tree can leak and go stale |
-| RecyclerView scales huge lists | Many cache/diff/layout sharp edges |
-| Incremental Compose migration possible | Two UI runtimes complicate lifecycle/theming |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use Views for legacy screens, WebView/Map/camera, and maintained RecyclerViews | Avoid new complex screens in Views when Compose fits |
-| Use RecyclerView/ListAdapter for View lists | Avoid ScrollView-wrapped lists and notifyDataSetChanged reflexes |
-| Use interop as strangler-fig migration | Avoid permanent random mixtures without ownership rules |
-
-### 🔍 How to observe it
-- Layout Inspector for hierarchy and Compose/View boundaries.
-- Perfetto and `dumpsys gfxinfo` for frame deadlines.
-- RecyclerView create/bind counters for reuse health.
-- LeakCanary and Accessibility Scanner for lifecycle/accessibility failures.
 
 ### 📚 References
 - <https://developer.android.com/develop/ui/views/animations/motionlayout>
@@ -588,75 +362,17 @@ webView.settings.javaScriptEnabled = false; WebView.setWebContentsDebuggingEnabl
 
 **In one line:** Interop is the strangler-fig migration layer: ComposeView in XML, AndroidView in Compose, and explicit disposal/theming.
 
-### The problem it solves
-- Most production apps still contain View-based screens, RecyclerViews, XML, WebView, or hybrid migration seams.
-- The View system exposes low-level measurement, drawing, input, and recycling costs that Compose intentionally abstracts.
-- Understanding this topic lets you maintain legacy code and migrate without performance regressions.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Views and holders are retained/recycled instead of constantly allocated. |
-| Frame deadline | Measure/layout/draw/bind must finish inside the vsync budget. |
-| Process lifecycle | View state must save/restore through hierarchy state and owners. |
-| Security sandbox | WebView, URI loading, and accessibility expose user/data boundaries. |
-| Fragmentation | AndroidX widgets fix/extend behavior outside platform releases. |
-
 ### 🏗️ How it works internally
 - ComposeView hosts Compose in View trees; set ViewCompositionStrategy, especially in Fragments/RecyclerView.
 - AndroidView hosts Views in Compose; factory creates once, update handles recomposition.
 - Theming bridge from MDC/AppCompat to Compose Material is approximate; verify typography, color, insets, ripples.
 - Migration order: stabilize ViewModel/Flow state, replace leaf widgets/rows, migrate screen body, then navigation.
 - Cross-link: 04-compose-internals-and-state.md for composition, state, and recomposition internals.
-- The main thread owns the mutable View tree; violating thread confinement causes undefined UI behavior.
-- Invalidation and layout requests schedule traversals through ViewRootImpl and Choreographer.
-- Reuse systems are only correct if binding/state reset is complete and immutable snapshots are respected.
-
-### Internal mechanics table
-| Mechanic | Why it matters | Observation |
-|---|---|---|
-| ComposeView hosts Compose in View tr | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| AndroidView hosts Views in Compose;  | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Theming bridge from MDC/AppCompat to | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Migration order | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
-| Cross-link | Performance/correctness hinge point. | Observe with Layout Inspector, Perfetto, gfxinfo, logs, or accessibility tooling. |
 
 ### Example
 ```kotlin
 composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not allocate in hot draw/bind paths.
-- Do not nest RecyclerView inside ScrollView; use one scrolling parent or ConcatAdapter.
-- Do not keep Fragment bindings after onDestroyView.
-- Do not assume generated/codegen libraries are free; check build time and generated equality.
-- Accessibility and RTL are correctness, not polish.
-
-### 🧠 Misconceptions
-- “Views are obsolete.” Hybrid apps and platform widgets make View knowledge necessary.
-- “RecyclerView recycles automatically, so binding bugs are impossible.” Reuse makes stale state more likely if bind is incomplete.
-- “Hardware acceleration makes drawing free.” Display-list recording, invalidation, upload, and overdraw still cost frames.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Mature, debuggable, interoperable | Mutable retained tree can leak and go stale |
-| RecyclerView scales huge lists | Many cache/diff/layout sharp edges |
-| Incremental Compose migration possible | Two UI runtimes complicate lifecycle/theming |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use Views for legacy screens, WebView/Map/camera, and maintained RecyclerViews | Avoid new complex screens in Views when Compose fits |
-| Use RecyclerView/ListAdapter for View lists | Avoid ScrollView-wrapped lists and notifyDataSetChanged reflexes |
-| Use interop as strangler-fig migration | Avoid permanent random mixtures without ownership rules |
-
-### 🔍 How to observe it
-- Layout Inspector for hierarchy and Compose/View boundaries.
-- Perfetto and `dumpsys gfxinfo` for frame deadlines.
-- RecyclerView create/bind counters for reuse health.
-- LeakCanary and Accessibility Scanner for lifecycle/accessibility failures.
 
 ### 📚 References
 - <https://developer.android.com/develop/ui/compose/migrate/interoperability-apis/compose-in-views>
@@ -699,899 +415,6 @@ Pool --> Shared[shared across nested RecyclerViews]
 | ViewCacheExtension | custom | app-defined | rare specialist caches |
 | RecycledViewPool | viewType | yes | cross-list sharing and nested carousels |
 
-## Performance and migration scenario bank
-### Scenario: nested weighted LinearLayouts double measure
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: RelativeLayout cascade measurement
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: ConstraintLayout huge wrap_content chain
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: requestLayout inside animation
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: invalidate forgotten after state change
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: postInvalidate needed from worker
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: onDraw allocates Path every frame
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: hardware layer leaks GPU memory
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: ViewStub inflated twice
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: merge root binding confusion
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: custom attrs TypedArray not recycled
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: custom View saved state no id
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: BaseSavedState super state dropped
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: touch slop ignored
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: parent intercept steals child scroll
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: requestDisallowInterceptTouchEvent missing
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: GestureDetector not handling cancel
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: accessibility node missing role
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: TalkBack cannot activate custom view
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: findViewById wrong qualifier id
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Fragment View Binding leak
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Data Binding two-way loop
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: BindingAdapter does network work
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: KAPT/Data Binding slow builds
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Kotlin synthetics legacy crash
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: RecyclerView in ScrollView
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: notifyDataSetChanged overused
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: onBind leaves stale checkbox
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: payload ignored full rebind jank
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: stable IDs not stable
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: item view type explosion
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: setHasFixedSize misused
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: setItemViewCacheSize too high
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: nested carousel no shared pool
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: GapWorker prefetch not tuned
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: initialPrefetchItemCount too low
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: DiffUtil mutated same list
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: areItemsTheSame compares contents
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: areContentsTheSame always true
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: getChangePayload returns null
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: ListAdapter submitted mutable list
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: AsyncListDiffer race with mutable model
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: ItemAnimator change blink
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: custom LayoutManager state lost
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: SnapHelper fights nested scroll
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: ItemTouchHelper conflicts with click
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: ItemDecoration draws over padding
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: ConcatAdapter stable id mode wrong
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: StaggeredGrid gaps surprise
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: RecyclerView focus lost TV
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Epoxy model id changes
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Epoxy hash ignores attribute
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Epoxy carousel pool not shared
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Epoxy buildModels on main too heavy
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Groupie legacy abstraction overused
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Lottie JSON too large
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Lottie many masks jank
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Lottie parse on first frame
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Lottie merge paths unsupported asset
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: AnimatedVectorDrawable better choice
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: plain Compose animation better choice
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: ViewPager2 fragment state leak
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: ViewPager old adapter retained pages
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: MotionLayout overused for simple fade
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: CoordinatorLayout behavior ordering bug
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: AppBar nested scroll jank
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Snackbar used for critical error
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Toast custom view API 30 restriction
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: SwipeRefreshLayout nested scroll conflict
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: WebView JS enabled for untrusted site
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: addJavascriptInterface exposed object
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: WebView file URL used for assets
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: WebView evaluateJavascript lifecycle race
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: WebView Safe Browsing disabled
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: WebView process crash unhandled
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: ComposeView no disposal strategy
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: ComposeView in RecyclerView state churn
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: AndroidView recreates WebView on recomposition
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: AndroidView update mutates layout params every frame
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Theme bridge color mismatch
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Insets double applied in hybrid screen
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: MdcTheme successor mismatch
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: strangler migration starts at navigation
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Compose row in RecyclerView jank
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: RecyclerView adapter owns business logic
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: ViewModel exposes View references
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Adapter click captures old position
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: bindingAdapterPosition ignored NO_POSITION
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: absoluteAdapterPosition confusion
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Layout Inspector not used
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: gfxinfo not captured release
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: Perfetto trace only debug build
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: overdraw ignored
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: baseline profiles missing for View-heavy start
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: resource qualifier layout mismatch
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: RTL start/end missed
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: font scale clips TextView
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: nonlinear font scaling not tested
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-### Scenario: WebView dark mode mismatch
-- **One-liner:** identify whether this is measurement, drawing, recycling, binding, input, accessibility, WebView security, or interop lifetime.
-- **Problem it solves:** the platform/library exists to keep UI inside frame and memory budgets while preserving user state.
-- **Why designed this way:** retained Views trade allocation for invalidation discipline; RecyclerView trades simplicity for explicit reuse.
-- **Internal check:** inspect MeasureSpec, ViewRootImpl traversal, holder cache tier, DiffUtil snapshot, or composition disposal owner.
-- **Fix pattern:** flatten hierarchy, bind idempotently, submit immutable lists, share pools, clear bindings, use proper disposal, and validate security origins.
-- **Observe:** Layout Inspector, Perfetto, gfxinfo, RecyclerView create/bind logs, LeakCanary, Accessibility Scanner, Chrome WebView debugging.
-- **Misconception:** if it scrolls on a flagship debug build, it is production-ready on low-end release devices.
-
-
 ## Quick decision tables
 | Need | Default | Avoid |
 |---|---|---|
@@ -1602,7 +425,6 @@ Pool --> Shared[shared across nested RecyclerViews]
 | Small icon morph | AnimatedVectorDrawable | Lottie for two-path icon |
 | Web content | Hardened WebView | JS bridge to untrusted origin |
 | Migrate old screen | ComposeView leaf-first | Rewrite navigation/state first |
-
 
 ## Final hybrid-app checklist
 - [ ] Measure/layout cost traced
@@ -1630,8 +452,6 @@ Pool --> Shared[shared across nested RecyclerViews]
 - [ ] MotionLayout justified
 - [ ] Coordinator behavior documented
 - [ ] LeakCanary run after navigation
-
-
 
 ## 🔬 Precise definitions & deeper internals
 

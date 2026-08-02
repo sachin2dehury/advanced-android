@@ -150,49 +150,15 @@ data class UiState(val loading:Boolean,val items:List<Item>,val error:String?)
 sealed interface SearchUiState{ data object Loading:SearchUiState; data class Content(val items:List<Item>, val refresh:RefreshStatus):SearchUiState; data class Failed(val message:String):SearchUiState }
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure the trade-off on a low-end release build, not only on an emulator.
-- The right boundary changes when process death, offline mode, ownership, or build time becomes the dominant force.
-- Avoid generic abstractions that hide product language, lifecycle semantics, cache policy, or conflict policy.
-- Document the failure mode you choose; Android will eventually exercise it.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **UI state modelling** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- More layers do not automatically mean better architecture; each layer must prevent a concrete failure.
-- A framework can enforce only the rules it models; it cannot replace design review.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Makes ownership explicit | Adds ceremony when applied blindly |
-| Improves test seams | Can hide simple code |
-| Scales across teams/modules | Requires mechanical enforcement |
-| Improves observability | Needs conventions |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| State crosses lifetimes | Tiny prototype | Plain Kotlin |
-| Multiple modules touch it | Boundary changes daily | One package |
-| Process death/offline matters | Local visual state only | `remember` or plain holder |
-| Build/test ownership matters | One caller and no policy | Inline it |
 
 ### Topic-specific advanced notes
 
 - First load, empty success, refresh over stale content, refresh failure, and first-load failure are separate UX states.
 - `Result<T>` rarely contains enough metadata for long-lived UI because stale content and retry state matter.
 - Multiple flows are fine for independent widgets but risky when a screen needs an atomic snapshot.
-
-### 🔍 How to observe it
-
-- Kill the process with `adb shell am kill <package>` and relaunch from Recents.
-- Use Gradle Build Scan or `--profile` when modules/build time are affected.
-- Add debug logs around state transitions, constructors, subscriptions, and sync operation IDs.
-- Write table-driven tests for the state/error/lifetime matrix.
 
 ### 📚 References
 
@@ -229,49 +195,15 @@ ViewModel matches screen/back-stack business state; plain/remembered holders mat
 class FeedViewModel(repo: Repo): ViewModel(){ val uiState = repo.feed().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FeedUiState.Loading) }
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure the trade-off on a low-end release build, not only on an emulator.
-- The right boundary changes when process death, offline mode, ownership, or build time becomes the dominant force.
-- Avoid generic abstractions that hide product language, lifecycle semantics, cache policy, or conflict policy.
-- Document the failure mode you choose; Android will eventually exercise it.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **State holders** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- More layers do not automatically mean better architecture; each layer must prevent a concrete failure.
-- A framework can enforce only the rules it models; it cannot replace design review.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Makes ownership explicit | Adds ceremony when applied blindly |
-| Improves test seams | Can hide simple code |
-| Scales across teams/modules | Requires mechanical enforcement |
-| Improves observability | Needs conventions |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| State crosses lifetimes | Tiny prototype | Plain Kotlin |
-| Multiple modules touch it | Boundary changes daily | One package |
-| Process death/offline matters | Local visual state only | `remember` or plain holder |
-| Build/test ownership matters | One caller and no policy | Inline it |
 
 ### Topic-specific advanced notes
 
 - A ViewModel survives configuration change, not process death.
 - Plain remembered holders are correct for reusable UI logic.
 - `SavedStateHandle` is for small reconstructive values, not caches/images.
-
-### 🔍 How to observe it
-
-- Kill the process with `adb shell am kill <package>` and relaunch from Recents.
-- Use Gradle Build Scan or `--profile` when modules/build time are affected.
-- Add debug logs around state transitions, constructors, subscriptions, and sync operation IDs.
-- Write table-driven tests for the state/error/lifetime matrix.
 
 ### 📚 References
 
@@ -309,49 +241,15 @@ sealed interface LoginEffect{ data object NavigateHome:LoginEffect; data class S
 private val effects = Channel<LoginEffect>(Channel.BUFFERED)
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure the trade-off on a low-end release build, not only on an emulator.
-- The right boundary changes when process death, offline mode, ownership, or build time becomes the dominant force.
-- Avoid generic abstractions that hide product language, lifecycle semantics, cache policy, or conflict policy.
-- Document the failure mode you choose; Android will eventually exercise it.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Events** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- More layers do not automatically mean better architecture; each layer must prevent a concrete failure.
-- A framework can enforce only the rules it models; it cannot replace design review.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Makes ownership explicit | Adds ceremony when applied blindly |
-| Improves test seams | Can hide simple code |
-| Scales across teams/modules | Requires mechanical enforcement |
-| Improves observability | Needs conventions |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| State crosses lifetimes | Tiny prototype | Plain Kotlin |
-| Multiple modules touch it | Boundary changes daily | One package |
-| Process death/offline matters | Local visual state only | `remember` or plain holder |
-| Build/test ownership matters | One caller and no policy | Inline it |
 
 ### Topic-specific advanced notes
 
 - Snackbar loss may be acceptable; payment success loss is not.
 - `SharedFlow(replay=1)` can replay stale navigation unless keyed/reset.
 - Derived navigation from auth/session state can be more robust than event navigation.
-
-### 🔍 How to observe it
-
-- Kill the process with `adb shell am kill <package>` and relaunch from Recents.
-- Use Gradle Build Scan or `--profile` when modules/build time are affected.
-- Add debug logs around state transitions, constructors, subscriptions, and sync operation IDs.
-- Write table-driven tests for the state/error/lifetime matrix.
 
 ### 📚 References
 
@@ -388,49 +286,15 @@ state = state.copy(loading=true); state = state.copy(error=e.message)
 fun reduce(s: FeedState, a: FeedAction)=when(a){ is Loaded -> s.copy(items=a.items, loading=false); is Failed -> s.copy(error=a.msg, loading=false) }
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure the trade-off on a low-end release build, not only on an emulator.
-- The right boundary changes when process death, offline mode, ownership, or build time becomes the dominant force.
-- Avoid generic abstractions that hide product language, lifecycle semantics, cache policy, or conflict policy.
-- Document the failure mode you choose; Android will eventually exercise it.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **MVVM vs MVI in practice** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- More layers do not automatically mean better architecture; each layer must prevent a concrete failure.
-- A framework can enforce only the rules it models; it cannot replace design review.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Makes ownership explicit | Adds ceremony when applied blindly |
-| Improves test seams | Can hide simple code |
-| Scales across teams/modules | Requires mechanical enforcement |
-| Improves observability | Needs conventions |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| State crosses lifetimes | Tiny prototype | Plain Kotlin |
-| Multiple modules touch it | Boundary changes daily | One package |
-| Process death/offline matters | Local visual state only | `remember` or plain holder |
-| Build/test ownership matters | One caller and no policy | Inline it |
 
 ### Topic-specific advanced notes
 
 - You probably do not need an MVI framework unless reducers/effects already solve real debugging pain.
 - Circuit is a Compose-first screen/presenter model; Molecule uses the Compose runtime to produce Flow/StateFlow.
 - Time-travel only works when reducers are pure and effects are isolated.
-
-### 🔍 How to observe it
-
-- Kill the process with `adb shell am kill <package>` and relaunch from Recents.
-- Use Gradle Build Scan or `--profile` when modules/build time are affected.
-- Add debug logs around state transitions, constructors, subscriptions, and sync operation IDs.
-- Write table-driven tests for the state/error/lifetime matrix.
 
 ### 📚 References
 
@@ -470,49 +334,15 @@ class Repo(val api:Api){ suspend fun items()=api.items() }
 class OfflineRepo(val dao:Dao,val api:Api){ fun items()=dao.observe().map{it.map(Entity::asModel)}; suspend fun refresh(){ dao.upsert(api.items().map(Dto::asEntity)) } }
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure the trade-off on a low-end release build, not only on an emulator.
-- The right boundary changes when process death, offline mode, ownership, or build time becomes the dominant force.
-- Avoid generic abstractions that hide product language, lifecycle semantics, cache policy, or conflict policy.
-- Document the failure mode you choose; Android will eventually exercise it.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Repository pattern at scale** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- More layers do not automatically mean better architecture; each layer must prevent a concrete failure.
-- A framework can enforce only the rules it models; it cannot replace design review.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Makes ownership explicit | Adds ceremony when applied blindly |
-| Improves test seams | Can hide simple code |
-| Scales across teams/modules | Requires mechanical enforcement |
-| Improves observability | Needs conventions |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| State crosses lifetimes | Tiny prototype | Plain Kotlin |
-| Multiple modules touch it | Boundary changes daily | One package |
-| Process death/offline matters | Local visual state only | `remember` or plain holder |
-| Build/test ownership matters | One caller and no policy | Inline it |
 
 ### Topic-specific advanced notes
 
 - Pull, push, delta tokens, and WorkManager queues are sync strategies with different failure modes.
 - Optimistic updates need pending state, rollback, or reconciliation UI.
 - Cache freshness is product policy, not a timestamp sprinkled everywhere.
-
-### 🔍 How to observe it
-
-- Kill the process with `adb shell am kill <package>` and relaunch from Recents.
-- Use Gradle Build Scan or `--profile` when modules/build time are affected.
-- Add debug logs around state transitions, constructors, subscriptions, and sync operation IDs.
-- Write table-driven tests for the state/error/lifetime matrix.
 
 ### 📚 References
 
@@ -550,49 +380,15 @@ class GetUserUseCase(val repo:Repo){ operator fun invoke(id:Id)=repo.user(id) }
 class CanStartCheckoutUseCase(val cart:CartRepo,val account:AccountRepo){ operator fun invoke(id:CartId)=combine(cart.cart(id),account.status(),::evaluate) }
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure the trade-off on a low-end release build, not only on an emulator.
-- The right boundary changes when process death, offline mode, ownership, or build time becomes the dominant force.
-- Avoid generic abstractions that hide product language, lifecycle semantics, cache policy, or conflict policy.
-- Document the failure mode you choose; Android will eventually exercise it.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Domain layer and use cases** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- More layers do not automatically mean better architecture; each layer must prevent a concrete failure.
-- A framework can enforce only the rules it models; it cannot replace design review.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Makes ownership explicit | Adds ceremony when applied blindly |
-| Improves test seams | Can hide simple code |
-| Scales across teams/modules | Requires mechanical enforcement |
-| Improves observability | Needs conventions |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| State crosses lifetimes | Tiny prototype | Plain Kotlin |
-| Multiple modules touch it | Boundary changes daily | One package |
-| Process death/offline matters | Local visual state only | `remember` or plain holder |
-| Build/test ownership matters | One caller and no policy | Inline it |
 
 ### Topic-specific advanced notes
 
 - Use cases should name product operations like `CanStartCheckout`, not generic `UserUseCase`.
 - Threading responsibility must be documented: use case main-safe or repository main-safe.
 - Do not create one interface per use case unless variation exists.
-
-### 🔍 How to observe it
-
-- Kill the process with `adb shell am kill <package>` and relaunch from Recents.
-- Use Gradle Build Scan or `--profile` when modules/build time are affected.
-- Add debug logs around state transitions, constructors, subscriptions, and sync operation IDs.
-- Write table-driven tests for the state/error/lifetime matrix.
 
 ### 📚 References
 
@@ -629,49 +425,15 @@ internal fun NetworkUser.asEntity()=UserEntity(id=id, name=name.orEmpty())
 fun UserEntity.asExternalModel()=User(id=UserId(id), displayName=name)
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure the trade-off on a low-end release build, not only on an emulator.
-- The right boundary changes when process death, offline mode, ownership, or build time becomes the dominant force.
-- Avoid generic abstractions that hide product language, lifecycle semantics, cache policy, or conflict policy.
-- Document the failure mode you choose; Android will eventually exercise it.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Data mapping** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- More layers do not automatically mean better architecture; each layer must prevent a concrete failure.
-- A framework can enforce only the rules it models; it cannot replace design review.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Makes ownership explicit | Adds ceremony when applied blindly |
-| Improves test seams | Can hide simple code |
-| Scales across teams/modules | Requires mechanical enforcement |
-| Improves observability | Needs conventions |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| State crosses lifetimes | Tiny prototype | Plain Kotlin |
-| Multiple modules touch it | Boundary changes daily | One package |
-| Process death/offline matters | Local visual state only | `remember` or plain holder |
-| Build/test ownership matters | One caller and no policy | Inline it |
 
 ### Topic-specific advanced notes
 
 - Three models are overkill only when contracts truly evolve together.
 - DTO and entity types should usually be `internal` to data modules.
 - Mapping allocation matters in hot paths; page and map at boundaries.
-
-### 🔍 How to observe it
-
-- Kill the process with `adb shell am kill <package>` and relaunch from Recents.
-- Use Gradle Build Scan or `--profile` when modules/build time are affected.
-- Add debug logs around state transitions, constructors, subscriptions, and sync operation IDs.
-- Write table-driven tests for the state/error/lifetime matrix.
 
 ### 📚 References
 
@@ -708,49 +470,15 @@ dependencies { implementation(project(":feature:profile")) } // feature cycle ri
 dependencies { implementation(project(":core:navigation-api")) } // shared contract, app wires implementations
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure the trade-off on a low-end release build, not only on an emulator.
-- The right boundary changes when process death, offline mode, ownership, or build time becomes the dominant force.
-- Avoid generic abstractions that hide product language, lifecycle semantics, cache policy, or conflict policy.
-- Document the failure mode you choose; Android will eventually exercise it.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Dependency direction and enforcement** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- More layers do not automatically mean better architecture; each layer must prevent a concrete failure.
-- A framework can enforce only the rules it models; it cannot replace design review.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Makes ownership explicit | Adds ceremony when applied blindly |
-| Improves test seams | Can hide simple code |
-| Scales across teams/modules | Requires mechanical enforcement |
-| Improves observability | Needs conventions |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| State crosses lifetimes | Tiny prototype | Plain Kotlin |
-| Multiple modules touch it | Boundary changes daily | One package |
-| Process death/offline matters | Local visual state only | `remember` or plain holder |
-| Build/test ownership matters | One caller and no policy | Inline it |
 
 ### Topic-specific advanced notes
 
 - Use `implementation` by default; every `api` is an architecture decision.
 - Kotlin `internal` is module-scoped; huge modules make it weak.
 - Custom lint catches issues earlier; architecture tests are easier to start.
-
-### 🔍 How to observe it
-
-- Kill the process with `adb shell am kill <package>` and relaunch from Recents.
-- Use Gradle Build Scan or `--profile` when modules/build time are affected.
-- Add debug logs around state transitions, constructors, subscriptions, and sync operation IDs.
-- Write table-driven tests for the state/error/lifetime matrix.
 
 ### 📚 References
 
@@ -788,36 +516,9 @@ A multi-module app is a DAG; too many modules add configuration tax; convention 
 // :app -> :feature:* ; :feature:* -> :core:* ; :build-logic provides convention plugins
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure the trade-off on a low-end release build, not only on an emulator.
-- The right boundary changes when process death, offline mode, ownership, or build time becomes the dominant force.
-- Avoid generic abstractions that hide product language, lifecycle semantics, cache policy, or conflict policy.
-- Document the failure mode you choose; Android will eventually exercise it.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Modularization** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- More layers do not automatically mean better architecture; each layer must prevent a concrete failure.
-- A framework can enforce only the rules it models; it cannot replace design review.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Makes ownership explicit | Adds ceremony when applied blindly |
-| Improves test seams | Can hide simple code |
-| Scales across teams/modules | Requires mechanical enforcement |
-| Improves observability | Needs conventions |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| State crosses lifetimes | Tiny prototype | Plain Kotlin |
-| Multiple modules touch it | Boundary changes daily | One package |
-| Process death/offline matters | Local visual state only | `remember` or plain holder |
-| Build/test ownership matters | One caller and no policy | Inline it |
 
 ### Topic-specific advanced notes
 
@@ -825,12 +526,77 @@ A multi-module app is a DAG; too many modules add configuration tax; convention 
 - Modularization costs include Gradle configuration, navigation indirection, DI plumbing, duplicated abstractions, and refactoring friction.
 - Measure with `--scan`, `--profile`, dependency graph tools, and gradle-doctor.
 
-### 🔍 How to observe it
+### 🔬 Cross-feature navigation cycle: problem and three fixes
 
-- Kill the process with `adb shell am kill <package>` and relaunch from Recents.
-- Use Gradle Build Scan or `--profile` when modules/build time are affected.
-- Add debug logs around state transitions, constructors, subscriptions, and sync operation IDs.
-- Write table-driven tests for the state/error/lifetime matrix.
+**The broken graph** — `:feature:search` needs to open the detail screen owned by `:feature:item`:
+
+```
+// 🔴 Broken: cycle
+:feature:search  ──depends on──►  :feature:item
+:feature:item    ──depends on──►  :feature:search   ← Gradle rejects this
+```
+
+The build fails: `Circular dependency between the following tasks`. Even a one-way dependency (`:feature:search → :feature:item`) is wrong for large teams because it prevents independent delivery and testing.
+
+**Fix 1 — Navigation contract in a core module (recommended for most cases)**
+
+Extract a route contract that both features depend on:
+
+```
+// Module graph after Fix 1
+:app
+ ├── :feature:search   ──► :core:navigation
+ └── :feature:item     ──► :core:navigation
+
+// :core:navigation contains only:
+sealed class AppDestination(val route: String) {
+    data class ItemDetail(val itemId: String) :
+        AppDestination("item/{itemId}")
+}
+```
+
+`:feature:search` navigates via `navController.navigate(AppDestination.ItemDetail(id).route)`.  
+`:feature:item` registers its NavGraph entry from its own composable.  
+Neither feature imports the other — the contract lives in `:core:navigation`.
+
+**Fix 2 — DI multibindings (for plugin-style feature registration)**
+
+Each feature contributes a `NavigationDestination` into a `Set` multibinding. The `:app` module collects all contributions and builds the `NavHost`:
+
+```kotlin
+// :feature:item
+@Module @InstallIn(SingletonComponent::class)
+abstract class ItemNavModule {
+    @Binds @IntoSet
+    abstract fun bindItemNav(impl: ItemNavigationDestination): NavigationDestination
+}
+
+// :app — collects all destinations
+class MainActivity @Inject constructor(
+    private val destinations: Set<@JvmSuppressWildcards NavigationDestination>
+)
+```
+
+Module graph: every `:feature:*` → `:core:navigation`; `:app` depends on all `:feature:*` and assembles the graph.
+
+**Fix 3 — Shared key module (for deep-link strings / route constants only)**
+
+If the only coupling is a string route constant, extract a tiny `:core:navigation-keys` module with no logic, only `const val` route strings. Both features depend on this module. Avoid this for anything more than constants; it degrades into an untyped stringly-typed API.
+
+**Before / after module graph (Fix 1)**
+
+```
+Before (broken):
+:app → :feature:search → :feature:item → :feature:search  ← CYCLE
+
+After:
+:app
+ ├── :feature:search → :core:navigation
+ ├── :feature:item   → :core:navigation
+ └── :core:navigation (no feature dependencies)
+```
+
+Rule: features may only depend on `core:*` modules. Any time two features need to communicate, the contract moves down to a core module.
 
 ### 📚 References
 
@@ -868,49 +634,15 @@ Class.forName("com.example.ar.ArActivity") // assumes installed
 SplitInstallRequest.newBuilder().addModule("ar_try_on").build() // observe session, handle failure
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure the trade-off on a low-end release build, not only on an emulator.
-- The right boundary changes when process death, offline mode, ownership, or build time becomes the dominant force.
-- Avoid generic abstractions that hide product language, lifecycle semantics, cache policy, or conflict policy.
-- Document the failure mode you choose; Android will eventually exercise it.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Dynamic feature modules / Play Feature Delivery** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- More layers do not automatically mean better architecture; each layer must prevent a concrete failure.
-- A framework can enforce only the rules it models; it cannot replace design review.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Makes ownership explicit | Adds ceremony when applied blindly |
-| Improves test seams | Can hide simple code |
-| Scales across teams/modules | Requires mechanical enforcement |
-| Improves observability | Needs conventions |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| State crosses lifetimes | Tiny prototype | Plain Kotlin |
-| Multiple modules touch it | Boundary changes daily | One package |
-| Process death/offline matters | Local visual state only | `remember` or plain holder |
-| Build/test ownership matters | One caller and no policy | Inline it |
 
 ### Topic-specific advanced notes
 
 - Install-time, on-demand, conditional, and fast-follow delivery solve different product problems.
 - Testing, Context/resource splitting, and SplitCompat are the real-world pain.
 - Verdict: use when install-size win justifies operational tax; otherwise use normal modules plus R8/resource shrinking.
-
-### 🔍 How to observe it
-
-- Kill the process with `adb shell am kill <package>` and relaunch from Recents.
-- Use Gradle Build Scan or `--profile` when modules/build time are affected.
-- Add debug logs around state transitions, constructors, subscriptions, and sync operation IDs.
-- Write table-driven tests for the state/error/lifetime matrix.
 
 ### 📚 References
 
@@ -947,49 +679,15 @@ verify(repo).bookmark(id)
 val repo=TestBookmarksRepository(); vm.onBookmarkClick(id); assertThat(vm.uiState.value.bookmarked).isTrue()
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure the trade-off on a low-end release build, not only on an emulator.
-- The right boundary changes when process death, offline mode, ownership, or build time becomes the dominant force.
-- Avoid generic abstractions that hide product language, lifecycle semantics, cache policy, or conflict policy.
-- Document the failure mode you choose; Android will eventually exercise it.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Testing architecture** is mainly about naming; actually it is about ownership, lifetime, dependency direction, and observable behavior.
-- More layers do not automatically mean better architecture; each layer must prevent a concrete failure.
-- A framework can enforce only the rules it models; it cannot replace design review.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Makes ownership explicit | Adds ceremony when applied blindly |
-| Improves test seams | Can hide simple code |
-| Scales across teams/modules | Requires mechanical enforcement |
-| Improves observability | Needs conventions |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| State crosses lifetimes | Tiny prototype | Plain Kotlin |
-| Multiple modules touch it | Boundary changes daily | One package |
-| Process death/offline matters | Local visual state only | `remember` or plain holder |
-| Build/test ownership matters | One caller and no policy | Inline it |
 
 ### Topic-specific advanced notes
 
 - Google samples favor fakes/test doubles over mocks because behavior tests are less brittle.
 - Run architecture tests for forbidden imports and module cycles.
 - Use screenshot tests for loading/empty/error/content/adaptive state regressions.
-
-### 🔍 How to observe it
-
-- Kill the process with `adb shell am kill <package>` and relaunch from Recents.
-- Use Gradle Build Scan or `--profile` when modules/build time are affected.
-- Add debug logs around state transitions, constructors, subscriptions, and sync operation IDs.
-- Write table-driven tests for the state/error/lifetime matrix.
 
 ### 📚 References
 

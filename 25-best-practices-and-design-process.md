@@ -18,274 +18,211 @@
 | 🔺 Rarely correct | Needs explicit justification. |
 
 ### Kotlin
+*Source: [01 · Kotlin Language Deep Dive](01-kotlin-language-deep-dive.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for Kotlin. | 01-kotlin-language-deep-dive.md |
-| 🟠 | Avoid hidden global mutable state for Kotlin. | 01-kotlin-language-deep-dive.md |
-| 🟢 | Measure the risky path in release builds for Kotlin. | 01-kotlin-language-deep-dive.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for Kotlin. | 01-kotlin-language-deep-dive.md |
-| 🟠 | Handle process death and configuration changes for Kotlin. | 01-kotlin-language-deep-dive.md |
-| 🟢 | Use single source of truth and UDF where state changes for Kotlin. | 01-kotlin-language-deep-dive.md |
-| 🔴 | Validate security and privacy before launch for Kotlin. | 01-kotlin-language-deep-dive.md |
-| 🟠 | Write tests before risky behavior becomes broad for Kotlin. | 01-kotlin-language-deep-dive.md |
-| 🟢 | Automate mechanical checks in CI for Kotlin. | 01-kotlin-language-deep-dive.md |
-| 🔴 | Document judgement calls in ADRs for Kotlin. | 01-kotlin-language-deep-dive.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Never use `lateinit var` for values that can be null or have known initialization order; use delegated `val` (`by lazy`, `by viewModels()`, etc.) |
+| 🔴 | Mark all lambda parameters that execute inline as `crossinline`/`noinline`/`inline` explicitly; unmarked lambdas allocate a new object on every call |
+| 🟠 | Prefer `value class` over type aliases for primitive domain IDs (`UserId`, `TraceId`); adds compile-time type safety without allocation overhead |
+| 🔴 | `@JvmField`, `@JvmStatic`, `@JvmOverloads`, and property accessors are ABI changes in library modules; treat them with the same rigor as method signature changes |
+| 🟢 | Scope extension functions to the receiver type that semantically owns the concept; avoid polluting global `kotlin.*` scope with project-specific extensions |
+| 🔴 | Sealed hierarchies must be exhaustive `when` in production code; add an `else ->` branch only with an explicit `throw` or `error()` that names the unhandled variant |
 
-### coroutines
+### Coroutines and Flow
+*Source: [03 · Coroutines and Flow](03-coroutines-and-flow.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for coroutines. | 03-coroutines-and-flow.md |
-| 🟠 | Avoid hidden global mutable state for coroutines. | 03-coroutines-and-flow.md |
-| 🟢 | Measure the risky path in release builds for coroutines. | 03-coroutines-and-flow.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for coroutines. | 03-coroutines-and-flow.md |
-| 🟠 | Handle process death and configuration changes for coroutines. | 03-coroutines-and-flow.md |
-| 🟢 | Use single source of truth and UDF where state changes for coroutines. | 03-coroutines-and-flow.md |
-| 🔴 | Validate security and privacy before launch for coroutines. | 03-coroutines-and-flow.md |
-| 🟠 | Write tests before risky behavior becomes broad for coroutines. | 03-coroutines-and-flow.md |
-| 🟢 | Automate mechanical checks in CI for coroutines. | 03-coroutines-and-flow.md |
-| 🔴 | Document judgement calls in ADRs for coroutines. | 03-coroutines-and-flow.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Inject `CoroutineDispatcher` through the constructor, not as a default parameter value; tests must override dispatchers without reflection |
+| 🔴 | Use `SupervisorJob` for sibling work that should not cancel each other; a plain `Job` in a scope cancels all siblings on the first child failure |
+| 🔴 | Never catch `CancellationException` without immediately rethrowing it; swallowing it prevents structured cancellation from propagating |
+| 🟠 | Prefer `callbackFlow { }` over a raw `Channel` for callback-to-Flow bridging; `callbackFlow` handles backpressure and lifetime automatically |
+| 🟢 | Use `withTimeout` for calls to external systems; cancellation is the only safe recovery path from a stuck network or I/O operation |
+| 🔴 | Never share a `MutableSharedFlow` or `MutableStateFlow` across modules through a public API; expose the read-only `Flow` or `StateFlow` interface |
 
-### Compose
+### Jetpack Compose
+*Source: [04 · Compose Internals and State](04-compose-internals-and-state.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for Compose. | 04-compose-internals-and-state.md |
-| 🟠 | Avoid hidden global mutable state for Compose. | 04-compose-internals-and-state.md |
-| 🟢 | Measure the risky path in release builds for Compose. | 04-compose-internals-and-state.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for Compose. | 04-compose-internals-and-state.md |
-| 🟠 | Handle process death and configuration changes for Compose. | 04-compose-internals-and-state.md |
-| 🟢 | Use single source of truth and UDF where state changes for Compose. | 04-compose-internals-and-state.md |
-| 🔴 | Validate security and privacy before launch for Compose. | 04-compose-internals-and-state.md |
-| 🟠 | Write tests before risky behavior becomes broad for Compose. | 04-compose-internals-and-state.md |
-| 🟢 | Automate mechanical checks in CI for Compose. | 04-compose-internals-and-state.md |
-| 🔴 | Document judgement calls in ADRs for Compose. | 04-compose-internals-and-state.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Hoist all mutable state out of leaf composables to the nearest common owner; state inside a leaf is invisible to callers and not saveable |
+| 🔴 | Pass `Modifier` as the last named parameter on every public composable; accept exactly one, apply it only to the outermost layout node |
+| 🔴 | Never hold `Context`, `Activity`, or a View reference in a `State` variable; it will survive recomposition and cause a leak |
+| 🟠 | Use `remember { derivedStateOf { } }` when computing derived state that should only recompose when the derived value changes, not on every source read |
+| 🟢 | Annotate pure functions that read `@Stable`/`@Immutable` types as `@Composable` only when they need to recompose; non-composable helpers are cheaper |
+| 🔴 | Use `LaunchedEffect(key)` for side effects scoped to composition; never launch coroutines in the composable body directly |
 
-### architecture
+### Architecture and modularisation
+*Source: [09 · Architecture and Modularization](09-architecture-and-modularization.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for architecture. | 09-architecture-and-modularization.md |
-| 🟠 | Avoid hidden global mutable state for architecture. | 09-architecture-and-modularization.md |
-| 🟢 | Measure the risky path in release builds for architecture. | 09-architecture-and-modularization.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for architecture. | 09-architecture-and-modularization.md |
-| 🟠 | Handle process death and configuration changes for architecture. | 09-architecture-and-modularization.md |
-| 🟢 | Use single source of truth and UDF where state changes for architecture. | 09-architecture-and-modularization.md |
-| 🔴 | Validate security and privacy before launch for architecture. | 09-architecture-and-modularization.md |
-| 🟠 | Write tests before risky behavior becomes broad for architecture. | 09-architecture-and-modularization.md |
-| 🟢 | Automate mechanical checks in CI for architecture. | 09-architecture-and-modularization.md |
-| 🔴 | Document judgement calls in ADRs for architecture. | 09-architecture-and-modularization.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | UI layer must never import from the data layer directly; dependency direction is UI → domain → data |
+| 🔴 | `ViewModel` must not hold `View`, `Activity`, `Fragment`, `Context`, or `Resources`; inject only `applicationContext` through `@ApplicationContext` |
+| 🟠 | Use `SavedStateHandle` for ViewModel state that must survive process death; do not assume the ViewModel survives process recreation |
+| 🟢 | Expose a single `UiState` sealed/data class per screen from `StateFlow`; avoid multiple independent `StateFlow`s that diverge under concurrent updates |
+| 🔴 | Module dependency graph must be a DAG; circular module dependencies cause build failures and indicate a missing abstraction |
+| 🟠 | Feature modules export a typed navigation key from `:feature:name:api`; the implementation lives in `:feature:name:impl` and is invisible to the `:app` module except through the key |
 
-### DI
+### Dependency injection (Hilt)
+*Source: [10 · Dependency Injection](10-dependency-injection.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for DI. | 10-dependency-injection.md |
-| 🟠 | Avoid hidden global mutable state for DI. | 10-dependency-injection.md |
-| 🟢 | Measure the risky path in release builds for DI. | 10-dependency-injection.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for DI. | 10-dependency-injection.md |
-| 🟠 | Handle process death and configuration changes for DI. | 10-dependency-injection.md |
-| 🟢 | Use single source of truth and UDF where state changes for DI. | 10-dependency-injection.md |
-| 🔴 | Validate security and privacy before launch for DI. | 10-dependency-injection.md |
-| 🟠 | Write tests before risky behavior becomes broad for DI. | 10-dependency-injection.md |
-| 🟢 | Automate mechanical checks in CI for DI. | 10-dependency-injection.md |
-| 🔴 | Document judgement calls in ADRs for DI. | 10-dependency-injection.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Never annotate objects that hold `Activity` or View references with `@Singleton`; scope to `@ActivityRetainedScoped` or shorter |
+| 🟠 | Prefer `@Binds` over `@Provides` for interface-to-implementation bindings; `@Binds` is an abstract function and generates no additional bytecode |
+| 🔴 | Use `@ApplicationContext` and `@ActivityContext` qualifiers everywhere; bare `Context` injection is ambiguous and causes scope errors |
+| 🟢 | Scope components to the shortest lifecycle that satisfies their users; over-scoping creates hidden shared mutable state across unrelated features |
+| 🔴 | In tests, use `@UninstallModules` + `@TestInstallIn` to replace production bindings; do not write code that bypasses the DI graph for testability |
 
-### data
+### Data and persistence
+*Source: [11 · Data and Persistence](11-data-and-persistence.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for data. | 11-data-and-persistence.md |
-| 🟠 | Avoid hidden global mutable state for data. | 11-data-and-persistence.md |
-| 🟢 | Measure the risky path in release builds for data. | 11-data-and-persistence.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for data. | 11-data-and-persistence.md |
-| 🟠 | Handle process death and configuration changes for data. | 11-data-and-persistence.md |
-| 🟢 | Use single source of truth and UDF where state changes for data. | 11-data-and-persistence.md |
-| 🔴 | Validate security and privacy before launch for data. | 11-data-and-persistence.md |
-| 🟠 | Write tests before risky behavior becomes broad for data. | 11-data-and-persistence.md |
-| 🟢 | Automate mechanical checks in CI for data. | 11-data-and-persistence.md |
-| 🔴 | Document judgement calls in ADRs for data. | 11-data-and-persistence.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | All Room schema migrations must be tested with `MigrationTestHelper`; `fallbackToDestructiveMigration` is never acceptable in a production release |
+| 🔴 | Expose `Flow<List<Entity>>` from DAOs for live queries; `suspend fun getAll(): List<Entity>` is a one-shot snapshot and will not update the UI |
+| 🟠 | Wrap multi-step Room writes in `database.withTransaction { }`; a process kill mid-sequence without a transaction leaves corrupted state |
+| 🟢 | Use `Jetpack DataStore` (proto or preferences) for non-relational config data; `SharedPreferences` has no type safety and blocks the main thread on first access |
+| 🔴 | Use network-provided stable IDs as Room primary keys; auto-generated `@PrimaryKey(autoGenerate = true)` IDs break identity when data is re-synced |
 
-### networking
+### Networking and serialisation
+*Source: [12 · Networking, Serialization, and Images](12-networking-serialization-images.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for networking. | 12-networking-serialization-images.md |
-| 🟠 | Avoid hidden global mutable state for networking. | 12-networking-serialization-images.md |
-| 🟢 | Measure the risky path in release builds for networking. | 12-networking-serialization-images.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for networking. | 12-networking-serialization-images.md |
-| 🟠 | Handle process death and configuration changes for networking. | 12-networking-serialization-images.md |
-| 🟢 | Use single source of truth and UDF where state changes for networking. | 12-networking-serialization-images.md |
-| 🔴 | Validate security and privacy before launch for networking. | 12-networking-serialization-images.md |
-| 🟠 | Write tests before risky behavior becomes broad for networking. | 12-networking-serialization-images.md |
-| 🟢 | Automate mechanical checks in CI for networking. | 12-networking-serialization-images.md |
-| 🔴 | Document judgement calls in ADRs for networking. | 12-networking-serialization-images.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Certificate pinning must be regression-tested against planned cert rotation; a bad pin deployed in production blocks all traffic for affected users |
+| 🔴 | Never perform network calls on the main thread; even `suspend` Retrofit functions block the calling thread if the dispatcher is `Main` |
+| 🟠 | Centralise HTTP error mapping at the repository layer with a typed `Result`/`ApiError`; never let raw `HttpException` propagate to the ViewModel |
+| 🔴 | Never log raw request/response bodies in production; use `HttpLoggingInterceptor.Level.BASIC` and explicitly redact PII before any logging |
+| 🟢 | Use `@JsonClass(generateAdapter = true)` (Moshi) or `@Serializable` (kotlinx) rather than reflection-based adapters; reflection adapters fail silently under R8 without keep rules |
 
-### background work
+### Background work
+*Source: [13 · Concurrency and Background Work](13-concurrency-and-background-work.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for background work. | 13-concurrency-and-background-work.md |
-| 🟠 | Avoid hidden global mutable state for background work. | 13-concurrency-and-background-work.md |
-| 🟢 | Measure the risky path in release builds for background work. | 13-concurrency-and-background-work.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for background work. | 13-concurrency-and-background-work.md |
-| 🟠 | Handle process death and configuration changes for background work. | 13-concurrency-and-background-work.md |
-| 🟢 | Use single source of truth and UDF where state changes for background work. | 13-concurrency-and-background-work.md |
-| 🔴 | Validate security and privacy before launch for background work. | 13-concurrency-and-background-work.md |
-| 🟠 | Write tests before risky behavior becomes broad for background work. | 13-concurrency-and-background-work.md |
-| 🟢 | Automate mechanical checks in CI for background work. | 13-concurrency-and-background-work.md |
-| 🔴 | Document judgement calls in ADRs for background work. | 13-concurrency-and-background-work.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Use `WorkManager` for deferrable guaranteed work; do not keep a foreground service alive just to ensure work runs when the app is in background |
+| 🔴 | Pass a unique tag to every `WorkRequest` and specify `ExistingWorkPolicy` explicitly; un-named enqueues can duplicate or silently disappear |
+| 🟠 | `Data` payloads sent to Workers are capped at 10 KB; pass only primitive/string parameters and resolve complex data from the database inside `doWork()` |
+| 🟢 | Return `Result.retry()` for transient errors with exponential backoff; `Result.failure()` marks the work permanently failed and it will not run again |
+| 🔴 | Test Workers with `TestWorkerBuilder`; unit tests that mock WorkManager call sites are not sufficient — the Worker implementation itself must be tested |
 
-### performance
+### Performance
+*Source: [14 · Performance and Memory](14-performance-and-memory.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for performance. | 14-performance-and-memory.md |
-| 🟠 | Avoid hidden global mutable state for performance. | 14-performance-and-memory.md |
-| 🟢 | Measure the risky path in release builds for performance. | 14-performance-and-memory.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for performance. | 14-performance-and-memory.md |
-| 🟠 | Handle process death and configuration changes for performance. | 14-performance-and-memory.md |
-| 🟢 | Use single source of truth and UDF where state changes for performance. | 14-performance-and-memory.md |
-| 🔴 | Validate security and privacy before launch for performance. | 14-performance-and-memory.md |
-| 🟠 | Write tests before risky behavior becomes broad for performance. | 14-performance-and-memory.md |
-| 🟢 | Automate mechanical checks in CI for performance. | 14-performance-and-memory.md |
-| 🔴 | Document judgement calls in ADRs for performance. | 14-performance-and-memory.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Measure performance in release mode on a physical mid-range device; emulator timings do not represent production across your user base |
+| 🔴 | Include a baseline profile in every production release; verified cold start is 30–40% faster with it than without on first launch after install |
+| 🟠 | Annotate hot paths with `Trace.beginSection("tag")` / `endSection()`; Perfetto cannot attribute CPU time to application code without trace annotations |
+| 🟢 | Treat startup as a metered budget agreed in a design doc; fail CI with `Macrobenchmark` if startup exceeds the agreed threshold in milliseconds |
+| 🔴 | Enforce `StrictMode.ThreadPolicy.detectDiskReads().detectNetworkAccess()` in debug builds; every violation in staging is a production ANR waiting to happen |
 
-### memory
+### Memory
+*Source: [14 · Performance and Memory](14-performance-and-memory.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for memory. | 14-performance-and-memory.md |
-| 🟠 | Avoid hidden global mutable state for memory. | 14-performance-and-memory.md |
-| 🟢 | Measure the risky path in release builds for memory. | 14-performance-and-memory.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for memory. | 14-performance-and-memory.md |
-| 🟠 | Handle process death and configuration changes for memory. | 14-performance-and-memory.md |
-| 🟢 | Use single source of truth and UDF where state changes for memory. | 14-performance-and-memory.md |
-| 🔴 | Validate security and privacy before launch for memory. | 14-performance-and-memory.md |
-| 🟠 | Write tests before risky behavior becomes broad for memory. | 14-performance-and-memory.md |
-| 🟢 | Automate mechanical checks in CI for memory. | 14-performance-and-memory.md |
-| 🔴 | Document judgement calls in ADRs for memory. | 14-performance-and-memory.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | LeakCanary must be present in debug builds and its findings treated as blocking bugs; ignoring reported leaks normalises retention |
+| 🔴 | Never reference the outer class from an anonymous inner class callback that outlives the outer object; use a `WeakReference` or a top-level function |
+| 🟠 | Match decoded bitmap dimensions to the target view size before decoding; Coil/Glide do this automatically only when the target `ImageView` has a known measured size |
+| 🟢 | Pool heavyweight objects (Paint, ByteArray, large Bitmap buffers) with `Pools.SynchronizedPool`; allocating them per frame causes GC jank |
+| 🔴 | Unregister all listeners, callbacks, and `BroadcastReceiver`s whose lifecycle is shorter than their source; a missed unregister is an implicit `WeakReference` failure |
 
-### security
+### Security and privacy
+*Source: [18 · Security and Privacy](18-security-and-privacy.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for security. | 18-security-and-privacy.md |
-| 🟠 | Avoid hidden global mutable state for security. | 18-security-and-privacy.md |
-| 🟢 | Measure the risky path in release builds for security. | 18-security-and-privacy.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for security. | 18-security-and-privacy.md |
-| 🟠 | Handle process death and configuration changes for security. | 18-security-and-privacy.md |
-| 🟢 | Use single source of truth and UDF where state changes for security. | 18-security-and-privacy.md |
-| 🔴 | Validate security and privacy before launch for security. | 18-security-and-privacy.md |
-| 🟠 | Write tests before risky behavior becomes broad for security. | 18-security-and-privacy.md |
-| 🟢 | Automate mechanical checks in CI for security. | 18-security-and-privacy.md |
-| 🔴 | Document judgement calls in ADRs for security. | 18-security-and-privacy.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Validate all inputs at the first public trust boundary: `:feature` public APIs, `BroadcastReceiver.onReceive`, deep-link parameters, and IPC `Bundle`s |
+| 🔴 | Never store secrets in `BuildConfig`, `strings.xml`, cleartext `SharedPreferences`, or Logcat; use Keystore-backed encrypted storage |
+| 🟠 | Disable cleartext traffic globally in `network_security_config.xml`; explicitly whitelist only the specific domains that require it, with an expiry comment |
+| 🔴 | Authenticate before decrypting sensitive data; wrapping a key with user auth is ineffective if a separate screen can access decrypted output without auth |
+| 🟢 | Call Play Integrity API before high-value server-side transactions, not on every launch; the verdict is meaningful at decision points, not as a passive monitor |
 
-### auth
+### Authentication and identity
+*Source: [23 · Authentication and Identity](23-authentication-and-identity.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for auth. | 23-authentication-and-identity.md |
-| 🟠 | Avoid hidden global mutable state for auth. | 23-authentication-and-identity.md |
-| 🟢 | Measure the risky path in release builds for auth. | 23-authentication-and-identity.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for auth. | 23-authentication-and-identity.md |
-| 🟠 | Handle process death and configuration changes for auth. | 23-authentication-and-identity.md |
-| 🟢 | Use single source of truth and UDF where state changes for auth. | 23-authentication-and-identity.md |
-| 🔴 | Validate security and privacy before launch for auth. | 23-authentication-and-identity.md |
-| 🟠 | Write tests before risky behavior becomes broad for auth. | 23-authentication-and-identity.md |
-| 🟢 | Automate mechanical checks in CI for auth. | 23-authentication-and-identity.md |
-| 🔴 | Document judgement calls in ADRs for auth. | 23-authentication-and-identity.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Never cache a decrypted access token beyond the duration of a single request; use an OS-backed secure store and decrypt on demand |
+| 🔴 | Trigger token refresh proactively before expiry, not reactively on `401`; reactive refresh under concurrency generates multiple simultaneous refresh attempts |
+| 🟠 | Use PKCE (`code_challenge_method=S256`) for every OAuth/OIDC mobile flow; the implicit flow is deprecated by RFC 8252 and is unsafe in mobile clients |
+| 🟢 | Cover token expiry, network failure during refresh, and logout scenarios with unit tests against a fake token store; do not test these paths only with integration tests |
+| 🔴 | A client secret committed to an Android APK is compromised; mobile apps are public-client OAuth clients and must never carry server secrets |
 
-### testing
+### Testing
+*Source: [17 · Testing](17-testing.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for testing. | 17-testing.md |
-| 🟠 | Avoid hidden global mutable state for testing. | 17-testing.md |
-| 🟢 | Measure the risky path in release builds for testing. | 17-testing.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for testing. | 17-testing.md |
-| 🟠 | Handle process death and configuration changes for testing. | 17-testing.md |
-| 🟢 | Use single source of truth and UDF where state changes for testing. | 17-testing.md |
-| 🔴 | Validate security and privacy before launch for testing. | 17-testing.md |
-| 🟠 | Write tests before risky behavior becomes broad for testing. | 17-testing.md |
-| 🟢 | Automate mechanical checks in CI for testing. | 17-testing.md |
-| 🔴 | Document judgement calls in ADRs for testing. | 17-testing.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Restore `SavedStateHandle` state in every ViewModel test that covers process-death paths; construct with `SavedStateHandle(mapOf("key" to value))` |
+| 🔴 | Use `Turbine` for testing `Flow`; manual `collect` + coroutine jobs without structured assertions silently swallow emissions and time out unexpectedly |
+| 🟠 | Mock only types you own; use real Room/Retrofit/WorkManager implementations in integration tests backed by a test database or WireMock server |
+| 🟢 | Write one Roborazzi screenshot test per component variant: default, error/empty, loading, RTL layout, dark mode, and 200% font scale |
+| 🔴 | Flag Robolectric tests that are known to diverge from device behaviour with a comment; they are a false confidence source for hardware-specific paths |
 
-### build
+### Build and release engineering
+*Source: [16 · Gradle, Build, R8, and Delivery](16-gradle-build-r8-delivery.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for build. | 16-gradle-build-r8-delivery.md |
-| 🟠 | Avoid hidden global mutable state for build. | 16-gradle-build-r8-delivery.md |
-| 🟢 | Measure the risky path in release builds for build. | 16-gradle-build-r8-delivery.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for build. | 16-gradle-build-r8-delivery.md |
-| 🟠 | Handle process death and configuration changes for build. | 16-gradle-build-r8-delivery.md |
-| 🟢 | Use single source of truth and UDF where state changes for build. | 16-gradle-build-r8-delivery.md |
-| 🔴 | Validate security and privacy before launch for build. | 16-gradle-build-r8-delivery.md |
-| 🟠 | Write tests before risky behavior becomes broad for build. | 16-gradle-build-r8-delivery.md |
-| 🟢 | Automate mechanical checks in CI for build. | 16-gradle-build-r8-delivery.md |
-| 🔴 | Document judgement calls in ADRs for build. | 16-gradle-build-r8-delivery.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Never commit signing keystores, `local.properties`, or CI secrets to source control; use GitHub/pipeline secrets and `useInMemoryPgpKeys` for library signing |
+| 🔴 | Pin the Gradle wrapper checksum in `gradle-wrapper.properties`; an unsigned wrapper is a supply-chain attack vector |
+| 🟠 | Run `lint` with `checkReleaseBuilds = true`; errors in the release variant must block the release workflow |
+| 🟢 | Derive `versionCode` from the CI build number deterministically; manual `versionCode` increments cause version collisions between build environments |
+| 🔴 | Test the minified release build with a real consumer app before every library release; `publishToMavenLocal` plus an isolated consumer project is the minimum bar |
 
-### release
+### Observability and crash triage
+*Source: [15 · Crash, ANR, and Observability](15-crash-anr-and-observability.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for release. | 16-gradle-build-r8-delivery.md |
-| 🟠 | Avoid hidden global mutable state for release. | 16-gradle-build-r8-delivery.md |
-| 🟢 | Measure the risky path in release builds for release. | 16-gradle-build-r8-delivery.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for release. | 16-gradle-build-r8-delivery.md |
-| 🟠 | Handle process death and configuration changes for release. | 16-gradle-build-r8-delivery.md |
-| 🟢 | Use single source of truth and UDF where state changes for release. | 16-gradle-build-r8-delivery.md |
-| 🔴 | Validate security and privacy before launch for release. | 16-gradle-build-r8-delivery.md |
-| 🟠 | Write tests before risky behavior becomes broad for release. | 16-gradle-build-r8-delivery.md |
-| 🟢 | Automate mechanical checks in CI for release. | 16-gradle-build-r8-delivery.md |
-| 🔴 | Document judgement calls in ADRs for release. | 16-gradle-build-r8-delivery.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Crash and ANR reporting must be active before any production traffic, including dark-launch builds; crashes during unreported rollouts are invisible |
+| 🔴 | Never log PII in Crashlytics custom keys, breadcrumbs, or log statements; those fields are stored off-device and may be accessible to support teams |
+| 🟠 | Adopt a structured analytics taxonomy (e.g. `screen_view`, `user_action`, `system_error`) from day one; unstructured event names cannot be queried consistently |
+| 🟢 | Include feature-flag identifiers as custom dimensions in crash reports and performance traces; this is the only way to attribute regressions to specific rollout cohorts |
+| 🔴 | Monitor ANR rate separately from crash rate; an ANR spike without a crash spike indicates main-thread blocking, database migration, or binder timeout |
 
-### observability
+### Accessibility
+*Source: [05 · Compose UI, Performance, and Adaptive](05-compose-ui-performance-and-adaptive.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for observability. | 15-crash-anr-and-observability.md |
-| 🟠 | Avoid hidden global mutable state for observability. | 15-crash-anr-and-observability.md |
-| 🟢 | Measure the risky path in release builds for observability. | 15-crash-anr-and-observability.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for observability. | 15-crash-anr-and-observability.md |
-| 🟠 | Handle process death and configuration changes for observability. | 15-crash-anr-and-observability.md |
-| 🟢 | Use single source of truth and UDF where state changes for observability. | 15-crash-anr-and-observability.md |
-| 🔴 | Validate security and privacy before launch for observability. | 15-crash-anr-and-observability.md |
-| 🟠 | Write tests before risky behavior becomes broad for observability. | 15-crash-anr-and-observability.md |
-| 🟢 | Automate mechanical checks in CI for observability. | 15-crash-anr-and-observability.md |
-| 🔴 | Document judgement calls in ADRs for observability. | 15-crash-anr-and-observability.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Every interactive element must expose a non-empty `contentDescription` or `semantics { contentDescription = "..." }`; TalkBack announces the value verbatim |
+| 🔴 | Touch targets must be at least 48 × 48 dp; use `Modifier.minimumInteractiveComponentSize()` in Material 3 to enforce this |
+| 🟠 | Do not apply `semantics { clearAndSetSemantics { } }` to navigation items, tabs, or FABs; accessibility services need the full semantic tree for those surfaces |
+| 🟢 | Test with Switch Access independently from TalkBack; switch users navigate by focus order and are blocked by interactive elements without focus targets |
+| 🔴 | Text contrast ratio must be ≥ 4.5:1 for body text, ≥ 3:1 for large text (≥ 18pt) and non-text UI elements; verify with the accessibility inspector and screenshot analysis |
 
-### accessibility
+### Library and API design
+*Source: [24 · Library & API Design, AAR & Maven Publishing](24-library-design-and-publishing.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for accessibility. | 05-compose-ui-performance-and-adaptive.md |
-| 🟠 | Avoid hidden global mutable state for accessibility. | 05-compose-ui-performance-and-adaptive.md |
-| 🟢 | Measure the risky path in release builds for accessibility. | 05-compose-ui-performance-and-adaptive.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for accessibility. | 05-compose-ui-performance-and-adaptive.md |
-| 🟠 | Handle process death and configuration changes for accessibility. | 05-compose-ui-performance-and-adaptive.md |
-| 🟢 | Use single source of truth and UDF where state changes for accessibility. | 05-compose-ui-performance-and-adaptive.md |
-| 🔴 | Validate security and privacy before launch for accessibility. | 05-compose-ui-performance-and-adaptive.md |
-| 🟠 | Write tests before risky behavior becomes broad for accessibility. | 05-compose-ui-performance-and-adaptive.md |
-| 🟢 | Automate mechanical checks in CI for accessibility. | 05-compose-ui-performance-and-adaptive.md |
-| 🔴 | Document judgement calls in ADRs for accessibility. | 05-compose-ui-performance-and-adaptive.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | The `.api` baseline file must be committed and `apiCheck` must gate every PR; a `-` line on a non-experimental symbol in the diff is a binary break |
+| 🔴 | Public `data class` types must not appear in stable library API; use an ordinary class with a factory/builder and explicit `equals`/`hashCode` |
+| 🔴 | Every `const val` in a public API must be a deliberate, definitionally-stable constant; changing a `const val` breaks callers that inlined the old literal |
+| 🟠 | Kotlin `explicitApi()` must be enabled for all published Kotlin modules; undeclared visibility defaults to `public` and expands the unintentional API surface |
+| 🔴 | New public interface methods require a migration path (extension function or `DefaultImpls`) before they can be released; existing implementers will break otherwise |
+| 🟢 | `consumerProguardFiles` must ship keep rules for any reflection/JNI/serialization pattern in the library; do not rely on every consumer to paste README rules |
+| 🔴 | Maven Central requires: POM with `name`/`description`/`url`/`license`/`developers`/`scm`, sources jar, Dokka/Javadoc jar, PGP signature, and verified namespace |
+| 🔴 | Use the Sonatype Central Portal (`central.sonatype.com`) for public Maven Central releases; OSSRH is end-of-life and should not be used for new libraries |
+| 🟠 | Test the published AAR by consuming it from a separate project with `publishToMavenLocal()`; `flatDir` does not test metadata and hides transitive-dependency problems |
+| 🔴 | Screenshot tests (default, dark, RTL, large font) must be included as release gates for UI component libraries; binary compatibility alone does not protect visual contracts |
 
-### localisation
+### Localisation
+*Source: [06 · App Components, Manifest, and Resources](06-app-components-manifest-resources.md)*
 
-| Rule | Checklist item | Explained in |
-|---|---|---|
-| 🔴 | Make public contracts explicit and documented for localisation. | 06-app-components-manifest-resources.md |
-| 🟠 | Avoid hidden global mutable state for localisation. | 06-app-components-manifest-resources.md |
-| 🟢 | Measure the risky path in release builds for localisation. | 06-app-components-manifest-resources.md |
-| 🔴 | Inject time, dispatchers, IDs, and context-sensitive dependencies for localisation. | 06-app-components-manifest-resources.md |
-| 🟠 | Handle process death and configuration changes for localisation. | 06-app-components-manifest-resources.md |
-| 🟢 | Use single source of truth and UDF where state changes for localisation. | 06-app-components-manifest-resources.md |
-| 🔴 | Validate security and privacy before launch for localisation. | 06-app-components-manifest-resources.md |
-| 🟠 | Write tests before risky behavior becomes broad for localisation. | 06-app-components-manifest-resources.md |
-| 🟢 | Automate mechanical checks in CI for localisation. | 06-app-components-manifest-resources.md |
-| 🔴 | Document judgement calls in ADRs for localisation. | 06-app-components-manifest-resources.md |
+| Rule | Checklist item |
+|---|---|
+| 🔴 | Never concatenate localized strings; use `getString(R.string.template, arg1, arg2)` or `plurals` resources; concatenation produces untranslatable sentences |
+| 🔴 | All user-visible strings must live in `strings.xml`; hardcoded string literals in source files are not sent to translators and cannot be pseudolocale-tested |
+| 🟠 | Use ICU MessageFormat patterns (`{count, plural, one{# item} other{# items}}`) for plural and ordinal forms; `<plurals>` quantity strings fail for languages with more than two plural forms |
+| 🟢 | Run pseudolocale builds (`en-XA` for expanded text/accents, `ar-XB` for RTL) before handing off to translation; they reveal layout truncation and RTL failures free of charge |
+| 🔴 | Use `android:paddingStart`/`End` and `android:layoutGravity` `start`/`end` everywhere; `left`/`right` values are not mirrored in RTL and will trigger `RtlHardcoded` lint errors |
 
 ---
 
@@ -397,6 +334,154 @@ GET /v1/example?cursor=<cursor>
 | Separate blockers from preferences | Vague dislike. |
 | Record decisions in ADRs | Relitigating. |
 | Invite backend/QA/a11y/security/release/support | Android-only review for cross-functional risk. |
+
+---
+
+## Completed technical design doc example
+
+The template above is useful; what distinguishes good docs is filled-in specificity. Below is a completed example for a realistic Android feature.
+
+---
+
+# Feature design: Offline-capable notifications inbox
+
+## Problem
+Users who open the app with poor or no connectivity see an error screen where the notifications inbox should be. Support data shows 18% of inbox sessions result in an error, of which 60% are network errors. We lose re-engagement signals when users can't read stale notifications offline.
+
+## Goals
+- Show the last 50 read/unread notifications from cache within 200 ms of screen entry on any connectivity.
+- Mark notifications read optimistically and sync on next connectivity.
+- Keep disk footprint below 2 MB for notification data.
+
+## Non-goals
+- Real-time push while the app is not running (handled by FCM, out of scope).
+- Notification content with media attachments (deferred to follow-up).
+
+## Constraints
+- **Users/devices:** minSdk 26; target form factors: phone and 7" tablet.
+- **Offline/latency:** must render from cache if network unavailable; sync in background when network returns.
+- **Privacy/security:** notification content may include PII; must not log notification body; encrypted at rest if device supports it.
+- **Accessibility:** notification items must announce unread status to TalkBack; mark-read action must be accessible without long-press.
+- **Release deadline:** flag-gated; Q3 feature freeze.
+
+## Proposed design
+
+### User experience
+- On entry: LazyColumn renders notifications from cache immediately. A thin horizontal progress indicator signals background sync. On sync error, a non-blocking snackbar with a retry button. Empty state: full-screen illustration if no cache and no network.
+- Swipe-to-dismiss marks a notification read immediately (optimistic). Undo snackbar for 3 seconds.
+
+### Architecture
+- **Module:** `:feature:inbox:impl` depends on `:feature:inbox:api` (typed nav key) and `:core:notifications`.
+- **ViewModel:** `InboxViewModel` exposes `StateFlow<InboxUiState>` where `InboxUiState` is `sealed { Loading; Success(items: ImmutableList<NotificationItem>, syncing: Boolean); Error }`.
+- **Repository:** `NotificationRepository` (`:core:notifications`) owns `NotificationDao` (Room) + `NotificationRemoteDataSource` (Retrofit).
+- **Sync:** `NotificationSyncWorker` (WorkManager, `KEEP` policy, network constraint) fetches and upserts into Room; enqueued on first app launch and on notification received.
+
+### Data model
+```kotlin
+@Entity(tableName = "notifications")
+data class NotificationEntity(
+    @PrimaryKey val id: String,
+    val title: String,
+    val body: String,
+    val timestampEpochMs: Long,
+    val isRead: Boolean,
+    val type: String,   // "promo" | "transactional" | "system"
+    val syncedAt: Long,
+)
+```
+
+### API changes
+```http
+GET /v2/notifications?cursor=<cursor>&limit=50
+Authorization: Bearer <token>
+
+200 OK
+{
+  "items": [{ "id": "...", "title": "...", "body": "...", "timestamp": "...", "read": false }],
+  "nextCursor": "..."
+}
+
+PATCH /v2/notifications/read
+Authorization: Bearer <token>
+{ "ids": ["..."] }
+```
+
+### Migration/rollout
+- Feature flag `notifications_inbox_v2` gates the new screen; old inbox remains behind the old flag.
+- Room migration from schema version 7 to 8 adds the `notifications` table; `MigrationTestHelper` test covers it.
+
+### Telemetry
+- `inbox_opened` with `{source: string, offline: boolean}`.
+- `notification_read` with `{notification_type: string, latency_ms: long}`.
+- No notification body or title logged.
+
+### Testing strategy
+- Unit: `NotificationRepository` with fake DAO and fake remote, covering pagination, deduplication, optimistic read-mark, and conflict resolution.
+- Integration: WorkManager `TestWorkerBuilder` for `NotificationSyncWorker`.
+- UI: Compose `composeTestRule` for loading, success, empty, and error states; screenshot test for default and unread badge variants.
+- Minified sample: Retrofit + Room R8 rules tested in a separate consumer project.
+
+## Alternatives considered
+
+| Alternative | Why rejected |
+|---|---|
+| Firebase Realtime Database for inbox | Adds a heavyweight dependency for a read-mostly list; Room + REST is sufficient and simpler to test |
+| Paging 3 library | Page boundaries complicate optimistic updates; we cap at 50 items so a simple `Flow<List<...>>` DAO query is adequate |
+| In-memory cache only | Process death loses state; the explicit offline goal requires persistent storage |
+
+## Risks / open questions / timeline
+
+| Item | Owner | Date | Exit criteria |
+|---|---|---|---|
+| Encryption at rest on <API 28 devices | Platform team | Week 3 | Decision doc on whether to use SQLCipher or accept plaintext with reduced scope |
+| Backend cursor pagination contract | Backend lead | Week 1 | Contract test passing with real staging endpoint |
+| Notification body length variability | Design | Week 2 | Approved max-line and truncation designs for body text |
+
+---
+
+## Completed ADR example
+
+---
+
+# ADR-0042: Adopt Navigation 3 for all new Compose features
+
+## Status
+Accepted (2025-09)
+
+## Context
+The app is Compose-first. New screens use `ViewModel`s with typed arguments passed via `SavedStateHandle`. Navigation 2 (`NavController`) passes arguments as strings on the back stack, requiring manual serialization and making the navigation graph opaque. Two incidents in 2024 were caused by argument key mismatches between features. Navigation 3 (type-safe, backstack-as-state) was declared stable in mid-2025.
+
+Navigation 3's back stack is a Kotlin `List<Any>` of typed keys; each screen receives its key directly. Feature API modules expose typed keys so the `:app` module composes them without knowing implementation details. `SavedStateHandle` integration allows process-death reconstruction from the key.
+
+The existing `:feature:home`, `:feature:search`, and `:feature:account` use Navigation 2 and will not be migrated; new screens will use Navigation 3.
+
+## Decision
+All new Compose screens created after this ADR use Navigation 3. Features expose a typed navigation key from `:feature:<name>:api`. The `:app` module's top-level nav graph switches on key type. Navigation 2 screens are kept as-is; no mixed-graph adapter is introduced.
+
+## Consequences
+
+### Positive
+- Typed keys replace string argument bundles; key mismatches are compile errors, not runtime crashes.
+- Feature API/impl separation becomes the default; `:app` depends only on keys, not on composable implementations.
+- Easier process-death testing: recreating the back stack is passing the serialized key list to `BackStack`, rather than re-navigating.
+
+### Negative
+- Mixed Nav2/Nav3 period: deep links currently targeting Nav2 destinations require an adapter or migration before they can target Nav3 screens.
+- Navigation 3 is newer; team needs ramp-up on back-stack-as-state model.
+
+### Neutral/operational
+- Updated `AGENTS.md` to document navigation conventions.
+- `lint` rule added to flag `NavController.navigate(route: String)` calls in new modules.
+
+## Alternatives considered
+
+| Alternative | Pros | Cons | Why not chosen |
+|---|---|---|---|
+| Stay on Nav2 + typed routes (Kotlin serializable routes from Compose Navigation 2.8) | Already known by team; incremental improvement | Still string-based under the hood for deep links; does not solve feature isolation | Insufficient for the feature API/impl pattern we want |
+| Custom hand-rolled router | Maximum control; no Jetpack dependency | High maintenance; no Compose integration, no process-death support out of the box | Team size does not justify the maintenance overhead |
+
+## Review date
+2026-03
 
 | Increment | Behind flag | Validation |
 |---|---|---|
@@ -516,6 +601,181 @@ Stay on Nav2: stable but legacy for new baseline. Custom router: maximum control
 - [ ] Added telemetry/redaction and rollout/kill-switch plan for risky changes.
 ```
 
+### Android code-review checklist — organised by risk area
+
+Use these questions at review time. Each is a check the reviewer asks, not a template to tick mechanically.
+
+**🔴 Lifecycle and leaks**
+- Does the change create, store, or pass an `Activity` or `View` reference to a scope that outlives it?
+- Is there a coroutine launched in a non-structured scope (`GlobalScope`, `lifecycleOwner.lifecycle.coroutineScope` with a `DESTROYED` state bug)?
+- Are all `BroadcastReceiver`, `ContentObserver`, listener, and callback registrations paired with corresponding unregistrations?
+- Does any `ViewModel` hold a `Fragment`, `Activity`, or `Context` reference beyond `applicationContext`?
+
+**🔴 Main-thread work**
+- Is there any disk read/write, JSON parsing, Protobuf decoding, cryptographic operation, or network call that could execute on `Dispatchers.Main`?
+- Does the diff add any `runBlocking` call on the main thread?
+- Are database queries or `SharedPreferences` reads wrapped in `withContext(Dispatchers.IO)`?
+
+**🔴 Process death and state restoration**
+- If the screen has form input or navigation state, is it stored in `SavedStateHandle`, `DataStore`, or `Room`?
+- Are there tests that explicitly construct the ViewModel with `SavedStateHandle(mapOf(...))` containing a saved value?
+- Does the feature work if the app process is killed and the user returns from the system back stack?
+
+**🟠 Permissions**
+- Are new permissions declared in the manifest necessary for the changed feature, or are they inadvertently added by a library?
+- Is the permission request flow tested for permanent denial and rationale display?
+- Are `READ_CONTACTS`, `CAMERA`, `LOCATION`, or other dangerous permissions behind the minimum required scope?
+
+**🟠 Insets and edge-to-edge**
+- Does the changed screen apply `WindowInsets` correctly so the system bars do not clip content?
+- Is the IME inset handled so the keyboard doesn't overlap input fields or action buttons?
+- Has the change been checked on a device with a gesture nav bar vs button nav bar?
+
+**🟠 Accessibility**
+- Do all new interactive elements have `contentDescription` or `semantics { contentDescription = "..." }`?
+- Do custom touch targets meet 48 × 48 dp minimum, enforced by `minimumInteractiveComponentSize`?
+- Is focus order correct for screen readers (tested with TalkBack or `composeTestRule.onRoot().captureToImage()` semantics)?
+- Does any new icon-only button use `IconButton` with a `contentDescription` rather than a bare `Icon`?
+
+**🟠 Hardcoded strings**
+- Are there any user-visible string literals in Kotlin/Compose source that should be in `strings.xml`?
+- Are string format operations using `getString(R.string.x, arg)` rather than Kotlin string interpolation on localized text?
+- Are plural forms using `<plurals>` resources rather than `if (count == 1) "item" else "items"`?
+
+**🔴 R8 and keep rules**
+- Does the diff add a new class accessed through reflection, `Class.forName`, `@Keep`, or annotation processing?
+- Are new Retrofit/Moshi/kotlinx-serialization model types annotated correctly (`@JsonClass(generateAdapter = true)` or `@Serializable`)?
+- If a new `consumerProguardFiles` or `proguard-rules.pro` rule was added, is it scoped as narrowly as possible?
+
+**🔴 Test coverage of the risky path**
+- Is the new/changed behavior covered by at least one unit test that can fail independently of the device?
+- If the path involves `Flow`, is it tested with `Turbine` rather than `runCurrent` + manual `collect`?
+- Is there a screenshot or UI test for the changed composable if it is a visual component?
+
+---
+
+## Release runbook
+
+**Scope:** an app release from `main` → staged rollout → 100%. Adapt percentages for hotfixes (start at 0.5% or revert-first).
+
+### Phase 0 — Pre-release gate (blocking)
+
+| Check | Command / location | Pass condition |
+|---|---|---|
+| All unit tests | `./gradlew testReleaseUnitTest` | Zero failures |
+| Instrumented tests | CI emulator matrix | Zero failures |
+| Lint (release flavor) | `./gradlew lintRelease` | Zero errors |
+| API check (library) | `./gradlew apiCheck` | No unexpected diff |
+| Screenshot baseline | Roborazzi / CI artifact | Zero unexplained diffs |
+| Macrobenchmark startup | CI perf runner | Within agreed budget |
+| R8/minified smoke | Separate consumer project | No crashes |
+| Play pre-launch report | Play Console | No new blocking issues |
+| Security/privacy checklist | Sign-off doc | Signed by engineering lead |
+| Release notes drafted | CHANGELOG / store listing | Reviewed by PM |
+| Kill switches verified live | Remote config console | Confirmed off/default |
+
+### Phase 1 — Internal (team devices, ~1–5 users)
+
+- **Duration:** 1–2 days.
+- **Purpose:** validate signing, metadata, Play Console ingestion, crash/ANR dashboard connectivity, and flag availability.
+- **Halt criteria:** any crash, data loss, or build validation failure.
+
+### Phase 2 — Closed testing (trusted testers, up to 200 users)
+
+- **Duration:** 2–3 days.
+- **Purpose:** validate core journeys on real devices, catch device-specific regressions, confirm telemetry flows.
+- **Halt criteria:** crash rate > 1%, any data-loss report, support escalation on a new behaviour.
+
+### Phase 3 — Canary rollout (1% of production)
+
+- **Duration:** 24 h minimum.
+- **Key metrics to watch every 2–4 h:**
+  - Crash-free session rate: halt if drops > 0.5% below release baseline.
+  - ANR rate: halt if > 0.47% of daily sessions (Play Vitals "bad behaviour" limit).
+  - Core-journey conversion (checkout / sign-in / etc.): halt if regresses > 5% relative.
+  - Startup time P95: halt if > 10% worse than previous release baseline.
+- **Halt action:** pause rollout immediately; do **not** increase percentage while investigating.
+
+### Phase 4 — Staged ramp (5% → 25% → 50%)
+
+- **Hold time at each step:** minimum 24 h; longer if vitals data is thin.
+- **Same halt criteria as Phase 3.**
+- At 25%, segment by Android version, OEM, and network type; regressions on specific segments are just as serious as aggregate regressions.
+
+### Phase 5 — Full rollout (100%)
+
+- Monitor for a further 48 h with the same dashboard set.
+- **Confirm:** crash-free and ANR rates stable; startup P95 stable; no anomalous support-ticket spike.
+
+### Hotfix path
+
+1. **Immediately:** pause or halt the staged rollout in Play Console before doing anything else.
+2. If a kill switch covers the regressed behaviour, toggle it off and confirm metrics stabilise.
+3. Cherry-pick the fix to the release branch; re-run Phase 0 gates.
+4. Submit hotfix as a new version; restart staged rollout from 1%, not from where it was paused.
+5. Post a blameless post-mortem within 48 h if the bug reached ≥ 5% rollout.
+
+---
+
+## Designing X: three worked walkthroughs
+
+### Designing a feature — notifications inbox
+
+*Follows the process from [Designing a feature](#designing-a-feature) above.*
+
+**Step 1 — Problem:** 18% of inbox sessions fail with a network error. Goal: show stale content within 200 ms on any connectivity.
+
+**Step 2 — Constraints identified before code:** minSdk 26, offline-first, PII must not appear in logs, encrypted at rest preferred, accessibility unread state visible to TalkBack.
+
+**Step 3 — Architecture decision:** `NotificationRepository` owns Room DAO + Retrofit remote source. ViewModel exposes a sealed `InboxUiState`. Background sync via `WorkManager` with network constraint and `KEEP` policy. See the completed design doc above for full detail.
+
+**Step 4 — Shippable increments, each behind flag `notifications_inbox_v2`:**
+1. DAO + repository + WorkManager sync (no UI, confirmed by integration test).
+2. Read-only inbox screen rendering from cache (screenshot test + manual).
+3. Optimistic mark-read with undo snackbar.
+4. Full flag rollout.
+
+**Step 5 — Telemetry confirms goals:** `inbox_opened{offline=true}` events show stale content delivered in < 150 ms p50 after flag reaches 25%.
+
+---
+
+### Designing an app from scratch — travel companion app
+
+**Step 1 — Product framing:** users plan and execute international trips; success = itinerary viewed offline, no content loss on process death.
+
+**Step 2 — Non-functional requirements first (not UI):**
+- minSdk 26; offline required for trips in progress; startup < 800 ms cold.
+- Privacy: no PII in logs; trip data local-only unless user opts into cloud backup.
+- Accessibility: full TalkBack support; RTL (Arabic/Hebrew destination content).
+- Form factors: phone + 7" tablet (adaptive layout).
+
+**Step 3 — Domain model and API contract:** `Trip`, `Day`, `Activity`, `Place` with stable UUIDs; API owned by a separate team; contract tests written before any screen work.
+
+**Step 4 — Tech-stack ADR:** Compose + Material 3 (new app, no legacy View), Hilt, Room + DataStore, OkHttp + Retrofit, WorkManager for offline sync, Macrobenchmark for startup gate.
+
+**Step 5 — Walking skeleton:** `TripListScreen` → `TripListViewModel` → `TripRepository` → Room DAO. One end-to-end test passes before any other screen exists. Crash/ANR reporting active from day one.
+
+**Step 6 — Release plan:** internal track for first two sprints; staged rollout from canary when core journeys are tested.
+
+---
+
+### Designing a library/SDK — device analytics library
+
+**Step 1 — Audience and constraints:** public SDK; consumed by Kotlin and Java apps; minSdk 21; must not require any permission; must not increase app startup by > 50 ms.
+
+**Step 2 — API design first, implementation second:**
+```kotlin
+// README call site written before any class exists
+val analytics = DeviceAnalytics.create(context.applicationContext)
+analytics.record(DeviceEvent.ScreenView("ProductDetail"))
+```
+
+**Step 3 — Binary-compatibility policy:** `@RequiresOptIn` experimental marker for all 1.x APIs; stable policy activates at 1.0. `binary-compatibility-validator` gates every PR. `data class` avoided in public API; factory-style value objects used instead.
+
+**Step 4 — Shipped lint rule:** `WrongContextDetector` (see the [Custom lint rule](#shipping-a-custom-lint-rule-with-your-library) section above) packaged via `lintPublish` to block Activity context at consumer call sites.
+
+**Step 5 — Publication and support model:** Central Portal publishing on every tag; sources + Dokka Javadoc; semantic versioning with clear breaking-change policy; CHANGELOG maintained; demo app in the repo; minified sample app as CI gate.
+
 ---
 
 ## Team conventions
@@ -627,15 +887,54 @@ flowchart LR
 ## A 30/60/90 self-improvement plan
 
 **In one line:** improve by building one observable habit per month: measure, design, then lead.
-- Day 1: Inspect one feature through a chapter lens and record one evidence-backed improvement.
-- Day 2: Inspect one feature through a chapter lens and record one evidence-backed improvement.
-- Day 3: Inspect one feature through a chapter lens and record one evidence-backed improvement.
-- Day 31: Convert one repeated review comment into a checklist, lint rule, convention plugin, ADR, dashboard, or CI gate.
-- Day 32: Convert one repeated review comment into a checklist, lint rule, convention plugin, ADR, dashboard, or CI gate.
-- Day 33: Convert one repeated review comment into a checklist, lint rule, convention plugin, ADR, dashboard, or CI gate.
-- Day 61: Lead one cross-functional improvement: design review, release retro, accessibility pass, API review, dependency cleanup, or performance budget.
-- Day 62: Lead one cross-functional improvement: design review, release retro, accessibility pass, API review, dependency cleanup, or performance budget.
-- Day 63: Lead one cross-functional improvement: design review, release retro, accessibility pass, API review, dependency cleanup, or performance budget.
+
+### Days 1–30 · Measure and understand
+
+- **Day 1:** Profile the app's cold-start trace in Perfetto on a mid-range device. Identify the three slowest spans and record their names and durations.
+- **Day 3:** Run `./gradlew lintRelease` and read every warning, not just errors. File a ticket for any finding you can't immediately explain.
+- **Day 5:** Read the module dependency graph (use `./gradlew :app:dependencies` or the Gradle build scan). Identify any circular dependency or unexpected transitive.
+- **Day 7:** Read chapter 09 (Architecture). Apply the data-flow diagram to one existing feature and note where UI depends on data directly.
+- **Day 10:** Enable `StrictMode.ThreadPolicy.detectAll()` in debug. Run the core user journey and count violations.
+- **Day 12:** Attach LeakCanary. Navigate through the main five screens. Investigate any leak LeakCanary reports.
+- **Day 14:** Open Play Vitals for the last 28 days. Record crash-free rate, ANR rate, and startup P50/P95 as your current baseline.
+- **Day 16:** Read chapter 17 (Testing). Count untested `ViewModel` methods in one feature; estimate the risk of each.
+- **Day 18:** Run a minified release build and exercise the most reflection-heavy feature (serialization, DI, navigation). Log any `ClassNotFoundException`.
+- **Day 21:** Read chapter 04 (Compose). Use the Layout Inspector to count recompositions on the most complex screen; identify one unnecessary recomposition.
+- **Day 24:** Review one past production incident. Trace the root cause to a specific chapter concept in this guide.
+- **Day 28:** Read the chapter 14 memory section. Use Android Profiler to take a heap snapshot after a five-minute interactive session. Identify the three largest retained object sets.
+- **Day 30:** Write one evidence-backed improvement to the codebase. Write it as a short doc: current state → desired state → one concrete first step.
+
+### Days 31–60 · Design and systematise
+
+- **Day 31:** Convert the most repeated code-review comment you give into a custom lint rule or a convention plugin.
+- **Day 33:** Write an ADR for a decision that was made verbally in the last three months and was later questioned. Format per [ADR-0042 above](#completed-adr-example).
+- **Day 35:** Write a technical design doc for an upcoming feature before implementation starts. Review it with at least one person outside your team.
+- **Day 38:** Read chapter 03 (Coroutines). Audit dispatcher injection in one feature: are dispatchers injected or hardcoded? Write a fix if needed.
+- **Day 40:** Audit one feature's Room migrations with `MigrationTestHelper`. If there is no test, write one.
+- **Day 43:** Read chapter 18 (Security). Run the OWASP Mobile Top 10 list against one feature and document the results.
+- **Day 45:** Write a process-death test for one ViewModel that stores form or navigation state. Verify it passes with `"Don't keep activities"` on.
+- **Day 48:** Read chapter 24 (Library Design). Review a dependency your team publishes or consumes against the `.api` file and POM metadata quality criteria.
+- **Day 50:** Add `Trace.beginSection`/`endSection` annotations to the three slowest startup spans you identified on Day 1. Record the before/after Perfetto trace.
+- **Day 52:** Read chapter 05 (Compose UI). Run TalkBack on the most user-critical screen. Write a ticket for every element that is unlabelled or unreachable.
+- **Day 55:** Establish one new CI gate from the list in the quality-gates section. Write the pipeline step and confirm it fails on a known regression.
+- **Day 58:** Write a CHANGELOG for the last month's changes. Identify one change that was not documented for users.
+- **Day 60:** Write a "walking skeleton" for a feature that has been blocked by design uncertainty: the thinnest vertical slice that proves the seams work.
+
+### Days 61–90 · Lead and multiply
+
+- **Day 61:** Run a design review for a feature currently in development. Facilitate it using the design-doc template; ensure alternatives are documented.
+- **Day 63:** Present the ANR/crash baseline (from Day 14) to the team. Propose one measurable quality target for the next quarter with a specific numeric threshold.
+- **Day 65:** Lead one accessibility pass on a released feature. Produce a written list of findings and assign owners.
+- **Day 67:** Run a dependency audit: `./gradlew dependencies --configuration releaseRuntimeClasspath | grep -E "(FAILED|conflict)"`. Resolve one conflict.
+- **Day 70:** Write or update the project `AGENTS.md` / `copilot-instructions.md` to document a convention that is currently only tribal knowledge.
+- **Day 72:** Conduct a release retro after the next production release. Document one process improvement that would have caught the last incident sooner.
+- **Day 74:** Read chapter 16 (Gradle). Migrate one module's ad-hoc build config into a convention plugin.
+- **Day 77:** Run a performance budget review: compare current startup/frame/size baselines to the targets from the design doc. Update the CI gate if targets changed.
+- **Day 80:** Mentor one team member through writing their first lint rule or ADR. Pair-review it together.
+- **Day 83:** Propose and schedule one cross-functional review (security, accessibility, or data contract) that is currently only done informally.
+- **Day 85:** Write a blameless post-mortem for a bug that reached production in the last quarter. Publish it internally.
+- **Day 88:** Write a quarterly retrospective on this 90-day plan. For each day-range, record: what you learned, what you changed, and what you still don't understand.
+- **Day 90:** Present one architectural improvement or quality initiative to engineering leadership with data, before/after evidence, and a proposal for sustaining it.
 
 | Source | Why durable |
 |---|---|
@@ -706,32 +1005,39 @@ flowchart LR
 |---|---|---|
 | Architecture | No business logic in UI layer | Unit test covering ViewModel/use-case boundary; no Activity/Fragment dependency in domain module. |
 | Coroutines | No GlobalScope usage | `apiCheck`/grep; code review. |
+| Compose | No state defined below the lowest common owner | Layout Inspector recomposition count baseline; state hoisting reviewed in PR. |
 | Performance | Startup budget preserved | Macrobenchmark trace; baseline profile included. |
+| Memory | No LeakCanary findings | LeakCanary report in CI (debug build); reviewed before merge. |
 | Security | No PII in logs | Security/privacy checklist signed off; log search in staging. |
+| Background work | WorkManager tasks tagged with unique name | Grep for `enqueue(OneTimeWorkRequest)` without explicit name; `ExistingWorkPolicy` specified. |
+| Networking | No main-thread network calls | StrictMode `detectNetwork()` enabled in debug; no `runBlocking` in data layer. |
 | Accessibility | All interactive elements labelled | TalkBack manual pass; automated `AccessibilityChecks` run in CI. |
 | Localisation | All user-visible strings extracted | No hardcoded strings in diff; pseudolocale build passes layout review. |
-| Testing | Risky path has a test | Test in PR covering new/changed behaviour. |
+| Testing | Risky path has a test | Test in PR covering new/changed behaviour; Flow tests use Turbine. |
+| Process death | Critical state survives process kill | Test with `SavedStateHandle`; verified with "Don't keep activities" setting. |
+| R8/release | Minified build passes smoke test | Separate consumer project built in release mode; no `ClassNotFoundException`. |
 | Release | Staged rollout gate | Rollout plan, halt criteria, on-call, and kill-switch documented before merge. |
+| Library API | `.api` diff reviewed and approved | No unexplained `-` lines on stable symbols; `apiCheck` passes in CI. |
 
 ### Staff-engineer review prompts
-- **Prompt 001 (coroutines):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 002 (Compose):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 003 (architecture):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 004 (DI):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 005 (data):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 006 (networking):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 007 (background work):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 008 (performance):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 009 (memory):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 010 (security):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 011 (auth):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 012 (testing):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 013 (build):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 014 (release):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 015 (observability):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 016 (accessibility):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 017 (localisation):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
-- **Prompt 018 (Kotlin):** What assumption would fail on a low-end device, after process death, under poor network, with TalkBack, in RTL, in a minified release build, or during staged rollout?
+- **Prompt (coroutines):** Show me the `CoroutineScope` used here. Who cancels it? Can a `CancellationException` be swallowed anywhere in this call path?
+- **Prompt (Compose):** Which state is read inside this composable? What is the minimum set of reads that could trigger recomposition? Is any of that state owned by the wrong layer?
+- **Prompt (architecture):** Draw the data-flow from user action to persistence. Does anything cross a module boundary it should not cross? Where is the single source of truth?
+- **Prompt (DI/scoping):** What scope is the dependency bound to? Can it outlive the component that needs it? Can it be garbage-collected when the feature is gone?
+- **Prompt (data/persistence):** Is this data read once or observed as a Flow? What happens to in-flight writes if the process is killed? Is the migration tested?
+- **Prompt (networking):** Is the error path as well-specified as the happy path? Which thread is the response dispatched on? Is PII redacted before any logging?
+- **Prompt (background work):** What happens if this work is enqueued twice? What is the retry and backoff policy? Does the Worker accept primitives only?
+- **Prompt (performance):** Is this code on the critical rendering path? How many allocations happen per frame? Is there a Macrobenchmark or Perfetto trace to show the baseline?
+- **Prompt (memory):** What holds a reference to this object? Can it outlive the screen? Would LeakCanary report a retained path here?
+- **Prompt (security):** Is this input validated at the trust boundary? Could an attacker supply a crafted string, URI, or bundle here? Is any credential or PII in scope?
+- **Prompt (auth):** What happens if the token expires mid-request? What happens if refresh fails? What happens if this is called concurrently from two threads?
+- **Prompt (testing):** What is the riskiest path that is not covered by a test here? Would this test catch a process-death regression?
+- **Prompt (build/R8):** Does this class or annotation pattern require a `-keep` rule? Was a minified build verified with a real consumer?
+- **Prompt (release/rollout):** Is this change behind a feature flag? What are the explicit halt criteria for the rollout? Is the kill switch tested live?
+- **Prompt (observability):** Is there a Crashlytics/ANR event tied to this path? Is the feature flag ID attached to traces and crash keys?
+- **Prompt (accessibility):** Can a Switch Access user complete this action without long-press or gesture? Does TalkBack announce the correct role and state?
+- **Prompt (localisation):** Is every user-visible string from `strings.xml`? Are plural forms correct for the locales you support? Is the layout tested in RTL?
+- **Prompt (library API):** Does the `.api` diff contain any `-` lines on non-experimental symbols? Is there a `consumerProguardFiles` rule, a `lintPublish` check, and a screenshot baseline for new components?
 ---
 
 ## 🏗️ Precise definitions and process internals

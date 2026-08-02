@@ -1,4 +1,4 @@
-# 13 · Concurrency, Background Work & Platform Limits
+﻿# 13 · Concurrency, Background Work & Platform Limits
 
 > Android concurrency is not just “use a background thread”; it is a negotiation with the UI frame deadline, process death, battery policy, and schedulers.
 
@@ -94,12 +94,6 @@ class SafeOwner(private val scope: CoroutineScope) {
 
 **In one line:** Android UI work is a per-thread message loop instead of shared-state locking.
 
-### The problem it solves
-Android background work used to be a maze of raw threads, services, alarms, receivers, and API-level behavior. This topic explains the exact failure it prevents: blocked UI, lost work, battery drain, leaks, quota denial, or misleading timing.
-
-### Why it was designed this way
-The design is driven by the five forces from chapter 00: memory pressure, frame deadline, process lifecycle, security sandbox, and fragmentation. Android prefers explicit ownership, batching, user visibility, and durable state over invisible unlimited execution.
-
 ### 🏗️ How it works internally
 - Looper.prepare stores a Looper in ThreadLocal and prepare twice throws
 - Looper.loop dispatches forever
@@ -115,59 +109,135 @@ The design is driven by the five forces from chapter 00: memory pressure, frame 
 - fixes are static WeakReference, lifecycle cancellation, or coroutines
 - HandlerThread, Handler(Looper.getMainLooper), deprecated no-arg Handler, createAsync, IdleHandler, ANR from blocked Looper, Dispatchers.Main and Main.immediate are essential
 
-### Example
-```kotlin
-// Wrong: unowned work outlives the screen and may touch UI from a worker.
-fun wrong(activity: Activity) { Thread { activity.title = "done" }.start() }
 
-// Right: name the owner, dispatch to the right Looper/scheduler, and make cancellation visible.
-class SafeOwner(private val scope: CoroutineScope) {
-    fun refresh() = scope.launch {
-        trace("refresh") { /* suspend work; update UI on Main */ }
-    }
-}
-```
-
-### ⚠️ Caveats & gotchas
-- Debug builds lie about performance, R8, profiles, and logging overhead.
-- Doze, standby buckets, thermal throttling, and OEM battery managers can delay correct code.
-- Target-SDK changes alter foreground-service, alarm, notification, and job behavior.
-
-### 🧠 Misconceptions
-- “Background thread means background work is safe.” Actually work also needs lifecycle, quota, cancellation, and observation.
-- “The platform promised exact time.” Only exact-alarm APIs make that narrow promise, and they are permission/policy gated.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons | |---|---|
-| Platform-aware scheduling and ordering | More rules than desktop/server Java |
-| Observable with Perfetto, dumpsys, Vitals | OEM and power policy still matter |
-| Avoids leaks and ANRs when used correctly | Misuse is often worse than no abstraction |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use instead | |---|---|
-| Use when the API contract exactly matches the work | Avoid for short UI-only work; use lifecycle coroutines |
-| Use when you can test process death, Doze, and reboot | Avoid exact timing with WorkManager |
-| Use when the user can understand visible work | Avoid hidden foreground services |
-
-### 🔍 How to observe it
-- Perfetto main-thread, Binder, CPU, and frame tracks.
-- `adb shell dumpsys jobscheduler`, `dumpsys alarm`, `dumpsys deviceidle`, `am set-standby-bucket`.
-- Android Studio Background Task Inspector, Logcat, Play Vitals, and WorkManager test helpers.
-
-📚 **References**
-<https://developer.android.com/develop/background-work> · <https://developer.android.com/reference/android/os/Looper> · <https://developer.android.com/topic/libraries/architecture/workmanager> · <https://developer.android.com/develop/background-work/services/fgs/timeout>
+
+### 🔬 Trace: `handler.postDelayed(r, 100)` step by step
+
+Call site:
+```kotlin
+val handler = Handler(Looper.getMainLooper())
+val r = Runnable { updateBadge() }
+handler.postDelayed(r, 100)
+```
+
+**1. `Handler.postDelayed(r, 100)`**
+`Handler.postDelayed` calls `sendMessageDelayed` → `sendMessageAtTime(msg, SystemClock.uptimeMillis() + 100)`. Internally it wraps the Runnable in a `Message` obtained from the pool (`Message.obtain()`), sets `msg.callback = r`, `msg.target = this` (the Handler), and `msg.when = uptimeMillis + 100`.
+
+**2. `MessageQueue.enqueueMessage`**
+`enqueueMessage` acquires the queue lock and walks the singly-linked list of pending `Message`s sorted by `when`. It inserts the new node at the correct sorted position (O(n) walk). If the new message is the earliest-due head, it calls `nativeWake(mPtr)` to unblock the epoll wait.
+
+**3. `nativePollOnce` — the Looper thread sleeps here**
+`Looper.loop()` calls `MessageQueue.next()`, which calls native `nativePollOnce(mPtr, timeoutMs)`. That blocks the main thread on `epoll_wait(efd, …)` with a timeout derived from the head message's `when`. When either the timeout fires or `nativeWake` is called, the kernel wakes the thread.
+
+**4. Dispatch**
+`MessageQueue.next()` returns the head `Message`. `Looper.loop()` calls `msg.target.dispatchMessage(msg)`. Because `msg.callback != null`, dispatch runs `msg.callback.run()` directly (the Runnable path), bypassing `Handler.handleMessage`.
+
+**5. Recycle**
+After dispatch, `msg.recycleUnchecked()` clears all fields and pushes the Message back onto the `sPool` object pool (max pool size: 50).
+
+**Where a sync barrier lets a frame callback jump ahead**
+
+When `ViewRootImpl` schedules a traversal, it posts a *sync barrier* to the `MessageQueue`:
+```kotlin
+// Simplified equivalent of what ViewRootImpl does internally:
+val barrierToken = messageQueue.postSyncBarrier()
+```
+A sync barrier is a `Message` with `target == null`. While a barrier is at the head of the queue, `MessageQueue.next()` skips ALL synchronous messages and only dispatches *async* messages (`msg.isAsynchronous() == true`). Choreographer's `postFrameCallback` calls `Handler.createAsync()` which marks messages async, so frame callbacks pass through the barrier. Your `postDelayed` Runnable is a synchronous message and stays queued until the barrier is removed with `removeSyncBarrier(barrierToken)` after the frame is committed. This is why a long frame can delay your timer callback by several milliseconds even when the delay has long since elapsed.
+
+```
+Timeline (main thread):
+  t=0 ms  — frame scheduled; sync barrier posted
+  t=0 ms  — postDelayed(r, 100) enqueued (synchronous msg, when=100 ms)
+  t=16 ms — frame callback dispatched (async, bypasses barrier) ✓
+  t=16 ms — barrier removed; sync queue unblocked
+  t=100 ms — nativePollOnce times out; r is now eligible to run
+  t=100 ms — r dispatched via msg.callback.run()
+```
+If the frame takes 50 ms (jank), `r` is blocked until t=50 ms even though it was eligible at t=100 ms only by the timeout, not by the barrier — barrier removal happens at frame commit regardless. The key insight: the barrier only delays sync messages during the active frame interval; once the frame commits, sync messages resume in `when`-order.
+
+---
+
+### Handler memory leak: broken → fixed
+
+**Broken — non-static inner Handler captures Activity via outer `this`**
+```kotlin
+// BROKEN: the anonymous Handler is a non-static inner class.
+// It holds an implicit reference to the enclosing Activity.
+class ScreenActivity : AppCompatActivity() {
+    private val handler = object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            // After a 10-second rotation the Activity is destroyed,
+            // but this handler still holds `this@ScreenActivity`.
+            updateTitle("done")
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handler.sendEmptyMessageDelayed(0, 10_000)
+    }
+}
+```
+
+**Exact retention chain (as LeakCanary labels it):**
+```
+GC root: main thread
+  └─ Thread
+       └─ Looper.sMainLooper
+            └─ Looper#mQueue (MessageQueue)
+                 └─ MessageQueue#mMessages (Message linked-list head)
+                      └─ Message#target  ← the anonymous Handler instance
+                           └─ ScreenActivity$handler$1  (inner class)
+                                └─ implicit outer reference  ← ScreenActivity  ✗ LEAKING
+```
+The `Message` lives in the `MessageQueue` for 10 seconds. The Handler keeps the Activity strongly reachable for that duration even after the user rotated the device and Android destroyed the instance.
+
+**Fixed — lifecycle cancellation (preferred)**
+```kotlin
+class ScreenActivity : AppCompatActivity() {
+    private val handler = Handler(Looper.getMainLooper())
+    private val updateRunnable = Runnable { updateTitle("done") }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handler.postDelayed(updateRunnable, 10_000)
+    }
+
+    override fun onDestroy() {
+        // Dequeues the Message; recycles it; breaks the reference chain.
+        handler.removeCallbacks(updateRunnable)
+        super.onDestroy()
+    }
+}
+```
+`removeCallbacks` finds all messages whose `callback == updateRunnable`, unlinks them from the `MessageQueue` linked list, and calls `msg.recycleUnchecked()`. The retention chain is severed at `MessageQueue → Message`.
+
+**Alternative — static class + WeakReference (older pattern)**
+```kotlin
+class ScreenActivity : AppCompatActivity() {
+    private lateinit var handler: UpdateHandler
+
+    private class UpdateHandler(activity: ScreenActivity) : Handler(Looper.getMainLooper()) {
+        private val ref = WeakReference(activity)
+        override fun handleMessage(msg: Message) {
+            ref.get()?.updateTitle("done")  // no-op if Activity was GC'd
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handler = UpdateHandler(this)
+        handler.sendEmptyMessageDelayed(0, 10_000)
+    }
+}
+```
+The `WeakReference` breaks the strong path from Handler to Activity, so the Activity is eligible for GC after `onDestroy`. The Message still lives in the queue; `updateTitle` simply does not execute if the Activity is collected. Prefer lifecycle cancellation to also reclaim the queue slot.
 
 ---
 
 ## Choreographer and frame scheduling
 
 **In one line:** `Choreographer` converts vsync into ordered input, animation, traversal, and commit callbacks.
-
-### The problem it solves
-Android background work used to be a maze of raw threads, services, alarms, receivers, and API-level behavior. This topic explains the exact failure it prevents: blocked UI, lost work, battery drain, leaks, quota denial, or misleading timing.
-
-### Why it was designed this way
-The design is driven by the five forces from chapter 00: memory pressure, frame deadline, process lifecycle, security sandbox, and fragmentation. Android prefers explicit ownership, batching, user visibility, and durable state over invisible unlimited execution.
 
 ### 🏗️ How it works internally
 - postFrameCallback receives vsync time
@@ -176,59 +246,11 @@ The design is driven by the five forces from chapter 00: memory pressure, frame 
 - async messages and sync barriers prioritize frame work
 - 60/90/120 Hz budgets are about 16.6/11.1/8.3 ms
 
-### Example
-```kotlin
-// Wrong: unowned work outlives the screen and may touch UI from a worker.
-fun wrong(activity: Activity) { Thread { activity.title = "done" }.start() }
-
-// Right: name the owner, dispatch to the right Looper/scheduler, and make cancellation visible.
-class SafeOwner(private val scope: CoroutineScope) {
-    fun refresh() = scope.launch {
-        trace("refresh") { /* suspend work; update UI on Main */ }
-    }
-}
-```
-
-### ⚠️ Caveats & gotchas
-- Debug builds lie about performance, R8, profiles, and logging overhead.
-- Doze, standby buckets, thermal throttling, and OEM battery managers can delay correct code.
-- Target-SDK changes alter foreground-service, alarm, notification, and job behavior.
-
-### 🧠 Misconceptions
-- “Background thread means background work is safe.” Actually work also needs lifecycle, quota, cancellation, and observation.
-- “The platform promised exact time.” Only exact-alarm APIs make that narrow promise, and they are permission/policy gated.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons | |---|---|
-| Platform-aware scheduling and ordering | More rules than desktop/server Java |
-| Observable with Perfetto, dumpsys, Vitals | OEM and power policy still matter |
-| Avoids leaks and ANRs when used correctly | Misuse is often worse than no abstraction |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use instead | |---|---|
-| Use when the API contract exactly matches the work | Avoid for short UI-only work; use lifecycle coroutines |
-| Use when you can test process death, Doze, and reboot | Avoid exact timing with WorkManager |
-| Use when the user can understand visible work | Avoid hidden foreground services |
-
-### 🔍 How to observe it
-- Perfetto main-thread, Binder, CPU, and frame tracks.
-- `adb shell dumpsys jobscheduler`, `dumpsys alarm`, `dumpsys deviceidle`, `am set-standby-bucket`.
-- Android Studio Background Task Inspector, Logcat, Play Vitals, and WorkManager test helpers.
-
-📚 **References**
-<https://developer.android.com/develop/background-work> · <https://developer.android.com/reference/android/os/Looper> · <https://developer.android.com/topic/libraries/architecture/workmanager> · <https://developer.android.com/develop/background-work/services/fgs/timeout>
-
 ---
 
 ## Executor / ExecutorService
 
 **In one line:** Executors are queue and thread policies; the queue often matters more than maxPoolSize.
-
-### The problem it solves
-Android background work used to be a maze of raw threads, services, alarms, receivers, and API-level behavior. This topic explains the exact failure it prevents: blocked UI, lost work, battery drain, leaks, quota denial, or misleading timing.
-
-### Why it was designed this way
-The design is driven by the five forces from chapter 00: memory pressure, frame deadline, process lifecycle, security sandbox, and fragmentation. Android prefers explicit ownership, batching, user visibility, and durable state over invisible unlimited execution.
 
 ### 🏗️ How it works internally
 - ThreadPoolExecutor core/max/keepAlive/queue/rejection interactions
@@ -242,116 +264,20 @@ The design is driven by the five forces from chapter 00: memory pressure, frame 
 - androidx.concurrent.futures and ListenableFuture bridge Java
 - coroutine dispatchers sit on Handlers and pools
 
-### Example
-```kotlin
-// Wrong: unowned work outlives the screen and may touch UI from a worker.
-fun wrong(activity: Activity) { Thread { activity.title = "done" }.start() }
-
-// Right: name the owner, dispatch to the right Looper/scheduler, and make cancellation visible.
-class SafeOwner(private val scope: CoroutineScope) {
-    fun refresh() = scope.launch {
-        trace("refresh") { /* suspend work; update UI on Main */ }
-    }
-}
-```
-
-### ⚠️ Caveats & gotchas
-- Debug builds lie about performance, R8, profiles, and logging overhead.
-- Doze, standby buckets, thermal throttling, and OEM battery managers can delay correct code.
-- Target-SDK changes alter foreground-service, alarm, notification, and job behavior.
-
-### 🧠 Misconceptions
-- “Background thread means background work is safe.” Actually work also needs lifecycle, quota, cancellation, and observation.
-- “The platform promised exact time.” Only exact-alarm APIs make that narrow promise, and they are permission/policy gated.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons | |---|---|
-| Platform-aware scheduling and ordering | More rules than desktop/server Java |
-| Observable with Perfetto, dumpsys, Vitals | OEM and power policy still matter |
-| Avoids leaks and ANRs when used correctly | Misuse is often worse than no abstraction |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use instead | |---|---|
-| Use when the API contract exactly matches the work | Avoid for short UI-only work; use lifecycle coroutines |
-| Use when you can test process death, Doze, and reboot | Avoid exact timing with WorkManager |
-| Use when the user can understand visible work | Avoid hidden foreground services |
-
-### 🔍 How to observe it
-- Perfetto main-thread, Binder, CPU, and frame tracks.
-- `adb shell dumpsys jobscheduler`, `dumpsys alarm`, `dumpsys deviceidle`, `am set-standby-bucket`.
-- Android Studio Background Task Inspector, Logcat, Play Vitals, and WorkManager test helpers.
-
-📚 **References**
-<https://developer.android.com/develop/background-work> · <https://developer.android.com/reference/android/os/Looper> · <https://developer.android.com/topic/libraries/architecture/workmanager> · <https://developer.android.com/develop/background-work/services/fgs/timeout>
-
 ---
 
 ## Java Memory Model on Android
 
 **In one line:** Correct concurrency needs happens-before edges.
 
-### The problem it solves
-Android background work used to be a maze of raw threads, services, alarms, receivers, and API-level behavior. This topic explains the exact failure it prevents: blocked UI, lost work, battery drain, leaks, quota denial, or misleading timing.
-
-### Why it was designed this way
-The design is driven by the five forces from chapter 00: memory pressure, frame deadline, process lifecycle, security sandbox, and fragmentation. Android prefers explicit ownership, batching, user visibility, and durable state over invisible unlimited execution.
-
 ### 🏗️ How it works internally
 - synchronized unlock-lock, volatile visibility not atomicity, AtomicX CAS, false sharing, double-checked locking with volatile, StrictMode catching main-thread IO that becomes ANR risk
-
-### Example
-```kotlin
-// Wrong: unowned work outlives the screen and may touch UI from a worker.
-fun wrong(activity: Activity) { Thread { activity.title = "done" }.start() }
-
-// Right: name the owner, dispatch to the right Looper/scheduler, and make cancellation visible.
-class SafeOwner(private val scope: CoroutineScope) {
-    fun refresh() = scope.launch {
-        trace("refresh") { /* suspend work; update UI on Main */ }
-    }
-}
-```
-
-### ⚠️ Caveats & gotchas
-- Debug builds lie about performance, R8, profiles, and logging overhead.
-- Doze, standby buckets, thermal throttling, and OEM battery managers can delay correct code.
-- Target-SDK changes alter foreground-service, alarm, notification, and job behavior.
-
-### 🧠 Misconceptions
-- “Background thread means background work is safe.” Actually work also needs lifecycle, quota, cancellation, and observation.
-- “The platform promised exact time.” Only exact-alarm APIs make that narrow promise, and they are permission/policy gated.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons | |---|---|
-| Platform-aware scheduling and ordering | More rules than desktop/server Java |
-| Observable with Perfetto, dumpsys, Vitals | OEM and power policy still matter |
-| Avoids leaks and ANRs when used correctly | Misuse is often worse than no abstraction |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use instead | |---|---|
-| Use when the API contract exactly matches the work | Avoid for short UI-only work; use lifecycle coroutines |
-| Use when you can test process death, Doze, and reboot | Avoid exact timing with WorkManager |
-| Use when the user can understand visible work | Avoid hidden foreground services |
-
-### 🔍 How to observe it
-- Perfetto main-thread, Binder, CPU, and frame tracks.
-- `adb shell dumpsys jobscheduler`, `dumpsys alarm`, `dumpsys deviceidle`, `am set-standby-bucket`.
-- Android Studio Background Task Inspector, Logcat, Play Vitals, and WorkManager test helpers.
-
-📚 **References**
-<https://developer.android.com/develop/background-work> · <https://developer.android.com/reference/android/os/Looper> · <https://developer.android.com/topic/libraries/architecture/workmanager> · <https://developer.android.com/develop/background-work/services/fgs/timeout>
 
 ---
 
 ## WorkManager
 
 **In one line:** WorkManager is the durable constraint-aware queue for deferrable work surviving process death and reboot.
-
-### The problem it solves
-Android background work used to be a maze of raw threads, services, alarms, receivers, and API-level behavior. This topic explains the exact failure it prevents: blocked UI, lost work, battery drain, leaks, quota denial, or misleading timing.
-
-### Why it was designed this way
-The design is driven by the five forces from chapter 00: memory pressure, frame deadline, process lifecycle, security sandbox, and fragmentation. Android prefers explicit ownership, batching, user visibility, and durable state over invisible unlimited execution.
 
 ### 🏗️ How it works internally
 - Room database of WorkSpec/dependencies/progress
@@ -370,59 +296,11 @@ The design is driven by the five forces from chapter 00: memory pressure, frame 
 - WorkManagerTestInitHelper and TestDriver
 - OEM killers, Doze delays, drift, and Chinese OEM caveats
 
-### Example
-```kotlin
-// Wrong: unowned work outlives the screen and may touch UI from a worker.
-fun wrong(activity: Activity) { Thread { activity.title = "done" }.start() }
-
-// Right: name the owner, dispatch to the right Looper/scheduler, and make cancellation visible.
-class SafeOwner(private val scope: CoroutineScope) {
-    fun refresh() = scope.launch {
-        trace("refresh") { /* suspend work; update UI on Main */ }
-    }
-}
-```
-
-### ⚠️ Caveats & gotchas
-- Debug builds lie about performance, R8, profiles, and logging overhead.
-- Doze, standby buckets, thermal throttling, and OEM battery managers can delay correct code.
-- Target-SDK changes alter foreground-service, alarm, notification, and job behavior.
-
-### 🧠 Misconceptions
-- “Background thread means background work is safe.” Actually work also needs lifecycle, quota, cancellation, and observation.
-- “The platform promised exact time.” Only exact-alarm APIs make that narrow promise, and they are permission/policy gated.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons | |---|---|
-| Platform-aware scheduling and ordering | More rules than desktop/server Java |
-| Observable with Perfetto, dumpsys, Vitals | OEM and power policy still matter |
-| Avoids leaks and ANRs when used correctly | Misuse is often worse than no abstraction |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use instead | |---|---|
-| Use when the API contract exactly matches the work | Avoid for short UI-only work; use lifecycle coroutines |
-| Use when you can test process death, Doze, and reboot | Avoid exact timing with WorkManager |
-| Use when the user can understand visible work | Avoid hidden foreground services |
-
-### 🔍 How to observe it
-- Perfetto main-thread, Binder, CPU, and frame tracks.
-- `adb shell dumpsys jobscheduler`, `dumpsys alarm`, `dumpsys deviceidle`, `am set-standby-bucket`.
-- Android Studio Background Task Inspector, Logcat, Play Vitals, and WorkManager test helpers.
-
-📚 **References**
-<https://developer.android.com/develop/background-work> · <https://developer.android.com/reference/android/os/Looper> · <https://developer.android.com/topic/libraries/architecture/workmanager> · <https://developer.android.com/develop/background-work/services/fgs/timeout>
-
 ---
 
 ## JobScheduler
 
 **In one line:** JobScheduler is the API 21+ platform scheduler WorkManager delegates to.
-
-### The problem it solves
-Android background work used to be a maze of raw threads, services, alarms, receivers, and API-level behavior. This topic explains the exact failure it prevents: blocked UI, lost work, battery drain, leaks, quota denial, or misleading timing.
-
-### Why it was designed this way
-The design is driven by the five forces from chapter 00: memory pressure, frame deadline, process lifecycle, security sandbox, and fragmentation. Android prefers explicit ownership, batching, user visibility, and durable state over invisible unlimited execution.
 
 ### 🏗️ How it works internally
 - JobInfo constraints
@@ -434,59 +312,11 @@ The design is driven by the five forces from chapter 00: memory pressure, frame 
 - setUserInitiated API 34+
 - direct use rarely correct
 
-### Example
-```kotlin
-// Wrong: unowned work outlives the screen and may touch UI from a worker.
-fun wrong(activity: Activity) { Thread { activity.title = "done" }.start() }
-
-// Right: name the owner, dispatch to the right Looper/scheduler, and make cancellation visible.
-class SafeOwner(private val scope: CoroutineScope) {
-    fun refresh() = scope.launch {
-        trace("refresh") { /* suspend work; update UI on Main */ }
-    }
-}
-```
-
-### ⚠️ Caveats & gotchas
-- Debug builds lie about performance, R8, profiles, and logging overhead.
-- Doze, standby buckets, thermal throttling, and OEM battery managers can delay correct code.
-- Target-SDK changes alter foreground-service, alarm, notification, and job behavior.
-
-### 🧠 Misconceptions
-- “Background thread means background work is safe.” Actually work also needs lifecycle, quota, cancellation, and observation.
-- “The platform promised exact time.” Only exact-alarm APIs make that narrow promise, and they are permission/policy gated.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons | |---|---|
-| Platform-aware scheduling and ordering | More rules than desktop/server Java |
-| Observable with Perfetto, dumpsys, Vitals | OEM and power policy still matter |
-| Avoids leaks and ANRs when used correctly | Misuse is often worse than no abstraction |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use instead | |---|---|
-| Use when the API contract exactly matches the work | Avoid for short UI-only work; use lifecycle coroutines |
-| Use when you can test process death, Doze, and reboot | Avoid exact timing with WorkManager |
-| Use when the user can understand visible work | Avoid hidden foreground services |
-
-### 🔍 How to observe it
-- Perfetto main-thread, Binder, CPU, and frame tracks.
-- `adb shell dumpsys jobscheduler`, `dumpsys alarm`, `dumpsys deviceidle`, `am set-standby-bucket`.
-- Android Studio Background Task Inspector, Logcat, Play Vitals, and WorkManager test helpers.
-
-📚 **References**
-<https://developer.android.com/develop/background-work> · <https://developer.android.com/reference/android/os/Looper> · <https://developer.android.com/topic/libraries/architecture/workmanager> · <https://developer.android.com/develop/background-work/services/fgs/timeout>
-
 ---
 
 ## AlarmManager
 
 **In one line:** Alarms are for user-facing time; WorkManager is for deferrable work.
-
-### The problem it solves
-Android background work used to be a maze of raw threads, services, alarms, receivers, and API-level behavior. This topic explains the exact failure it prevents: blocked UI, lost work, battery drain, leaks, quota denial, or misleading timing.
-
-### Why it was designed this way
-The design is driven by the five forces from chapter 00: memory pressure, frame deadline, process lifecycle, security sandbox, and fragmentation. Android prefers explicit ownership, batching, user visibility, and durable state over invisible unlimited execution.
 
 ### 🏗️ How it works internally
 - set, setExact, setExactAndAllowWhileIdle, setWindow, setAlarmClock, setRepeating
@@ -497,59 +327,11 @@ The design is driven by the five forces from chapter 00: memory pressure, frame 
 - Doze
 - BOOT_COMPLETED rescheduling
 
-### Example
-```kotlin
-// Wrong: unowned work outlives the screen and may touch UI from a worker.
-fun wrong(activity: Activity) { Thread { activity.title = "done" }.start() }
-
-// Right: name the owner, dispatch to the right Looper/scheduler, and make cancellation visible.
-class SafeOwner(private val scope: CoroutineScope) {
-    fun refresh() = scope.launch {
-        trace("refresh") { /* suspend work; update UI on Main */ }
-    }
-}
-```
-
-### ⚠️ Caveats & gotchas
-- Debug builds lie about performance, R8, profiles, and logging overhead.
-- Doze, standby buckets, thermal throttling, and OEM battery managers can delay correct code.
-- Target-SDK changes alter foreground-service, alarm, notification, and job behavior.
-
-### 🧠 Misconceptions
-- “Background thread means background work is safe.” Actually work also needs lifecycle, quota, cancellation, and observation.
-- “The platform promised exact time.” Only exact-alarm APIs make that narrow promise, and they are permission/policy gated.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons | |---|---|
-| Platform-aware scheduling and ordering | More rules than desktop/server Java |
-| Observable with Perfetto, dumpsys, Vitals | OEM and power policy still matter |
-| Avoids leaks and ANRs when used correctly | Misuse is often worse than no abstraction |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use instead | |---|---|
-| Use when the API contract exactly matches the work | Avoid for short UI-only work; use lifecycle coroutines |
-| Use when you can test process death, Doze, and reboot | Avoid exact timing with WorkManager |
-| Use when the user can understand visible work | Avoid hidden foreground services |
-
-### 🔍 How to observe it
-- Perfetto main-thread, Binder, CPU, and frame tracks.
-- `adb shell dumpsys jobscheduler`, `dumpsys alarm`, `dumpsys deviceidle`, `am set-standby-bucket`.
-- Android Studio Background Task Inspector, Logcat, Play Vitals, and WorkManager test helpers.
-
-📚 **References**
-<https://developer.android.com/develop/background-work> · <https://developer.android.com/reference/android/os/Looper> · <https://developer.android.com/topic/libraries/architecture/workmanager> · <https://developer.android.com/develop/background-work/services/fgs/timeout>
-
 ---
 
 ## Services & foreground services
 
 **In one line:** Foreground services are visible execution, not a background loophole.
-
-### The problem it solves
-Android background work used to be a maze of raw threads, services, alarms, receivers, and API-level behavior. This topic explains the exact failure it prevents: blocked UI, lost work, battery drain, leaks, quota denial, or misleading timing.
-
-### Why it was designed this way
-The design is driven by the five forces from chapter 00: memory pressure, frame deadline, process lifecycle, security sandbox, and fragmentation. Android prefers explicit ownership, batching, user visibility, and durable state over invisible unlimited execution.
 
 ### 🏗️ How it works internally
 - Foreground service types mandatory API 34+
@@ -557,59 +339,11 @@ The design is driven by the five forces from chapter 00: memory pressure, frame 
 - API 35 dataSync/mediaProcessing time limits 6 hours per 24h while backgrounded and Service.onTimeout
 - decision table WorkManager vs FGS vs JobScheduler vs AlarmManager vs ViewModel coroutine
 
-### Example
-```kotlin
-// Wrong: unowned work outlives the screen and may touch UI from a worker.
-fun wrong(activity: Activity) { Thread { activity.title = "done" }.start() }
-
-// Right: name the owner, dispatch to the right Looper/scheduler, and make cancellation visible.
-class SafeOwner(private val scope: CoroutineScope) {
-    fun refresh() = scope.launch {
-        trace("refresh") { /* suspend work; update UI on Main */ }
-    }
-}
-```
-
-### ⚠️ Caveats & gotchas
-- Debug builds lie about performance, R8, profiles, and logging overhead.
-- Doze, standby buckets, thermal throttling, and OEM battery managers can delay correct code.
-- Target-SDK changes alter foreground-service, alarm, notification, and job behavior.
-
-### 🧠 Misconceptions
-- “Background thread means background work is safe.” Actually work also needs lifecycle, quota, cancellation, and observation.
-- “The platform promised exact time.” Only exact-alarm APIs make that narrow promise, and they are permission/policy gated.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons | |---|---|
-| Platform-aware scheduling and ordering | More rules than desktop/server Java |
-| Observable with Perfetto, dumpsys, Vitals | OEM and power policy still matter |
-| Avoids leaks and ANRs when used correctly | Misuse is often worse than no abstraction |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use instead | |---|---|
-| Use when the API contract exactly matches the work | Avoid for short UI-only work; use lifecycle coroutines |
-| Use when you can test process death, Doze, and reboot | Avoid exact timing with WorkManager |
-| Use when the user can understand visible work | Avoid hidden foreground services |
-
-### 🔍 How to observe it
-- Perfetto main-thread, Binder, CPU, and frame tracks.
-- `adb shell dumpsys jobscheduler`, `dumpsys alarm`, `dumpsys deviceidle`, `am set-standby-bucket`.
-- Android Studio Background Task Inspector, Logcat, Play Vitals, and WorkManager test helpers.
-
-📚 **References**
-<https://developer.android.com/develop/background-work> · <https://developer.android.com/reference/android/os/Looper> · <https://developer.android.com/topic/libraries/architecture/workmanager> · <https://developer.android.com/develop/background-work/services/fgs/timeout>
-
 ---
 
 ## Power management & background limits
 
 **In one line:** Doze, standby buckets, and freezer states are the real background regime.
-
-### The problem it solves
-Android background work used to be a maze of raw threads, services, alarms, receivers, and API-level behavior. This topic explains the exact failure it prevents: blocked UI, lost work, battery drain, leaks, quota denial, or misleading timing.
-
-### Why it was designed this way
-The design is driven by the five forces from chapter 00: memory pressure, frame deadline, process lifecycle, security sandbox, and fragmentation. Android prefers explicit ownership, batching, user visibility, and durable state over invisible unlimited execution.
 
 ### 🏗️ How it works internally
 - Doze maintenance windows and deep Doze
@@ -621,59 +355,11 @@ The design is driven by the five forces from chapter 00: memory pressure, frame 
 - OEM aggressiveness and dontkillmyapp
 - adb force-idle and set-standby-bucket
 
-### Example
-```kotlin
-// Wrong: unowned work outlives the screen and may touch UI from a worker.
-fun wrong(activity: Activity) { Thread { activity.title = "done" }.start() }
-
-// Right: name the owner, dispatch to the right Looper/scheduler, and make cancellation visible.
-class SafeOwner(private val scope: CoroutineScope) {
-    fun refresh() = scope.launch {
-        trace("refresh") { /* suspend work; update UI on Main */ }
-    }
-}
-```
-
-### ⚠️ Caveats & gotchas
-- Debug builds lie about performance, R8, profiles, and logging overhead.
-- Doze, standby buckets, thermal throttling, and OEM battery managers can delay correct code.
-- Target-SDK changes alter foreground-service, alarm, notification, and job behavior.
-
-### 🧠 Misconceptions
-- “Background thread means background work is safe.” Actually work also needs lifecycle, quota, cancellation, and observation.
-- “The platform promised exact time.” Only exact-alarm APIs make that narrow promise, and they are permission/policy gated.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons | |---|---|
-| Platform-aware scheduling and ordering | More rules than desktop/server Java |
-| Observable with Perfetto, dumpsys, Vitals | OEM and power policy still matter |
-| Avoids leaks and ANRs when used correctly | Misuse is often worse than no abstraction |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use instead | |---|---|
-| Use when the API contract exactly matches the work | Avoid for short UI-only work; use lifecycle coroutines |
-| Use when you can test process death, Doze, and reboot | Avoid exact timing with WorkManager |
-| Use when the user can understand visible work | Avoid hidden foreground services |
-
-### 🔍 How to observe it
-- Perfetto main-thread, Binder, CPU, and frame tracks.
-- `adb shell dumpsys jobscheduler`, `dumpsys alarm`, `dumpsys deviceidle`, `am set-standby-bucket`.
-- Android Studio Background Task Inspector, Logcat, Play Vitals, and WorkManager test helpers.
-
-📚 **References**
-<https://developer.android.com/develop/background-work> · <https://developer.android.com/reference/android/os/Looper> · <https://developer.android.com/topic/libraries/architecture/workmanager> · <https://developer.android.com/develop/background-work/services/fgs/timeout>
-
 ---
 
 ## Notifications
 
 **In one line:** Notifications gate most background-work UX.
-
-### The problem it solves
-Android background work used to be a maze of raw threads, services, alarms, receivers, and API-level behavior. This topic explains the exact failure it prevents: blocked UI, lost work, battery drain, leaks, quota denial, or misleading timing.
-
-### Why it was designed this way
-The design is driven by the five forces from chapter 00: memory pressure, frame deadline, process lifecycle, security sandbox, and fragmentation. Android prefers explicit ownership, batching, user visibility, and durable state over invisible unlimited execution.
 
 ### 🏗️ How it works internally
 - Channels API 26+ immutable settings
@@ -689,107 +375,17 @@ The design is driven by the five forces from chapter 00: memory pressure, frame 
 - notification trampolines banned API 31+
 - Live Updates/progress-style additions should be verified against Android 16+ docs
 
-### Example
-```kotlin
-// Wrong: unowned work outlives the screen and may touch UI from a worker.
-fun wrong(activity: Activity) { Thread { activity.title = "done" }.start() }
-
-// Right: name the owner, dispatch to the right Looper/scheduler, and make cancellation visible.
-class SafeOwner(private val scope: CoroutineScope) {
-    fun refresh() = scope.launch {
-        trace("refresh") { /* suspend work; update UI on Main */ }
-    }
-}
-```
-
-### ⚠️ Caveats & gotchas
-- Debug builds lie about performance, R8, profiles, and logging overhead.
-- Doze, standby buckets, thermal throttling, and OEM battery managers can delay correct code.
-- Target-SDK changes alter foreground-service, alarm, notification, and job behavior.
-
-### 🧠 Misconceptions
-- “Background thread means background work is safe.” Actually work also needs lifecycle, quota, cancellation, and observation.
-- “The platform promised exact time.” Only exact-alarm APIs make that narrow promise, and they are permission/policy gated.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons | |---|---|
-| Platform-aware scheduling and ordering | More rules than desktop/server Java |
-| Observable with Perfetto, dumpsys, Vitals | OEM and power policy still matter |
-| Avoids leaks and ANRs when used correctly | Misuse is often worse than no abstraction |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use instead | |---|---|
-| Use when the API contract exactly matches the work | Avoid for short UI-only work; use lifecycle coroutines |
-| Use when you can test process death, Doze, and reboot | Avoid exact timing with WorkManager |
-| Use when the user can understand visible work | Avoid hidden foreground services |
-
-### 🔍 How to observe it
-- Perfetto main-thread, Binder, CPU, and frame tracks.
-- `adb shell dumpsys jobscheduler`, `dumpsys alarm`, `dumpsys deviceidle`, `am set-standby-bucket`.
-- Android Studio Background Task Inspector, Logcat, Play Vitals, and WorkManager test helpers.
-
-📚 **References**
-<https://developer.android.com/develop/background-work> · <https://developer.android.com/reference/android/os/Looper> · <https://developer.android.com/topic/libraries/architecture/workmanager> · <https://developer.android.com/develop/background-work/services/fgs/timeout>
-
 ---
 
 ## FCM as a background trigger
 
 **In one line:** FCM can wake briefly; enqueue durable WorkManager work.
 
-### The problem it solves
-Android background work used to be a maze of raw threads, services, alarms, receivers, and API-level behavior. This topic explains the exact failure it prevents: blocked UI, lost work, battery drain, leaks, quota denial, or misleading timing.
-
-### Why it was designed this way
-The design is driven by the five forces from chapter 00: memory pressure, frame deadline, process lifecycle, security sandbox, and fragmentation. Android prefers explicit ownership, batching, user visibility, and durable state over invisible unlimited execution.
-
 ### 🏗️ How it works internally
 - Data vs notification messages
 - priority and Doze
 - onMessageReceived short execution window
 - robust pattern is FCM to idempotent WorkManager sync
-
-### Example
-```kotlin
-// Wrong: unowned work outlives the screen and may touch UI from a worker.
-fun wrong(activity: Activity) { Thread { activity.title = "done" }.start() }
-
-// Right: name the owner, dispatch to the right Looper/scheduler, and make cancellation visible.
-class SafeOwner(private val scope: CoroutineScope) {
-    fun refresh() = scope.launch {
-        trace("refresh") { /* suspend work; update UI on Main */ }
-    }
-}
-```
-
-### ⚠️ Caveats & gotchas
-- Debug builds lie about performance, R8, profiles, and logging overhead.
-- Doze, standby buckets, thermal throttling, and OEM battery managers can delay correct code.
-- Target-SDK changes alter foreground-service, alarm, notification, and job behavior.
-
-### 🧠 Misconceptions
-- “Background thread means background work is safe.” Actually work also needs lifecycle, quota, cancellation, and observation.
-- “The platform promised exact time.” Only exact-alarm APIs make that narrow promise, and they are permission/policy gated.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons | |---|---|
-| Platform-aware scheduling and ordering | More rules than desktop/server Java |
-| Observable with Perfetto, dumpsys, Vitals | OEM and power policy still matter |
-| Avoids leaks and ANRs when used correctly | Misuse is often worse than no abstraction |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use instead | |---|---|
-| Use when the API contract exactly matches the work | Avoid for short UI-only work; use lifecycle coroutines |
-| Use when you can test process death, Doze, and reboot | Avoid exact timing with WorkManager |
-| Use when the user can understand visible work | Avoid hidden foreground services |
-
-### 🔍 How to observe it
-- Perfetto main-thread, Binder, CPU, and frame tracks.
-- `adb shell dumpsys jobscheduler`, `dumpsys alarm`, `dumpsys deviceidle`, `am set-standby-bucket`.
-- Android Studio Background Task Inspector, Logcat, Play Vitals, and WorkManager test helpers.
-
-📚 **References**
-<https://developer.android.com/develop/background-work> · <https://developer.android.com/reference/android/os/Looper> · <https://developer.android.com/topic/libraries/architecture/workmanager> · <https://developer.android.com/develop/background-work/services/fgs/timeout>
 
 ---
 
@@ -872,823 +468,6 @@ classDiagram
 > 🧠 Naming trap: `Handler` is not a GoF Handler in Chain of Responsibility; it is closer to an Invoker/Receiver for queued Commands. `PendingIntent` is also not an Intent; it is a capability token the system can execute later.
 
 ---
-## Appendix: production review cards
-
-| Card | Question | Evidence |
-|---|---|---|
-| 1 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 1 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 1 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 1 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 1 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 1 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 1 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 1 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 1 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 1 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 2 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 2 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 2 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 2 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 2 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 2 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 2 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 2 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 2 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 2 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 3 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 3 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 3 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 3 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 3 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 3 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 3 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 3 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 3 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 3 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 4 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 4 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 4 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 4 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 4 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 4 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 4 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 4 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 4 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 4 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 5 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 5 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 5 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 5 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 5 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 5 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 5 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 5 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 5 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 5 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 6 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 6 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 6 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 6 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 6 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 6 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 6 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 6 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 6 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 6 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 7 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 7 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 7 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 7 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 7 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 7 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 7 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 7 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 7 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 7 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 8 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 8 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 8 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 8 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 8 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 8 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 8 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 8 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 8 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 8 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 9 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 9 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 9 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 9 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 9 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 9 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 9 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 9 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 9 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 9 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 10 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 10 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 10 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 10 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 10 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 10 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 10 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 10 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 10 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 10 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 11 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 11 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 11 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 11 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 11 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 11 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 11 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 11 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 11 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 11 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 12 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 12 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 12 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 12 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 12 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 12 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 12 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 12 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 12 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 12 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 13 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 13 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 13 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 13 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 13 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 13 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 13 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 13 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 13 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 13 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 14 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 14 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 14 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 14 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 14 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 14 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 14 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 14 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 14 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 14 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 15 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 15 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 15 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 15 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 15 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 15 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 15 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 15 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 15 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 15 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 16 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 16 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 16 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 16 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 16 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 16 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 16 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 16 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 16 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 16 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 17 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 17 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 17 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 17 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 17 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 17 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 17 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 17 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 17 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 17 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 18 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 18 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 18 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 18 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 18 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 18 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 18 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 18 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 18 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 18 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 19 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 19 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 19 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 19 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 19 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 19 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 19 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 19 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 19 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 19 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 20 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 20 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 20 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 20 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 20 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 20 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 20 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 20 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 20 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 20 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 21 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 21 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 21 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 21 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 21 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 21 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 21 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 21 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 21 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 21 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 22 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 22 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 22 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 22 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 22 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 22 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 22 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 22 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 22 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 22 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 23 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 23 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 23 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 23 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 23 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 23 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 23 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 23 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 23 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 23 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 24 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 24 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 24 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 24 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 24 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 24 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 24 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 24 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 24 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 24 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 25 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 25 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 25 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 25 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 25 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 25 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 25 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 25 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 25 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 25 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 26 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 26 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 26 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 26 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 26 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 26 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 26 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 26 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 26 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 26 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 27 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 27 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 27 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 27 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 27 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 27 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 27 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 27 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 27 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 27 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 28 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 28 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 28 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 28 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 28 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 28 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 28 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 28 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 28 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 28 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 29 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 29 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 29 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 29 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 29 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 29 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 29 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 29 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 29 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 29 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 30 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 30 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 30 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 30 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 30 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 30 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 30 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 30 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 30 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 30 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 31 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 31 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 31 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 31 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 31 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 31 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 31 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 31 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 31 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 31 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 32 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 32 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 32 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 32 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 32 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 32 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 32 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 32 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 32 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 32 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 33 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 33 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 33 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 33 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 33 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 33 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 33 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 33 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 33 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 33 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 34 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 34 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 34 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 34 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 34 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 34 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 34 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 34 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 34 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 34 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 35 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 35 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 35 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 35 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 35 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 35 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 35 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 35 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 35 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 35 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 36 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 36 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 36 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 36 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 36 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 36 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 36 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 36 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 36 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 36 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 37 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 37 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 37 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 37 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 37 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 37 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 37 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 37 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 37 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 37 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 38 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 38 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 38 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 38 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 38 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 38 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 38 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 38 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 38 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 38 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 39 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 39 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 39 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 39 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 39 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 39 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 39 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 39 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 39 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 39 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 40 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 40 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 40 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 40 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 40 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 40 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 40 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 40 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 40 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 40 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 41 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 41 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 41 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 41 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 41 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 41 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 41 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 41 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 41 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 41 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 42 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 42 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 42 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 42 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 42 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 42 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 42 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 42 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 42 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 42 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 43 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 43 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 43 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 43 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 43 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 43 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 43 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 43 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 43 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 43 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 44 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 44 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 44 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 44 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 44 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 44 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 44 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 44 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 44 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 44 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 45 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 45 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 45 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 45 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 45 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 45 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 45 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 45 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 45 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 45 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 46 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 46 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 46 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 46 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 46 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 46 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 46 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 46 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 46 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 46 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 47 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 47 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 47 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 47 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 47 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 47 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 47 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 47 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 47 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 47 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 48 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 48 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 48 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 48 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 48 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 48 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 48 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 48 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 48 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 48 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 49 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 49 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 49 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 49 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 49 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 49 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 49 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 49 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 49 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 49 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 50 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 50 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 50 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 50 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 50 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 50 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 50 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 50 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 50 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 50 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 51 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 51 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 51 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 51 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 51 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 51 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 51 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 51 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 51 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 51 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 52 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 52 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 52 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 52 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 52 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 52 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 52 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 52 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 52 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 52 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 53 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 53 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 53 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 53 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 53 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 53 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 53 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 53 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 53 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 53 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 54 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 54 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 54 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 54 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 54 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 54 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 54 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 54 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 54 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 54 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 55 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 55 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 55 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 55 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 55 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 55 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 55 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 55 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 55 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 55 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 56 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 56 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 56 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 56 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 56 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 56 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 56 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 56 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 56 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 56 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 57 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 57 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 57 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 57 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 57 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 57 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 57 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 57 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 57 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 57 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 58 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 58 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 58 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 58 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 58 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 58 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 58 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 58 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 58 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 58 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 59 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 59 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 59 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 59 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 59 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 59 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 59 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 59 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 59 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 59 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 60 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 60 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 60 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 60 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 60 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 60 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 60 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 60 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 60 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 60 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 61 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 61 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 61 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 61 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 61 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 61 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 61 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 61 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 61 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 61 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 62 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 62 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 62 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 62 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 62 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 62 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 62 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 62 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 62 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 62 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 63 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 63 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 63 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 63 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 63 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 63 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 63 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 63 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 63 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 63 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 64 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 64 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 64 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 64 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 64 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 64 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 64 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 64 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 64 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 64 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 65 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 65 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 65 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 65 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 65 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 65 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 65 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 65 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 65 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 65 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 66 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 66 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 66 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 66 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 66 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 66 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 66 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 66 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 66 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 66 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 67 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 67 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 67 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 67 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 67 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 67 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 67 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 67 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 67 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 67 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 68 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 68 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 68 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 68 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 68 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 68 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 68 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 68 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 68 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 68 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 69 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 69 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 69 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 69 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 69 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 69 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 69 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 69 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 69 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 69 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 70 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 70 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 70 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 70 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 70 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 70 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 70 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 70 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 70 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 70 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 71 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 71 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 71 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 71 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 71 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 71 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 71 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 71 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 71 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 71 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 72 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 72 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 72 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 72 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 72 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 72 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 72 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 72 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 72 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 72 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 73 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 73 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 73 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 73 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 73 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 73 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 73 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 73 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 73 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 73 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 74 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 74 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 74 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 74 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 74 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 74 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 74 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 74 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 74 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 74 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 75 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 75 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 75 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 75 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 75 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 75 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 75 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 75 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 75 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 75 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 76 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 76 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 76 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 76 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 76 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 76 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 76 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 76 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 76 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 76 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 77 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 77 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 77 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 77 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 77 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 77 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 77 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 77 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 77 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 77 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 78 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 78 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 78 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 78 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 78 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 78 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 78 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 78 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 78 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 78 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 79 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 79 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 79 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 79 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 79 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 79 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 79 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 79 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 79 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 79 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 80 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 80 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 80 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 80 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 80 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 80 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 80 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 80 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 80 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 80 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 81 · one-liner | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 81 · problem solved | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 81 · why designed this way | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 81 · internal mechanism | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 81 · commented Kotlin example | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 81 · caveat | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 81 · misconception | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 81 · pros/cons | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 81 · when to avoid | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-| 81 · how to observe | Apply the 11-part template to concurrency/background work and name the Looper, queue, scheduler, cgroup, database, permission, or quota involved. | Trace, dumpsys, Vitals, test, or source link |
-
----
-
 ## 🎤 Senior-level questions
 
 **Q:** Why does Android use a per-thread `Looper` for UI work instead of letting any thread mutate Views with locks?  
@@ -1739,5 +518,4 @@ classDiagram
 - Verify OEM behavior.
 
 **Next:** [14 · Performance, Memory & Leaks →](14-performance-and-memory.md)
-
 

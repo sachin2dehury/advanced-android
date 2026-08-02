@@ -101,6 +101,28 @@ class ApolloFeedRemoteDataSource(
 | "No, its annotations/types are in public APIs." | Treat as a platform decision, not a dependency. |
 | "No, it controls persistence/networking/schema." | Require migration plan and owner. |
 
+### Worked example: evaluating `Coil 3` end-to-end against this chapter's criteria
+
+Scenario: a team targeting a greenfield Compose app on the guide's baseline is deciding whether to add Coil 3 for image loading.
+
+| Criterion | Findings | Signal |
+|---|---|---|
+| **Is it maintained?** | Coil 3 releases track Kotlin and Compose compiler versions. Changelog shows AGP/targetSdk breakages are addressed promptly. | ✅ Continue |
+| **Issue tracker** | Open issues are mostly feature requests and edge cases; regressions are closed with milestones. | ✅ Continue |
+| **Bus factor** | Multiple maintainers; historically single-maintainer but a company now backs it. | 🟠 Acceptable risk with wrapper |
+| **API stability** | v3.x is a major rewrite of v2; migration guide exists and is explicit about breaking changes. Semantic versioning is respected. | ✅ Continue (note: v2→v3 was a migration) |
+| **Binary size** | `implementation("io.coil-kt.coil3:coil-compose:3.x")` adds ~0.4 MB DEX to a release APK. Decoders (GIF, SVG, video) are separate optional artifacts. | ✅ Acceptable; add only needed decoders |
+| **Transitive deps** | Pulls OkHttp 4.x and Okio. No Guava, no native binaries. Version aligns with the app's existing OkHttp. | ✅ Continue |
+| **R8 compatibility** | Pure Kotlin/JVM artifact; no reflection for core path. Generated serializers are not used. R8 shrinks unused decoders. | ✅ Continue |
+| **Compose support** | `AsyncImage` and `rememberAsyncImagePainter` are first-class. Lifecycle-aware with `AsyncImagePainter.state`. | ✅ Continue |
+| **KMP support** | Coil 3 publishes `commonMain` artifacts for Android, iOS (via Skia/KCEF), JVM, and JS. Useful for a team considering Compose Multiplatform. | ✅ Continue |
+| **Testable?** | `FakeImageLoader` replaces the real loader in tests; deterministic without network. | ✅ Continue |
+| **License** | Apache 2.0 | ✅ Fine |
+| **Supply chain** | Published to Maven Central with consistent artifact coordinates. Checksum verification works with Gradle dependency verification. | ✅ Continue |
+| **Can we delete it?** | Callers use `AsyncImage`/`rememberAsyncImagePainter` directly in composables. If spread across 40 feature modules, deletion is expensive. Wrap it behind `AppImage` in the design system. | 🟠 Wrap first |
+
+**Decision:** adopt Coil 3, but expose it only through a thin design-system wrapper (`AppImage`, `AppAvatar`) so every feature module calls your composable, not `io.coil-kt.*` types. This makes a future migration to Glide or any other loader a single file change.
+
 📚 References: AndroidX releases <https://developer.android.com/jetpack/androidx/versions/all-channel> · Gradle dependency verification <https://docs.gradle.org/current/userguide/dependency_verification.html> · Google OSS licenses plugin <https://developers.google.com/android/guides/opensource>
 
 ---
@@ -392,6 +414,77 @@ player.playWhenReady = true
 | External controllers | ✅ `MediaController` | Auto, Assistant, Bluetooth, notification controls. |
 | Foreground visibility | ✅ media notification | Required for long-running playback. |
 
+### `MediaSessionService` background-playback skeleton
+
+`MediaSessionService` is the correct host for long-running audio playback. It combines `ExoPlayer`, `MediaSession`, and the foreground notification into one lifecycle-aware service that the system can control.
+
+```kotlin
+@AndroidEntryPoint
+class PlaybackService : MediaSessionService() {
+
+    private lateinit var player: ExoPlayer
+    private lateinit var mediaSession: MediaSession
+
+    override fun onCreate() {
+        super.onCreate()
+        player = ExoPlayer.Builder(this).build()
+
+        mediaSession = MediaSession.Builder(this, player)
+            // Optional: intercept controller commands before they reach the player.
+            .setCallback(object : MediaSession.Callback {
+                override fun onAddMediaItems(
+                    mediaSession: MediaSession,
+                    controller: MediaSession.ControllerInfo,
+                    mediaItems: List<MediaItem>,
+                ): ListenableFuture<List<MediaItem>> {
+                    // Resolve URIs if needed (e.g. look up actual stream URL).
+                    val resolvedItems = mediaItems.map { it.buildUpon().build() }
+                    return Futures.immediateFuture(resolvedItems)
+                }
+            })
+            .build()
+    }
+
+    // The system calls this when a MediaController connects.
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession = mediaSession
+
+    override fun onDestroy() {
+        mediaSession.release()
+        player.release()
+        super.onDestroy()
+    }
+}
+```
+
+```kotlin
+// In the UI — connect a controller and issue transport commands without caring
+// whether the service is local or remote.
+val sessionToken = SessionToken(context, ComponentName(context, PlaybackService::class.java))
+val controllerFuture = MediaController.Builder(context, sessionToken).buildAsync()
+controllerFuture.addListener({
+    val controller = controllerFuture.get()
+    controller.setMediaItem(MediaItem.fromUri(streamUri))
+    controller.prepare()
+    controller.play()
+}, MoreExecutors.directExecutor())
+```
+
+```xml
+<!-- AndroidManifest.xml: declare the service and media-session intent filter -->
+<service
+    android:name=".PlaybackService"
+    android:foregroundServiceType="mediaPlayback"
+    android:exported="true">
+    <intent-filter>
+        <action android:name="androidx.media3.session.MediaSessionService" />
+    </intent-filter>
+</service>
+```
+
+The foreground notification is created automatically by Media3 using the `MediaSession` metadata. If your app targets API 34+, add `<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />`.
+
+⚠️ Release both `player` and `mediaSession` in `onDestroy`. Releasing the player before the session causes the session to reference a dead renderer and can crash on notification updates.
+
 ### Caching, offline, DRM, analytics
 
 | Capability | Tag | Tool | Caveat |
@@ -560,6 +653,44 @@ class ApolloArticleRepository(
 }
 ```
 
+### Apollo normalized cache: what it buys over plain REST caching
+
+Apollo's normalized cache stores GraphQL responses in a flat key→value store keyed by object identity (`Article:42`, `User:7`), not by URL. When two different queries return the same `Article` object, the cache stores it once and both queries read the same record. A `REST + OkHttp cache` stores responses by URL, so `GET /feed` and `GET /article/42` produce two independent cache entries even if `article/42` appeared in the feed response.
+
+```kotlin
+// Configure Apollo with a normalized in-memory + SQLite cache.
+val store = ApolloStore(
+    normalizedCacheFactory = SqlNormalizedCacheFactory("apollo.db")
+        .chain(MemoryCacheFactory(maxSizeBytes = 5 * 1024 * 1024)),
+)
+
+val apolloClient = ApolloClient.Builder()
+    .serverUrl("https://api.example.com/graphql")
+    .store(store)
+    .build()
+```
+
+```kotlin
+// After mutating an article, evict only that article from the cache.
+// The next FeedQuery that includes article/42 will re-fetch it; all other cached articles stay.
+apolloClient.apolloStore.remove(CacheKey("Article:${articleId}"))
+```
+
+```kotlin
+// Watch a query: the Flow emits whenever the normalized store is written in
+// a way that would change the query's result — even if the write came from a different query.
+apolloClient.query(FeedQuery())
+    .fetchPolicy(FetchPolicy.CacheAndNetwork)   // serve cache instantly, refresh in background
+    .watch()
+    .collect { response ->
+        uiState.value = response.dataAssertNoErrors.toDomain()
+    }
+```
+
+**What the normalized cache buys:** a mutation that returns an updated `Article` automatically propagates to every active watcher of every query that includes that article. A plain REST response cache requires manually invalidating or re-fetching each endpoint.
+
+**What it costs:** every object in the graph needs a stable, unique `id` field (or a custom cache key resolver). Schema changes that move or rename objects silently produce stale entries. The cache is a layer of state you must test explicitly.
+
 🎯 Use ✅/🟠 Apollo GraphQL when the backend is GraphQL-first and schema governance is strong. Avoid it when REST endpoints are simple, cache invalidation is unclear, or the app would ship massive generated models for a small feature.
 
 ---
@@ -663,1254 +794,6 @@ Button(onClick = {
 | Library/SDK | ✅ Minimal deps, ✅ manual DI, ✅ OkHttp optional/abstracted, ✅ no app-wide singletons, ✅ strict binary compatibility, ✅ R8 consumer rules | Hilt in public API, UI debug tools, GPL deps, broad keep rules |
 
 ---
-
----
-
-## Extended dependency review playbooks
-
-The tables below are intentionally repetitive: senior dependency review is a checklist discipline, not a vibe. Each card connects the library to Android forces, observability, migration, and deletion strategy.
-
-### ✅ Hilt — DI review card
-
-**In one line:** ✅ **Hilt** is a di dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Default app DI. |
-| Internal mechanism | Generated components, Android entry points, ViewModel/Worker integration. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Hilt helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Hilt to feature code. |
-| Main caveat | Annotation processing cost and component scope mistakes. |
-| Delete strategy | Keep Hilt behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Hilt makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ Dagger — DI review card
-
-**In one line:** ✅ **Dagger** is a di dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Large precise graphs and libraries. |
-| Internal mechanism | Compile-time graph, factories, providers, members injectors. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Dagger helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Dagger to feature code. |
-| Main caveat | Verbose modules and hard graph errors. |
-| Delete strategy | Keep Dagger behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Dagger makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🟠 Koin — DI review card
-
-**In one line:** 🟠 **Koin** is a di dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Small/KMP teams with graph smoke tests. |
-| Internal mechanism | Runtime registry and DSL modules. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Koin helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Koin to feature code. |
-| Main caveat | Runtime failures and startup cost if unchecked. |
-| Delete strategy | Keep Koin behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Koin makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🧪 kotlin-inject — DI review card
-
-**In one line:** 🧪 **kotlin-inject** is a di dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Pilot in isolated KMP modules. |
-| Internal mechanism | Compile-time constructor graph for Kotlin/KMP. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether kotlin-inject helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing kotlin-inject to feature code. |
-| Main caveat | Younger tooling and ecosystem. |
-| Delete strategy | Keep kotlin-inject behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that kotlin-inject makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ Retrofit — Networking review card
-
-**In one line:** ✅ **Retrofit** is a networking dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Default REST client. |
-| Internal mechanism | Dynamic proxy adapts annotated interfaces to OkHttp calls. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Retrofit helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Retrofit to feature code. |
-| Main caveat | Annotation/API leakage and converter mismatch. |
-| Delete strategy | Keep Retrofit behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Retrofit makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ OkHttp — Networking review card
-
-**In one line:** ✅ **OkHttp** is a networking dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Transport for most HTTP. |
-| Internal mechanism | Connection pool, interceptors, dispatcher, TLS, cache. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether OkHttp helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing OkHttp to feature code. |
-| Main caveat | Bad interceptors leak secrets or block threads. |
-| Delete strategy | Keep OkHttp behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that OkHttp makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🟠 Ktor Client — Networking review card
-
-**In one line:** 🟠 **Ktor Client** is a networking dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | KMP shared clients. |
-| Internal mechanism | Multiplatform engines and plugin pipeline. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Ktor Client helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Ktor Client to feature code. |
-| Main caveat | Plugin ordering and engine differences. |
-| Delete strategy | Keep Ktor Client behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Ktor Client makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ kotlinx.serialization — Serialization review card
-
-**In one line:** ✅ **kotlinx.serialization** is a serialization dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Default Kotlin/KMP serialization. |
-| Internal mechanism | Compiler plugin emits serializers and descriptors. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether kotlinx.serialization helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing kotlinx.serialization to feature code. |
-| Main caveat | Schema changes need compatibility policy. |
-| Delete strategy | Keep kotlinx.serialization behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that kotlinx.serialization makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ Moshi — Serialization review card
-
-**In one line:** ✅ **Moshi** is a serialization dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Android REST stacks. |
-| Internal mechanism | Adapters with Kotlin codegen and Retrofit converter. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Moshi helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Moshi to feature code. |
-| Main caveat | Android/JVM-centric. |
-| Delete strategy | Keep Moshi behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Moshi makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🔵 Gson — Serialization review card
-
-**In one line:** 🔵 **Gson** is a serialization dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Legacy only. |
-| Internal mechanism | Reflection-based JSON adapter. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Gson helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Gson to feature code. |
-| Main caveat | Kotlin defaults/nullability and R8 reflection pain. |
-| Delete strategy | Keep Gson behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Gson makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ Coil — Images review card
-
-**In one line:** ✅ **Coil** is a images dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Default Compose image loader. |
-| Internal mechanism | Kotlin image pipeline, caches, Compose integration. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Coil helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Coil to feature code. |
-| Main caveat | Decoder choices add code and memory. |
-| Delete strategy | Keep Coil behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Coil makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ Glide — Images review card
-
-**In one line:** ✅ **Glide** is a images dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Legacy View-heavy apps. |
-| Internal mechanism | Aggressive cache/pool pipeline for View apps. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Glide helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Glide to feature code. |
-| Main caveat | Annotation processor and larger surface. |
-| Delete strategy | Keep Glide behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Glide makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🔵 Picasso — Images review card
-
-**In one line:** 🔵 **Picasso** is a images dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Do not start new apps. |
-| Internal mechanism | Simple historical image loader. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Picasso helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Picasso to feature code. |
-| Main caveat | Less modern Compose/Kotlin momentum. |
-| Delete strategy | Keep Picasso behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Picasso makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🔵 Fresco — Images review card
-
-**In one line:** 🔵 **Fresco** is a images dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Inherited/specific pipeline needs. |
-| Internal mechanism | Custom image pipeline with advanced memory behavior. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Fresco helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Fresco to feature code. |
-| Main caveat | Heavy and niche. |
-| Delete strategy | Keep Fresco behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Fresco makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ Room — Persistence review card
-
-**In one line:** ✅ **Room** is a persistence dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Default Android database. |
-| Internal mechanism | Generated DAO impls, invalidation tracker, migrations. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Room helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Room to feature code. |
-| Main caveat | Migration/schema discipline. |
-| Delete strategy | Keep Room behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Room makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ DataStore — Persistence review card
-
-**In one line:** ✅ **DataStore** is a persistence dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Default settings storage. |
-| Internal mechanism | Coroutine-backed single-writer data storage. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether DataStore helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing DataStore to feature code. |
-| Main caveat | Not relational; migrations matter. |
-| Delete strategy | Keep DataStore behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that DataStore makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🟠 SQLDelight — Persistence review card
-
-**In one line:** 🟠 **SQLDelight** is a persistence dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Strong KMP persistence choice. |
-| Internal mechanism | SQL compiler generates typed APIs across targets. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether SQLDelight helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing SQLDelight to feature code. |
-| Main caveat | SQL and schema ownership required. |
-| Delete strategy | Keep SQLDelight behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that SQLDelight makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🔵/🔴 Realm / Atlas Device SDK — Persistence review card
-
-**In one line:** 🔵/🔴 **Realm / Atlas Device SDK** is a persistence dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Avoid new sync-dependent use. |
-| Internal mechanism | Object database and historical sync story. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Realm / Atlas Device SDK helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Realm / Atlas Device SDK to feature code. |
-| Main caveat | Atlas Device SDK/Sync deprecation risk. |
-| Delete strategy | Keep Realm / Atlas Device SDK behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Realm / Atlas Device SDK makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ Nav3 — Navigation review card
-
-**In one line:** ✅ **Nav3** is a navigation dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Default new Compose navigation. |
-| Internal mechanism | Typed back stack and modern Compose navigation direction. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Nav3 helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Nav3 to feature code. |
-| Main caveat | Newer ecosystem. |
-| Delete strategy | Keep Nav3 behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Nav3 makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🔵 Nav2 — Navigation review card
-
-**In one line:** 🔵 **Nav2** is a navigation dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Maintain then migrate. |
-| Internal mechanism | Mature Compose/Fragment navigation. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Nav2 helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Nav2 to feature code. |
-| Main caveat | Legacy in this guide baseline. |
-| Delete strategy | Keep Nav2 behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Nav2 makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🟠 Voyager — Navigation review card
-
-**In one line:** 🟠 **Voyager** is a navigation dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Consider for shared UI. |
-| Internal mechanism | Third-party screen stack with KMP interest. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Voyager helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Voyager to feature code. |
-| Main caveat | AndroidX lifecycle differences. |
-| Delete strategy | Keep Voyager behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Voyager makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🟠 Decompose — Navigation review card
-
-**In one line:** 🟠 **Decompose** is a navigation dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Use when embracing KMP architecture. |
-| Internal mechanism | Component tree/navigation for KMP. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Decompose helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Decompose to feature code. |
-| Main caveat | Different architecture model. |
-| Delete strategy | Keep Decompose behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Decompose makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ Coroutines/Flow — Async review card
-
-**In one line:** ✅ **Coroutines/Flow** is a async dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Default async model. |
-| Internal mechanism | Continuation state machines and cold streams. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Coroutines/Flow helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Coroutines/Flow to feature code. |
-| Main caveat | Cancellation/backpressure semantics must be known. |
-| Delete strategy | Keep Coroutines/Flow behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Coroutines/Flow makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🔵 RxJava/RxAndroid — Async review card
-
-**In one line:** 🔵 **RxJava/RxAndroid** is a async dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Legacy; bridge to Flow. |
-| Internal mechanism | Observable streams, schedulers, operators. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether RxJava/RxAndroid helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing RxJava/RxAndroid to feature code. |
-| Main caveat | Disposal leaks and migration cost. |
-| Delete strategy | Keep RxJava/RxAndroid behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that RxJava/RxAndroid makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ Chucker — Debugging review card
-
-**In one line:** ✅ **Chucker** is a debugging dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | DebugImplementation only. |
-| Internal mechanism | Debug interceptor and UI for HTTP traffic. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Chucker helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Chucker to feature code. |
-| Main caveat | PII and release leakage risk. |
-| Delete strategy | Keep Chucker behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Chucker makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🔴 Stetho — Debugging review card
-
-**In one line:** 🔴 **Stetho** is a debugging dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Remove/avoid. |
-| Internal mechanism | Chrome DevTools bridge. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Stetho helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Stetho to feature code. |
-| Main caveat | Archived/read-only. |
-| Delete strategy | Keep Stetho behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Stetho makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🟠/🔵 Flipper — Debugging review card
-
-**In one line:** 🟠/🔵 **Flipper** is a debugging dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Verify before adopting. |
-| Internal mechanism | Plugin-based mobile debugger. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Flipper helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Flipper to feature code. |
-| Main caveat | Maintenance/plugin status varies. |
-| Delete strategy | Keep Flipper behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Flipper makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅/🟠 Apollo GraphQL — GraphQL review card
-
-**In one line:** ✅/🟠 **Apollo GraphQL** is a graphql dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | GraphQL-first backends. |
-| Internal mechanism | Schema/codegen/normalized cache/subscriptions. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Apollo GraphQL helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Apollo GraphQL to feature code. |
-| Main caveat | Cache invalidation and build codegen. |
-| Delete strategy | Keep Apollo GraphQL behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Apollo GraphQL makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🟠 Store5 — Caching review card
-
-**In one line:** 🟠 **Store5** is a caching dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Serious offline caches. |
-| Internal mechanism | Fetch/source-of-truth orchestration. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Store5 helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Store5 to feature code. |
-| Main caveat | Architectural dependency. |
-| Delete strategy | Keep Store5 behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Store5 makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### 🟠 Arrow — Functional Kotlin review card
-
-**In one line:** 🟠 **Arrow** is a functional kotlin dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Complex domain modules. |
-| Internal mechanism | Typed errors and functional abstractions. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Arrow helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Arrow to feature code. |
-| Main caveat | Team learning curve. |
-| Delete strategy | Keep Arrow behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Arrow makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ Lottie — UI animation review card
-
-**In one line:** ✅ **Lottie** is a ui animation dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Bounded brand moments. |
-| Internal mechanism | Vector animation renderer from JSON. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether Lottie helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing Lottie to feature code. |
-| Main caveat | Large animations jank/allocate. |
-| Delete strategy | Keep Lottie behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that Lottie makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
-### ✅ LeakCanary — Memory review card
-
-**In one line:** ✅ **LeakCanary** is a memory dependency whose adoption should be justified by a concrete platform gap, not habit.
-
-| Lens | Review |
-|---|---|
-| Problem solved | Keep in debug builds. |
-| Internal mechanism | Heap analysis for retained objects. |
-| Android force | Fragmentation, memory pressure, and the frame deadline determine whether LeakCanary helps or hurts at scale. |
-| Binary impact | Measure release AAB/APK size, method count, native libraries, resources, and broad R8 keep rules before merging. |
-| Transitive risk | Run `dependencyInsight`; verify it does not drag stale Kotlin, OkHttp, protobuf, Guava, or native artifacts. |
-| Testability | Require fakes, adapters, debug toggles, or deterministic fixtures before exposing LeakCanary to feature code. |
-| Main caveat | Debug-only and can be noisy. |
-| Delete strategy | Keep LeakCanary behind one module boundary and forbid direct imports from UI feature modules unless it is a UI library. |
-
-| ✅ Use when | ❌ Avoid when |
-|---|---|
-| The official AndroidX/platform option clearly loses for your use case. | The only argument is popularity or old team preference. |
-| You can write a failing regression test that LeakCanary makes pass. | The dependency becomes visible in public SDK APIs or every feature module. |
-| Release notes show active support for the guide baseline. | It has no maintainer response to Android/Kotlin/AGP breakages. |
-
-| 🔍 Observe | Command/tool |
-|---|---|
-| Dependency path | `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` |
-| Size | Android Studio APK Analyzer / Play Console app size report |
-| Runtime behavior | Perfetto, logcat, StrictMode, app-specific metrics |
-| Shrinker behavior | AGP R8 config analyzer and mapping/usage reports |
-
----
-
-## Category migration and audit recipes
-
-Use this section as the practical PR-review companion to the comparison tables. The goal is not to memorize winners; it is to make each migration measurable, reversible, and observable.
-
-### DI migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current DI pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the DI problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Networking migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Networking pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Networking problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Serialization migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Serialization pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Serialization problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Images migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Images pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Images problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Persistence migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Persistence pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Persistence problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Navigation migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Navigation pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Navigation problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Async migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Async pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Async problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Testing migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Testing pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Testing problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Build quality migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Build quality pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Build quality problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Camera migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Camera pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Camera problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Media migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Media pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Media problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Debugging migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Debugging pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Debugging problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### GraphQL migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current GraphQL pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the GraphQL problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### UI extras migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current UI extras pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the UI extras problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Date time migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Date time pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Date time problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Permissions migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Permissions pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Permissions problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
-
-### Supply chain migration recipe
-
-| Step | Action | Evidence |
-|---|---|---|
-| 1 | Name the current Supply chain pain: correctness, performance, maintenance, platform gap, or hiring cost. | One issue/design doc with examples, not a generic preference. |
-| 2 | Put the old API behind a boundary before changing implementation. | Feature modules depend on your interface, not the candidate library. |
-| 3 | Add characterization tests around existing behavior. | Tests fail if serialization, cache, threading, lifecycle, or error semantics change. |
-| 4 | Prototype the new dependency in one vertical slice. | Small PR with measured binary/build/runtime impact. |
-| 5 | Compare release-mode behavior on a low-end device. | APK Analyzer, Perfetto, macrobenchmark, logcat, or relevant test report. |
-| 6 | Review R8 and transitive dependencies. | `dependencyInsight`, dependency-guard diff, and R8 config report attached to PR. |
-| 7 | Decide rollback and deletion path. | Owner and date for removing old dependency or stopping rollout. |
-
-| Question | If yes | If no |
-|---|---|---|
-| Does AndroidX/platform solve the Supply chain problem? | Prefer AndroidX/platform and stop. | Continue evaluation. |
-| Is the new library active on the current Android/Kotlin baseline? | Continue. | Reject or vendor only with explicit owner. |
-| Can release builds shrink unused code? | Continue. | Require keep-rule review or alternative. |
-| Can tests run without real services/devices where possible? | Continue. | Add fakes/harness first. |
-| Can the app delete it later? | Acceptable risk. | Treat as architectural commitment. |
 
 ## 🏗️ Deeper internals and precise definitions
 

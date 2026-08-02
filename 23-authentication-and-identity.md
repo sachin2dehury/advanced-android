@@ -171,6 +171,137 @@ val request = GetCredentialRequest.Builder()
     .build()
 ```
 
+### Complete sign-in flow: request construction, result dispatch, and Compose wiring
+
+A production sign-in call composes all three option types and handles every credential type the system can return via a sealed type. The `when` branch must be exhaustive: unknown `CustomCredential` subtypes should be treated as `SignInResult.Unknown` rather than crashing.
+
+```kotlin
+class SignInRepository @Inject constructor(
+    private val context: Application,
+    private val serverApi: AuthApi
+) {
+    private val credentialManager = CredentialManager.create(context)
+
+    suspend fun attemptSignIn(): SignInResult {
+        val request = GetCredentialRequest.Builder()
+            .addCredentialOption(GetPasswordOption())
+            .addCredentialOption(
+                GetPublicKeyCredentialOption(
+                    requestJson = serverApi.fetchPasskeyChallenge()
+                )
+            )
+            .addCredentialOption(
+                GetGoogleIdOption.Builder()
+                    .setServerClientId(BuildConfig.GOOGLE_SERVER_CLIENT_ID)
+                    .setFilterByAuthorizedAccounts(true)
+                    .setAutoSelectEnabled(true)
+                    .setNonce(serverApi.fetchNonce())
+                    .build()
+            )
+            .build()
+
+        return try {
+            dispatch(credentialManager.getCredential(context, request).credential)
+        } catch (e: NoCredentialException) {
+            SignInResult.NoCredential
+        } catch (e: GetCredentialCancellationException) {
+            SignInResult.Cancelled
+        } catch (e: GetCredentialException) {
+            SignInResult.Error(e)
+        }
+    }
+
+    private fun dispatch(credential: Credential): SignInResult = when (credential) {
+        is PasswordCredential ->
+            SignInResult.Password(username = credential.id, password = credential.password)
+        is PublicKeyCredential ->
+            SignInResult.Passkey(assertionJson = credential.authenticationResponseJson)
+        is CustomCredential -> when (credential.type) {
+            GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL ->
+                SignInResult.Google(
+                    idToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
+                )
+            else -> SignInResult.Unknown
+        }
+        else -> SignInResult.Unknown
+    }
+}
+
+sealed interface SignInResult {
+    data class Password(val username: String, val password: String) : SignInResult
+    data class Passkey(val assertionJson: String) : SignInResult
+    data class Google(val idToken: String) : SignInResult
+    data object NoCredential : SignInResult   // normal UX branch → show explicit UI
+    data object Cancelled : SignInResult
+    data class Error(val cause: GetCredentialException) : SignInResult
+    data object Unknown : SignInResult
+}
+```
+
+`getCredential` requires an `Activity` context internally (for the bottom-sheet UI). Passing `Application` context directly will throw; the idiomatic approach is to pass the `Activity` reference through the call stack, or drive the call from a Composable via `LocalContext.current` which resolves to the host Activity:
+
+```kotlin
+@Composable
+fun SignInScreen(viewModel: SignInViewModel = hiltViewModel()) {
+    val context = LocalContext.current
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+    // Drive Credential Manager call once, react to state.
+    LaunchedEffect(uiState.pendingSignIn) {
+        if (uiState.pendingSignIn) viewModel.signIn(context)
+    }
+
+    when {
+        uiState.noCredential -> ExplicitSignInOptions(
+            onPasswordSignIn = viewModel::startPasswordFlow,
+            onPasskeyRegister = viewModel::startPasskeyRegistration,
+            onGoogleSignIn    = viewModel::startExplicitGoogleSignIn
+        )
+        uiState.loading -> Box(Modifier.fillMaxSize(), Alignment.Center) {
+            CircularProgressIndicator()
+        }
+        uiState.signedIn -> SignedInContent(user = uiState.user!!)
+        else -> { /* idle */ }
+    }
+}
+
+class SignInViewModel @Inject constructor(
+    private val signInRepository: SignInRepository,
+    private val sessionManager: SessionManager
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(SignInUiState())
+    val uiState: StateFlow<SignInUiState> = _uiState.asStateFlow()
+
+    fun triggerSignIn() = _uiState.update { it.copy(pendingSignIn = true) }
+
+    fun signIn(context: Context) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(loading = true, pendingSignIn = false) }
+            when (val result = signInRepository.attemptSignIn()) {
+                is SignInResult.Password  -> sessionManager.signInWithPassword(
+                    result.username, result.password
+                )
+                is SignInResult.Passkey   -> sessionManager.verifyAssertion(result.assertionJson)
+                is SignInResult.Google    -> sessionManager.verifyGoogleIdToken(result.idToken)
+                SignInResult.NoCredential -> _uiState.update { it.copy(
+                    loading = false, noCredential = true
+                )}
+                SignInResult.Cancelled    -> _uiState.update { it.copy(loading = false) }
+                is SignInResult.Error     -> _uiState.update { it.copy(
+                    loading = false, error = result.cause.message
+                )}
+                SignInResult.Unknown      -> _uiState.update { it.copy(loading = false) }
+            }
+        }
+    }
+}
+```
+
+`NoCredentialException` is the expected branch on a new install before any credential has been saved. The app must respond with an explicit sign-up screen, not an error dialog. After a successful sign-up or sign-in, save the credential back with `CreatePasswordRequest` or `CreatePublicKeyCredentialRequest` so future launches hit the fast path.
+
+> 🟡 *Verify option ordering against current `androidx.credentials` release notes: providers may weight the first listed option as the default prompt display.*
+
 ⚠️ **Caveats & gotchas**
 - Credential Manager Sign in with Google works on Android 4.4/API 19+ per docs; passkey support is strongest on Android 9/API 28+ and modern providers.
 - Use stable AndroidX credentials releases; alpha APIs can change.
@@ -252,6 +383,127 @@ suspend fun createPasskey(context: Context, registrationJson: String) {
         // Show password or federated fallback; do not trap the user.
     }
 }
+```
+
+### Client-side registration ceremony in full
+
+The stub above compresses three distinct steps. In a real flow the app must orchestrate the server challenge request, the credential creation, and the server attestation response:
+
+```kotlin
+// Step 1 — The server returns a WebAuthn PublicKeyCredentialCreationOptions JSON:
+// {
+//   "challenge": "YXNkZjEyMzQ...(base64url)...",
+//   "rp": { "id": "yourdomain.com", "name": "Your App" },
+//   "user": { "id": "dXNlci0xMjM...", "name": "alice@example.com", "displayName": "Alice" },
+//   "pubKeyCredParams": [{ "type": "public-key", "alg": -7 }],
+//   "authenticatorSelection": {
+//     "residentKey": "required",
+//     "userVerification": "required"
+//   },
+//   "timeout": 60000,
+//   "attestation": "none"
+// }
+
+suspend fun fullPasskeyRegistration(
+    context: Context,
+    credentialManager: CredentialManager,
+    serverApi: PasskeyApi
+): PasskeyRegistrationResult {
+    // Step 1: Fetch creation options from server (includes server-generated challenge).
+    val creationOptionsJson = serverApi.beginRegistration()
+
+    // Step 2: Ask the credential provider to create the key pair and an attestation.
+    val createRequest = CreatePublicKeyCredentialRequest(
+        requestJson = creationOptionsJson,
+        // Prefer a credential that is immediately available for sign-in (no QR/BLE roaming).
+        preferImmediatelyAvailableCredentials = false
+    )
+
+    val createResponse = try {
+        credentialManager.createCredential(context, createRequest)
+            as? CreatePublicKeyCredentialResponse
+            ?: return PasskeyRegistrationResult.Failure("Unexpected credential type")
+    } catch (e: CreatePublicKeyCredentialDomException) {
+        // DomError codes: "InvalidStateError" means key already registered on this device.
+        return PasskeyRegistrationResult.Failure("DOM error: ${e.domError.type}")
+    } catch (e: CreateCredentialCancellationException) {
+        return PasskeyRegistrationResult.Cancelled
+    } catch (e: CreateCredentialException) {
+        return PasskeyRegistrationResult.Failure(e.message ?: "Unknown")
+    }
+
+    // Step 3: Send the attestation response JSON back to the server.
+    // registrationResponseJson contains clientDataJSON, attestationObject, credentialId.
+    return serverApi.completeRegistration(createResponse.registrationResponseJson)
+}
+
+sealed interface PasskeyRegistrationResult {
+    data object Success : PasskeyRegistrationResult
+    data object Cancelled : PasskeyRegistrationResult
+    data class Failure(val reason: String) : PasskeyRegistrationResult
+}
+```
+
+`preferImmediatelyAvailableCredentials = true` restricts creation to a provider that can create the key immediately (no cross-device flow). Set `false` when you want to support USB security keys or cross-device registration; set `true` for the most common on-device passkey UX.
+
+> 🟡 *Verify `CreatePublicKeyCredentialRequest` constructor parameters against current `androidx.credentials` release; the `preferImmediatelyAvailableCredentials` parameter was added in a later alpha.* in each ceremony
+
+A passkey is only phishing-resistant if the server performs rigorous cryptographic verification. Trusting the client JSON without re-checking the fields listed below is equivalent to trusting a self-signed assertion.
+
+**Registration ceremony — server checks:**
+
+| Field | What to check |
+|---|---|
+| `type` in `clientDataJSON` | Must equal `"webauthn.create"` |
+| `challenge` | Matches the server-issued challenge (single-use, not replayed) |
+| `origin` | Must equal `https://yourdomain.com` (web) **or** `android:apk-key-hash:<base64url-sha256-of-signing-cert>` (Android) |
+| `rpId` hash in `authData` | SHA-256 of the RP ID matches expected value |
+| Credential ID | Not already registered to another user |
+| Attestation (if required) | Format, statement, and trust path meet the RP policy |
+| Public key | Stored in association with the user account and credential ID |
+
+**Authentication ceremony — server checks:**
+
+| Field | What to check |
+|---|---|
+| `type` in `clientDataJSON` | Must equal `"webauthn.get"` |
+| `challenge` | Matches fresh server-issued challenge |
+| `origin` and `rpIdHash` | Correct values (unchanged from registration) |
+| Credential ID | Registered to the claimed user account |
+| User-verification flag | Set if the flow required `userVerification: "required"` |
+| Signature | Verifies over `rpIdHash ‖ flags ‖ counter ‖ clientDataHash` with stored public key |
+| Sign counter | Strictly greater than stored value (synced passkeys may send 0; a decrease may indicate cloning) |
+
+### Digital Asset Links binding
+
+Android's credential providers verify that the app is the legitimate client for a given web RP ID via a `assetlinks.json` file hosted on the server at the path `.well-known/assetlinks.json`. The relation `delegate_permission/common.get_login_creds` is the specific permission that authorises passkey usage.
+
+```json
+[{
+  "relation": [
+    "delegate_permission/common.get_login_creds",
+    "delegate_permission/common.handle_all_urls"
+  ],
+  "target": {
+    "namespace": "android_app",
+    "package_name": "com.example.app",
+    "sha256_cert_fingerprints": [
+      "AA:BB:CC:...(debug key SHA-256)...",
+      "11:22:33:...(upload key SHA-256)...",
+      "DD:EE:FF:...(Play app-signing key SHA-256)..."
+    ]
+  }
+}]
+```
+
+The file must be served with `Content-Type: application/json`, must not redirect, and must be reachable without authentication. All three fingerprints are needed because Android validates the fingerprint of the installed APK signature, and Play App Signing re-signs your APK with a different key from your upload key.
+
+To verify the binding before pushing to production:
+
+```
+https://digitalassetlinks.googleapis.com/v1/statements:list
+  ?source.web.site=https://yourdomain.com
+  &relation=delegate_permission/common.get_login_creds
 ```
 
 ⚠️ **Caveats & gotchas**
@@ -372,6 +624,150 @@ class OAuthRedirectActivity : Activity() {
 }
 ```
 
+### PKCE: why it closes the authorization-code interception attack
+
+Without PKCE, any app that registers the same custom URI scheme on the device can receive the redirect and exchange the authorization code for tokens — the token endpoint has no way to distinguish the legitimate app from the attacker. PKCE closes this by binding the code to the app instance that started the flow:
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant CustomTab as Custom Tab / Browser
+    participant IdP
+    participant Backend
+
+    App->>App: Generate code_verifier (random 64 bytes)
+    App->>App: code_challenge = BASE64URL(SHA-256(verifier))
+    App->>App: Persist verifier + state before leaving process
+    App->>CustomTab: /authorize?code_challenge=…&state=…
+    CustomTab->>IdP: User authenticates
+    IdP-->>CustomTab: Redirect: ?code=ABC&state=…
+    CustomTab-->>App: App Link / custom scheme callback
+    App->>App: Validate state matches stored value
+    App->>Backend: POST /token { code, code_verifier, redirect_uri }
+    Backend->>IdP: POST /token (or Backend directly to IdP)
+    IdP->>IdP: SHA-256(verifier) == stored challenge?
+    IdP-->>Backend: access_token / id_token / refresh_token
+    Backend-->>App: App session tokens
+```
+
+1. Before opening the browser, the app generates a 43–128 character high-entropy random `code_verifier`.
+2. It derives `code_challenge = BASE64URL(SHA-256(ASCII(code_verifier)))`.
+3. The authorization request sends `code_challenge` and `code_challenge_method=S256`.
+4. The token endpoint stores the challenge alongside the pending code, and accepts the code **only** with the original verifier. An interceptor that captured the redirect URI has the code but not the verifier, so token exchange fails.
+
+```kotlin
+object PkceGenerator {
+    /**
+     * Generates a cryptographically random code_verifier per RFC 7636 §4.1.
+     * Length is 64 bytes → 86-character Base64URL (within the 43–128 requirement).
+     */
+    fun codeVerifier(): String {
+        val bytes = ByteArray(64)
+        SecureRandom().nextBytes(bytes)
+        return Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+    }
+
+    /** S256 code_challenge derived from the verifier per RFC 7636 §4.2. */
+    fun codeChallenge(verifier: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(verifier.toByteArray(Charsets.US_ASCII))
+        return Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+    }
+}
+```
+
+AppAuth for Android generates `code_verifier` and `code_challenge` automatically when you call `AuthorizationRequest.Builder.setCodeVerifier()` (no-arg version). The manual implementation above is useful for custom token endpoints or understanding the underlying mechanic.
+
+### Full Custom Tabs launch and redirect handling
+
+```kotlin
+// Build the request and launch the Custom Tab:
+fun launchAuthorizationRequest(activity: Activity, authState: AuthState) {
+    val verifier  = PkceGenerator.codeVerifier()
+    val challenge = PkceGenerator.codeChallenge(verifier)
+    val state     = Base64.encodeToString(
+        ByteArray(16).also { SecureRandom().nextBytes(it) },
+        Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
+    )
+
+    // Persist verifier + state before leaving the app:
+    authState.pendingVerifier = verifier
+    authState.pendingState    = state
+
+    val authUri = Uri.parse("https://idp.example.com/oauth2/authorize").buildUpon()
+        .appendQueryParameter("response_type",         "code")
+        .appendQueryParameter("client_id",             BuildConfig.OAUTH_CLIENT_ID)
+        .appendQueryParameter("redirect_uri",          "https://app.example.com/oauth/callback")
+        .appendQueryParameter("scope",                 "openid profile email offline_access")
+        .appendQueryParameter("state",                 state)
+        .appendQueryParameter("code_challenge",        challenge)
+        .appendQueryParameter("code_challenge_method", "S256")
+        .appendQueryParameter("nonce",                 generateNonce())
+        .build()
+
+    CustomTabsIntent.Builder().build().launchUrl(activity, authUri)
+}
+```
+
+```kotlin
+// Manifest: OAuthRedirectActivity handles the verified App Link callback.
+// android:launchMode="singleTask" ensures onNewIntent fires if the task is already running.
+class OAuthRedirectActivity : AppCompatActivity() {
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleCallback(intent)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handleCallback(intent)
+    }
+
+    private fun handleCallback(intent: Intent) {
+        val code  = intent.data?.getQueryParameter("code")
+        val state = intent.data?.getQueryParameter("state")
+        val error = intent.data?.getQueryParameter("error")
+
+        when {
+            error != null -> {
+                finishWithResult(OAuthResult.UserDenied(error))
+            }
+            code == null || state == null -> {
+                finishWithResult(OAuthResult.Invalid)
+            }
+            state != authState.pendingState -> {
+                // CSRF: state mismatch — do not proceed.
+                finishWithResult(OAuthResult.StateMismatch)
+            }
+            else -> {
+                // Token exchange must happen in a background context,
+                // never on the UI thread. Delegate via an intent or ViewModel.
+                TokenExchangeService.enqueue(code, authState.pendingVerifier!!)
+                finishWithResult(OAuthResult.CodeReceived)
+            }
+        }
+        finish()
+    }
+}
+```
+
+### Token exchange
+
+The backend (not the Android app) should exchange the authorization code for tokens whenever possible. This keeps the client secret off the device entirely. If the Android app must exchange directly (e.g., AppAuth with a public client), it sends `code`, `code_verifier`, `redirect_uri`, and `client_id` to the token endpoint. The token endpoint verifies the verifier against the stored challenge before issuing tokens.
+
+### Why WebView is unsafe for IdP login
+
+| Issue | Consequence |
+|---|---|
+| App controls the WebView renderer | Can intercept form submissions, read typed credentials, and capture cookies. |
+| No address bar | Users cannot confirm the origin; phishing apps use WebView deliberately. |
+| No shared SSO cookies | Browser session cookies are invisible; users must re-authenticate on every launch. |
+| IdP user-agent blocking | Google, Microsoft, Apple, and GitHub detect and block `WebView` user agents in OAuth flows. |
+| Trains users to trust app-controlled login UIs | Undermines OS-level phishing warnings. |
+
+Custom Tabs preserve all browser security properties — the URL bar, HTTPS indicator, safe-browsing warnings, and shared session cookies — while still launching inline from your app. The reduced visual customisation is intentional.
+
 ⚠️ **Caveats & gotchas**
 - Custom schemes can be intercepted if another app claims the same scheme; verified App Links reduce risk.
 - Always validate `state` and exact redirect URI.
@@ -427,6 +823,145 @@ val promptInfo = BiometricPrompt.PromptInfo.Builder()
 // For real security, initialize a Cipher with a Keystore key that has
 // setUserAuthenticationRequired(true), then pass BiometricPrompt.CryptoObject(cipher).
 ```
+
+### Key-backed biometrics: full Keystore-bound flow
+
+A biometric success callback with no `CryptoObject` is process-level control flow. Any code running in the same process — including a dynamically loaded library or a compromised dependency — can invoke the post-success function without going through the biometric check. Key-backed biometrics fix this at the hardware level: the `Cipher.doFinal()` call inside the critical operation physically cannot succeed unless KeyMint received a valid, recent authentication token from the biometric subsystem.
+
+**Step 1 — Generate the Keystore key at feature-enrolment time:**
+
+```kotlin
+fun createBiometricKey(keyAlias: String) {
+    val spec = KeyGenParameterSpec.Builder(
+        keyAlias,
+        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+    )
+        .setBlockModes(KeyProperties.BLOCK_MODE_CBC)
+        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_PKCS7)
+        .setKeySize(256)
+        // Require the user to authenticate on every use (timeout = 0 seconds):
+        .setUserAuthenticationRequired(true)
+        .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+        // When true (the default), enrolling a new fingerprint/face invalidates the key:
+        .setInvalidatedByBiometricEnrollment(true)
+        .build()
+
+    KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        .apply { init(spec) }
+        .generateKey()
+}
+```
+
+**Step 2 — Wrap a Cipher with the Keystore key and build the `CryptoObject`:**
+
+```kotlin
+fun buildEncryptCryptoObject(keyAlias: String): BiometricPrompt.CryptoObject {
+    val keyStore = KeyStore.getInstance("AndroidKeyStore").also { it.load(null) }
+    val key = keyStore.getKey(keyAlias, null) as SecretKey
+    val cipher = Cipher.getInstance(
+        "${KeyProperties.KEY_ALGORITHM_AES}/${KeyProperties.BLOCK_MODE_CBC}" +
+        "/${KeyProperties.ENCRYPTION_PADDING_PKCS7}"
+    )
+    cipher.init(Cipher.ENCRYPT_MODE, key)
+    return BiometricPrompt.CryptoObject(cipher)
+}
+
+fun buildDecryptCryptoObject(keyAlias: String, iv: ByteArray): BiometricPrompt.CryptoObject {
+    val keyStore = KeyStore.getInstance("AndroidKeyStore").also { it.load(null) }
+    val key = keyStore.getKey(keyAlias, null) as SecretKey
+    val cipher = Cipher.getInstance(
+        "${KeyProperties.KEY_ALGORITHM_AES}/${KeyProperties.BLOCK_MODE_CBC}" +
+        "/${KeyProperties.ENCRYPTION_PADDING_PKCS7}"
+    )
+    cipher.init(Cipher.DECRYPT_MODE, key, IvParameterSpec(iv))
+    return BiometricPrompt.CryptoObject(cipher)
+}
+```
+
+**Step 3 — Show the prompt and use the unlocked Cipher:**
+
+```kotlin
+fun showBiometricUnlock(
+    activity: FragmentActivity,
+    cryptoObject: BiometricPrompt.CryptoObject,
+    onUnlocked: (Cipher) -> Unit,
+    onFailed: (Int, CharSequence) -> Unit
+) {
+    val executor = ContextCompat.getMainExecutor(activity)
+    val prompt = BiometricPrompt(activity, executor,
+        object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                // result.cryptoObject?.cipher is the hardware-unlocked Cipher.
+                result.cryptoObject?.cipher?.let(onUnlocked)
+                    ?: onFailed(-1, "CryptoObject unavailable")
+            }
+            override fun onAuthenticationError(code: Int, msg: CharSequence) = onFailed(code, msg)
+            override fun onAuthenticationFailed() { /* partial attempt; prompt stays visible */ }
+        }
+    )
+    val info = BiometricPrompt.PromptInfo.Builder()
+        .setTitle("Authenticate to continue")
+        .setSubtitle("Use your registered biometric")
+        .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        .setNegativeButtonText("Use password instead")
+        .build()
+    prompt.authenticate(info, cryptoObject)
+}
+
+// Encrypt a refresh token after successful authentication:
+fun encryptWithUnlockedCipher(cipher: Cipher, plaintext: String): EncryptedBlob {
+    val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+    return EncryptedBlob(ciphertext = ciphertext, iv = cipher.iv)
+}
+
+// Decrypt when re-authenticating:
+fun decryptWithUnlockedCipher(cipher: Cipher, blob: EncryptedBlob): String =
+    String(cipher.doFinal(blob.ciphertext), Charsets.UTF_8)
+
+data class EncryptedBlob(val ciphertext: ByteArray, val iv: ByteArray)
+```
+
+**Step 4 — Handle `KeyPermanentlyInvalidatedException` after re-enrolment:**
+
+Android invalidates the key when new biometrics are enrolled or all biometrics are removed (because `setInvalidatedByBiometricEnrollment(true)` is the default). The exception surfaces during `Cipher.init()`, not during authentication.
+
+```kotlin
+sealed interface CipherPrep {
+    data class Ready(val cryptoObject: BiometricPrompt.CryptoObject) : CipherPrep
+    data object KeyInvalidated : CipherPrep
+}
+
+fun prepareDecryptCipher(keyAlias: String, blob: EncryptedBlob): CipherPrep {
+    return try {
+        CipherPrep.Ready(buildDecryptCryptoObject(keyAlias, blob.iv))
+    } catch (e: KeyPermanentlyInvalidatedException) {
+        // The private key material is irrecoverably gone.
+        // Delete the stored ciphertext and the key entry; re-enable after re-auth.
+        deleteKeyEntry(keyAlias)
+        clearStoredEncryptedBlob()
+        CipherPrep.KeyInvalidated
+    } catch (e: UnrecoverableKeyException) {
+        deleteKeyEntry(keyAlias)
+        clearStoredEncryptedBlob()
+        CipherPrep.KeyInvalidated
+    }
+}
+
+fun deleteKeyEntry(alias: String) {
+    KeyStore.getInstance("AndroidKeyStore").also { it.load(null) }.deleteEntry(alias)
+}
+```
+
+When `KeyInvalidated` is returned, show a re-enrolment screen that requires the user to verify their identity through an alternative factor (password, OTP) before regenerating the key and re-encrypting the token. Never silently degrade to a callback-only path.
+
+**The distinction that matters:**
+
+| Biometric usage | Enforcement boundary | Attacker model bypassed |
+|---|---|---|
+| Callback-only (no `CryptoObject`) | Android process boundary | Defeated by code-level hook or shell access |
+| `CryptoObject` + Keystore key | Android KeyMint / Secure Element | Requires compromised hardware security module |
+
+Even the strongest biometric check without a `CryptoObject` is a UI gate. If the guarded action is authorising a payment or decrypting a stored token, use the `CryptoObject` path.
 
 ⚠️ **Caveats & gotchas**
 - A success callback without `CryptoObject` is only a UI gate; malware in your process can call the post-success function.
@@ -504,6 +1039,10 @@ class TokenAuthenticator(
         val oldToken = session.accessToken ?: return null
         val newToken = runBlocking {
             refreshMutex.withLock {
+                // KEY CHECK: if the stored token has already changed since this 401
+                // fired, another concurrent thread already refreshed successfully.
+                // Re-use the new token rather than refreshing again (which would
+                // consume the rotated refresh token and cause a second logout).
                 session.accessToken?.takeIf { it != oldToken } ?: run {
                     val refresh = session.refreshToken ?: return@run null
                     val rotated = authApi.refresh(refresh)
@@ -519,6 +1058,76 @@ class TokenAuthenticator(
     private fun responseCount(response: Response): Int = generateSequence(response) { it.priorResponse }.count()
 }
 ```
+
+### Token storage decision
+
+The right storage tier depends on the token's sensitivity, lifetime, and restore requirements.
+
+| Token | Recommended storage | Rationale |
+|---|---|---|
+| Access token | In-memory (`StateFlow`, application-scoped object) | Short-lived; re-acquired from refresh; disk exposure unnecessary |
+| Refresh token | DataStore + Tink AEAD, backup-excluded | Must survive process death; must not survive device wipe or backup |
+| ID-token claims (display name, avatar URL) | Non-sensitive DataStore or in-memory | Not a security credential; verify server-side once |
+| Session cookie (server-rendered apps) | `CookieManager` / OkHttp `CookieJar` | Managed by HTTP stack; must be cleared on logout |
+
+`androidx.security:security-crypto` (`EncryptedSharedPreferences`, `EncryptedFile`) is on maintenance mode as of 2024 — no new features, and some wrapping approaches have known subtleties. Google's current guidance for new code is DataStore combined with Tink AEAD.
+
+> 🟡 *Verify current `security-crypto` maintenance/deprecation status in the Jetpack release notes before starting a new project.*
+
+```kotlin
+// Minimal DataStore + Tink refresh-token store:
+val Context.tokenDataStore: DataStore<Prefs> by dataStore(
+    fileName = "session_tokens.pb",
+    serializer = object : Serializer<Prefs> {
+        private val aead: Aead = TinkConfig.run {
+            register()
+            val handle = KeysetHandle.generateNew(AeadKeyTemplates.AES256_GCM)
+            handle.getPrimitive(Aead::class.java)
+        }
+        override val defaultValue: Prefs = Prefs.getDefaultInstance()
+        override suspend fun readFrom(input: InputStream): Prefs =
+            Prefs.parseFrom(aead.decrypt(input.readBytes(), byteArrayOf()))
+        override suspend fun writeTo(t: Prefs, output: OutputStream) =
+            output.write(aead.encrypt(t.toByteArray(), byteArrayOf()))
+    }
+)
+```
+
+Backup exclusion in `res/xml/data_extraction_rules.xml` (API 31+):
+
+```xml
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="datastore/session_tokens.pb"/>
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="datastore/session_tokens.pb"/>
+    </device-transfer>
+</data-extraction-rules>
+```
+
+For pre-API-31 devices add the equivalent `fullBackupContent` rule and set `android:allowBackup="false"` for the component if your policy requires it.
+
+### Clock skew handling
+
+Access tokens carry an `exp` claim in Unix epoch seconds. When the device clock is ahead of the server clock, tokens appear expired before the server considers them stale, causing spurious refresh calls. When it is behind, locally cached tokens are passed to the server past their true expiry, resulting in unexpected 401s.
+
+Defensive strategies:
+
+1. **Refresh early**: treat a token as expiring when it has fewer than `EXPIRY_BUFFER_SECONDS` (60 s is common) remaining according to the device clock.
+2. **Honour server rejections unconditionally**: a 401 on a token that looks fresh from the device means the server disagrees; treat it as expiry and refresh rather than returning the cache.
+3. **Server leeway**: most OIDC servers accept ±30–60 s clock difference. Do not assume more.
+
+```kotlin
+private const val EXPIRY_BUFFER_MS = 60_000L
+
+fun isAccessTokenExpiringSoon(expirationTimeMs: Long?): Boolean {
+    if (expirationTimeMs == null) return true
+    return expirationTimeMs - System.currentTimeMillis() < EXPIRY_BUFFER_MS
+}
+```
+
+The `TokenAuthenticator` already handles the live-401 path. A pre-flight interceptor checks `isAccessTokenExpiringSoon()` before sending the request, triggering a proactive refresh through the same single-flight `Mutex` to avoid racing the `Authenticator`.
 
 | Session event | Local action | Server action | UX |
 |---|---|---|---|
@@ -562,6 +1171,110 @@ class TokenAuthenticator(
 - <https://square.github.io/okhttp/5.x/okhttp/okhttp3/-authenticator/>
 - <https://square.github.io/okhttp/features/interceptors/>
 - <https://developer.android.com/privacy-and-security/keystore>
+
+---
+
+## Logout and revocation done properly
+
+Logout is not deleting one preference key. It is an idempotent state transition that touches every layer of the application that held account-scoped state. Partial logout — where the user believes they are signed out but a refresh token or cache is still valid — is a security defect, not a minor UX omission.
+
+### The complete logout sequence
+
+```mermaid
+sequenceDiagram
+    participant UI
+    participant AuthRepo
+    participant Server
+    participant TokenStore
+    participant WorkManager
+    participant WebView
+    participant CookieManager
+
+    UI->>AuthRepo: logout()
+    AuthRepo->>Server: POST /oauth2/revoke { token: refreshToken }
+    Server-->>AuthRepo: 200 OK (or network failure — proceed anyway)
+    AuthRepo->>TokenStore: clearAll()
+    AuthRepo->>WorkManager: cancelAllWorkByTag("account_sync")
+    AuthRepo->>WebView: WebStorage.getInstance().deleteAllData()
+    AuthRepo->>CookieManager: CookieManager.getInstance().removeAllCookies(null)
+    AuthRepo->>AuthRepo: clear in-memory access token
+    AuthRepo-->>UI: emit SignedOut state
+    UI->>UI: navigate to sign-in screen, clear back stack
+```
+
+### Code
+
+```kotlin
+class LogoutUseCase @Inject constructor(
+    private val tokenStore: TokenStore,
+    private val authApi: AuthApi,
+    private val workManager: WorkManager,
+    private val notificationManager: NotificationManager
+) {
+    suspend operator fun invoke(accountId: String) {
+        // 1. Revoke on the server first (best-effort — do not block local logout on failure).
+        try {
+            val refresh = tokenStore.getRefreshToken(accountId)
+            if (refresh != null) authApi.revokeToken(refresh)
+        } catch (e: IOException) {
+            // Log the failure; do not abort logout.
+        }
+
+        // 2. Wipe local token storage atomically.
+        tokenStore.clearAccount(accountId)
+
+        // 3. Cancel background work scoped to this account.
+        workManager.cancelAllWorkByTag("account:$accountId")
+
+        // 4. Clear notifications that may reveal account data.
+        notificationManager.cancelAll()
+
+        // 5. Clear WebView cookies and local storage (main thread required for CookieManager).
+        withContext(Dispatchers.Main) {
+            CookieManager.getInstance().apply {
+                removeAllCookies(null)
+                flush()
+            }
+            WebStorage.getInstance().deleteAllData()
+        }
+
+        // 6. Clear in-memory access token held by the networking layer.
+        InMemoryTokenCache.clear(accountId)
+
+        // 7. Emit signed-out state — the UI observes and navigates.
+        SessionStateHolder.emit(SessionState.SignedOut(accountId))
+    }
+}
+```
+
+### Multi-account correctness
+
+When the app supports multiple accounts, every piece of account-scoped state must be keyed by `accountId`:
+- Token store entries (`tokenStore.clearAccount(accountId)` not `tokenStore.clearAll()`).
+- WorkManager tags include the account ID so cancellation does not affect other accounts.
+- Notification channels or notification IDs include the account ID.
+- DataStore file paths or proto fields are keyed per account.
+
+A common bug: a shared `Map<String, Any>` cache in a singleton ViewModel is not keyed by account and leaks data from the logged-out account to any newly signed-in account.
+
+### Server-side revocation
+
+The OAuth 2.0 Token Revocation endpoint (`RFC 7009`) accepts a `token` parameter with an optional `token_type_hint`. Revoke the **refresh token** (not the access token); revoking the refresh token typically invalidates the entire token family on most servers. If the server uses refresh-token rotation, the last-issued refresh token is the active one.
+
+Revocation failing due to a network error is not a reason to skip local logout. Local logout must complete regardless; the server can enforce expiry independently.
+
+### WebView and Custom Tabs cleanup
+
+If your app has ever shown a WebView with IdP login pages or used Custom Tabs that set session cookies, those cookies persist in the app's cookie jar. `CookieManager.removeAllCookies()` clears them. `WebStorage.getInstance().deleteAllData()` removes IndexedDB and localStorage used by WebView pages. Both are needed only if WebView was used; a pure-Custom-Tabs flow uses the browser's cookie store (outside your process) and no explicit clear is needed in your app.
+
+⚠️ **Caveats & gotchas**
+- Logout must be idempotent: calling it twice on an already-signed-out account must not crash.
+- Server revocation 4xx/5xx must not block local logout; log and continue.
+- `CookieManager` requires the main thread.
+- Clear push notification registration tokens only if they are per-account; shared device tokens should be re-subscribed after the next sign-in.
+- WorkManager periodic work must use `cancelAllWorkByTag`; cancelling by unique name misses duplicates from earlier installs.
+
+🧠 **Misconception:** Logout is calling `clearPreferences()` — no; it must revoke server tokens, cancel jobs, clear cookies, clear notifications, and wipe all account-scoped caches.
 
 ---
 
@@ -705,6 +1418,94 @@ fun concurrent401RefreshesOnlyOnce() = runTest {
 }
 ```
 
+### MockWebServer scenarios for all critical auth paths
+
+The test above verifies single-flight refresh under concurrency. Here are the other essential scenarios:
+
+```kotlin
+// Scenario: refresh token has expired — expect forced logout.
+@Test
+fun expiredRefreshTokenForcesLogout() = runTest {
+    server.enqueue(MockResponse().setResponseCode(401))
+    refreshServer.enqueue(MockResponse().setResponseCode(401)) // refresh rejected
+
+    api.callA()
+
+    assertTrue(sessionStore.isSignedOut)
+    assertEquals(0, server.takeRequest().let { 1 }) // original call
+}
+
+// Scenario: access token expires between request build and send — expect transparent refresh + retry.
+@Test
+fun proactiveRefreshBeforeExpiredRequest() = runTest {
+    sessionStore.setAccessTokenExpiry(System.currentTimeMillis() - 1_000) // already expired
+    refreshServer.enqueue(MockResponse().setBody(refreshJson("T2", "R2")))
+    server.enqueue(MockResponse().setBody("""{"status":"ok"}"""))
+
+    val result = api.callA()
+
+    assertEquals("ok", result.status)
+    assertEquals(1, refreshServer.requestCount)
+}
+
+// Scenario: network offline during refresh — expect no crash and transient error.
+@Test
+fun networkOfflineDuringRefreshDoesNotCrash() = runTest {
+    server.enqueue(MockResponse().setResponseCode(401))
+    refreshServer.enqueue(
+        MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START)
+    )
+
+    val result = runCatching { api.callA() }
+    assertTrue(result.isFailure)
+    assertFalse(sessionStore.isSignedOut) // should not log out on network error
+}
+```
+
+### Fake credential providers for unit tests
+
+`CredentialManager.getCredential()` requires a system service and an Activity context, making it untestable in pure unit tests. Extract an interface:
+
+```kotlin
+interface CredentialSource {
+    suspend fun getCredential(context: Context, request: GetCredentialRequest): GetCredentialResponse
+    suspend fun createCredential(context: Context, request: CreateCredentialRequest): CreateCredentialResponse
+}
+
+// Production:
+class SystemCredentialSource @Inject constructor() : CredentialSource {
+    private val manager = CredentialManager.create(context)
+    override suspend fun getCredential(context: Context, request: GetCredentialRequest) =
+        manager.getCredential(context, request)
+    // ...
+}
+
+// Test fake:
+class FakeCredentialSource(private val result: Credential) : CredentialSource {
+    override suspend fun getCredential(context: Context, request: GetCredentialRequest) =
+        GetCredentialResponse(result)
+    // ...
+}
+
+// In a test:
+val source = FakeCredentialSource(PasswordCredential("user@example.com", "hunter2"))
+val repo   = SignInRepository(source, fakeServerApi)
+val result = repo.attemptSignIn()
+assertTrue(result is SignInResult.Password)
+```
+
+### Limits of biometric testing
+
+| What can be tested | How |
+|---|---|
+| `BiometricPrompt` UI callback (success/error/cancel) | Android Emulator → Extended Controls → Fingerprint → Enrolled, then trigger auth |
+| `BiometricManager.canAuthenticate()` return values | Emulator with no biometrics enrolled returns `BIOMETRIC_ERROR_NONE_ENROLLED` |
+| `CryptoObject` creation and Cipher wrapping | Unit test with robolectric Keystore shadow |
+| Actual KeyMint hardware authentication | Physical device only — cannot be faked in emulator or unit tests |
+| `KeyPermanentlyInvalidatedException` | Physical device: enrol new fingerprint while test is running |
+
+For automated CI, test everything up to the `CryptoObject` creation. Acceptance tests that verify end-to-end key-backed biometric behaviour require physical devices on a device farm.
+
 ⚠️ **Caveats & gotchas**
 - Keep test accounts out of production analytics and fraud models.
 - Use fake providers for unit tests; reserve real IdP/device tests for integration.
@@ -762,6 +1563,10 @@ fun concurrent401RefreshesOnlyOnce() = runTest {
 | Magic link opens browser | App Link not verified | Host assetlinks and provide web fallback |
 | Clock skew causes expiry | Device clock wrong/leeway missing | Refresh early and allow server-side leeway |
 | Multi-account data leak | Global singleton session/cache | Key storage/caches/jobs by account ID |
+| Token survives logout | clearPreferences missed storage layer | Use `LogoutUseCase` that wipes all: DataStore, memory cache, cookies, jobs |
+| Passkey works on one device, fails on another | Play app-signing SHA-256 not in `assetlinks.json`; or RP ID mismatch | Add all signing cert fingerprints; double-check `rpId` in server challenge |
+| `BiometricPrompt` returns `ERROR_HW_UNAVAILABLE` | Sensor temporarily busy or disabled | Check `BiometricManager.canAuthenticate()`; retry or fall back to device credential |
+| Refresh loop: repeated logouts every ~60 minutes | Refresh token rotated; duplicate refresh uses old token; server rejects it | Add single-flight `Mutex` in `Authenticator`; check "already refreshed" by comparing token value |
 
 ---
 
@@ -849,6 +1654,21 @@ flowchart LR
 
 **Q:** What exactly does `NoCredentialException` mean in Credential Manager?  
 **A:** It means no usable credential was available or selected for the request constraints; it is not necessarily a system failure. The app should show a manual sign-in/sign-up path or an explicit Sign in with Google button, depending on the flow. Treat it as normal control flow and avoid scary error messages. Logging should record only exception type and flow state, not credential payloads.
+
+**Q:** What is the difference between `GetGoogleIdOption` with `filterByAuthorizedAccounts(true)` vs `false`?  
+**A:** `filterByAuthorizedAccounts(true)` returns only Google accounts already authorised for this app, enabling a fast one-tap re-sign-in. If no authorized accounts exist, the request throws `NoCredentialException`. `filterByAuthorizedAccounts(false)` shows all Google accounts on the device, including new ones, which is appropriate for an explicit "sign in with Google" button. A common pattern: first try `true`, fall back to `false` on `NoCredentialException` with a button press.
+
+**Q:** How do you safely pass the `Activity` context to Credential Manager without leaking it?  
+**A:** `getCredential()` needs the `Activity` for the bottom-sheet UI but must not be stored in a ViewModel or repository. The Compose idiom is to pass `LocalContext.current` from a `LaunchedEffect` driven by ViewModel state — the context is captured only for the duration of the coroutine. If using fragments, pass the `Activity` reference down through the call and do not store it beyond the scope. Because `getCredential` is a suspend function, it completes before the scope exits.
+
+**Q:** When should `setAutoSelectEnabled(true)` be used in `GetGoogleIdOption`?  
+**A:** Only when a single authorised account exists and the user experience calls for silent re-authentication — for example, re-launching after a cold start for a previously signed-in user. Auto-select skips the bottom sheet entirely. Do not enable it during an explicit sign-in flow triggered by a button press, because the user may want to choose a different account; the unexpected silent sign-in is confusing.
+
+**Q:** Describe how token refresh interacts with WorkManager background sync tasks.  
+**A:** WorkManager tasks that call authenticated APIs use the same OkHttp client (with the `Authenticator`) as foreground calls. A 401 in a background sync triggers the same single-flight refresh path. The challenge is that WorkManager may run multiple parallel workers; the `Mutex` inside `TokenAuthenticator` ensures only one refresh proceeds. On refresh failure the `Authenticator` returns `null`, WorkManager receives an `IOException` or 401 result, and the worker should return `Result.retry()` with exponential backoff — not `Result.failure()`, which would surface an error state to the user while they are not watching. After a forced logout from the foreground, any in-flight WorkManager tasks should be cancelled via `WorkManager.cancelAllWorkByTag("account:$accountId")` as part of the logout flow.
+
+**Q:** Walk through exactly what happens during a concurrent-401 refresh stampede and how the Authenticator prevents it.  
+**A:** Suppose requests A and B both return 401 carrying token T1. Both threads enter `authenticate()`, both read `oldToken = T1`, and both compete for the `refreshMutex`. Thread A wins, sees `session.accessToken == T1` (still the old value), calls the refresh endpoint, stores T2/R2, and releases the lock. Thread B then acquires the lock, reads `session.accessToken = T2`. Because `T2 != oldToken (T1)`, the `takeIf { it != oldToken }` guard returns T2 immediately — no second refresh is issued. Both requests retry with T2. Without this guard, thread B would still hold the old refresh token R1 (or a stale copy) and attempt to exchange it; the server has already rotated R1 → R2, so B's call fails with a 400, the `Authenticator` returns `null`, and the request fails — which is why refresh stampedes appear as sporadic logouts under concurrent API load.
 
 ---
 

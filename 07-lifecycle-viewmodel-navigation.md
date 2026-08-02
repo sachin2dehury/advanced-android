@@ -18,76 +18,57 @@ Disk[Room/DataStore/files] -->|config + process + cold start yes| NewUI
 
 **In one line:** Lifecycle is a state machine that lets observers and coroutines start and stop with a UI owner.
 
-### The problem it solves
-- Android can destroy and recreate UI objects while the user expects continuity.
-- Navigation and state must be explicit enough to rebuild after configuration change or process death.
-- Lifecycle-aware components turns externally driven lifecycle events into a testable app-level rule.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Process lifecycle | Heap state is disposable; retained state, saved state, and disk have different guarantees. |
-| Frame deadline | Collection, rendering, and back progress must stop/start without blocking the main thread. |
-| Memory pressure | Scopes clear observers, coroutines, and ViewModels when owners really end. |
-| Security sandbox | External results/deep links are untrusted IPC and must be validated. |
-| Fragmentation | AndroidX owns compatibility while targetSdk 36 changes back/orientation expectations. |
-
 ### 🏗️ How it works internally
 - LifecycleOwner exposes Lifecycle; LifecycleRegistry stores State and dispatches Event transitions.
 - DefaultLifecycleObserver gives typed callbacks; LifecycleEventObserver handles raw events.
 - State vs Event is a lattice: INITIALIZED, CREATED, STARTED, RESUMED, DESTROYED with upward/downward events.
 - ProcessLifecycleOwner approximates app foreground by counting started/resumed Activities; it is not process-death detection.
 - repeatOnLifecycle cancels and restarts a child block; launchWhenX is historical because upstream could remain active/suspended.
-- Owners expose Lifecycle/SavedState/ViewModelStore; libraries compose those owner interfaces.
-- State restoration is not one mechanism: ViewModel retention, SavedStateRegistry Bundle, and disk persistence layer together.
-- Navigation entries are lifecycle/state owners; popping a stack entry clears its scoped state.
-- All UI-facing callbacks should be assumed main-thread and cancellation-aware.
 
-### API and failure table
-| Detail | Correct practice | Verification |
-|---|---|---|
-| LifecycleOwner exposes Lifecycle;  | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| DefaultLifecycleObserver gives typ | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| State vs Event is a lattice | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| ProcessLifecycleOwner approximates | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| repeatOnLifecycle cancels and rest | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
+### `repeatOnLifecycle` vs `launchWhenStarted`: two implementations and battery consequence
+
+```kotlin
+// ❌ launchWhenStarted — upstream Flow stays active when app goes to background
+class MyFragment : Fragment() {
+    override fun onViewCreated(view: View, state: Bundle?) {
+        lifecycleScope.launchWhenStarted {
+            viewModel.locationFlow.collect { loc ->  // ← Flow still collected in foreground,
+                updateMap(loc)                        //   but ALSO running if app is paused?
+            }
+            // Reality: the coroutine SUSPENDS at collect when lifecycle < STARTED,
+            // but the UPSTREAM (e.g. a SharedFlow or a Room Flow) keeps producing values.
+            // A GPS location producer or a hot SharedFlow emitting sensor data continues
+            // consuming resources (CPU, battery, network) even though the UI is invisible.
+        }
+    }
+}
+
+// ✅ repeatOnLifecycle — CANCELS the child block (and cancels upstream collection)
+class MyFragment : Fragment() {
+    override fun onViewCreated(view: View, state: Bundle?) {
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.locationFlow.collect { loc ->
+                    updateMap(loc)
+                }
+                // When lifecycle drops to STOPPED: this block is CANCELLED.
+                // The cancellation propagates up to the Flow's upstream operator chain.
+                // GPS producer / SharedFlow subscription is paused.
+                // On STARTED again: a NEW coroutine runs the block; upstream re-subscribes.
+            }
+        }
+    }
+}
+```
+
+**Battery consequence:** with `launchWhenStarted`, a GPS `StateFlow` or a `callbackFlow` wrapping `LocationManager` stays subscribed while the screen is off or another app is in front. GPS hardware keeps firing, battery drains. With `repeatOnLifecycle(STARTED)`, the upstream `callbackFlow` receives cancellation, calls `awaitClose { locationManager.removeUpdates(...) }`, and GPS stops. On resuming, the `awaitClose` block re-subscribes.
+
+**Mechanism:** `repeatOnLifecycle` installs a `DefaultLifecycleObserver` on the owner. On `onStart`, it launches a child `Job`. On `onStop`, it calls `childJob.cancel()`. Since Kotlin coroutine cancellation is cooperative and structured, the cancellation propagates through every `collect`, `map`, and `channelFlow` operator in the chain.
 
 ### Example
 ```kotlin
 viewLifecycleOwner.lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { flow.collect { render(it) } } }
 ```
-
-### ⚠️ Caveats & gotchas
-- Rotation success does not prove process-death safety.
-- Do not hold View, Activity, or Fragment references in ViewModel.
-- Do not navigate from arbitrary background callbacks; emit state/effects and let an active UI owner apply them.
-- Saved-state Bundles are small; persist durable truth to Room/DataStore/files/server.
-- Predictive back and large-screen orientation changes are target/API behavior changes, not optional polish.
-
-### 🧠 Misconceptions
-- “Lifecycle prevents process death.” It only tells you owner state while the process exists.
-- “ViewModel is saved state.” It is retained heap; SavedStateHandle is Bundle restoration.
-- “Back, Up, and close are the same.” Back follows actual history; Up follows app hierarchy.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Explicit lifetimes make leaks and state loss debuggable | More scopes mean more wrong-owner bugs |
-| AndroidX handles compatibility | APIs changed over time; legacy samples mislead |
-| Typed navigation/state improves tests | You own migrations and invalid-state handling |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use lifecycle-aware APIs for UI collection and callbacks | Avoid global singletons or callbacks that ignore owner state |
-| Use saved state for small reconstructive values | Avoid storing lists/bitmaps/domain truth in Bundle |
-| Use Nav3 for new Compose apps, Nav2 knowledge for legacy | Avoid mixing stack owners without a clear boundary |
-
-### 🔍 How to observe it
-- Lifecycle logs with owner IDs; LeakCanary for retained owners.
-- `adb shell am kill <package>` for background process-death restoration.
-- `dumpsys activity activities` for task/back-stack interaction.
-- Compose Layout Inspector/Nav debug UI for stack state.
 
 ### 📚 References
 - <https://developer.android.com/topic/libraries/architecture/lifecycle>
@@ -100,76 +81,17 @@ viewLifecycleOwner.lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STA
 
 **In one line:** Configuration changes recreate Activities so resources and layouts are reselected for the new environment.
 
-### The problem it solves
-- Android can destroy and recreate UI objects while the user expects continuity.
-- Navigation and state must be explicit enough to rebuild after configuration change or process death.
-- Configuration changes turns externally driven lifecycle events into a testable app-level rule.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Process lifecycle | Heap state is disposable; retained state, saved state, and disk have different guarantees. |
-| Frame deadline | Collection, rendering, and back progress must stop/start without blocking the main thread. |
-| Memory pressure | Scopes clear observers, coroutines, and ViewModels when owners really end. |
-| Security sandbox | External results/deep links are untrusted IPC and must be validated. |
-| Fragmentation | AndroidX owns compatibility while targetSdk 36 changes back/orientation expectations. |
-
 ### 🏗️ How it works internally
 - Activity is destroyed and recreated; saved instance state and retained non-config are handed to the new instance.
 - android:configChanges is rarely correct because you must handle resources, font scale, locale, night mode, layout direction, and size yourself.
 - onRetainCustomNonConfigurationInstance is the low-level mechanism behind retained non-config; ViewModel is the supported API.
 - API 36 ignores orientation/resizability locks at sw>=600dp, so tablets/foldables require adaptive layouts.
 - isChangingConfigurations distinguishes rotation/window changes from final finish.
-- Owners expose Lifecycle/SavedState/ViewModelStore; libraries compose those owner interfaces.
-- State restoration is not one mechanism: ViewModel retention, SavedStateRegistry Bundle, and disk persistence layer together.
-- Navigation entries are lifecycle/state owners; popping a stack entry clears its scoped state.
-- All UI-facing callbacks should be assumed main-thread and cancellation-aware.
-
-### API and failure table
-| Detail | Correct practice | Verification |
-|---|---|---|
-| Activity is destroyed and recreate | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| android | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| onRetainCustomNonConfigurationInst | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| API 36 ignores orientation/resizab | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| isChangingConfigurations distingui | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
 
 ### Example
 ```kotlin
 override fun onCreate(s: Bundle?) { super.onCreate(s); setContent { AdaptiveScreen(windowSizeClass()) } }
 ```
-
-### ⚠️ Caveats & gotchas
-- Rotation success does not prove process-death safety.
-- Do not hold View, Activity, or Fragment references in ViewModel.
-- Do not navigate from arbitrary background callbacks; emit state/effects and let an active UI owner apply them.
-- Saved-state Bundles are small; persist durable truth to Room/DataStore/files/server.
-- Predictive back and large-screen orientation changes are target/API behavior changes, not optional polish.
-
-### 🧠 Misconceptions
-- “Lifecycle prevents process death.” It only tells you owner state while the process exists.
-- “ViewModel is saved state.” It is retained heap; SavedStateHandle is Bundle restoration.
-- “Back, Up, and close are the same.” Back follows actual history; Up follows app hierarchy.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Explicit lifetimes make leaks and state loss debuggable | More scopes mean more wrong-owner bugs |
-| AndroidX handles compatibility | APIs changed over time; legacy samples mislead |
-| Typed navigation/state improves tests | You own migrations and invalid-state handling |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use lifecycle-aware APIs for UI collection and callbacks | Avoid global singletons or callbacks that ignore owner state |
-| Use saved state for small reconstructive values | Avoid storing lists/bitmaps/domain truth in Bundle |
-| Use Nav3 for new Compose apps, Nav2 knowledge for legacy | Avoid mixing stack owners without a clear boundary |
-
-### 🔍 How to observe it
-- Lifecycle logs with owner IDs; LeakCanary for retained owners.
-- `adb shell am kill <package>` for background process-death restoration.
-- `dumpsys activity activities` for task/back-stack interaction.
-- Compose Layout Inspector/Nav debug UI for stack state.
 
 ### 📚 References
 - <https://developer.android.com/guide/topics/resources/runtime-changes>
@@ -182,76 +104,43 @@ override fun onCreate(s: Bundle?) { super.onCreate(s); setContent { AdaptiveScre
 
 **In one line:** ViewModel is retained non-view presentation state scoped to a ViewModelStoreOwner.
 
-### The problem it solves
-- Android can destroy and recreate UI objects while the user expects continuity.
-- Navigation and state must be explicit enough to rebuild after configuration change or process death.
-- ViewModel internals turns externally driven lifecycle events into a testable app-level rule.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Process lifecycle | Heap state is disposable; retained state, saved state, and disk have different guarantees. |
-| Frame deadline | Collection, rendering, and back progress must stop/start without blocking the main thread. |
-| Memory pressure | Scopes clear observers, coroutines, and ViewModels when owners really end. |
-| Security sandbox | External results/deep links are untrusted IPC and must be validated. |
-| Fragmentation | AndroidX owns compatibility while targetSdk 36 changes back/orientation expectations. |
-
 ### 🏗️ How it works internally
 - ViewModelStore is a key-to-ViewModel map retained across config change until the owner is finished/popped.
 - ViewModelProvider.Factory and CreationExtras provide SavedStateHandle, Application, nav args, and DI inputs.
 - onCleared runs when scope truly ends; viewModelScope is SupervisorJob + Main.immediate and is cancelled on clear.
 - Scopes: Activity, Fragment, nav graph/back-stack entry, and Compose entry each imply different sharing.
 - Anti-pattern: Context/View/Activity in ViewModel; AndroidViewModel should be rare and app-context-only.
-- Owners expose Lifecycle/SavedState/ViewModelStore; libraries compose those owner interfaces.
-- State restoration is not one mechanism: ViewModel retention, SavedStateRegistry Bundle, and disk persistence layer together.
-- Navigation entries are lifecycle/state owners; popping a stack entry clears its scoped state.
-- All UI-facing callbacks should be assumed main-thread and cancellation-aware.
 
-### API and failure table
-| Detail | Correct practice | Verification |
-|---|---|---|
-| ViewModelStore is a key-to-ViewMod | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| ViewModelProvider.Factory and Crea | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| onCleared runs when scope truly en | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Scopes | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Anti-pattern | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
+### ViewModelStore: rotation vs process kill — concrete trace
+
+**Rotation (config change):**
+1. User rotates device. Activity receives `onPause → onStop → onDestroy`.
+2. Before `onDestroy`, the framework calls `ActivityThread.handleRelaunchActivity`, which invokes `retainNonConfigurationInstances()` on the `Activity`.
+3. `ComponentActivity.onRetainNonConfigurationInstance()` returns the `ViewModelStore` wrapped in a `NonConfigurationInstances` object.
+4. The framework holds this object in `ActivityThread.mActivities` (process-owned, not heap-GC-able).
+5. The new Activity instance is created. `ComponentActivity.getLastNonConfigurationInstance()` retrieves the retained `ViewModelStore`.
+6. `ViewModelProvider(this)["key"]` finds the existing `ViewModel` in the same store — same object, no re-creation.
+7. `isChangingConfigurations()` returns `true` during this window; `onCleared()` is NOT called.
+
+**Process kill (background LMKD / `adb shell am kill`):**
+1. Linux `SIGKILL` kills the process. No `onPause/onStop` callbacks in the killed process.
+2. The `ViewModelStore` object is gone — it was heap memory in the killed process.
+3. Android preserves the Activity's `onSaveInstanceState` `Bundle` in the system server's `ActivityRecord`.
+4. When the user returns, a new process is forked. A new `Activity` is created with the preserved `Bundle` passed to `onCreate`.
+5. `ViewModelProvider(this)["key"]` finds an empty `ViewModelStore` — creates a new `ViewModel` instance.
+6. The `ViewModel` must re-fetch/reload state; any in-flight work (network calls, timers) that was in the old `ViewModel` is gone.
+7. `SavedStateHandle` is populated with the values saved in `onSaveInstanceState`, allowing the new `ViewModel` to restore small UI-reconstructive values.
+
+**Diagnostic command:**
+```
+adb shell am kill com.example.myapp   # simulate LMKD while app is backgrounded
+```
+Then return to the app. If the screen restores correctly, `SavedStateHandle` is working. If state is lost, the `ViewModel` relies on in-memory state only.
 
 ### Example
 ```kotlin
 class VM(private val repo: Repo, handle: SavedStateHandle): ViewModel() { val id:String=checkNotNull(handle["id"]) }
 ```
-
-### ⚠️ Caveats & gotchas
-- Rotation success does not prove process-death safety.
-- Do not hold View, Activity, or Fragment references in ViewModel.
-- Do not navigate from arbitrary background callbacks; emit state/effects and let an active UI owner apply them.
-- Saved-state Bundles are small; persist durable truth to Room/DataStore/files/server.
-- Predictive back and large-screen orientation changes are target/API behavior changes, not optional polish.
-
-### 🧠 Misconceptions
-- “Lifecycle prevents process death.” It only tells you owner state while the process exists.
-- “ViewModel is saved state.” It is retained heap; SavedStateHandle is Bundle restoration.
-- “Back, Up, and close are the same.” Back follows actual history; Up follows app hierarchy.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Explicit lifetimes make leaks and state loss debuggable | More scopes mean more wrong-owner bugs |
-| AndroidX handles compatibility | APIs changed over time; legacy samples mislead |
-| Typed navigation/state improves tests | You own migrations and invalid-state handling |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use lifecycle-aware APIs for UI collection and callbacks | Avoid global singletons or callbacks that ignore owner state |
-| Use saved state for small reconstructive values | Avoid storing lists/bitmaps/domain truth in Bundle |
-| Use Nav3 for new Compose apps, Nav2 knowledge for legacy | Avoid mixing stack owners without a clear boundary |
-
-### 🔍 How to observe it
-- Lifecycle logs with owner IDs; LeakCanary for retained owners.
-- `adb shell am kill <package>` for background process-death restoration.
-- `dumpsys activity activities` for task/back-stack interaction.
-- Compose Layout Inspector/Nav debug UI for stack state.
 
 ### 📚 References
 - <https://developer.android.com/topic/libraries/architecture/viewmodel>
@@ -263,76 +152,65 @@ class VM(private val repo: Repo, handle: SavedStateHandle): ViewModel() { val id
 
 **In one line:** SavedStateHandle is Bundle-backed small state for reconstruction after process death; durable truth belongs on disk.
 
-### The problem it solves
-- Android can destroy and recreate UI objects while the user expects continuity.
-- Navigation and state must be explicit enough to rebuild after configuration change or process death.
-- SavedStateHandle & process death turns externally driven lifecycle events into a testable app-level rule.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Process lifecycle | Heap state is disposable; retained state, saved state, and disk have different guarantees. |
-| Frame deadline | Collection, rendering, and back progress must stop/start without blocking the main thread. |
-| Memory pressure | Scopes clear observers, coroutines, and ViewModels when owners really end. |
-| Security sandbox | External results/deep links are untrusted IPC and must be validated. |
-| Fragmentation | AndroidX owns compatibility while targetSdk 36 changes back/orientation expectations. |
-
 ### 🏗️ How it works internally
 - SavedStateRegistry collects SavedStateProvider Bundles during save and restores them into owners.
 - SavedStateHandle merges default args with restored state and writes values back to the registry.
 - rememberSaveable uses SaveableStateRegistry; custom Saver converts rich UI state to Bundle-safe values.
 - onSaveInstanceState shares practical Binder limits; keep under a few hundred KB total and store IDs only.
 - Testing: adb shell am kill after backgrounding; Do not keep activities is useful but not the same; recents swipe removes task state.
-- Owners expose Lifecycle/SavedState/ViewModelStore; libraries compose those owner interfaces.
-- State restoration is not one mechanism: ViewModel retention, SavedStateRegistry Bundle, and disk persistence layer together.
-- Navigation entries are lifecycle/state owners; popping a stack entry clears its scoped state.
-- All UI-facing callbacks should be assumed main-thread and cancellation-aware.
 
-### API and failure table
-| Detail | Correct practice | Verification |
-|---|---|---|
-| SavedStateRegistry collects SavedS | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| SavedStateHandle merges default ar | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| rememberSaveable uses SaveableStat | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| onSaveInstanceState shares practic | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Testing | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
+### SavedStateRegistry save/restore call order and adb kill example
+
+**Call order relative to `onSaveInstanceState`:**
+
+1. Activity/Fragment `onSaveInstanceState(outState)` is called.
+2. Inside, each registered `SavedStateProvider.saveState()` is called; the returned `Bundle` is inserted into the `outState` Bundle under the owner's key.
+3. `onSaveInstanceState` completes; the merged Bundle is handed to the system server.
+4. *(Process may be killed any time after this.)*
+5. On recreation, Activity `onCreate(savedInstanceState)` runs.
+6. `SavedStateRegistry.performRestore(savedInstanceState)` extracts each provider's sub-Bundle.
+7. `ViewModelProvider` is called; `SavedStateHandle` is constructed by merging **default args** (nav args / factory extras) with the **restored sub-Bundle** from step 6.
+8. `ViewModel` constructor runs with the restored `SavedStateHandle`.
+
+**Step 7 is critical:** the `SavedStateHandle` is ready by the time the `ViewModel` constructor runs, so doing `val query = savedStateHandle["query"] ?: ""` in `init {}` or as a property initializer is safe.
+
+**Worked example that survives `adb shell am kill`:**
+
+```kotlin
+// ViewModel
+class SearchViewModel(handle: SavedStateHandle) : ViewModel() {
+    // Reads the restored Bundle value (empty string if first launch)
+    val queryFlow: StateFlow<String> = handle.getStateFlow("query", "")
+
+    fun onQueryChanged(q: String) {
+        handle["query"] = q   // written back into the registry on every keystroke
+    }
+}
+
+// Fragment / Composable
+@Composable
+fun SearchScreen(vm: SearchViewModel = viewModel()) {
+    val query by vm.queryFlow.collectAsStateWithLifecycle()
+    TextField(value = query, onValueChange = vm::onQueryChanged, label = { Text("Search") })
+}
+```
+
+**To test:**
+```bash
+# 1. Open the screen, type "android" in the search field
+# 2. Press Home to background the app
+adb shell am kill com.example.myapp
+# 3. Return to the app via recents
+# ✅ The TextField should show "android" — SavedStateHandle restored it
+# ❌ If blank, the field is in local Compose state only (rememberSaveable or handle["query"])
+```
+
+**What recents swipe does instead:** removes the task from the ActivityRecord list in the system server, clearing the saved Bundle. `handle["query"]` returns `null` on the next cold start. This is user-intentional and correct.
 
 ### Example
 ```kotlin
 var draft by rememberSaveable { mutableStateOf(handle["draft"] ?: "") }; LaunchedEffect(draft){ handle["draft"] = draft }
 ```
-
-### ⚠️ Caveats & gotchas
-- Rotation success does not prove process-death safety.
-- Do not hold View, Activity, or Fragment references in ViewModel.
-- Do not navigate from arbitrary background callbacks; emit state/effects and let an active UI owner apply them.
-- Saved-state Bundles are small; persist durable truth to Room/DataStore/files/server.
-- Predictive back and large-screen orientation changes are target/API behavior changes, not optional polish.
-
-### 🧠 Misconceptions
-- “Lifecycle prevents process death.” It only tells you owner state while the process exists.
-- “ViewModel is saved state.” It is retained heap; SavedStateHandle is Bundle restoration.
-- “Back, Up, and close are the same.” Back follows actual history; Up follows app hierarchy.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Explicit lifetimes make leaks and state loss debuggable | More scopes mean more wrong-owner bugs |
-| AndroidX handles compatibility | APIs changed over time; legacy samples mislead |
-| Typed navigation/state improves tests | You own migrations and invalid-state handling |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use lifecycle-aware APIs for UI collection and callbacks | Avoid global singletons or callbacks that ignore owner state |
-| Use saved state for small reconstructive values | Avoid storing lists/bitmaps/domain truth in Bundle |
-| Use Nav3 for new Compose apps, Nav2 knowledge for legacy | Avoid mixing stack owners without a clear boundary |
-
-### 🔍 How to observe it
-- Lifecycle logs with owner IDs; LeakCanary for retained owners.
-- `adb shell am kill <package>` for background process-death restoration.
-- `dumpsys activity activities` for task/back-stack interaction.
-- Compose Layout Inspector/Nav debug UI for stack state.
 
 ### 📚 References
 - <https://developer.android.com/topic/libraries/architecture/viewmodel/viewmodel-savedstate>
@@ -345,76 +223,64 @@ var draft by rememberSaveable { mutableStateOf(handle["draft"] ?: "") }; Launche
 
 **In one line:** LiveData is lifecycle-aware versioned observable state; legacy-but-fine, while StateFlow is the modern default.
 
-### The problem it solves
-- Android can destroy and recreate UI objects while the user expects continuity.
-- Navigation and state must be explicit enough to rebuild after configuration change or process death.
-- LiveData turns externally driven lifecycle events into a testable app-level rule.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Process lifecycle | Heap state is disposable; retained state, saved state, and disk have different guarantees. |
-| Frame deadline | Collection, rendering, and back progress must stop/start without blocking the main thread. |
-| Memory pressure | Scopes clear observers, coroutines, and ViewModels when owners really end. |
-| Security sandbox | External results/deep links are untrusted IPC and must be validated. |
-| Fragmentation | AndroidX owns compatibility while targetSdk 36 changes back/orientation expectations. |
-
 ### 🏗️ How it works internally
 - Internals: current value, version, pending posted value, and active observer wrappers.
 - observe(owner) auto-removes at DESTROYED and is active at least STARTED.
 - setValue is main-thread; postValue coalesces pending values and can drop intermediate progress updates.
 - MediatorLiveData and Transformations map/switchMap combine sources; distinctUntilChanged avoids redundant renders.
 - SingleLiveEvent is a hack; model events as state/effects; bridge with asFlow/asLiveData when migrating.
-- Owners expose Lifecycle/SavedState/ViewModelStore; libraries compose those owner interfaces.
-- State restoration is not one mechanism: ViewModel retention, SavedStateRegistry Bundle, and disk persistence layer together.
-- Navigation entries are lifecycle/state owners; popping a stack entry clears its scoped state.
-- All UI-facing callbacks should be assumed main-thread and cancellation-aware.
 
-### API and failure table
-| Detail | Correct practice | Verification |
-|---|---|---|
-| Internals | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| observe(owner) auto-removes at DES | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| setValue is main-thread; postValue | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| MediatorLiveData and Transformatio | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| SingleLiveEvent is a hack; model e | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
+### `LiveData.postValue` dropped-value race
+
+```kotlin
+// Simulating a background upload flow that emits progress percentage
+class UploadViewModel : ViewModel() {
+    private val _progress = MutableLiveData<Int>()
+    val progress: LiveData<Int> = _progress
+
+    fun startUpload(bytes: ByteArray) {
+        viewModelScope.launch(Dispatchers.IO) {
+            for (chunk in bytes.chunked(4096).withIndex()) {
+                uploadChunk(chunk.value)
+                // ❌ postValue: stores the value and schedules ONE main-thread runnable.
+                // If postValue is called again before the runnable runs,
+                // the PENDING value is overwritten — only the last value reaches observers.
+                _progress.postValue(chunk.index * 100 / (bytes.size / 4096))
+            }
+        }
+    }
+}
+
+// If the background thread emits: 10 → 20 → 30 faster than vsync allows dispatch,
+// observers may only see: 10 … 30 (20 was dropped).
+// A progress bar would jump from 10% to 30% skipping 20%.
+
+// ✅ Fix: use SharedFlow with replay=0 if every event matters,
+//          or StateFlow/MutableStateFlow if latest-state is sufficient.
+class UploadViewModelFixed : ViewModel() {
+    private val _progress = MutableStateFlow(0)
+    val progress: StateFlow<Int> = _progress.asStateFlow()
+    // Or for events: private val _events = MutableSharedFlow<UploadEvent>(extraBufferCapacity = 64)
+
+    fun startUpload(bytes: ByteArray) {
+        viewModelScope.launch(Dispatchers.IO) {
+            for (chunk in bytes.chunked(4096).withIndex()) {
+                uploadChunk(chunk.value)
+                // StateFlow.value = assignment is thread-safe; latest value always wins.
+                // For ordered events without dropping, use SharedFlow with a buffer.
+                _progress.value = chunk.index * 100 / (bytes.size / 4096)
+            }
+        }
+    }
+}
+```
+
+**Why `postValue` drops:** `MutableLiveData.postValue` stores the new value in `mPendingData` and posts a `Runnable` to the main thread only once (`if (mPendingData != NOT_SET)` check). If called again before the `Runnable` dispatches, it just updates `mPendingData` — a single `Runnable` delivers the last-written value. The intermediate values are never seen by observers.
 
 ### Example
 ```kotlin
 val state: StateFlow<UiState> = repo.flow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UiState.Loading)
 ```
-
-### ⚠️ Caveats & gotchas
-- Rotation success does not prove process-death safety.
-- Do not hold View, Activity, or Fragment references in ViewModel.
-- Do not navigate from arbitrary background callbacks; emit state/effects and let an active UI owner apply them.
-- Saved-state Bundles are small; persist durable truth to Room/DataStore/files/server.
-- Predictive back and large-screen orientation changes are target/API behavior changes, not optional polish.
-
-### 🧠 Misconceptions
-- “Lifecycle prevents process death.” It only tells you owner state while the process exists.
-- “ViewModel is saved state.” It is retained heap; SavedStateHandle is Bundle restoration.
-- “Back, Up, and close are the same.” Back follows actual history; Up follows app hierarchy.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Explicit lifetimes make leaks and state loss debuggable | More scopes mean more wrong-owner bugs |
-| AndroidX handles compatibility | APIs changed over time; legacy samples mislead |
-| Typed navigation/state improves tests | You own migrations and invalid-state handling |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use lifecycle-aware APIs for UI collection and callbacks | Avoid global singletons or callbacks that ignore owner state |
-| Use saved state for small reconstructive values | Avoid storing lists/bitmaps/domain truth in Bundle |
-| Use Nav3 for new Compose apps, Nav2 knowledge for legacy | Avoid mixing stack owners without a clear boundary |
-
-### 🔍 How to observe it
-- Lifecycle logs with owner IDs; LeakCanary for retained owners.
-- `adb shell am kill <package>` for background process-death restoration.
-- `dumpsys activity activities` for task/back-stack interaction.
-- Compose Layout Inspector/Nav debug UI for stack state.
 
 ### 📚 References
 - <https://developer.android.com/topic/libraries/architecture/livedata>
@@ -427,39 +293,12 @@ val state: StateFlow<UiState> = repo.flow.stateIn(viewModelScope, SharingStarted
 
 **In one line:** Nav3 is Compose-first navigation: you own a typed back stack as state and NavDisplay renders entries.
 
-### The problem it solves
-- Android can destroy and recreate UI objects while the user expects continuity.
-- Navigation and state must be explicit enough to rebuild after configuration change or process death.
-- Navigation 3 (Nav3) 🟢 turns externally driven lifecycle events into a testable app-level rule.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Process lifecycle | Heap state is disposable; retained state, saved state, and disk have different guarantees. |
-| Frame deadline | Collection, rendering, and back progress must stop/start without blocking the main thread. |
-| Memory pressure | Scopes clear observers, coroutines, and ViewModels when owners really end. |
-| Security sandbox | External results/deep links are untrusted IPC and must be validated. |
-| Fragmentation | AndroidX owns compatibility while targetSdk 36 changes back/orientation expectations. |
-
 ### 🏗️ How it works internally
 - Verified API concepts: NavKey, NavBackStack as SnapshotStateList, rememberNavBackStack, NavDisplay, entryProvider, NavEntry.
 - Nav3 is stable since Nov 2025 and recommended for new Compose apps in this guide baseline.
 - Why rebuilt: Nav2 owned an opaque controller stack that fought Compose state hoisting, adaptive/multi-pane, and typed routes.
 - Entry decorators provide lifecycle, saved state, ViewModel scoping, and state retention per entry.
 - Scene strategies can render multiple destinations for adaptive layouts; deep links should parse URI into typed keys.
-- Owners expose Lifecycle/SavedState/ViewModelStore; libraries compose those owner interfaces.
-- State restoration is not one mechanism: ViewModel retention, SavedStateRegistry Bundle, and disk persistence layer together.
-- Navigation entries are lifecycle/state owners; popping a stack entry clears its scoped state.
-- All UI-facing callbacks should be assumed main-thread and cancellation-aware.
-
-### API and failure table
-| Detail | Correct practice | Verification |
-|---|---|---|
-| Verified API concepts | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Nav3 is stable since Nov 2025 and  | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Why rebuilt | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Entry decorators provide lifecycle | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Scene strategies can render multip | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
 
 ### Example
 ```kotlin
@@ -469,38 +308,6 @@ NavDisplay(entries = entries, onBack = { backStack.removeLastOrNull() })
 ```
 
 > 🟡 *Verify against the current Nav3 release notes.*
-
-### ⚠️ Caveats & gotchas
-- Rotation success does not prove process-death safety.
-- Do not hold View, Activity, or Fragment references in ViewModel.
-- Do not navigate from arbitrary background callbacks; emit state/effects and let an active UI owner apply them.
-- Saved-state Bundles are small; persist durable truth to Room/DataStore/files/server.
-- Predictive back and large-screen orientation changes are target/API behavior changes, not optional polish.
-
-### 🧠 Misconceptions
-- “Lifecycle prevents process death.” It only tells you owner state while the process exists.
-- “ViewModel is saved state.” It is retained heap; SavedStateHandle is Bundle restoration.
-- “Back, Up, and close are the same.” Back follows actual history; Up follows app hierarchy.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Explicit lifetimes make leaks and state loss debuggable | More scopes mean more wrong-owner bugs |
-| AndroidX handles compatibility | APIs changed over time; legacy samples mislead |
-| Typed navigation/state improves tests | You own migrations and invalid-state handling |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use lifecycle-aware APIs for UI collection and callbacks | Avoid global singletons or callbacks that ignore owner state |
-| Use saved state for small reconstructive values | Avoid storing lists/bitmaps/domain truth in Bundle |
-| Use Nav3 for new Compose apps, Nav2 knowledge for legacy | Avoid mixing stack owners without a clear boundary |
-
-### 🔍 How to observe it
-- Lifecycle logs with owner IDs; LeakCanary for retained owners.
-- `adb shell am kill <package>` for background process-death restoration.
-- `dumpsys activity activities` for task/back-stack interaction.
-- Compose Layout Inspector/Nav debug UI for stack state.
 
 ### 📚 References
 - <https://developer.android.com/guide/navigation/navigation-3>
@@ -514,76 +321,92 @@ NavDisplay(entries = entries, onBack = { backStack.removeLastOrNull() })
 
 **In one line:** Nav2 is legacy-but-everywhere: graphs, NavController-owned back stack, deep links, typed routes, and entry scopes.
 
-### The problem it solves
-- Android can destroy and recreate UI objects while the user expects continuity.
-- Navigation and state must be explicit enough to rebuild after configuration change or process death.
-- Navigation 2 (`NavController`/`NavHost`) 🔵 turns externally driven lifecycle events into a testable app-level rule.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Process lifecycle | Heap state is disposable; retained state, saved state, and disk have different guarantees. |
-| Frame deadline | Collection, rendering, and back progress must stop/start without blocking the main thread. |
-| Memory pressure | Scopes clear observers, coroutines, and ViewModels when owners really end. |
-| Security sandbox | External results/deep links are untrusted IPC and must be validated. |
-| Fragmentation | AndroidX owns compatibility while targetSdk 36 changes back/orientation expectations. |
-
 ### 🏗️ How it works internally
 - NavController owns a deque of NavBackStackEntry objects with Lifecycle, SavedStateRegistry, and ViewModelStore.
 - NavHost renders current destination; FragmentNavigator uses FragmentTransactions; Compose navigator invokes composables.
 - 2.8+ typed routes with @Serializable reduce string-route bugs; SafeArgs remains common in XML Fragment graphs.
 - Nested graphs, multiple bottom-nav back stacks, popUpTo/inclusive/launchSingleTop/restoreState are powerful and easy to misuse.
 - Migration Nav2→Nav3: controller.navigate becomes list mutation; route string becomes NavKey; NavHost becomes NavDisplay.
-- Owners expose Lifecycle/SavedState/ViewModelStore; libraries compose those owner interfaces.
-- State restoration is not one mechanism: ViewModel retention, SavedStateRegistry Bundle, and disk persistence layer together.
-- Navigation entries are lifecycle/state owners; popping a stack entry clears its scoped state.
-- All UI-facing callbacks should be assumed main-thread and cancellation-aware.
 
-### API and failure table
-| Detail | Correct practice | Verification |
+### Nav2 → Nav3 migration of the same screen, side by side
+
+**Screen:** a Profile detail screen that navigates to Edit Profile.
+
+```kotlin
+// ===== Nav2 =====
+
+// 1. Define route (Nav2 2.8+ typed route)
+@Serializable data class Profile(val userId: String)
+@Serializable data class EditProfile(val userId: String)
+
+// 2. NavGraph in NavHost
+@Composable fun AppNav() {
+    val navController = rememberNavController()
+    NavHost(navController, startDestination = Profile("")) {
+        composable<Profile> { entry ->
+            val args = entry.toRoute<Profile>()
+            ProfileScreen(
+                userId = args.userId,
+                onEdit = { navController.navigate(EditProfile(args.userId)) }
+            )
+        }
+        composable<EditProfile> { entry ->
+            val args = entry.toRoute<EditProfile>()
+            EditProfileScreen(
+                userId = args.userId,
+                onDone = { navController.popBackStack() }
+            )
+        }
+    }
+}
+
+// ===== Nav3 =====
+
+// 1. Define NavKeys (same serializable data classes — migration-friendly)
+@Serializable data class Profile(val userId: String)
+@Serializable data class EditProfile(val userId: String)
+
+// 2. App owns the back stack; NavDisplay renders entries
+@Composable fun AppNav() {
+    val backStack = rememberNavBackStack(Profile("default"))
+
+    val entries = backStack.rememberDecoratedEntries { key ->
+        NavEntry(key) {
+            when (key) {
+                is Profile -> ProfileScreen(
+                    userId = key.userId,
+                    onEdit = { backStack.add(EditProfile(key.userId)) }   // ← list mutation
+                )
+                is EditProfile -> EditProfileScreen(
+                    userId = key.userId,
+                    onDone = { backStack.removeLastOrNull() }
+                )
+            }
+        }
+    }
+
+    NavDisplay(entries = entries, onBack = { backStack.removeLastOrNull() })
+}
+```
+
+> 🟡 *Verify against the current Nav3 release notes.*
+
+**Key differences:**
+
+| | Nav2 | Nav3 |
 |---|---|---|
-| NavController owns a deque of NavB | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| NavHost renders current destinatio | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| 2.8+ typed routes with @Serializab | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Nested graphs, multiple bottom-nav | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Migration Nav2→Nav3 | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
+| Stack owner | `NavController` (opaque) | `SnapshotStateList<NavKey>` (app-owned) |
+| Navigate | `navController.navigate(route)` | `backStack.add(key)` |
+| Back | `navController.popBackStack()` | `backStack.removeLastOrNull()` |
+| Rendering | `NavHost` implicit | `NavDisplay(entries, onBack)` explicit |
+| Entry lifecycle | implicit from NavController | `rememberDecoratedEntries` |
+| ViewModel scope | `NavBackStackEntry` | entry decorator/scope via `rememberDecoratedEntries` |
+| Migration risk | built-in invariants | app owns duplicate/empty-stack invariants |
 
 ### Example
 ```kotlin
 navController.navigate(Profile(id)) { launchSingleTop = true; restoreState = true; popUpTo(start) { saveState = true } }
 ```
-
-### ⚠️ Caveats & gotchas
-- Rotation success does not prove process-death safety.
-- Do not hold View, Activity, or Fragment references in ViewModel.
-- Do not navigate from arbitrary background callbacks; emit state/effects and let an active UI owner apply them.
-- Saved-state Bundles are small; persist durable truth to Room/DataStore/files/server.
-- Predictive back and large-screen orientation changes are target/API behavior changes, not optional polish.
-
-### 🧠 Misconceptions
-- “Lifecycle prevents process death.” It only tells you owner state while the process exists.
-- “ViewModel is saved state.” It is retained heap; SavedStateHandle is Bundle restoration.
-- “Back, Up, and close are the same.” Back follows actual history; Up follows app hierarchy.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Explicit lifetimes make leaks and state loss debuggable | More scopes mean more wrong-owner bugs |
-| AndroidX handles compatibility | APIs changed over time; legacy samples mislead |
-| Typed navigation/state improves tests | You own migrations and invalid-state handling |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use lifecycle-aware APIs for UI collection and callbacks | Avoid global singletons or callbacks that ignore owner state |
-| Use saved state for small reconstructive values | Avoid storing lists/bitmaps/domain truth in Bundle |
-| Use Nav3 for new Compose apps, Nav2 knowledge for legacy | Avoid mixing stack owners without a clear boundary |
-
-### 🔍 How to observe it
-- Lifecycle logs with owner IDs; LeakCanary for retained owners.
-- `adb shell am kill <package>` for background process-death restoration.
-- `dumpsys activity activities` for task/back-stack interaction.
-- Compose Layout Inspector/Nav debug UI for stack state.
 
 ### 📚 References
 - <https://developer.android.com/guide/navigation>
@@ -596,76 +419,17 @@ navController.navigate(Profile(id)) { launchSingleTop = true; restoreState = tru
 
 **In one line:** Predictive back is a progress-driven system gesture; onBackPressed is dead for modern targets.
 
-### The problem it solves
-- Android can destroy and recreate UI objects while the user expects continuity.
-- Navigation and state must be explicit enough to rebuild after configuration change or process death.
-- Predictive back turns externally driven lifecycle events into a testable app-level rule.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Process lifecycle | Heap state is disposable; retained state, saved state, and disk have different guarantees. |
-| Frame deadline | Collection, rendering, and back progress must stop/start without blocking the main thread. |
-| Memory pressure | Scopes clear observers, coroutines, and ViewModels when owners really end. |
-| Security sandbox | External results/deep links are untrusted IPC and must be validated. |
-| Fragmentation | AndroidX owns compatibility while targetSdk 36 changes back/orientation expectations. |
-
 ### 🏗️ How it works internally
 - targetSdk 36 makes predictive back behavior mandatory in this guide baseline.
 - OnBackInvokedCallback is the platform callback; OnBackPressedDispatcher bridges lifecycle-aware AndroidX callbacks.
 - Compose BackHandler handles simple back; PredictiveBackHandler handles progress/cancel/commit animations.
 - Back follows user history; Up follows app hierarchy and may need TaskStackBuilder synthetic parents.
 - Callbacks must be ordered and cancellable; progress-driven animation must handle cancellation.
-- Owners expose Lifecycle/SavedState/ViewModelStore; libraries compose those owner interfaces.
-- State restoration is not one mechanism: ViewModel retention, SavedStateRegistry Bundle, and disk persistence layer together.
-- Navigation entries are lifecycle/state owners; popping a stack entry clears its scoped state.
-- All UI-facing callbacks should be assumed main-thread and cancellation-aware.
-
-### API and failure table
-| Detail | Correct practice | Verification |
-|---|---|---|
-| targetSdk 36 makes predictive back | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| OnBackInvokedCallback is the platf | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Compose BackHandler handles simple | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Back follows user history; Up foll | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Callbacks must be ordered and canc | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
 
 ### Example
 ```kotlin
 BackHandler(enabled = hasUnsavedChanges) { showDiscardDialog = true }
 ```
-
-### ⚠️ Caveats & gotchas
-- Rotation success does not prove process-death safety.
-- Do not hold View, Activity, or Fragment references in ViewModel.
-- Do not navigate from arbitrary background callbacks; emit state/effects and let an active UI owner apply them.
-- Saved-state Bundles are small; persist durable truth to Room/DataStore/files/server.
-- Predictive back and large-screen orientation changes are target/API behavior changes, not optional polish.
-
-### 🧠 Misconceptions
-- “Lifecycle prevents process death.” It only tells you owner state while the process exists.
-- “ViewModel is saved state.” It is retained heap; SavedStateHandle is Bundle restoration.
-- “Back, Up, and close are the same.” Back follows actual history; Up follows app hierarchy.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Explicit lifetimes make leaks and state loss debuggable | More scopes mean more wrong-owner bugs |
-| AndroidX handles compatibility | APIs changed over time; legacy samples mislead |
-| Typed navigation/state improves tests | You own migrations and invalid-state handling |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use lifecycle-aware APIs for UI collection and callbacks | Avoid global singletons or callbacks that ignore owner state |
-| Use saved state for small reconstructive values | Avoid storing lists/bitmaps/domain truth in Bundle |
-| Use Nav3 for new Compose apps, Nav2 knowledge for legacy | Avoid mixing stack owners without a clear boundary |
-
-### 🔍 How to observe it
-- Lifecycle logs with owner IDs; LeakCanary for retained owners.
-- `adb shell am kill <package>` for background process-death restoration.
-- `dumpsys activity activities` for task/back-stack interaction.
-- Compose Layout Inspector/Nav debug UI for stack state.
 
 ### 📚 References
 - <https://developer.android.com/guide/navigation/custom-back/predictive-back-gesture>
@@ -678,76 +442,17 @@ BackHandler(enabled = hasUnsavedChanges) { showDiscardDialog = true }
 
 **In one line:** Activity/Fragment results, deep links, and notifications are navigation mechanisms with process-death and task semantics.
 
-### The problem it solves
-- Android can destroy and recreate UI objects while the user expects continuity.
-- Navigation and state must be explicit enough to rebuild after configuration change or process death.
-- Results and deep-link task stacks turns externally driven lifecycle events into a testable app-level rule.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Process lifecycle | Heap state is disposable; retained state, saved state, and disk have different guarantees. |
-| Frame deadline | Collection, rendering, and back progress must stop/start without blocking the main thread. |
-| Memory pressure | Scopes clear observers, coroutines, and ViewModels when owners really end. |
-| Security sandbox | External results/deep links are untrusted IPC and must be validated. |
-| Fragmentation | AndroidX owns compatibility while targetSdk 36 changes back/orientation expectations. |
-
 ### 🏗️ How it works internally
 - ActivityResultRegistry maps stable launcher keys to callbacks and pending results, replacing request-code collisions and process-death unsafe onActivityResult.
 - Fragment setFragmentResult delivers keyed Bundles to STARTED listeners.
 - TaskStackBuilder creates synthetic back stacks for notifications/deep links so Up has a parent path.
 - Deep-link cold start must parse URI, validate auth, create typed keys, and build the desired stack.
 - PendingIntent equality ignores extras; requestCode/action/data choices decide notification correctness.
-- Owners expose Lifecycle/SavedState/ViewModelStore; libraries compose those owner interfaces.
-- State restoration is not one mechanism: ViewModel retention, SavedStateRegistry Bundle, and disk persistence layer together.
-- Navigation entries are lifecycle/state owners; popping a stack entry clears its scoped state.
-- All UI-facing callbacks should be assumed main-thread and cancellation-aware.
-
-### API and failure table
-| Detail | Correct practice | Verification |
-|---|---|---|
-| ActivityResultRegistry maps stable | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Fragment setFragmentResult deliver | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| TaskStackBuilder creates synthetic | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| Deep-link cold start must parse UR | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
-| PendingIntent equality ignores ext | Use the current AndroidX/platform API, not a legacy callback. | Test rotation, `adb shell am kill`, Back, and deep-link cold start. |
 
 ### Example
 ```kotlin
 val pi = TaskStackBuilder.create(this).addNextIntentWithParentStack(intent).getPendingIntent(1, PendingIntent.FLAG_IMMUTABLE)!!
 ```
-
-### ⚠️ Caveats & gotchas
-- Rotation success does not prove process-death safety.
-- Do not hold View, Activity, or Fragment references in ViewModel.
-- Do not navigate from arbitrary background callbacks; emit state/effects and let an active UI owner apply them.
-- Saved-state Bundles are small; persist durable truth to Room/DataStore/files/server.
-- Predictive back and large-screen orientation changes are target/API behavior changes, not optional polish.
-
-### 🧠 Misconceptions
-- “Lifecycle prevents process death.” It only tells you owner state while the process exists.
-- “ViewModel is saved state.” It is retained heap; SavedStateHandle is Bundle restoration.
-- “Back, Up, and close are the same.” Back follows actual history; Up follows app hierarchy.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Explicit lifetimes make leaks and state loss debuggable | More scopes mean more wrong-owner bugs |
-| AndroidX handles compatibility | APIs changed over time; legacy samples mislead |
-| Typed navigation/state improves tests | You own migrations and invalid-state handling |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use lifecycle-aware APIs for UI collection and callbacks | Avoid global singletons or callbacks that ignore owner state |
-| Use saved state for small reconstructive values | Avoid storing lists/bitmaps/domain truth in Bundle |
-| Use Nav3 for new Compose apps, Nav2 knowledge for legacy | Avoid mixing stack owners without a clear boundary |
-
-### 🔍 How to observe it
-- Lifecycle logs with owner IDs; LeakCanary for retained owners.
-- `adb shell am kill <package>` for background process-death restoration.
-- `dumpsys activity activities` for task/back-stack interaction.
-- Compose Layout Inspector/Nav debug UI for stack state.
 
 ### 📚 References
 - <https://developer.android.com/training/basics/intents/result>
@@ -755,865 +460,6 @@ val pi = TaskStackBuilder.create(this).addNextIntentWithParentStack(intent).getP
 - <https://developer.android.com/topic/libraries/architecture>
 
 ---
-
-## Migration and testing appendices
-
-### Test: rotate phone
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: change locale
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: change font scale
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: toggle dark mode
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: split screen resize
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: fold/unfold
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: background then adb am kill
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: tap notification from killed process
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: open verified app link
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: open unverified custom scheme
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: press predictive back and cancel
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: press toolbar Up
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: switch bottom-nav tabs
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: popUpTo inclusive flow
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: submit ActivityResult after rotation
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: Fragment view destroyed on back stack
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: ViewModel onCleared after pop
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: SavedStateHandle restored after kill
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: LiveData postValue progress
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: StateFlow repeatOnLifecycle cancellation
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: Nav3 stack serialization
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: Nav2 typed route argument
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: TaskStackBuilder parent chain
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: recents swipe difference
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-### Test: process death after low memory
-- **Setup:** start from a release or benchmarkable build; avoid debug-only timing assumptions.
-- **Expected:** state is reconstructed from ViewModel/SavedStateHandle/disk according to its guarantee.
-- **Bug signal:** duplicated navigation, lost form, leaked view, stale locale/resource, or Back exiting unexpectedly.
-- **Tool:** lifecycle logs, adb, dumpsys activity, LeakCanary, Macrobenchmark, or UI test.
-
-
-**Previous:** [06 · App Components, Manifest & Resources ←](06-app-components-manifest-resources.md)
-## Interview-grade scenario bank
-
-### Scenario: Flow collected in Fragment after view destroyed
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: ViewModel holds Activity through repository callback
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: SavedStateHandle stores 2 MB JSON
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: rememberSaveable custom object lacks Saver
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: postValue loses progress events
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: SingleLiveEvent redelivers after rotation
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: ProcessLifecycleOwner used for bank lock
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: android configChanges handles orientation only
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: API 36 tablet ignores portrait lock
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Nav2 popUpTo removes graph ViewModel
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Nav2 bottom tab loses scroll state
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Nav3 duplicate typed keys produce duplicate screens
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Nav3 deep link replaces wrong stack
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Predictive back callback always enabled
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: BackHandler hides modal sheet back
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: TaskStackBuilder missing parent
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: ActivityResult launcher registered too late
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: onActivityResult request code collision
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: recents swipe mistaken for LMKD
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: adb am kill not tested
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: ViewModel scope does infinite polling
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: CreationExtras missing assisted parameter
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: AndroidViewModel used for UI context
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: nav graph ViewModel shared too broadly
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Fragment result listener uses wrong lifecycle
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: SavedStateProvider key collision
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Bundle classloader issue after process death
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Flow launchWhenStarted sample copied
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: LiveData observer uses Fragment as owner
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Up button calls finish randomly
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Deep link bypasses auth
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: PendingIntent extras reused wrong item
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Multiple tasks due NEW_TASK
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: singleTop onNewIntent not handled
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Nav3 key schema changed after update
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: StateFlow WhileSubscribed timeout too short
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: cold start after notification loses args
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: configuration locale change stale formatter
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: font scale changes not saved
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: dark mode recreates screen
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: split-screen resize loses two-pane state
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: dialog result after process death
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: permission result after rotation
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: photo picker URI grant not persisted
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: process death during checkout
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: ViewModel onCleared expected on rotation
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Saved state expected on force-stop
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: recomposition navigates repeatedly
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: event channel lost while stopped
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: SharedFlow no replay event loss
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: LaunchedEffect wrong key navigates twice
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Nav2 SafeArgs large Parcelable
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Nav3 scene strategy back semantics
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: predictive back cancel commits state
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: OnBackPressedDispatcher callback leak
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: toolbar Up vs system Back confusion
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: bottom nav multiple back stack duplicates
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: nested graph start destination popped
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: activity recreation with retained callback
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: ViewModel factory default constructor crash
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: KMP module exposes LiveData
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: domain layer depends on Android Lifecycle
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: SavedStateHandle used as repository
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: DataStore read blocking on main
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: restore after process kill from deep link
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: state restored without server auth check
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: navigation from repository callback
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: global Navigator singleton race
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: testing only with Dont Keep Activities
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: Macrobenchmark not release-like
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: lifecycle logs no owner identity
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: LeakCanary ignored Fragment leak
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: dumpsys task not inspected
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: route string encoding slash bug
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: typed route missing @Serializable
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: process death after background service
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: orientation lock on foldable
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
-### Scenario: predictive back targetSdk 36 regression
-- **One-liner:** Treat this as a mismatch between owner lifetime, saved-state guarantee, or task/back-stack semantics.
-- **Problem it solves:** The platform API exists so UI can be recreated without pretending heap objects are durable.
-- **Why designed this way:** process lifecycle and frame deadline require cancellation, small Bundles, and explicit stack ownership.
-- **Internal check:** identify the owner (LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner, or task) that actually owns the data.
-- **Fix pattern:** move durable data to disk/server, keep only IDs in saved state, collect with repeatOnLifecycle, and mutate navigation from active UI state.
-- **Observe:** rotate, resize, db shell am kill, deep-link cold start, then inspect logs/dumpsys/LeakCanary.
-- **Misconception:** if rotation works, process death works; if Back works in one path, task semantics are correct.
-
 
 ## Quick comparison tables
 | Mechanism | Survives config | Survives process death | Survives cold start | Use for |
@@ -1633,7 +479,6 @@ val pi = TaskStackBuilder.create(this).addNextIntentWithParentStack(intent).getP
 | Adaptive multi-pane | possible but awkward | scene strategy |
 | ViewModel scope | NavBackStackEntry/graph | entry decorator/scope |
 | Migration risk | popUpTo/string args | invalid stack states you own |
-
 
 ## Final debugging checklist
 - [ ] Owner identity logged
@@ -1656,8 +501,6 @@ val pi = TaskStackBuilder.create(this).addNextIntentWithParentStack(intent).getP
 - [ ] LiveData postValue avoided
 - [ ] StateFlow collection scoped
 - [ ] Disk truth restored
-
-
 
 ## 🔬 Precise definitions & deeper internals
 

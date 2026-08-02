@@ -1,4 +1,4 @@
-# 03 · Coroutines & Flow
+﻿# 03 · Coroutines & Flow
 
 > Coroutines are Android's modern answer to the oldest mobile problem: doing work without freezing the only thread that can draw the UI, leaking work across lifecycles, or losing correctness when cancellation and process death arrive at the worst possible time.
 
@@ -11,15 +11,15 @@
 
 | Term | Precise definition | Senior-level trap |
 |---|---|---|
-| **Suspending** | The coroutine saves its continuation and returns the underlying thread to the dispatcher until it is resumed. | `suspend` does not imply background work. A suspend function can block if its body blocks. |
+| **Suspending** | A suspend function may save its continuation and release the underlying thread when it cannot immediately proceed, returning `COROUTINE_SUSPENDED`. A suspend function that completes synchronously returns its result directly without yielding the thread. | `suspend` does not imply background work. A suspend function can block if its body blocks. |
 | **Blocking** | The current OS thread waits and cannot run other work. | Blocking Main causes jank/ANR; blocking Default steals CPU workers; blocking IO still consumes pool capacity. |
 | **Cold Flow** | A `Flow` whose upstream block starts separately for each collector. | Two collectors can run two network calls unless you share with `shareIn`/`stateIn`. |
 | **Hot Flow** | A producer/source that exists independently of any one collector. | Lifetime is owned by a scope or object, so it can leak/burn battery when scoped wrongly. |
 | **Structured concurrency** | Child work is attached to a parent scope; parent waits for children; cancellation/errors propagate by defined rules. | Creating a fresh `Job()` often breaks structure rather than improving it. |
-| **Backpressure** | A producer/consumer speed mismatch. Flow's default answer is **suspension** of `emit`, not a strategy enum. | `buffer`, `conflate`, and `collectLatest` are explicit semantic changes. |
+| **Backpressure** | How downstream demand/capacity regulates upstream production; Flow's default mechanism is **suspending `emit`** so the producer waits until downstream is ready. | `buffer`, `conflate`, and `collectLatest` are explicit semantic changes; each trades suspension for memory, drops, or cancellation. |
 | **Conflation** | Keeping only the latest value while older intermediate values are skipped. | Correct for progress/state; wrong for audit logs, payments, or every-event streams. |
 | **Rendezvous** | A zero-capacity channel hand-off where send and receive meet. | Sender suspends until a receiver is ready. |
-| **Cooperative cancellation** | Cancellation is observed at suspension points or explicit checks such as `ensureActive`. | Tight CPU loops ignore cancellation until they check. |
+| **Cooperative cancellation** | Cancellation is observed at **cancellable** suspension points or explicit checks such as `ensureActive`. Not every suspension point is cancellable — only those that check the job. | Tight CPU loops and non-cancellable suspending APIs ignore cancellation until they check. |
 | **Dispatcher** | Coroutine execution policy that intercepts continuations and decides where they resume. | It is not necessarily a dedicated thread pool. |
 | **Executor** | Java abstraction that accepts `Runnable`s. | Can back a dispatcher via `asCoroutineDispatcher`, but lacks coroutine job semantics. |
 | **Thread pool** | A set of OS threads executing queued work. | Coroutines are scheduled onto pools; they are not themselves threads. |
@@ -167,6 +167,9 @@ suspend fun loadProfile(id: UserId): Profile {
 
 Conceptual decompiled shape 🟡:
 ```kotlin
+// 🟡 Simplified for readability. Production compiler also guards reuse with a resume-flag
+// check: the real guard is (completion is LoadProfileContinuation &&
+//   completion.label and RESUME_FLAG != 0), then strips the flag before switching on label.
 fun loadProfile(id: UserId, completion: Continuation<Profile>): Any? {
     val cont = if (completion is LoadProfileContinuation) completion
                else LoadProfileContinuation(completion)
@@ -175,6 +178,7 @@ fun loadProfile(id: UserId, completion: Continuation<Profile>): Any? {
             cont.label = 1
             val r = api.fetchUser(id, cont)
             if (r === COROUTINE_SUSPENDED) return COROUTINE_SUSPENDED
+            // synchronous fast path falls through to label 1 handling below
         }
         1 -> {
             val user = cont.result as User
@@ -182,10 +186,18 @@ fun loadProfile(id: UserId, completion: Continuation<Profile>): Any? {
             cont.label = 2
             val r = api.fetchPosts(user.id, cont)
             if (r === COROUTINE_SUSPENDED) return COROUTINE_SUSPENDED
+            return Profile(cont.user, r as List<Post>) // synchronous completion
         }
         2 -> return Profile(cont.user, cont.result as List<Post>)
         else -> error("resume before invoke")
     }
+    // synchronous completion of label 0: result is User
+    val user = cont.result as User
+    cont.user = user
+    cont.label = 2
+    val r = api.fetchPosts(user.id, cont)
+    if (r === COROUTINE_SUSPENDED) return COROUTINE_SUSPENDED
+    return Profile(user, r as List<Post>)
 }
 
 private class LoadProfileContinuation(
@@ -229,8 +241,13 @@ Conceptual JVM shape:
 
 ```kotlin
 fun loadProfile(id: UserId, completion: Continuation<Profile>): Any? {
-    val continuation = if (completion is LoadProfileContinuation) completion
-        else LoadProfileContinuation(completion)
+    // Production guard: reuse only when invokeSuspend set the RESUME_FLAG.
+    val continuation = if (completion is LoadProfileContinuation &&
+                           completion.label and RESUME_FLAG != 0) {
+        completion.also { it.label -= RESUME_FLAG }
+    } else {
+        LoadProfileContinuation(completion)
+    }
     var result = continuation.result
     val suspended = getCOROUTINE_SUSPENDED()
 
@@ -239,11 +256,11 @@ fun loadProfile(id: UserId, completion: Continuation<Profile>): Any? {
             throwOnFailure(result)
             val cached = cache[id]
             if (cached != null) return cached
-            continuation.L$0 = id      // object local spill
-            continuation.I$0 = 0       // primitive local spill example
+            continuation.L$0 = id
             continuation.label = 1
             result = api.fetchUser(id, continuation)
             if (result === suspended) return suspended
+            // synchronous: fall through to shared tail
         }
         1 -> {
             throwOnFailure(result)
@@ -252,6 +269,7 @@ fun loadProfile(id: UserId, completion: Continuation<Profile>): Any? {
             continuation.label = 2
             result = api.fetchPosts(user.id, continuation)
             if (result === suspended) return suspended
+            return Profile(user, result as List<Post>) // synchronous completion of posts
         }
         2 -> {
             throwOnFailure(result)
@@ -260,7 +278,8 @@ fun loadProfile(id: UserId, completion: Continuation<Profile>): Any? {
         }
         else -> error("call to resume before invoke")
     }
-    val user = result as User // synchronous fast path
+    // Shared tail: synchronous fast path from label 0
+    val user = result as User
     continuation.L$0 = user
     continuation.label = 2
     result = api.fetchPosts(user.id, continuation)
@@ -299,13 +318,17 @@ generated LoadProfileContinuation
 `BaseContinuationImpl.resumeWith` performs a trampoline loop:
 
 ```kotlin
+// invokeSuspend contract: invokeSuspend(Result<Any?>): Any?
+// JVM erased descriptor: Object invokeSuspend(Object)
+// The Result is passed directly so the state machine's own try/catch/finally can observe
+// both success and failure before re-throwing or returning COROUTINE_SUSPENDED.
 final override fun resumeWith(result: Result<Any?>) {
     var current = this
     var outcome = result
     while (true) {
         val completion = current.completion
         val next = try {
-            val r = current.invokeSuspend(outcome.getOrThrow())
+            val r = current.invokeSuspend(outcome) // pass Result, not unwrapped value
             if (r === COROUTINE_SUSPENDED) return
             Result.success(r)
         } catch (t: Throwable) {
@@ -542,7 +565,7 @@ That field moves through states such as:
 
 Completion handlers are `JobNode`s stored in a lock-free linked list.
 `invokeOnCompletion` adds a node to that list.
-Child relationships are also nodes: `ChildHandleNode` represents a child attached to a parent; `ChildContinuation` resumes a suspended continuation when a child is cancelled.
+Child relationships are also nodes: `ChildHandleNode` represents a child job attached to a parent; `ChildContinuation` is a **cancellation node installed on the parent `Job`** for a suspended `CancellableContinuationImpl` — when the parent is cancelled, it calls `parentCancelled()` on the continuation so the suspended child is also cancelled.
 
 Concrete parent-child trace:
 
@@ -655,8 +678,17 @@ suspend fun loadCheckout(): Checkout = coroutineScope {
 }
 
 suspend fun loadHomeSections(): HomeUiState = supervisorScope {
-    val news = async { runCatching { newsRepository.load() } }
-    val weather = async { runCatching { weatherRepository.load() } }
+    // ❌ runCatching inside suspend code swallows CancellationException; use explicit try/catch.
+    val news = async {
+        try { Result.success(newsRepository.load()) }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { Result.failure(e) }
+    }
+    val weather = async {
+        try { Result.success(weatherRepository.load()) }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { Result.failure(e) }
+    }
     HomeUiState(news.await().getOrDefault(emptyList()), weather.await().getOrNull())
 }
 ```
@@ -701,7 +733,7 @@ Where `CoroutineExceptionHandler` is honoured:
 |---|---|---|
 | root `launch(handler)` | Yes | uncaught launch failure reaches root |
 | child `launch(handler)` | No | child delegates failure to parent |
-| root `async(handler)` | Usually no visible effect | exception is captured in `Deferred` and expected at `await` |
+| root `async(handler)` | **No effect** — `CoroutineExceptionHandler` is never consulted for `async` failures | exception is captured in `Deferred` and must be observed via `await()` |
 | supervised child `launch(handler)` | Yes if it becomes effectively root for failure | supervisor does not consume child failure |
 
 ### 6 · ⚠️ Caveats & gotchas
@@ -960,7 +992,7 @@ Conceptually, `CoroutineScheduler` is a work-stealing pool:
 `Default` is for CPU tasks and is limited around the number of processors.
 `IO` is an elastic `LimitedDispatcher`-style view that marks tasks as blocking and permits more concurrent blocking work, with the documented default parallelism of `max(64, cores)`.
 Because both share the same scheduler resources, saturating IO with thousands of blocking SDK calls can still affect latency elsewhere.
-`Dispatchers.IO.limitedParallelism(4)` creates a view with its own concurrency gate for a subsystem; it does not create four dedicated threads.
+`Dispatchers.IO.limitedParallelism(4)` creates a view with its own concurrency gate for a subsystem; it does **not** inherit or subtract from IO's `max(64, cores)` global limit — the view is backed by the same conceptually unlimited blocking dispatcher, so peak parallelism can reach IO's limit *plus* each view's limit simultaneously (all still sharing the underlying scheduler threads with `Default`).
 
 Concrete starvation trace:
 
@@ -974,7 +1006,7 @@ Concrete starvation trace:
 Dispatch is literally a `Handler.post`-style enqueue.
 `Main.immediate` first checks whether `Looper.myLooper() == mainLooper`.
 If already on Main, it resumes inline; otherwise it posts.
-That is why `Main.immediate` can avoid one frame of delay in re-entrant UI updates, but can also change ordering compared with always posting.
+That is why `Main.immediate` can avoid one main-Looper message enqueue/dispatch in re-entrant UI updates, but can also change ordering compared with always posting.
 
 ### 6 · ⚠️ Caveats & gotchas
 - CPU work belongs on `Default`; blocking I/O belongs on `IO` or a subsystem dispatcher.
@@ -1043,6 +1075,10 @@ Each integration API binds coroutine lifetime to the matching owner.
 | `repeatOnLifecycle(STARTED)` | active lifecycle window | below STARTED | View Flow collection |
 | `flowWithLifecycle` | Flow gate | below min state | simple single-flow gating |
 | `collectAsStateWithLifecycle()` | Compose + Lifecycle | below STARTED by default | 🟢 Android Compose state collection |
+
+**Internals of AndroidX scopes:** Both `viewModelScope` and `lifecycleScope` are created with `SupervisorJob() + Dispatchers.Main.immediate` as the default context. `SupervisorJob` ensures a failing child does not cancel sibling coroutines. `Dispatchers.Main.immediate` means continuations posted back to Main while already on Main resume inline, avoiding an extra message-queue round-trip.
+
+`repeatOnLifecycle(state)` **serially cancels and relaunches** its block as the lifecycle crosses the threshold. When the lifecycle drops below `state`, the block's `Job` is cancelled (triggering structured cancellation of everything inside). When the lifecycle rises back to `state`, the block is launched fresh. This means each active window is a new coroutine, not a resumed one.
 
 🔵 `launchWhenStarted` is older/deprecated guidance. It suspended the coroutine below the lifecycle state; upstream hot producers could remain active. `repeatOnLifecycle` cancels and restarts the block, cancelling upstream collection and saving battery.
 
@@ -1149,10 +1185,19 @@ suspend fun <T : Any> Call<T>.awaitBody(): T = suspendCancellableCoroutine { con
 
 fun SensorManager.lightSensorEvents(sensor: Sensor): Flow<SensorEvent> = callbackFlow {
     val listener = object : SensorEventListener {
-        override fun onSensorChanged(event: SensorEvent) { trySend(event).isSuccess }
+        override fun onSensorChanged(event: SensorEvent) {
+            // Android reuses SensorEvent objects; copy values before the callback returns.
+            val snapshot = SensorEvent(event.sensor, event.accuracy, event.timestamp,
+                event.values.copyOf())
+            trySend(snapshot).isSuccess
+        }
         override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) = Unit
     }
-    registerListener(listener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+    val ok = registerListener(listener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+    if (!ok) {
+        close(IllegalStateException("registerListener returned false for $sensor"))
+        return@callbackFlow
+    }
     awaitClose { unregisterListener(listener) }
 }
 ```
@@ -1399,15 +1444,15 @@ A few introduce concurrency: `buffer`, `flatMapMerge`, `flowOn`, `shareIn`, and 
 | `catch` | handle upstream error | emit error state | does not catch downstream |
 | `retry` | retry predicate/count | transient HTTP | beware non-idempotent work |
 | `retryWhen` | retry with attempt | backoff | delay is virtual-time testable |
-| `debounce` | wait for quiet | search box | drops intermediate |
-| `sample` | latest periodically | sensor sampling | may miss final |
+| `debounce` (`@FlowPreview`) | wait for quiet | search box | drops intermediate |
+| `sample` (`@FlowPreview`) | latest periodically | sensor sampling | may miss final |
 | `distinctUntilChanged` | drop equal consecutive | avoid redundant UI | uses equals |
-| `buffer` | decouple producer/consumer | slow rendering | memory and reordering implications |
+| `buffer` | decouple producer/consumer | slow rendering | preserves order; adds memory and concurrent producer-consumer timing; non-suspending overflow policies can drop values |
 | `conflate` | keep latest | progress percent | drops intermediate |
 | `collectLatest` | cancel old body | render latest search | body must be cancellable |
-| `flatMapLatest` | switch latest inner | query results | cancels previous inner |
-| `flatMapMerge` | merge inners concurrently | parallel details | interleaves order; set concurrency |
-| `flatMapConcat` | inner flows sequentially | ordered writes | slow for many |
+| `flatMapLatest` (`@ExperimentalCoroutinesApi`) | switch latest inner | query results | cancels previous inner; buffered by default |
+| `flatMapMerge` (`@ExperimentalCoroutinesApi`) | merge inners concurrently | parallel details | interleaves order; default concurrency = **16** |
+| `flatMapConcat` (`@ExperimentalCoroutinesApi`) | inner flows sequentially | ordered writes | slow for many |
 | `combine` | latest from each | form validation | emits on any source after all emit |
 | `zip` | pair nth values | aligned finite streams | waits for pairs; completes with one side |
 | `merge` | interleave same-type flows | multiple UI intents | no pairing |
@@ -1434,9 +1479,9 @@ val paired = localIds.zip(remoteIds) { local, remote -> local to remote }
 #### `flatMapLatest` vs `flatMapMerge` vs `flatMapConcat`
 | Operator | Ordering | Cancellation | Concurrency | Use |
 |---|---|---|---|---|
-| `flatMapLatest` | latest only | cancels old inner | one latest | search query / selected account |
-| `flatMapMerge` | interleaved | old inners continue | many | parallel independent loads |
-| `flatMapConcat` | outer order | no switching | one | queued dependent work |
+| `flatMapLatest` (`@ExperimentalCoroutinesApi`) | latest only | cancels old inner | one latest | search query / selected account |
+| `flatMapMerge` (`@ExperimentalCoroutinesApi`) | interleaved | old inners continue | many (default 16) | parallel independent loads |
+| `flatMapConcat` (`@ExperimentalCoroutinesApi`) | outer order | no switching | one | queued dependent work |
 
 ### 6 · ⚠️ Caveats & gotchas
 - `catch` catches upstream only; put it after operators whose exceptions you want to handle.
@@ -1505,7 +1550,7 @@ Channels expose the queue when you need direct send/receive or fan-in/fan-out.
 | `collectLatest` | cancel old collector body | search result rendering | body must be cancellation-safe |
 | `select {}` | first available suspending clause wins | channel/deferred/time races | fairness complexity |
 | `Mutex` | suspending mutual exclusion | cache critical section | not `synchronized` |
-| `Semaphore` | suspending permits | API fan-out limit | not fairness magic |
+| `Semaphore` | suspending permits | API fan-out limit | FIFO resumption order (contractual) ≠ completion order after dispatch; not fairness magic |
 
 ### 5 · Examples
 ```kotlin
@@ -1529,16 +1574,17 @@ suspend fun <T> limitedApiCall(block: suspend () -> T): T = apiSlots.withPermit 
 
 ### 5.1 · Deep internals: `BufferedChannel`, rendezvous, and `select`
 
-Modern kotlinx.coroutines channels are conceptually based on a lock-free `BufferedChannel` design.
+Modern kotlinx.coroutines channels are implemented on a lock-free `BufferedChannel` design conceptually modelled as **one segmented infinite array** where senders and receivers each claim positions via separate monotonic counters.
 The exact implementation is heavily optimized, but the senior mental model is:
 
 | Concept | Meaning |
 |---|---|
-| segment | fixed-size chunk of channel cells so the queue can grow without one giant array |
-| send cell | slot containing a value, suspended sender, closed marker, or state transition |
-| receive cell | slot where a receiver can rendezvous with a sender or suspend |
-| atomic indices | monotonically increasing send/receive positions |
-| continuation nodes | suspended senders/receivers resumed when a match appears |
+| segment | fixed-size chunk of logical cells; the array grows by appending segments so no single giant array is needed |
+| logical cell | can hold a sender's value, a suspended sender, a suspended receiver, a closed marker, or a transition state |
+| send counter | monotonically increasing; sender claims the next send position |
+| receive counter | monotonically increasing; receiver claims the next receive position |
+| rendezvous | sender and receiver claim the same cell index at the same time |
+| continuation nodes | suspended senders/receivers parked in a cell and resumed when a matching peer arrives |
 
 Capacity changes matching semantics:
 
@@ -1571,7 +1617,7 @@ This is powerful but subtle because fairness, cancellation, and registration ord
 ### 6 · ⚠️ Caveats & gotchas
 - Unbounded channels hide backpressure until memory pressure.
 - `Channel` close is lifecycle, not automatic error materialization.
-- `Mutex` is not reentrant by default.
+- `Mutex` is **non-reentrant** — a coroutine calling `withLock` while already holding the lock will deadlock immediately.
 - Do not run blocking work inside `Mutex.withLock` on Main.
 - Keep `select` small and tested.
 
@@ -1947,526 +1993,92 @@ Dispatcher pools can be starved by blocking work that looks harmless in code rev
 - ✅ Tests use `runTest`, virtual time, and Turbine.
 - ✅ Important scopes and launches are named with `CoroutineName` in debug-friendly code paths.
 
-### Deep reference cards
-#### Main-safety
-- **In one line:** Suspend functions callable from main must move blocking work internally.
-- **Problem solved:** Android callers should not memorize repository threading rules.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+### End-to-end call trace: `viewModelScope.launch { repo.load() }`
 
-#### Continuation
-- **In one line:** The hidden callback that receives success or failure.
-- **Problem solved:** Suspend is a compiler contract, not a thread primitive.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+This is the single most common coroutine pattern on Android. Here is what happens at every layer.
 
-#### State machine label
-- **In one line:** The generated program counter after each suspension point.
-- **Problem solved:** Debug bytecode by finding label and spilled locals.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+```
+viewModelScope.launch { repo.load() }
+```
 
-#### COROUTINE_SUSPENDED
-- **In one line:** Sentinel return value, not a real result.
-- **Problem solved:** Never model business logic around it.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+1. **`viewModelScope`** is a `CloseableCoroutineScope` backed by `SupervisorJob() + Dispatchers.Main.immediate`.
+   Created once in `ViewModel`, cancelled in `ViewModel.onCleared()` via `closeableResources`.
 
-#### Job hierarchy
-- **In one line:** Parent owns child cancellation and completion.
-- **Problem solved:** A wrong Job breaks structure.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+2. **`launch`** calls `CoroutineScope.launch(context, start, block)`.
+   - It creates a new `StandaloneCoroutine` (a `AbstractCoroutine` subclass) whose `Job` is a child of `viewModelScope.coroutineContext[Job]`.
+   - `StandaloneCoroutine` is a `JobSupport` that holds the coroutine's `state` as an atomic reference to `EMPTY_ACTIVE`, then transitions through `COMPLETING` → `COMPLETED`/`CANCELLED`.
 
-#### invokeOnCompletion
-- **In one line:** Completion callback for success/cancel/failure.
-- **Problem solved:** Inspect cause and keep it non-blocking.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+3. **`StandaloneCoroutine.start()`** calls `block.startCoroutineCancellable(coroutine, coroutine)`.
+   - The compiler has transformed `{ repo.load() }` into a state machine with a single suspension point (label 1) around `repo.load()`.
+   - The initial continuation is wrapped in a `DispatchedContinuation(dispatcher=Dispatchers.Main.immediate, continuation=coroutine)`.
+   - Because `Dispatchers.Main.immediate` checks `isDispatchNeeded()`: if we are already on the main thread, it calls `block` inline; otherwise it posts to the main `Handler`.
 
-#### CoroutineExceptionHandler
-- **In one line:** Root uncaught failure logging.
-- **Problem solved:** It is not child recovery.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+4. **`repo.load()` suspends** — the state machine calls `invokeSuspend(COROUTINE_SUSPENDED)` on the inner continuation (the generated anonymous class).
+   - The compiler emits `val result = load(cont); if (result === COROUTINE_SUSPENDED) return COROUTINE_SUSPENDED`.
+   - The `Continuation` object stores the current label in its `label` field and any live locals in compiler-generated spill fields.
 
-#### SupervisorJob
-- **In one line:** Scope-root child isolation.
-- **Problem solved:** Not a magic launch argument.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+5. **On the IO thread**, `repo.load()` finishes and calls `continuation.resumeWith(Result.success(data))`.
+   - `resumeWith` on `DispatchedContinuation` calls `dispatcher.dispatch(context, DispatchedTask(this, result))`.
+   - `Dispatchers.IO` posts to one of the shared `LimitedDispatcher` thread-pool workers (64 threads by default, overridable with `limitedParallelism`).
 
-#### coroutineScope
-- **In one line:** All-or-nothing child group.
-- **Problem solved:** Sibling failure cancels siblings.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+6. **Back on the main thread**, the `DispatchedTask` is dequeued and calls `continuation.resume(data)`.
+   - The state machine re-enters at label 1, processes `data`, updates `_uiState`.
+   - When the block returns, `StandaloneCoroutine.resumeWith(Result.success(Unit))` transitions state to `COMPLETING` then `COMPLETED`, detaching from the parent `SupervisorJob`.
 
-#### supervisorScope
-- **In one line:** Independent child group.
-- **Problem solved:** Block exceptions still fail the scope.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+**Key classes:** `StandaloneCoroutine`, `DispatchedContinuation`, `DispatchedTask`, `JobSupport`, `LimitedDispatcher`.
 
-#### CancellationException
-- **In one line:** Normal cancellation signal.
-- **Problem solved:** Rethrow before catching Exception.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+---
 
-#### NonCancellable
-- **In one line:** Short suspend cleanup window.
-- **Problem solved:** Never wrap normal work in it.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+### Worked bug: `StateFlow` dropped update
 
-#### withTimeout
-- **In one line:** Cancellation-based timeout.
-- **Problem solved:** Throws a CancellationException subclass.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+**Broken — update silently swallowed:**
 
-#### Main.immediate
-- **In one line:** Immediate main resume when already on main.
-- **Problem solved:** Avoids post, changes ordering.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+```kotlin
+// ViewModel
+private val _state = MutableStateFlow(UiState(loading = false, items = emptyList()))
 
-#### Default dispatcher
-- **In one line:** CPU pool.
-- **Problem solved:** Do not block I/O on it.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+fun reload() {
+    viewModelScope.launch {
+        _state.value = _state.value.copy(loading = true)   // emit A
+        val data = repo.load()
+        _state.value = _state.value.copy(loading = false, items = data) // emit B
+    }
+}
+```
 
-#### IO dispatcher
-- **In one line:** Elastic blocking dispatcher sharing Default resources.
-- **Problem solved:** Bound fan-out with limitedParallelism.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+```kotlin
+// Fragment (WRONG collection site)
+lifecycleScope.launch {
+    viewModel.state.collect { render(it) }  // no lifecycle gating
+}
+```
 
-#### Unconfined dispatcher
-- **In one line:** Caller-thread start and arbitrary resume.
-- **Problem solved:** Rarely correct in app code.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+**What goes wrong:** `collect` without `repeatOnLifecycle` keeps collecting in the background when the app is backgrounded. More importantly, `StateFlow` conflates: if the ViewModel emits A and then B before the collector resumes from its suspension, the collector only sees B. The `loading = true` state is dropped, so a progress spinner never shows on a fast network.
 
-#### runBlocking
-- **In one line:** Bridge blocking and suspending worlds.
-- **Problem solved:** Valid in tests/main, bug in app callbacks.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+**Fixed — use `distinctUntilChanged` only where you truly need conflation; gate collection properly:**
 
-#### repeatOnLifecycle
-- **In one line:** Cancels/restarts collection by lifecycle state.
-- **Problem solved:** Needed because launchWhenStarted suspended only.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+```kotlin
+// Fragment (CORRECT)
+viewLifecycleOwner.lifecycleScope.launch {
+    viewLifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+        viewModel.state.collect { render(it) }
+    }
+}
+```
 
-#### collectAsStateWithLifecycle
-- **In one line:** Compose Flow collection with lifecycle gating.
-- **Problem solved:** Android default over collectAsState.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+```kotlin
+// ViewModel — if the transient loading state must always be observed,
+// use SharedFlow with replay=0 for one-shot events, or keep StateFlow
+// and accept that fast transitions may be conflated.
+// If you need both states visible, model them as a sealed class
+// and emit via a Channel-backed SharedFlow:
+private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 64)
+```
 
-#### suspendCancellableCoroutine
-- **In one line:** One-shot cancellable callback bridge.
-- **Problem solved:** Wire invokeOnCancellation cleanup.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### callbackFlow
-- **In one line:** Multi-shot callback bridge.
-- **Problem solved:** awaitClose is mandatory.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### flowOn
-- **In one line:** Moves upstream context.
-- **Problem solved:** withContext around emit violates context preservation.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### buffer
-- **In one line:** Channel between upstream and downstream.
-- **Problem solved:** Trades suspension for memory/drops.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### conflate
-- **In one line:** Keep latest value only.
-- **Problem solved:** Wrong for audit/event streams.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### collectLatest
-- **In one line:** Cancel previous collector body.
-- **Problem solved:** Body must be cancellation-safe.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### combine
-- **In one line:** Latest values after all sources emit.
-- **Problem solved:** UI state workhorse.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### zip
-- **In one line:** Nth-with-nth pairing.
-- **Problem solved:** Not for live independent UI state.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### flatMapLatest
-- **In one line:** Switch to latest inner flow.
-- **Problem solved:** Search/query selection.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### flatMapMerge
-- **In one line:** Concurrent inner flows.
-- **Problem solved:** Bound concurrency.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### flatMapConcat
-- **In one line:** Sequential inner flows.
-- **Problem solved:** Preserves order, can be slow.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### StateFlow equals
-- **In one line:** Equal assignments are suppressed.
-- **Problem solved:** Immutable state is safest.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### SharedFlow replay
-- **In one line:** New collectors get replay cache first.
-- **Problem solved:** Replay can repeat events.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### WhileSubscribed 5s
-- **In one line:** Grace period for config-change resubscribe.
-- **Problem solved:** Not a correctness guarantee.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### Channel events
-- **In one line:** One-consumer queue semantics.
-- **Problem solved:** Multiple collectors compete.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### Mutex
-- **In one line:** Suspending mutual exclusion.
-- **Problem solved:** Not reentrant synchronized.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### Semaphore
-- **In one line:** Suspending permits.
-- **Problem solved:** Good for API fan-out limits.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### Turbine
-- **In one line:** Flow assertion DSL.
-- **Problem solved:** Great for hot/infinite streams.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### DebugProbes
-- **In one line:** Coroutine dumps.
-- **Problem solved:** Local diagnostics, not release.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
-
-#### Perfetto
-- **In one line:** Thread/frame ground truth.
-- **Problem solved:** Use for performance claims.
-- **Why designed this way:** Android cannot afford orphan work, main-thread blocking, unbounded queues, or hidden lifecycle ownership.
-- **Internals:** implemented through continuations, contexts, jobs, dispatch queues, channels, or flow-sharing machinery depending on the API.
-- ⚠️ **Gotcha:** the safe default becomes unsafe when scope, buffer, dispatcher, or delivery semantics are ambiguous.
-- 🧠 **Misconception:** the API name matters less than lifetime, cancellation, and delivery guarantees.
-- ✅ **Pro:** composes with structured concurrency.
-- ❌ **Con:** requires edge-case tests for cancellation, ordering, or lifecycle restart.
-- 🎯 **Use:** when the documented semantic exactly matches your product invariant.
-- 🔍 **Observe:** write a cancellation test and a lifecycle restart test.
-- 📚 **Reference:** official Kotlin and Android coroutine docs first.
+**Diagnosis checklist:**
+- `StateFlow` guarantees only *current* value to new collectors and conflates rapid successive emissions.
+- `repeatOnLifecycle(STARTED)` cancels and re-subscribes on lifecycle transitions, which is correct but also means you can miss a fast emission between STOPPED→STARTED.
+- For guaranteed delivery of transient states (loading spinners, error toasts), prefer a `Channel`-backed `SharedFlow(replay=0, extraBufferCapacity=N)` and seal the event type.
 
 ### Primary references
 - 📚 Android coroutines: <https://developer.android.com/kotlin/coroutines>
@@ -2578,5 +2190,4 @@ classDiagram
 - [ ] **Judgement call:** Add `CoroutineName` to long-lived scopes and important launches before debugging production-like traces.
 - [ ] **Hard rule:** Verify performance claims with Perfetto or profiling, not intuition from coroutine syntax.
 **Next:** [04 · Jetpack Compose Internals & State →](04-compose-internals-and-state.md)
-
 

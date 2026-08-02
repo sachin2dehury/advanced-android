@@ -27,9 +27,7 @@ App->>App: install providers, Application.onCreate, launch Activity
 **In one line:** Activities, services, receivers, and providers are entry points the system can start without your app already running.
 
 ### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
 - It gives the OS, Play, and other apps a declared contract for the four app components.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
 
 ### Why it was designed this way
 | Force | Design consequence |
@@ -46,19 +44,6 @@ App->>App: install providers, Application.onCreate, launch Activity
 - BroadcastReceiver: tiny event callback; manifest receivers can start a dead process for allowed broadcasts.
 - ContentProvider: structured cross-process data/file boundary; initialized before Application.onCreate.
 - Manifest root reason: the OS must know entry points before loading your code.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| Activity | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Service | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| BroadcastReceiver | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| ContentProvider | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Manifest root reason | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
@@ -108,76 +93,17 @@ class ShareActivity : ComponentActivity() { override fun onCreate(s: Bundle?) { 
 
 **In one line:** Cold launch is a framework protocol: Zygote fork, ActivityThread main loop, bind application, then lifecycle dispatch.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for activitythread / applicationthread / instrumentation.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - ActivityThread.main(): creates the app main Looper and enters Looper.loop forever.
 - ApplicationThread: Binder stub receiving commands from AMS/ATMS; not a Java Thread.
 - Instrumentation: creates Application/Activity and calls lifecycle; tests hook here.
 - ContentProviders are installed before Application.onCreate, explaining provider auto-init startup cost.
 - Cross-link: see 19-platform-internals.md for system_server, Zygote, Binder, and ClientTransaction internals.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| ActivityThread.main() | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| ApplicationThread | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Instrumentation | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| ContentProviders are installed before  | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Cross-link | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 class StartupTraceApp : Application() { override fun onCreate() { Trace.beginSection("app-init"); super.onCreate(); Trace.endSection() } }
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/topic/performance/vitals/launch-time>
@@ -190,76 +116,17 @@ class StartupTraceApp : Application() { override fun onCreate() { Trace.beginSec
 
 **In one line:** Application is one instance per process; it is a lightweight process hook, not durable storage or a startup dumping ground.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for application class.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - attachBaseContext runs before onCreate and before many wrappers/split installs.
 - onCreate runs once per process, including :remote services/providers.
 - Heavy work here delays every cold start and many background component starts.
 - Application.onTerminate is not a real production shutdown callback.
 - Singletons are per-process; multi-process apps do not share them.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| attachBaseContext runs before onCreate | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| onCreate runs once per process, includ | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Heavy work here delays every cold star | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Application.onTerminate is not a real  | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Singletons are per-process; multi-proc | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 class App : Application() { override fun onCreate() { super.onCreate(); if (isMainProcess()) initTinyThings() } }
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/reference/android/app/Application>
@@ -272,76 +139,17 @@ class App : Application() { override fun onCreate() { super.onCreate(); if (isMa
 
 **In one line:** App Startup replaces many library auto-init providers with one ordered Initializer graph you can make lazy.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for app startup library (`androidx.startup`).
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - Problem: each SDK once added its own ContentProvider because providers run before Application.onCreate.
 - Initializer<T>.create returns a component; dependencies() forms a topological order.
 - Eager initialization happens from InitializationProvider metadata; lazy uses AppInitializer.initializeComponent.
 - Use tools:node="remove" on metadata to disable a library initializer without removing the whole provider.
 - This is a commonly missed cold-start win because provider work is invisible in app code.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| Problem | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Initializer<T>.create returns a compon | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Eager initialization happens from Init | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Use tools | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| This is a commonly missed cold-start w | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 class LoggingInitializer : Initializer<Unit> { override fun create(c: Context) { Timber.plant(ReleaseTree()) }; override fun dependencies() = emptyList<Class<out Initializer<*>>>() }
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/topic/libraries/app-startup>
@@ -354,76 +162,17 @@ class LoggingInitializer : Initializer<Unit> { override fun create(c: Context) {
 
 **In one line:** An Activity is a task/back-stack entry plus a window lifecycle, not merely a screen class.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for activity.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - Lifecycle order: onCreate → onStart → onResume; leaving: onPause → onStop; onDestroy is not guaranteed before process death.
 - isFinishing means final finish; isChangingConfigurations means recreation for config change.
 - Launch modes standard/singleTop/singleTask/singleInstance and flags NEW_TASK/CLEAR_TOP/SINGLE_TOP/CLEAR_TASK mutate task history.
 - taskAffinity and documentLaunchMode affect Recents and multi-document tasks; rarely correct casually.
 - ComponentActivity adds Lifecycle, SavedStateRegistry, ActivityResultRegistry, OnBackPressed/OnBackInvoked, and Compose owners.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| Lifecycle order | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| isFinishing means final finish; isChan | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Launch modes standard/singleTop/single | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| taskAffinity and documentLaunchMode af | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| ComponentActivity adds Lifecycle, Save | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 private val pick = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> viewModel.use(uri) }
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/guide/components/activities/activity-lifecycle>
@@ -437,76 +186,17 @@ private val pick = registerForActivityResult(ActivityResultContracts.PickVisualM
 
 **In one line:** Intent is a parcelled request: explicit names a component, implicit asks PackageManager to match action/category/data/MIME.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for intent.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - Filter matching: action must match; every Intent category must be in the filter; activity implicit starts require CATEGORY_DEFAULT.
 - Data matching combines scheme, host, port, path, and MIME; use setDataAndType to avoid clearing one.
 - PendingIntent must declare FLAG_IMMUTABLE or FLAG_MUTABLE since API 31; immutable is default-safe.
 - Parcelable avoids reflection-heavy Serializable; @Parcelize generates explicit marshalling.
 - API 30 package visibility means resolveActivity can return null without queries visibility.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| Filter matching | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Data matching combines scheme, host, p | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| PendingIntent must declare FLAG_IMMUTA | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Parcelable avoids reflection-heavy Ser | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| API 30 package visibility means resolv | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 val pi = PendingIntent.getActivity(this, 7, Intent(this, DetailActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/guide/components/intents-filters>
@@ -520,76 +210,17 @@ val pi = PendingIntent.getActivity(this, 7, Intent(this, DetailActivity::class.j
 
 **In one line:** Deep links map URIs to destinations; verified App Links prove HTTPS domain ownership with assetlinks.json.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for deep linking and app links.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - Intent filter uses ACTION_VIEW, CATEGORY_BROWSABLE, CATEGORY_DEFAULT, data scheme/host/path.
 - Custom schemes are hijackable because any app can claim them; use HTTPS App Links for public links.
 - android:autoVerify requests domain verification against /.well-known/assetlinks.json signing fingerprints.
 - Debug with pm get-app-links and adb shell am start -a android.intent.action.VIEW -d URL.
 - Deferred deep links are attribution/install-referrer flows, not magic platform state.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| Intent filter uses ACTION_VIEW, CATEGO | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Custom schemes are hijackable because  | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| android | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Debug with pm get-app-links and adb sh | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Deferred deep links are attribution/in | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 // adb shell am start -a android.intent.action.VIEW -d "https://example.com/orders/42"
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/training/app-links>
@@ -602,76 +233,17 @@ val pi = PendingIntent.getActivity(this, 7, Intent(this, DetailActivity::class.j
 
 **In one line:** Fragment is a reusable UI/back-stack unit with two lifecycles: Fragment object and shorter viewLifecycleOwner.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for fragment.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - Original reason: tablet UI reuse; later reusable View UI plus child FragmentManager/back stack.
 - commit schedules; commitNow executes now; commitAllowingStateLoss may drop user actions after saved state.
 - IllegalStateException after onSaveInstanceState means state was already snapshotted.
 - The #1 leak is observing with this or keeping binding after onDestroyView instead of viewLifecycleOwner.
 - FragmentFactory, FragmentContainerView, setFragmentResult, DialogFragment are modern support pieces; retained fragments are historical.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| Original reason | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| commit schedules; commitNow executes n | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| IllegalStateException after onSaveInst | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| The #1 leak is observing with this or  | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| FragmentFactory, FragmentContainerView | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 viewLifecycleOwner.lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { vm.state.collect { render(it) } } }
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/guide/fragments/lifecycle>
@@ -684,76 +256,17 @@ viewLifecycleOwner.lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STA
 
 **In one line:** Service is no-UI work or IPC; foreground services are user-visible and type/permission constrained.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for service.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - Started vs bound: startService/onStartCommand vs bindService/ServiceConnection/IBinder.
 - START_STICKY, NOT_STICKY, REDELIVER_INTENT describe restart/redelivery after kill.
 - API 34 requires foregroundServiceType plus matching FOREGROUND_SERVICE_* normal permission.
 - startForegroundService must call startForeground quickly or ForegroundServiceDidNotStartInTimeException/crash.
 - API 26+ background service limits and API 31+ foreground-service background-start hard blocks push deferrable work to WorkManager.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| Started vs bound | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| START_STICKY, NOT_STICKY, REDELIVER_IN | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| API 34 requires foregroundServiceType  | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| startForegroundService must call start | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| API 26+ background service limits and  | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 ServiceCompat.startForeground(this, 1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/develop/background-work/services/foreground-services>
@@ -767,76 +280,17 @@ ServiceCompat.startForeground(this, 1, notification, ServiceInfo.FOREGROUND_SERV
 
 **In one line:** Receiver is a tiny event entry point; do near-zero work and hand off to WorkManager or state.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for broadcastreceiver.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - Manifest vs context-registered: manifest can wake a dead process for allowed broadcasts; runtime lives with registration.
 - API 26 banned most implicit manifest broadcasts; explicit and documented exceptions remain.
 - Ordered broadcasts are serialized and can propagate result; normal broadcasts are unordered.
 - Sticky broadcasts and LocalBroadcastManager are deprecated; use Flow/SharedFlow for in-app signals.
 - API 34 target requires RECEIVER_EXPORTED or RECEIVER_NOT_EXPORTED for context-registered receivers.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| Manifest vs context-registered | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| API 26 banned most implicit manifest b | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Ordered broadcasts are serialized and  | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Sticky broadcasts and LocalBroadcastMa | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| API 34 target requires RECEIVER_EXPORT | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 ContextCompat.registerReceiver(context, receiver, IntentFilter(ACTION), ContextCompat.RECEIVER_NOT_EXPORTED)
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/develop/background-work/background-tasks/broadcasts>
@@ -850,76 +304,17 @@ ContextCompat.registerReceiver(context, receiver, IntentFilter(ACTION), ContextC
 
 **In one line:** Provider is the structured Binder data/file sharing boundary and the historical library auto-init hook.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for contentprovider.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - ContentResolver calls remote IContentProvider methods query/insert/update/delete/openFile.
 - UriMatcher maps content:// authority/path patterns to codes.
 - FileProvider fixes FileUriExposedException with content URIs plus FLAG_GRANT_READ_URI_PERMISSION.
 - DocumentsProvider integrates with Storage Access Framework; CursorLoader is historical.
 - Providers are initialized before Application.onCreate, which is why auto-init hurts startup.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| ContentResolver calls remote IContentP | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| UriMatcher maps content | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| FileProvider fixes FileUriExposedExcep | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| DocumentsProvider integrates with Stor | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Providers are initialized before Appli | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 Intent(Intent.ACTION_SEND).setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/guide/topics/providers/content-providers>
@@ -933,76 +328,17 @@ Intent(Intent.ACTION_SEND).setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERM
 
 **In one line:** android:process splits components into Linux processes; useful for isolation, expensive for everything else.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for processes.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - Use multi-process for isolated WebView/crash containment or true cross-process services, not ordinary background work.
 - Every process runs its own Application and has separate heap, class loading, DI graph, and singletons.
 - isolatedProcess runs with restricted isolated UID for services.
 - oom_adj/importance changes with foreground Activity, visible UI, FGS, service, cached states.
 - ActivityManager.RunningAppProcessInfo is diagnostic, not a perfect lifecycle oracle.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| Use multi-process for isolated WebView | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Every process runs its own Application | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| isolatedProcess runs with restricted i | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| oom_adj/importance changes with foregr | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| ActivityManager.RunningAppProcessInfo  | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 val name = getSystemService(ActivityManager::class.java).runningAppProcesses?.first { it.pid == Process.myPid() }.processName
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/guide/components/processes-and-threads>
@@ -1015,76 +351,17 @@ val name = getSystemService(ActivityManager::class.java).runningAppProcesses?.fi
 
 **In one line:** Manifest is the install-time contract for SDK behavior, permissions, features, components, backup, network, and merger.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for the manifest, line by line.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - uses-sdk: minSdk installs; targetSdk gates behavior; compileSdk is build-time API access.
 - uses-permission maxSdkVersion handles platform permission replacements.
 - uses-feature required controls Play filtering; mark optional hardware required=false.
 - application: allowBackup, usesCleartextTraffic, networkSecurityConfig, largeHeap, hardwareAccelerated, enableOnBackInvokedCallback need review.
 - android:exported is mandatory for intent-filter components since API 31; manifest merger priority is app > library > dependency with tools:replace/node/remove and placeholders.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| uses-sdk | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| uses-permission maxSdkVersion handles  | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| uses-feature required controls Play fi | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| application | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| android | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 <application android:allowBackup="false" android:usesCleartextTraffic="false" android:enableOnBackInvokedCallback="true" />
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/studio/build/manifest-merge>
@@ -1098,76 +375,17 @@ val name = getSystemService(ActivityManager::class.java).runningAppProcesses?.fi
 
 **In one line:** Resources are compiled entries in resources.arsc selected by configuration qualifiers and referenced by build-local int IDs.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for resources.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - resources.arsc stores type specs, entries, string pools, and style bags; AAPT2 assigns package/type/entry ints.
 - Qualifier precedence is fixed by Android, not longest folder name; defaults are required.
 - Density buckets mdpi→xxxhdpi scale dp; sp includes font scale and API 34+ nonlinear scaling.
 - VectorDrawable trades APK size for runtime path cost; 9-patch stretches bitmaps; theme attrs resolve through ?attr/current theme.
 - Resource shrinking removes unreachable entries; resource IDs are not stable across builds; use @RawRes/@StringRes annotations.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| resources.arsc stores type specs, entr | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Qualifier precedence is fixed by Andro | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Density buckets mdpi→xxxhdpi scale dp; | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| VectorDrawable trades APK size for run | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Resource shrinking removes unreachable | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 fun show(@StringRes title: Int) { textView.setText(title) }
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/guide/topics/resources/providing-resources>
@@ -1180,76 +398,17 @@ fun show(@StringRes title: Int) { textView.setText(title) }
 
 **In one line:** i18n is resources, ICU formatting, app language state, RTL, plurals, and testing — not string concatenation.
 
-### The problem it solves
-- Android must start this work even when your process is absent; a class in your APK is not enough.
-- It gives the OS, Play, and other apps a declared contract for localisation / i18n.
-- It prevents every app from inventing a private lifecycle, routing, state, or resource-selection protocol.
-
-### Why it was designed this way
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Processes/components can be killed and rebuilt; store small reconstructive state, not heap truth. |
-| Frame deadline | Startup/lifecycle callbacks run on the main thread; defer non-visual heavy work. |
-| Process lifecycle | The manifest and saved state are usable before your objects exist. |
-| Security sandbox | Exported boundaries, permissions, URI grants, and PendingIntent identity are explicit. |
-| Fragmentation | AndroidX and targetSdk gates change behavior without breaking old apps. |
-
 ### 🏗️ How it works internally
 - values-<locale> and BCP-47 values-b+sr+Latn support language/script/region variants.
 - API 33 LocaleManager and AppCompatDelegate.setApplicationLocales provide per-app language preferences; locales_config.xml/AGP generateLocaleConfig declares support.
 - Use plurals because CLDR categories are not English singular/plural; use positional args like %1$s.
 - RTL needs start/end, supportsRtl, layoutDirection; pseudolocales en-XA/ar-XB reveal expansion/RTL bugs.
 - Use ICU number/date/currency formatting; translatable=false for protocol/brand constants; Locale.getDefault can be wrong for per-app locale background work.
-- system_server validates the manifest record before scheduling app code.
-- If no process exists, Zygote forks and ActivityThread receives a Binder transaction.
-- Objects are created by framework/Instrumentation, then lifecycle callbacks are posted on the main Looper.
-- Binder payloads are bounded; large extras/state surface as TransactionTooLargeException.
-
-### Precision notes
-| Detail | Why it matters | How to observe |
-|---|---|---|
-| values-<locale> and BCP-47 values-b+sr | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| API 33 LocaleManager and AppCompatDele | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Use plurals because CLDR categories ar | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| RTL needs start/end, supportsRtl, layo | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
-| Use ICU number/date/currency formattin | Affects correctness, startup, security, or restoration. | Use merged manifest, adb dumpsys/cmd package, Perfetto, or targeted lifecycle logs. |
 
 ### Example
 ```kotlin
 resources.getQuantityString(R.plurals.items, count, count)
 ```
-
-### ⚠️ Caveats & gotchas
-- Do not assume callbacks after backgrounding; `onDestroy()` is not a durable-save signal.
-- Every exported component is IPC attack surface; default to not exported and require permissions where appropriate.
-- Do not put large object graphs, bitmaps, or full JSON documents in Intents/Bundles.
-- Cold-start work before first draw is user-visible even if it lives in a provider or initializer.
-- Multi-process means duplicate Application init, duplicate singletons, and IPC for shared state.
-
-### 🧠 Misconceptions
-- “The app starts at my Activity constructor.” Actually launch is Zygote → ActivityThread → bindApplication → provider/Application init → component launch.
-- “A manifest declaration is boilerplate.” It is the OS security/routing contract.
-- “If it works on my device, the resolver/resource picker is deterministic enough.” It depends on installed packages and configuration.
-
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| System-mediated entry and restoration | Lifecycle is externally driven and easy to misunderstand |
-| Works across apps/processes/devices | Manifest/resource mistakes fail at runtime on specific configs |
-| Tooling can inspect contracts | Merged library declarations can surprise you |
-
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the platform contract when the OS or another app must reach you | Avoid exported or process-wide machinery for in-app-only calls |
-| Use small IDs/URIs/state and reload durable data | Avoid carrying data blobs through Binder |
-| Use AndroidX replacements for lifecycle-safe APIs | Avoid deprecated historical APIs except for legacy maintenance |
-
-### 🔍 How to observe it
-- Android Studio merged manifest and APK Analyzer.
-- `adb shell dumpsys package <package>` and `adb shell dumpsys activity`.
-- Perfetto/Macrobenchmark for startup, frame, and provider cost.
-- Log lifecycle/process name only in debug builds.
 
 ### 📚 References
 - <https://developer.android.com/guide/topics/resources/localization>
@@ -1274,204 +433,64 @@ resources.getQuantityString(R.plurals.items, count, count)
 | Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Activity Result API audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Intent filters audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### PendingIntent security audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Deep links and App Links audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Fragment view lifecycle audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Started and bound services audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Foreground services API 34+ audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Broadcast receivers API 26/34 audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### ContentProvider and FileProvider audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Multi-process components audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Application startup audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### App Startup initializers audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Manifest merger audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Resource qualifiers audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Density and vector assets audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Themes and attributes audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Configuration changes audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Per-app languages audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### Plural and ICU formatting audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### RTL and pseudolocales audit
-| Question | Correct answer | Failure signal |
 |---|---|---|
-| Can the OS start it from a dead process? | Manifest/Intent/state path is explicit and tested from cold start. | Works only after navigating inside the app. |
-| Is the Binder payload small? | Pass IDs, URIs, and small primitive state. | TransactionTooLargeException, lost results, slow launch. |
-| Is the security boundary explicit? | exported=false by default; permissions/grants/immutable PendingIntent where needed. | Unexpected external launch, mutable PendingIntent, broad provider. |
-| Is process death handled? | ViewModel is not durable truth; saved state/disk reconstruct. | Rotation works but adb am kill loses destination/form. |
-| Is startup work visible in traces? | Provider/Application/Initializer work is traced and delayed if possible. | Macrobenchmark cold startup regresses without code in Activity. |
-| Is there a debug command? | adb or dumpsys command is documented in PR/test notes. | Behavior cannot be reproduced outside a happy-path tap. |
 
 ### ADB cookbook
 - `adb shell am start -W -n com.example/.MainActivity`
@@ -1728,6 +747,70 @@ resources.getQuantityString(R.plurals.items, count, count)
 2. Each provider class is loaded, constructed, attached to a context, and `onCreate()` runs on the main thread.
 3. Library auto-init providers use this ordering to run before app code; that is why multiple SDK providers appear as cold-start cost even when no Activity references them.
 4. AndroidX Startup reduces this to one provider plus metadata-discovered `Initializer` graph, but eager initializers still run on the cold path.
+
+### End-to-end: `singleTask` launch mode + `FLAG_ACTIVITY_CLEAR_TOP`
+
+Scenario: the app has a deep back stack `A → B → C → D` and `MainActivity` is declared `android:launchMode="singleTask"`. The user taps a notification that fires an explicit Intent for `MainActivity` with `FLAG_ACTIVITY_CLEAR_TOP`.
+
+1. ATMS searches its task records for a task whose affinity matches `MainActivity`'s `taskAffinity` (default: package name).
+2. It finds the existing task. Because `launchMode="singleTask"`, ATMS does **not** create a new `ActivityRecord`; instead it targets the existing `MainActivity` record.
+3. `FLAG_ACTIVITY_CLEAR_TOP` instructs ATMS to finish every `ActivityRecord` above the target in the stack. Records D, C, B are all called through `ActivityThread` with `DESTROY` lifecycle transactions. Each receives `onPause → onStop → onDestroy`.
+4. The existing `MainActivity` instance is **not** destroyed; instead `ActivityThread` delivers a `NewIntentItem` to it, calling `onNewIntent(intent)`.
+5. `MainActivity` then receives `onResume`.
+6. Result: the task contains only `[A, MainActivity]`, and `MainActivity.onNewIntent()` receives the notification Intent. The back stack is trimmed without re-creating `MainActivity`.
+7. Contrast: without `FLAG_ACTIVITY_CLEAR_TOP` and with `singleTask`, the existing instance still receives `onNewIntent` but the records above it are **not** cleared — they become unreachable orphans in the task (a known task-history anomaly). Always pair `singleTask` with `FLAG_ACTIVITY_CLEAR_TOP` for notification/deep-link re-entry.
+
+**Why this matters:** a bug report of "back button shows wrong screen after tapping notification" is almost always a missing `FLAG_ACTIVITY_CLEAR_TOP` on a `singleTask` root Activity.
+
+### End-to-end: App Links failure diagnosis
+
+1. User taps `https://store.example.com/item/42`. Instead of your app opening directly, Android shows the disambiguation chooser (or falls back to a browser).
+2. First check: `adb shell pm get-app-links com.example.store`
+   ```
+   com.example.store:
+     ID: abc123
+     Signatures: [SHA-256: AA:BB:CC...]
+     Domain verification state:
+       store.example.com: 1024  ← STATUS_UNVERIFIED
+   ```
+   State `1024` (`STATUS_UNVERIFIED`) means the platform could not confirm Digital Asset Links ownership. `1` means verified.
+3. Common root causes for `STATUS_UNVERIFIED`:
+   - `/.well-known/assetlinks.json` is absent, returns non-200, or is unreachable at the time Android tries to verify (verification runs shortly after install and may retry — but network must be available).
+   - The `sha256_cert_fingerprints` in `assetlinks.json` does not match the installed APK's signing certificate. Debug and release keystores differ; Play App Signing produces a different fingerprint than your local keystore. Use `adb shell pm get-app-links` on a device where verification passed to confirm the expected fingerprint.
+   - The Activity's `<intent-filter>` is missing `android:autoVerify="true"`, or is missing `CATEGORY_BROWSABLE` / `CATEGORY_DEFAULT`, or the data host/scheme does not match the domain.
+4. Force re-verification: `adb shell pm verify-app-links --re-verify com.example.store`
+5. Check again: `adb shell pm get-app-links com.example.store` should show state `1` for each verified domain.
+6. Test the link: `adb shell am start -a android.intent.action.VIEW -d "https://store.example.com/item/42"` — with verified links, this opens your app directly without a chooser.
+
+### End-to-end: manifest merger conflict resolved with `tools:replace`
+
+Scenario: your app targets API 34 and sets `android:allowBackup="false"`. A library you depend on (`com.acme:sdk`) declares `android:allowBackup="true"` in its own manifest. The Gradle merger reports:
+
+```
+Attribute application@allowBackup value=(true) from com.acme:sdk:1.0 conflicts with
+app value (false)
+```
+
+The merger defaults to **reject** for `application` attribute conflicts because it cannot know which value is intentional.
+
+**Fix: add `tools:replace="android:allowBackup"` to your `<application>` element:**
+
+```xml
+<application
+    android:allowBackup="false"
+    tools:replace="android:allowBackup"
+    ...>
+```
+
+Internally, the merger resolves attribute values in priority order: app manifest > build-type/flavor overlays > library manifests. `tools:replace` tells the merger that your app's value wins unconditionally and should overwrite the library's value rather than conflict.
+
+Other useful `tools:` directives:
+- `tools:node="remove"` — remove the entire element from the merged manifest (e.g., remove an SDK's `ContentProvider` to disable auto-init).
+- `tools:node="merge"` — default; children and attributes from both sources are combined.
+- `tools:node="replace"` — your element replaces the library's element entirely, ignoring library children.
+- `tools:remove="android:permission"` — remove a specific attribute rather than the whole element.
+
+**How to verify:** in Android Studio, open `app/build/intermediates/merged_manifests/<variant>/AndroidManifest.xml` or use **Build → Analyze APK → Manifest** to inspect the final merged result.
 
 ---
 

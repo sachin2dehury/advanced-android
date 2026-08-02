@@ -18,17 +18,7 @@
 ### In one line
 **Kotlin read-only collections are interfaces over possibly mutable backing data, not deep immutable structures.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary: eager vs lazy, view vs immutable, wall clock vs monotonic, File vs Uri.
-- It keeps this advanced guide from re-explaining basic syntax and instead focuses on production failure modes.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make “small” APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - List vs MutableList: read-only API vs write API
@@ -66,33 +56,10 @@ val snapshot = backing.toList() // shallow outer copy
 - listOf: this is where production bugs usually hide; test the boundary case.
 - mutableListOf: this is where production bugs usually hide; test the boundary case.
 - buildList/buildMap: this is where production bugs usually hide; test the boundary case.
-- Debug/device-local observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not reflection, blocking I/O, or wrong clock choices.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent across Kotlin code | Hidden cost unless you know the operator/API |
-| Usually excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM mutability, erasure, time, and I/O traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the expressive stdlib form in clear, non-hot code | Avoid chains/regex/I/O/formatting in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when the model demands it | Avoid cargo-cult micro-optimizing cold paths |
-| Use tests around edge cases: empty, duplicate, overflow, DST, Turkish locale, cancellation | Avoid relying on happy-path examples only |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
-- Heap dumps or debugger concrete-class inspection for collection backing implementations.
 
 ### 📚 References
 - <https://kotlinlang.org/docs/collections-overview.html>
@@ -105,17 +72,7 @@ val snapshot = backing.toList() // shallow outer copy
 ### In one line
 **Most eager `Iterable` operators allocate result collections; chains allocate one result per materializing stage.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary: eager vs lazy, view vs immutable, wall clock vs monotonic, File vs Uri.
-- It keeps this advanced guide from re-explaining basic syntax and instead focuses on production failure modes.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make “small” APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - map: new list
@@ -162,33 +119,10 @@ val names = users
 - flatMap: this is where production bugs usually hide; test the boundary case.
 - fold/reduce: this is where production bugs usually hide; test the boundary case.
 - groupBy: this is where production bugs usually hide; test the boundary case.
-- Debug/device-local observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not reflection, blocking I/O, or wrong clock choices.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent across Kotlin code | Hidden cost unless you know the operator/API |
-| Usually excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM mutability, erasure, time, and I/O traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the expressive stdlib form in clear, non-hot code | Avoid chains/regex/I/O/formatting in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when the model demands it | Avoid cargo-cult micro-optimizing cold paths |
-| Use tests around edge cases: empty, duplicate, overflow, DST, Turkish locale, cancellation | Avoid relying on happy-path examples only |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
-- Heap dumps or debugger concrete-class inspection for collection backing implementations.
 
 ### 📚 References
 - <https://kotlinlang.org/docs/collection-operations.html>
@@ -201,17 +135,7 @@ val names = users
 ### In one line
 **A cost table prevents fluent collection chains from hiding maps, sets, windows and sorted copies.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary: eager vs lazy, view vs immutable, wall clock vs monotonic, File vs Uri.
-- It keeps this advanced guide from re-explaining basic syntax and instead focuses on production failure modes.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make “small” APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - map allocates List: one output per input
@@ -254,33 +178,10 @@ val names = users
 - groupBy allocates Map+lists: this is where production bugs usually hide; test the boundary case.
 - associateBy allocates Map: this is where production bugs usually hide; test the boundary case.
 - chunked/windowed allocate windows: this is where production bugs usually hide; test the boundary case.
-- Debug/device-local observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not reflection, blocking I/O, or wrong clock choices.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent across Kotlin code | Hidden cost unless you know the operator/API |
-| Usually excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM mutability, erasure, time, and I/O traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the expressive stdlib form in clear, non-hot code | Avoid chains/regex/I/O/formatting in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when the model demands it | Avoid cargo-cult micro-optimizing cold paths |
-| Use tests around edge cases: empty, duplicate, overflow, DST, Turkish locale, cancellation | Avoid relying on happy-path examples only |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
-- Heap dumps or debugger concrete-class inspection for collection backing implementations.
 
 ### 📚 References
 - <https://kotlinlang.org/docs/collection-transformations.html>
@@ -293,17 +194,7 @@ val names = users
 ### In one line
 **Sequences process one element through a lazy pipeline, avoiding intermediates but adding iterator and virtual-call overhead.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary: eager vs lazy, view vs immutable, wall clock vs monotonic, File vs Uri.
-- It keeps this advanced guide from re-explaining basic syntax and instead focuses on production failure modes.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make “small” APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - asSequence: wraps iterable in lazy pipeline
@@ -345,33 +236,10 @@ val firstAdult = people.asSequence()
 - terminal ops: this is where production bugs usually hide; test the boundary case.
 - wins: this is where production bugs usually hide; test the boundary case.
 - loses: this is where production bugs usually hide; test the boundary case.
-- Debug/device-local observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not reflection, blocking I/O, or wrong clock choices.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent across Kotlin code | Hidden cost unless you know the operator/API |
-| Usually excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM mutability, erasure, time, and I/O traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the expressive stdlib form in clear, non-hot code | Avoid chains/regex/I/O/formatting in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when the model demands it | Avoid cargo-cult micro-optimizing cold paths |
-| Use tests around edge cases: empty, duplicate, overflow, DST, Turkish locale, cancellation | Avoid relying on happy-path examples only |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
-- Heap dumps or debugger concrete-class inspection for collection backing implementations.
 
 ### 📚 References
 - <https://kotlinlang.org/docs/sequences.html>
@@ -384,17 +252,7 @@ val firstAdult = people.asSequence()
 ### In one line
 **ArrayMap, ArraySet and SparseArray trade hash nodes and boxing for compact arrays and binary search.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary: eager vs lazy, view vs immutable, wall clock vs monotonic, File vs Uri.
-- It keeps this advanced guide from re-explaining basic syntax and instead focuses on production failure modes.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make “small” APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - HashMap cost: node object per entry and boxed primitive keys/values
@@ -431,33 +289,10 @@ val existing = holders.get(viewType)
 - ArraySet: this is where production bugs usually hide; test the boundary case.
 - SparseArray: this is where production bugs usually hide; test the boundary case.
 - SparseIntArray: this is where production bugs usually hide; test the boundary case.
-- Debug/device-local observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not reflection, blocking I/O, or wrong clock choices.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent across Kotlin code | Hidden cost unless you know the operator/API |
-| Usually excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM mutability, erasure, time, and I/O traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use the expressive stdlib form in clear, non-hot code | Avoid chains/regex/I/O/formatting in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when the model demands it | Avoid cargo-cult micro-optimizing cold paths |
-| Use tests around edge cases: empty, duplicate, overflow, DST, Turkish locale, cancellation | Avoid relying on happy-path examples only |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
-- Heap dumps or debugger concrete-class inspection for collection backing implementations.
 
 ### 📚 References
 - <https://developer.android.com/reference/android/util/SparseArray>
@@ -470,17 +305,7 @@ val existing = holders.get(viewType)
 ### In one line
 **Persistent immutable collections give real immutable interfaces and structural sharing; Compose can treat them as stable.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary for hidden costs and edge cases.
-- It focuses on production failure modes rather than beginner syntax.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make small APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - ImmutableList: immutable read contract
@@ -490,7 +315,7 @@ val existing = holders.get(viewType)
 - Compose: docs say compiler supports Kotlinx Immutable Collections and normal List is unstable
 - alpha caveat: README has alpha badge, verify release notes
 - stability: elements must also obey immutable/stable contracts
-- Compose rationale: stable immutable inputs enable skipping recomposition
+- Compose rationale: since **Kotlin 2.0.20**, strong skipping is on by default — restartable composables are skippable; unstable parameters are compared by **identity (`===`)** and stable ones by `equals()`. Persistent collections improve stability *and* value-comparison (enabling equality-based skip), not merely "enabling skipping". `buildList` results are read-only/structurally-frozen, **not** deeply immutable — elements may still mutate.
 
 ### Mechanics / cost table
 | Mechanic | Android production meaning |
@@ -502,7 +327,7 @@ val existing = holders.get(viewType)
 | Compose | docs say compiler supports Kotlinx Immutable Collections and normal List is unstable |
 | alpha caveat | README has alpha badge, verify release notes |
 | stability | elements must also obey immutable/stable contracts |
-| Compose rationale | stable immutable inputs enable skipping recomposition |
+| Compose rationale | since Kotlin 2.0.20, strong skipping is default; unstable params compared by `===`, stable by `equals()`; persistent collections enable equality-based skip; `buildList` results are read-only/structurally-frozen, not deeply immutable |
 
 ### Example
 ```kotlin
@@ -523,32 +348,10 @@ flowchart LR
 - structural sharing: this is where production bugs usually hide; test the boundary case.
 - builder: this is where production bugs usually hide; test the boundary case.
 - Compose: this is where production bugs usually hide; test the boundary case.
-- Debug observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not wrong models.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent | Hidden cost unless you know the API |
-| Excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use in clear non-hot code | Avoid in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when needed | Avoid cargo-cult micro-optimizing cold paths |
-| Test empty, duplicate, overflow, DST, Turkish locale, and cancellation edges | Avoid happy-path-only examples |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
 
 ### 📚 References
 - <https://developer.android.com/develop/ui/compose/performance/stability/fix>
@@ -561,17 +364,7 @@ flowchart LR
 ### In one line
 **`IntArray` is primitive storage; `Array<Int>` is boxed reference storage.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary for hidden costs and edge cases.
-- It focuses on production failure modes rather than beginner syntax.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make small APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - IntArray: JVM int[] compact and fast
@@ -605,32 +398,10 @@ val boxed: Array<Int> = Array(width * height) { 0 } // boxed Int references
 - arrayOfNulls: this is where production bugs usually hide; test the boundary case.
 - covariance hazard: this is where production bugs usually hide; test the boundary case.
 - conversions: this is where production bugs usually hide; test the boundary case.
-- Debug observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not wrong models.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent | Hidden cost unless you know the API |
-| Excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use in clear non-hot code | Avoid in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when needed | Avoid cargo-cult micro-optimizing cold paths |
-| Test empty, duplicate, overflow, DST, Turkish locale, and cancellation edges | Avoid happy-path-only examples |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
 
 ### 📚 References
 - <https://kotlinlang.org/docs/arrays.html>
@@ -643,17 +414,7 @@ val boxed: Array<Int> = Array(width * height) { 0 } // boxed Int references
 ### In one line
 **Strings are immutable UTF-16 values; efficient Android text means builders, cached Regex, CharSequence, and correct Locale.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary for hidden costs and edge cases.
-- It focuses on production failure modes rather than beginner syntax.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make small APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - interning: literals shared by class loader
@@ -692,32 +453,10 @@ val msg = buildString { append("Hi "); append(name) }
 - templates: this is where production bugs usually hide; test the boundary case.
 - Regex: this is where production bugs usually hide; test the boundary case.
 - trimIndent/trimMargin: this is where production bugs usually hide; test the boundary case.
-- Debug observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not wrong models.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent | Hidden cost unless you know the API |
-| Excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use in clear non-hot code | Avoid in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when needed | Avoid cargo-cult micro-optimizing cold paths |
-| Test empty, duplicate, overflow, DST, Turkish locale, and cancellation edges | Avoid happy-path-only examples |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
 
 ### 📚 References
 - <https://kotlinlang.org/docs/strings.html>
@@ -730,17 +469,7 @@ val msg = buildString { append("Hi "); append(name) }
 ### In one line
 **`==` calls equals, `===` checks identity, and hashCode is not a stable persistent identifier.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary for hidden costs and edge cases.
-- It focuses on production failure modes rather than beginner syntax.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make small APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - ==: null-safe structural equality
@@ -776,36 +505,14 @@ println(Photo(byteArrayOf(1)) == Photo(byteArrayOf(1))) // false
 - data class arrays: this is where production bugs usually hide; test the boundary case.
 - equals/hashCode contract: this is where production bugs usually hide; test the boundary case.
 - mutable keys: this is where production bugs usually hide; test the boundary case.
-- Debug observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not wrong models.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent | Hidden cost unless you know the API |
-| Excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use in clear non-hot code | Avoid in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when needed | Avoid cargo-cult micro-optimizing cold paths |
-| Test empty, duplicate, overflow, DST, Turkish locale, and cancellation edges | Avoid happy-path-only examples |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
 
 ### 📚 References
 - <https://kotlinlang.org/docs/equality.html>
-- <https://docs.oracle.com/javase/8/docs/api/java/lang/Object.html#hashCode-->
+- <https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/lang/Object.html#hashCode()>
 
 ---
 
@@ -814,17 +521,7 @@ println(Photo(byteArrayOf(1)) == Photo(byteArrayOf(1))) // false
 ### In one line
 **Kotlin numeric primitives overflow like JVM primitives; money needs minor-unit Long or BigDecimal, never Double.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary for hidden costs and edge cases.
-- It focuses on production failure modes rather than beginner syntax.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make small APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - overflow: Int wraps two-complement by default
@@ -861,32 +558,10 @@ val overflow = Int.MAX_VALUE + 1 // wraps
 - UInt: this is where production bugs usually hide; test the boundary case.
 - floating point: this is where production bugs usually hide; test the boundary case.
 - BigDecimal: this is where production bugs usually hide; test the boundary case.
-- Debug observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not wrong models.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent | Hidden cost unless you know the API |
-| Excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use in clear non-hot code | Avoid in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when needed | Avoid cargo-cult micro-optimizing cold paths |
-| Test empty, duplicate, overflow, DST, Turkish locale, and cancellation edges | Avoid happy-path-only examples |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
 
 ### 📚 References
 - <https://kotlinlang.org/docs/numbers.html>
@@ -899,17 +574,7 @@ val overflow = Int.MAX_VALUE + 1 // wraps
 ### In one line
 **Ranges store start/end/step, not all values; use inclusive and open-ended forms deliberately.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary for hidden costs and edge cases.
-- It focuses on production failure modes rather than beginner syntax.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make small APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - ..: inclusive range
@@ -947,32 +612,10 @@ if (percent in 0..100) save(percent)
 - until: this is where production bugs usually hide; test the boundary case.
 - downTo: this is where production bugs usually hide; test the boundary case.
 - step: this is where production bugs usually hide; test the boundary case.
-- Debug observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not wrong models.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent | Hidden cost unless you know the API |
-| Excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use in clear non-hot code | Avoid in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when needed | Avoid cargo-cult micro-optimizing cold paths |
-| Test empty, duplicate, overflow, DST, Turkish locale, and cancellation edges | Avoid happy-path-only examples |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
 
 ### 📚 References
 - <https://kotlinlang.org/docs/ranges.html>
@@ -985,17 +628,7 @@ if (percent in 0..100) save(percent)
 ### In one line
 **`Result` is a value-class carrier for local success/failure, but sealed errors fit domain decisions better.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary for hidden costs and edge cases.
-- It focuses on production failure modes rather than beginner syntax.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make small APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - Result internals: success value or failure wrapper
@@ -1036,32 +669,10 @@ suspend fun safe(): Result<User> = try {
 - API positions: this is where production bugs usually hide; test the boundary case.
 - sealed errors: this is where production bugs usually hide; test the boundary case.
 - map/recover: this is where production bugs usually hide; test the boundary case.
-- Debug observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not wrong models.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent | Hidden cost unless you know the API |
-| Excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use in clear non-hot code | Avoid in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when needed | Avoid cargo-cult micro-optimizing cold paths |
-| Test empty, duplicate, overflow, DST, Turkish locale, and cancellation edges | Avoid happy-path-only examples |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
 
 ### 📚 References
 - <https://kotlinlang.org/api/latest/jvm/stdlib/kotlin/-result/>
@@ -1075,17 +686,7 @@ suspend fun safe(): Result<User> = try {
 ### In one line
 **Use monotonic time for elapsed duration and wall clock for human timestamps.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary for hidden costs and edge cases.
-- It focuses on production failure modes rather than beginner syntax.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make small APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - Duration: value class encoded in Long
@@ -1122,32 +723,10 @@ val expired = SystemClock.elapsedRealtime() - start > timeoutMs
 - TimeSource.Monotonic: this is where production bugs usually hide; test the boundary case.
 - System.nanoTime: this is where production bugs usually hide; test the boundary case.
 - elapsedRealtime: this is where production bugs usually hide; test the boundary case.
-- Debug observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not wrong models.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent | Hidden cost unless you know the API |
-| Excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use in clear non-hot code | Avoid in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when needed | Avoid cargo-cult micro-optimizing cold paths |
-| Test empty, duplicate, overflow, DST, Turkish locale, and cancellation edges | Avoid happy-path-only examples |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
 
 ### 📚 References
 - <https://kotlinlang.org/docs/time-measurement.html>
@@ -1160,17 +739,7 @@ val expired = SystemClock.elapsedRealtime() - start > timeoutMs
 ### In one line
 **Use java.time with core library desugaring for Android JVM apps and kotlinx-datetime for KMP.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary for hidden costs and edge cases.
-- It focuses on production failure modes rather than beginner syntax.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make small APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - desugar: D8/R8 bytecode transformation plus bundled desugar_jdk_libs implementations
@@ -1206,32 +775,10 @@ val date = Instant.now().atZone(ZoneId.of("Asia/Kolkata")).toLocalDate()
 - kotlinx-datetime: this is where production bugs usually hide; test the boundary case.
 - Calendar/SimpleDateFormat: this is where production bugs usually hide; test the boundary case.
 - time zones: this is where production bugs usually hide; test the boundary case.
-- Debug observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not wrong models.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent | Hidden cost unless you know the API |
-| Excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use in clear non-hot code | Avoid in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when needed | Avoid cargo-cult micro-optimizing cold paths |
-| Test empty, duplicate, overflow, DST, Turkish locale, and cancellation edges | Avoid happy-path-only examples |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
 
 ### 📚 References
 - <https://developer.android.com/studio/write/java8-support>
@@ -1245,17 +792,7 @@ val date = Instant.now().atZone(ZoneId.of("Asia/Kolkata")).toLocalDate()
 ### In one line
 **Visibility, atomicity and happens-before still matter under coroutines and Android callbacks.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary for hidden costs and edge cases.
-- It focuses on production failure modes rather than beginner syntax.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make small APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - @Volatile: visibility not compound atomicity
@@ -1294,32 +831,10 @@ fun increment(): Int = count.incrementAndGet()
 - AtomicInteger/Reference: this is where production bugs usually hide; test the boundary case.
 - ConcurrentHashMap: this is where production bugs usually hide; test the boundary case.
 - CopyOnWriteArrayList: this is where production bugs usually hide; test the boundary case.
-- Debug observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not wrong models.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent | Hidden cost unless you know the API |
-| Excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use in clear non-hot code | Avoid in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when needed | Avoid cargo-cult micro-optimizing cold paths |
-| Test empty, duplicate, overflow, DST, Turkish locale, and cancellation edges | Avoid happy-path-only examples |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
 
 ### 📚 References
 - <https://docs.oracle.com/javase/specs/jls/se17/html/jls-17.html>
@@ -1333,17 +848,7 @@ fun increment(): Int = count.incrementAndGet()
 ### In one line
 **Close resources with `use`, prefer Okio for efficient buffered I/O, and treat Uri as Android storage boundary.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary for hidden costs and edge cases.
-- It focuses on production failure modes rather than beginner syntax.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make small APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - use: inline try/finally close for Closeable
@@ -1381,32 +886,10 @@ resolver.openInputStream(uri)?.source()?.buffer().use { source ->
 - Source/Sink: this is where production bugs usually hide; test the boundary case.
 - File: this is where production bugs usually hide; test the boundary case.
 - Uri: this is where production bugs usually hide; test the boundary case.
-- Debug observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not wrong models.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent | Hidden cost unless you know the API |
-| Excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use in clear non-hot code | Avoid in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when needed | Avoid cargo-cult micro-optimizing cold paths |
-| Test empty, duplicate, overflow, DST, Turkish locale, and cancellation edges | Avoid happy-path-only examples |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
 
 ### 📚 References
 - <https://kotlinlang.org/api/latest/jvm/stdlib/kotlin.io/use.html>
@@ -1420,17 +903,7 @@ resolver.openInputStream(uri)?.source()?.buffer().use { source ->
 ### In one line
 **Small stdlib APIs are powerful but need precise semantics in production Android code.**
 
-### The problem it solves
-- It turns everyday Kotlin APIs into explicit engineering trade-offs instead of style preferences.
-- It prevents small allocation, mutability, time, parsing, and I/O mistakes from becoming Android jank or data bugs.
-- It gives code reviews a shared vocabulary for hidden costs and edge cases.
-- It focuses on production failure modes rather than beginner syntax.
 
-### Why it was designed this way
-- Kotlin stdlib is intentionally thin over JVM/Android primitives, so it inherits their strengths and traps.
-- Readable APIs are favored, but they do not hide allocation, boxing, copying, or blocking work.
-- Android memory pressure and frame deadlines make small APIs relevant in hot paths.
-- Compatibility with Java collections, time APIs, and I/O explains many edge cases.
 
 ### 🏗️ How it works internally
 - typealias: no new type, only nickname
@@ -1471,32 +944,10 @@ val port = input.toIntOrNull()?.takeIf { it in 1..65535 } ?: error("bad port")
 - require/check/error: this is where production bugs usually hide; test the boundary case.
 - assert: this is where production bugs usually hide; test the boundary case.
 - lazy modes: this is where production bugs usually hide; test the boundary case.
-- Debug observations are not enough for performance claims; use release builds.
-- A read-only or fluent API is not automatically immutable, lazy, non-blocking, or allocation-free.
 
-### 🧠 Misconceptions
-- “Stdlib means free.” Many APIs allocate collections, boxes, regex state, comparators, windows, strings, or descriptors.
-- “Readable means correct.” Locale, time zone, mutability, and cancellation bugs can be very readable.
-- “Android will optimize it.” R8 and ART optimize analyzable code, not wrong models.
 
-### ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Concise and consistent | Hidden cost unless you know the API |
-| Excellent for non-hot app logic | Can allocate or block in UI paths |
-| Interops with Java/Android libraries | Inherits JVM traps |
 
-### 🎯 When to use / avoid
-| Use | Avoid / use something else |
-|---|---|
-| Use in clear non-hot code | Avoid in bind, draw, or recomposition without profiling |
-| Use explicit loops, primitive arrays, persistent collections, or platform APIs when needed | Avoid cargo-cult micro-optimizing cold paths |
-| Test empty, duplicate, overflow, DST, Turkish locale, and cancellation edges | Avoid happy-path-only examples |
 
-### 🔍 How to observe it
-- Android Studio Memory Profiler allocation recording.
-- Perfetto/Macrobenchmark for startup, frame, and blocking work.
-- Unit tests for edge cases plus release builds for R8/desugaring behavior.
 
 ### 📚 References
 - <https://kotlinlang.org/docs/type-aliases.html>
@@ -1953,7 +1404,7 @@ fun retryAfter(delay: Duration) { /* convert at platform boundary */ }
 | `System.currentTimeMillis()` | N/A wall time | ✅ user/NTP changes | timestamps, server expiry instants | timeout becomes negative/huge after clock change |
 | `SystemClock.uptimeMillis()` | ❌ no | ❌ monotonic while awake | `Handler`, `MessageQueue`, UI delays | deadline pauses during deep sleep unexpectedly |
 | `SystemClock.elapsedRealtime()` | ✅ yes | ❌ monotonic since boot | elapsed deadlines, `AlarmManager.ELAPSED_REALTIME` | using uptime makes background timeout too long |
-| `System.nanoTime()` | platform monotonic | ❌ | short elapsed measurements | meaningless as timestamp |
+| `System.nanoTime()` | platform monotonic; on Android uses the **uptime** time base (same as `SystemClock.uptimeMillis`) — excludes deep sleep; use `SystemClock.elapsedRealtimeNanos()` when sleep must count | ❌ | short elapsed measurements | meaningless as timestamp; does not include deep sleep |
 
 - `Handler.postDelayed` and `MessageQueue` scheduling are based on uptime; deep sleep delays execution further.
 - `AlarmManager` has wall-clock (`RTC`, `RTC_WAKEUP`) and elapsed-realtime (`ELAPSED_REALTIME`, `ELAPSED_REALTIME_WAKEUP`) alarm types.
@@ -2183,7 +1634,7 @@ val bodyText = response.body.source().use { it.readUtf8() }
 - Thread start and join create happens-before edges: writes before `Thread.start()` are visible to the started thread; writes in a thread are visible after `join()` returns.
 - Safe publication means an object reference is made visible only after construction is complete, through a volatile, lock, final field guarantee, class initialization, or thread-safe collection.
 - Broken double-checked locking without `volatile` can publish a reference before constructor writes are visible to another thread.
-- `AtomicReference.compareAndSet(expected, update)` uses CAS: update only if the current reference equals the expected reference atomically.
+- `AtomicReference.compareAndSet(expected, update)` uses CAS: succeeds only when the current reference is **the same object** as `expected` (reference identity `===`, not `equals()`), then atomically replaces it with `update`.
 - CAS loops can suffer from **ABA**: value changes A → B → A, so CAS sees A and succeeds even though an intermediate change happened. Version stamps or `AtomicStampedReference` solve ABA when it matters.
 
 ### Example
@@ -2369,14 +1820,14 @@ val names = model::class.members.map { it.name }
 
 | Component | Pattern | Why it qualifies | Participants |
 |---|---|---|---|
-| Collection builders (`buildList`, `buildMap`, `buildString`) | **Builder** ✅ | A mutable construction phase produces an immutable/read-only result. | Builder = mutable receiver; Product = returned collection/string; Director = lambda. See [Builder](../android-design-patterns/03-creational-patterns.md#builder-pattern). |
-| `Comparator` / `compareBy` / `thenBy` | **Strategy** ✅ | Ordering behavior is injected into sorting instead of hardcoded. | Context = sort operation; Strategy = comparator/lambda; Client wires comparator to collection. See [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy-pattern). |
-| `Sequence` pipeline | **Iterator** ✅ + **Pipeline** 🟡 | Terminal operation pulls values through chained iterators. | Iterator = each sequence wrapper's iterator; Client = terminal op; Source = upstream iterable. See [Iterator](../android-design-patterns/05-behavioral-patterns.md#iterator-pattern). |
+| Collection builders (`buildList`, `buildMap`, `buildString`) | **Builder** ✅ | A mutable construction phase produces an immutable/read-only result. | Builder = mutable receiver; Product = returned collection/string; Director = lambda. See [Builder](../android-design-patterns/03-creational-patterns.md#builder). |
+| `Comparator` / `compareBy` / `thenBy` | **Strategy** ✅ | Ordering behavior is injected into sorting instead of hardcoded. | Context = sort operation; Strategy = comparator/lambda; Client wires comparator to collection. See [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy). |
+| `Sequence` pipeline | **Iterator** ✅ + **Pipeline** 🟡 | Terminal operation pulls values through chained iterators. | Iterator = each sequence wrapper's iterator; Client = terminal op; Source = upstream iterable. See [Iterator](../android-design-patterns/05-behavioral-patterns.md#iterator). |
 | `use {}` | **Execute Around Method** 🟡 | Resource acquisition/cleanup surrounds caller-provided work. | Context = `Closeable`; Command = lambda; framework code owns `finally` close. |
-| `lazy` | **Virtual Proxy** ✅ | Placeholder defers creating the real value until first access. | Proxy = `Lazy<T>`; RealSubject = initialized value; Client = property getter. See [Proxy](../android-design-patterns/04-structural-patterns.md#proxy-pattern). |
+| `lazy` | **Virtual Proxy** ✅ | Placeholder defers creating the real value until first access. | Proxy = `Lazy<T>`; RealSubject = initialized value; Client = property getter. See [Proxy](../android-design-patterns/04-structural-patterns.md#proxy). |
 | `Result` / sealed failure | **Result Object** 🟡 | Outcome is represented as a value instead of control flow. | Product = success/failure value; Client = caller recovery; not a GoF pattern but common functional pattern. |
 | `ArrayMap` / `SparseArray` | **Flyweight-like storage** 🟡 | Shared dense arrays replace many per-entry objects. | Flyweight state = arrays; logical entries = index positions; not canonical GoF Flyweight because entries are not exposed shared objects. |
-| Okio `Source` → `BufferedSource` | **Decorator** ✅ | Buffering wraps a source while preserving read behavior. | Component = `Source`; Decorator = `BufferedSource`; ConcreteComponent = stream/file/socket source. See [Decorator](../android-design-patterns/04-structural-patterns.md#decorator-pattern). |
+| Okio `Source` → `BufferedSource` | **Decorator** ✅ | Buffering wraps a source while preserving read behavior. | Component = `Source`; Decorator = `BufferedSource`; ConcreteComponent = stream/file/socket source. See [Decorator](../android-design-patterns/04-structural-patterns.md#decorator). |
 | Okio `Timeout` | **Policy / Strategy** 🟡 | Timeout behavior is attached to I/O operations as a policy object. | Context = Source/Sink/Call; Strategy = Timeout/AsyncTimeout; Client configures deadline. |
 | `ThreadLocal` | **Registry-like Context** 🟡 | Per-thread lookup replaces explicit parameter passing. | Registry = ThreadLocal map in Thread; Client = code on same thread; caveat = pooled-thread leaks. |
 

@@ -90,11 +90,29 @@ expect class SecureRandomProvider() {
     fun nextBytes(size: Int): ByteArray
 }
 
-// androidMain
+// androidMain — java.security.SecureRandom is guaranteed on every JVM/Android target
+// and is backed by /dev/urandom on modern Android. This is why you don't need the iOS path here.
 actual class SecureRandomProvider actual constructor() {
     actual fun nextBytes(size: Int): ByteArray = ByteArray(size).also {
         java.security.SecureRandom().nextBytes(it)
     }
+}
+
+// iosMain — java.security.SecureRandom does not exist on Kotlin/Native. Darwin's
+// arc4random_buf() fills memory with cryptographically secure random bytes, requires
+// no seeding, and is the correct OS-provided primitive here.
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.convert
+import kotlinx.cinterop.usePinned
+import platform.posix.arc4random_buf
+
+actual class SecureRandomProvider actual constructor() {
+    actual fun nextBytes(size: Int): ByteArray =
+        ByteArray(size).also { bytes ->
+            bytes.usePinned { pinned ->
+                arc4random_buf(pinned.addressOf(0), size.convert())
+            }
+        }
 }
 ```
 
@@ -275,6 +293,18 @@ Compose Multiplatform has its own resource story. Do not assume Android `R.drawa
 | Library gaps | Some SDKs are platform-only | Keep platform facades thin. |
 | Architecture pressure | Bad shared abstractions hurt both apps | Start with stable domain concepts. |
 
+### What actually breaks when you adopt KMP mid-project
+
+These are not theoretical risks. Each has a concrete mechanism and a concrete fix.
+
+| What breaks | Mechanism | Fix |
+|---|---|---|
+| **Gradle build time doubles or worse** | Every KMP module compiles for JVM + Kotlin/Native (LLVM IR, then native object files for each ABI). A single `:shared:domain` module that formerly took 4s now takes 12–20s on first run because `iosArm64` and `iosSimulatorArm64` each run their own compile+link pipeline. | Split the shared graph into small modules. Enable `kotlin.incremental.native=true`. Cache Kotlin/Native artefacts in CI. Keep `commonMain` free of heavy compiler-plugin dependencies like `kotlinx.serialization` until needed. |
+| **XCFramework integration breaks CocoaPods on the iOS team's machine** | `./gradlew assembleXCFramework` generates a fat `.xcframework` that must be added to the Xcode project. If the iOS developer runs Xcode before the Kotlin build finishes, Xcode links against a stale binary. SPM-published KMP requires a separate publishing pipeline. | Automate the build in CI, commit a known-good XCFramework to a binary repo, and give iOS engineers a `make ios-framework` script. Use `embedAndSignAppleFrameworkForXcode` for local development. |
+| **Debugging Kotlin code from Xcode is opaque** | LLVM symbolication maps Kotlin/Native frames to IR names. The Swift/Kotlin boundary uses ObjC interop, so a Kotlin exception wraps inside a Swift `NSError` or crashes with an unhelpful SIGABRT. | Add `kotlin.native.debugInfoVersion=2` for better DWARF. Expose a `runCatching`-wrapped interface so Swift callers get `Result<T, E>` instead of Kotlin exceptions. Log Kotlin crash details before re-throwing through the boundary. |
+| **Library you depend on has no `commonMain` artifact** | A library compiled as `implementation("com.example:sdk:1.0")` only publishes a JVM artifact. `commonMain` cannot import it; `androidMain` can, but now you need an `expect`/`actual` wrapper for a class you didn't want to wrap. | Audit dependencies before starting. For platform-only SDKs, create a thin interface in `commonMain` and implement it per platform. Keep the interface small so the wrapper is easy to delete if a KMP artifact ships later. |
+| **`Flow` from shared code hangs in Swift** | Swift consumers see `Flow<T>` as `kotlinx.coroutines.flow.Flow` with no native async abstraction. Collecting it requires bridging to async/await or a callback wrapper. Apps that collect it on the Main thread without proper scope management can deadlock. | Expose `suspend` functions and simple domain objects rather than raw `Flow` wherever the Swift API surface is public. Use `StateFlow` with a `CoroutineScope` that is explicitly cancelled when the iOS ViewModel is dealloc'd. |
+
 ---
 
 ## Alternatives
@@ -328,7 +358,67 @@ when {
 }
 ```
 
-### Drag and drop, external input, and Play quality
+### Foldable posture walkthrough with `WindowInfoTracker` / `FoldingFeature`
+
+`WindowInfoTracker` emits a `Flow<WindowLayoutInfo>` that includes `displayFeatures` — the set of physical features (hinges, folds) in the current window. `FoldingFeature` is the concrete type for a fold or hinge, carrying `state` (FLAT vs HALF_OPENED) and `isSeparating` (whether the hinge splits the window into two non-overlapping areas).
+
+```kotlin
+// Collect posture in a Composable:
+val windowLayoutInfo by WindowInfoTracker
+    .getOrCreate(LocalContext.current)
+    .windowLayoutInfo(LocalContext.current as Activity)
+    .collectAsStateWithLifecycle(initialValue = null)
+
+val foldingFeature = windowLayoutInfo
+    ?.displayFeatures
+    ?.filterIsInstance<FoldingFeature>()
+    ?.firstOrNull()
+
+// Posture enum derived from the feature:
+val posture = when {
+    foldingFeature?.isTableTopPosture == true -> Posture.TableTop   // half-opened on table
+    foldingFeature?.isSeparating == true      -> Posture.BookMode   // hinge splits window
+    else                                      -> Posture.Normal
+}
+```
+
+```kotlin
+// FoldingFeature extension properties (standard pattern from Jetpack samples):
+val FoldingFeature.isTableTopPosture: Boolean
+    get() = state == FoldingFeature.State.HALF_OPENED &&
+            orientation == FoldingFeature.Orientation.HORIZONTAL
+
+val FoldingFeature.isBookPosture: Boolean
+    get() = state == FoldingFeature.State.HALF_OPENED &&
+            orientation == FoldingFeature.Orientation.VERTICAL
+```
+
+```kotlin
+// Use the posture to drive layout. Never use device brand or screen size to detect folds.
+@Composable
+fun CameraScreen(posture: Posture) {
+    when (posture) {
+        Posture.TableTop -> {
+            // Table-top: preview fills upper half, controls fill lower half.
+            // FoldingFeature.bounds gives the fold rect; use it to avoid hinge overlap.
+            Column(modifier = Modifier.fillMaxSize()) {
+                CameraPreview(modifier = Modifier.weight(1f))
+                CameraControls(modifier = Modifier.weight(1f))
+            }
+        }
+        Posture.BookMode -> {
+            // Book: two panes side-by-side around the separating fold.
+            Row(modifier = Modifier.fillMaxSize()) {
+                SubjectPane(modifier = Modifier.weight(1f))
+                DetailPane(modifier = Modifier.weight(1f))
+            }
+        }
+        Posture.Normal -> SinglePaneLayout()
+    }
+}
+```
+
+**Key constraint:** `FoldingFeature.bounds` gives the fold rectangle in window coordinates. Overlay composables that need to avoid the hinge (e.g., camera viewfinders, video players) should use `Modifier.windowInsetsPadding` or constrain their bounds outside `foldingFeature.bounds` to prevent rendering over a physical crease.
 
 | Capability | Why it matters | Test |
 |---|---|---|
@@ -483,6 +573,83 @@ sequenceDiagram
 | State must be persisted | Your app process may be dead while widget is visible. |
 | Clicks use `PendingIntent` | Cross-process security boundary. |
 
+### Glance widget end-to-end
+
+The lifecycle of a Glance widget: app process builds state → Glance translates `provideContent` into `RemoteViews` actions → `AppWidgetManager` parcels them over Binder → launcher/SystemUI host inflates the allowed view operations in its own process. Your app code **never runs** in the host process.
+
+```kotlin
+// 1. Receiver — system entry point, registered in AndroidManifest.xml
+class WeatherWidgetReceiver : GlanceAppWidgetReceiver() {
+    override val glanceAppWidget = WeatherWidget()
+}
+
+// 2. State definition — survives process death because it is stored in DataStore
+data class WeatherWidgetState(val tempCelsius: Int, val condition: String)
+
+object WeatherWidgetStateDefinition : GlanceStateDefinition<WeatherWidgetState> {
+    // Glance manages the DataStore file; provide serializer here.
+    override val type: Class<WeatherWidgetState> = WeatherWidgetState::class.java
+    override suspend fun getDataStore(context: Context, fileKey: String): DataStore<WeatherWidgetState> =
+        context.weatherWidgetDataStore  // created with DataStore<WeatherWidgetState>
+    override fun getLocation(context: Context, fileKey: String): File =
+        File(context.filesDir, "weather_widget_$fileKey.pb")
+}
+
+// 3. Widget — runs in your process, emits constrained composables
+class WeatherWidget : GlanceAppWidget() {
+
+    override val stateDefinition = WeatherWidgetStateDefinition
+
+    override suspend fun provideGlance(context: Context, id: GlanceId) {
+        provideContent {
+            val state = currentState<WeatherWidgetState>()
+            GlanceTheme {
+                WeatherContent(state)
+            }
+        }
+    }
+}
+
+@Composable
+private fun WeatherContent(state: WeatherWidgetState) {
+    Column(
+        modifier = GlanceModifier
+            .fillMaxSize()
+            .background(GlanceTheme.colors.widgetBackground)
+            .padding(16.dp)
+            .clickable(actionStartActivity<MainActivity>()),  // PendingIntent under the hood
+    ) {
+        Text(
+            text = "${state.tempCelsius}°C",
+            style = TextStyle(fontSize = 28.sp, fontWeight = FontWeight.Bold),
+        )
+        Text(text = state.condition, style = TextStyle(fontSize = 14.sp))
+    }
+}
+
+// 4. Update — called from WorkManager or explicit push after data changes
+suspend fun updateWeatherWidget(context: Context, temp: Int, condition: String) {
+    val manager = GlanceAppWidgetManager(context)
+    val ids = manager.getGlanceIds(WeatherWidget::class.java)
+    ids.forEach { id ->
+        updateAppWidgetState(context, WeatherWidgetStateDefinition, id) { prefs ->
+            WeatherWidgetState(tempCelsius = temp, condition = condition)
+        }
+        WeatherWidget().update(context, id)
+    }
+}
+```
+
+**What you cannot do in a Glance widget and why:**
+
+| Forbidden | Why |
+|---|---|
+| `Canvas` custom drawing | The host renders `RemoteViews`; it executes only a fixed set of reflection-based view mutations, not arbitrary `onDraw` |
+| `AnimatedContent` / Compose animations | Animations require a continuous rendering loop in your process; the host only applies discrete `RemoteViews` updates |
+| Arbitrary click lambdas | Clicks cross the process boundary as `PendingIntent`; the lambda would run in a different process context it cannot reach |
+| Reading live in-memory state | Your process may be dead while the widget is visible; all state must be durable (DataStore, database) |
+| `LazyColumn` / scrollable lists (pre-API 31) | `RemoteListView`/`RemoteCollectionItems` exist but only on API 31+; use `ListView`/`GridView`-backed remote adapters on older APIs |
+
 ### Glance example shape
 
 ```kotlin
@@ -613,1183 +780,6 @@ suspend fun rewriteWithFallback(input: String): RewriteResult {
 📚 References: Android AI <https://developer.android.com/ai> · Gemini Nano <https://developer.android.com/ai/gemini-nano> · ML Kit <https://developers.google.com/ml-kit> · LiteRT <https://ai.google.dev/edge/litert> · NNAPI migration <https://developer.android.com/ndk/guides/neuralnetworks/migration-guide> · MediaPipe <https://ai.google.dev/edge/mediapipe>
 
 ---
-
----
-
-## Extended adoption playbooks
-
-Use these review cards when a feature proposal says make it multiplatform, support tablets, or add AI. Each card forces a decision on capability, cost, fallback, and measurement.
-
-### ✅ KMP common domain playbook
-
-**In one line:** ✅ **KMP common domain** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Business logic diverges when copied per platform. |
-| How it works | Share validation policies DTO mapping and pure algorithms while keeping platform I/O behind interfaces. |
-| Main caveat | Shared code must not import Android or UIKit. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅/🟠 KMP networking playbook
-
-**In one line:** ✅/🟠 **KMP networking** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Duplicate API clients drift. |
-| How it works | Use Ktor or platform-wrapped clients with common serializers and platform engines. |
-| Main caveat | Engine behavior TLS proxies and logging differ per target. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅/🟠 KMP persistence playbook
-
-**In one line:** ✅/🟠 **KMP persistence** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Offline logic is expensive to duplicate. |
-| How it works | Pick SQLDelight Room KMP or DataStore KMP based on relational vs key/value needs. |
-| Main caveat | Migrations and file locations are platform-specific. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅/🟠 KMP iOS export playbook
-
-**In one line:** ✅/🟠 **KMP iOS export** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | iOS cannot consume Kotlin ergonomics magically. |
-| How it works | Ship XCFramework SPM or Pods integration with Swift-friendly facades. |
-| Main caveat | Flow suspend sealed classes and errors need shaping. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅ Compose Multiplatform Android playbook
-
-**In one line:** ✅ **Compose Multiplatform Android** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Views are not required for modern Android UI. |
-| How it works | Use Jetpack Compose as native Android UI. |
-| Main caveat | Platform APIs and lifecycle still matter. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅/🟠 Compose Multiplatform iOS playbook
-
-**In one line:** ✅/🟠 **Compose Multiplatform iOS** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Some apps want one UI implementation. |
-| How it works | Share UI only with product and iOS-team buy-in. |
-| Main caveat | Accessibility text input navigation feel and debugging must be proven. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅ Compose Multiplatform Desktop playbook
-
-**In one line:** ✅ **Compose Multiplatform Desktop** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Desktop apps benefit from Kotlin sharing. |
-| How it works | Use for tools admin apps and shared internal UIs. |
-| Main caveat | Native menu/window conventions need work. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### 🧪 Compose Multiplatform Web/Wasm playbook
-
-**In one line:** 🧪 **Compose Multiplatform Web/Wasm** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Shared UI for web is tempting. |
-| How it works | Experiment where web target maturity matches risk. |
-| Main caveat | Treat as evolving unless release notes say otherwise. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅ Large-screen adaptive UI playbook
-
-**In one line:** ✅ **Large-screen adaptive UI** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | targetSdk 36 makes phone locks unreliable on large screens. |
-| How it works | Build panes from window size posture and input mode. |
-| Main caveat | Testing must include split screen and foldables. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅/🟠 Foldables playbook
-
-**In one line:** ✅/🟠 **Foldables** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Physical screen topology affects layout. |
-| How it works | React to hinge separating folds and tabletop posture. |
-| Main caveat | Do not infer posture from dimensions alone. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅ ChromeOS playbook
-
-**In one line:** ✅ **ChromeOS** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Desktop Android usage is productivity-heavy. |
-| How it works | Support keyboard mouse drag/drop files and resizable windows. |
-| Main caveat | Tablet support is not enough. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅ Wear OS playbook
-
-**In one line:** ✅ **Wear OS** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Watches are personal and sensor-rich. |
-| How it works | Use glanceable Compose for Wear tiles complications Health Services. |
-| Main caveat | Battery and connectivity dominate design. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅/🟠 Android TV playbook
-
-**In one line:** ✅/🟠 **Android TV** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | TV users navigate by focus. |
-| How it works | Design for D-pad focus 10-foot media UI overscan-safe layout. |
-| Main caveat | Touch/phone UI breaks. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅ Android Auto playbook
-
-**In one line:** ✅ **Android Auto** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Cars require safety constraints. |
-| How it works | Use Car App Library templates. |
-| Main caveat | You cannot render arbitrary app UI. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅/🟠 AAOS playbook
-
-**In one line:** ✅/🟠 **AAOS** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | The car may run Android itself. |
-| How it works | Build native in-vehicle Android apps with OEM and Play constraints. |
-| Main caveat | Certification and hardware variance matter. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### 🧪/🟠 Android XR playbook
-
-**In one line:** 🧪/🟠 **Android XR** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | XR creates new surfaces and input. |
-| How it works | Start with 2D panel compatibility then add spatial value. |
-| Main caveat | APIs and devices are evolving. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅ Widgets RemoteViews playbook
-
-**In one line:** ✅ **Widgets RemoteViews** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Widgets live outside your process. |
-| How it works | Serialize constrained UI to launcher/SystemUI process. |
-| Main caveat | State and updates are limited. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅/🟠 Glance playbook
-
-**In one line:** ✅/🟠 **Glance** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Widget code becomes simpler. |
-| How it works | Use Compose-like authoring that generates RemoteViews. |
-| Main caveat | It is not full Compose. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅ Shortcuts playbook
-
-**In one line:** ✅ **Shortcuts** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Launchers and assistants surface actions. |
-| How it works | Expose stable top tasks as static dynamic or pinned shortcuts. |
-| Main caveat | Ranking and freshness matter. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅ Quick Settings tiles playbook
-
-**In one line:** ✅ **Quick Settings tiles** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Some actions belong outside the app. |
-| How it works | Provide fast toggles/actions in system shade. |
-| Main caveat | Must be permission-aware and instant. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅ On-device ML Kit playbook
-
-**In one line:** ✅ **On-device ML Kit** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Common ML tasks should not require custom models. |
-| How it works | Use turnkey barcode OCR face translation and digital ink APIs. |
-| Main caveat | Bundled vs downloaded models affect size and first run. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅/🟠 Gemini Nano / AICore playbook
-
-**In one line:** ✅/🟠 **Gemini Nano / AICore** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | GenAI can be private offline and low-latency. |
-| How it works | Use on supported devices with runtime capability checks and fallback. |
-| Main caveat | Availability is fragmented. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅ LiteRT custom models playbook
-
-**In one line:** ✅ **LiteRT custom models** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Product-specific models need local inference. |
-| How it works | Run custom optimized models with delegates and quantization. |
-| Main caveat | Benchmark thermal memory and quality. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅ MediaPipe playbook
-
-**In one line:** ✅ **MediaPipe** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Real-time ML graphs are hard to write from scratch. |
-| How it works | Use prebuilt perception pipelines for camera vision and audio. |
-| Main caveat | Graphs and delegates need device testing. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
-### ✅/🟠 Firebase AI Logic playbook
-
-**In one line:** ✅/🟠 **Firebase AI Logic** is worth doing only when the product benefit beats the tooling, testing, and fallback cost.
-
-| Lens | Decision |
-|---|---|
-| Problem solved | Some tasks need larger cloud models. |
-| How it works | Access cloud Gemini-style features through managed app/backend controls. |
-| Main caveat | Never ship raw API keys in APKs. |
-| Architecture boundary | Keep platform-specific code behind interfaces; keep UI state reconstructible after process death. |
-| Performance risk | Measure startup, frame time, memory, battery, build time, and binary size in release builds. |
-| Testing risk | Add at least one automated test per target/surface plus a manual smoke checklist for real devices. |
-| Rollout strategy | Gate with feature flags, device capability checks, and analytics before broad release. |
-| Fallback | Provide a platform-native or cloud/server fallback where capability is fragmented. |
-
-| ✅ Do | ❌ Do not |
-|---|---|
-| Start with the smallest useful slice and measure it. | Rewrite unrelated screens or modules to justify the platform. |
-| Document owner, target matrix, and known gaps. | Claim support for targets you do not build and test in CI. |
-| Prefer official Android/JetBrains/Google APIs before wrappers. | Depend on stale samples or old blog posts for current behavior. |
-| Design for deletion or rollback. | Let experimental APIs leak into public app architecture. |
-
-| 🔍 Observe | Evidence |
-|---|---|
-| Correctness | Unit/instrumented tests on each claimed target. |
-| UX | Screenshots/video from phone, tablet, foldable, desktop, and relevant form factor. |
-| Performance | Macrobenchmark, Perfetto, battery/thermal checks, model inference timings. |
-| Reliability | Crash/ANR metrics segmented by device capability and form factor. |
-
----
-
-## Surface-by-surface verification matrix
-
-Every non-phone surface needs proof. A screenshot is useful; a screenshot plus lifecycle, input, performance, and fallback evidence is better.
-
-### Android phone verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Android phone experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Android phone under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Tablet verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Tablet experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Tablet under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Book foldable verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Book foldable experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Book foldable under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Table-top foldable verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Table-top foldable experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Table-top foldable under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### ChromeOS window verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the ChromeOS window experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of ChromeOS window under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Desktop Android verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Desktop Android experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Desktop Android under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Wear OS app verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Wear OS app experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Wear OS app under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Wear OS tile verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Wear OS tile experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Wear OS tile under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Android TV verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Android TV experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Android TV under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Android Auto verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Android Auto experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Android Auto under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### AAOS verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the AAOS experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of AAOS under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Android XR panel verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Android XR panel experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Android XR panel under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Android XR spatial app verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Android XR spatial app experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Android XR spatial app under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Home widget verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Home widget experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Home widget under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Glance widget verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Glance widget experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Glance widget under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Quick Settings tile verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Quick Settings tile experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Quick Settings tile under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Shortcut verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Shortcut experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Shortcut under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### On-device ML feature verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the On-device ML feature experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of On-device ML feature under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Cloud AI fallback verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Cloud AI fallback experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Cloud AI fallback under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### KMP iOS framework verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the KMP iOS framework experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of KMP iOS framework under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### KMP shared database verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the KMP shared database experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of KMP shared database under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
-
-### Compose Multiplatform screen verification card
-
-| Dimension | What to verify | Failure mode |
-|---|---|---|
-| Entry point | The user can discover and launch the Compose Multiplatform screen experience. | Feature exists but no launcher/system surface exposes it. |
-| Lifecycle | State survives process death, rotation, resize, background/foreground, and cancellation. | UI resets, work duplicates, or callbacks target dead owners. |
-| Input | Touch, keyboard, D-pad, rotary, gaze, voice, or pointer input matches the surface. | Phone-only assumptions block core tasks. |
-| Layout | Content adapts to size, posture, insets, safe areas, and font scale. | Cropping, letterboxing, hinge overlap, or inaccessible controls. |
-| Performance | Startup/frame/inference/update cost is measured in release mode. | Debug-only confidence hides jank, ANRs, or battery drain. |
-| Connectivity | Offline, slow network, captive portal, and reconnection behavior is understood. | Surface hangs or loses user work. |
-| Privacy/security | Permissions, tokens, PendingIntents, and model inputs are minimized. | Overbroad permission or leaked data. |
-| Fallback | Unsupported devices see a graceful alternative. | Feature silently disappears or crashes. |
-| Observability | Metrics are segmented by form factor/device capability. | Aggregate dashboards hide surface-specific failures. |
-
-| Release gate | Required evidence |
-|---|---|
-| Manual smoke | Video or screenshots of Compose Multiplatform screen under at least one realistic device/configuration. |
-| Automated guard | Unit/instrumented/screenshot/contract test covering the core state transition. |
-| Rollback | Feature flag, staged rollout, or server-side disable path where feasible. |
 
 ## 🏗️ Deeper internals and precise definitions
 

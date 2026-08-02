@@ -948,19 +948,6 @@ Use symptom → cause → fix, then verify with tools.
 | nested scroll crash | unbounded constraints | one Lazy or fixed bounds |
 | heterogeneous feed churn | missing contentType | provide contentType |
 
-#### unstable parameters - Symptom → cause → fix: **unstable parameters** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
-#### lambdas capturing unstable values - Symptom → cause → fix: **lambdas capturing unstable values** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
-#### reading state too high - Symptom → cause → fix: **reading state too high** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
-#### derivedStateOf misuse - Symptom → cause → fix: **derivedStateOf misuse** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
-#### derivedStateOf under-use - Symptom → cause → fix: **derivedStateOf under-use** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
-#### backwards writes - Symptom → cause → fix: **backwards writes** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
-#### unnecessary remember keys - Symptom → cause → fix: **unnecessary remember keys** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
-#### non-lazy layouts - Symptom → cause → fix: **non-lazy layouts** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
-#### missing LazyColumn keys - Symptom → cause → fix: **missing LazyColumn keys** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
-#### missing contentType - Symptom → cause → fix: **missing contentType** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
-#### unbounded constraints - Symptom → cause → fix: **unbounded constraints** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
-#### expensive composition work - Symptom → cause → fix: **expensive composition work** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
-#### draw allocations - Symptom → cause → fix: **draw allocations** creates avoidable recomposition, layout, draw, allocation, or effect churn; stabilize inputs, narrow reads, add keys/content types, cache, defer, or move work out of composition. - 🔍 Observe with compiler reports, Layout Inspector, allocation profiler, Perfetto, and Macrobenchmark. 
 | Area | Default | Advanced caveat | Sibling |
 |------------|
 | Performance | release + R8 + Baseline Profiles | debug lies | 14-performance-and-memory.md |
@@ -971,583 +958,247 @@ Use symptom → cause → fix, then verify with tools.
 
 **Previous:** [04 · Jetpack Compose Internals & State ←](04-compose-internals-and-state.md)
 
-### Compose UI verification card 1: restart scope
-- **In one line:** verify **restart scope** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map restart scope to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when restart scope changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: restart scope is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
 
-### Compose UI verification card 2: slot table
-- **In one line:** verify **slot table** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map slot table to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when slot table changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: slot table is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
+## 🔬 Worked diagnoses
 
-### Compose UI verification card 3: key
-- **In one line:** verify **key** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map key to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when key changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: key is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
+### Recomposition debugging session: unstable parameter found and fixed
 
-### Compose UI verification card 4: effect key
-- **In one line:** verify **effect key** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map effect key to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when effect key changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: effect key is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
+**Symptom:** A chat message list rerenders every row on every keystroke in the reply input field, even rows far from the visible area. Layout Inspector shows 200+ recompositions/second on `MessageRow`.
 
-### Compose UI verification card 5: snapshot
-- **In one line:** verify **snapshot** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map snapshot to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when snapshot changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: snapshot is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
+**Step 1 — compiler metrics report excerpt.**  
+Run `./gradlew :app:compileDebugKotlin -Pcompose.metrics.enabled=true`.  
+Generated file `build/compose_metrics/app_debug-composables.txt`:
 
-### Compose UI verification card 6: stable parameter
-- **In one line:** verify **stable parameter** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map stable parameter to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when stable parameter changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: stable parameter is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 7: modifier node
-- **In one line:** verify **modifier node** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map modifier node to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when modifier node changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: modifier node is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 8: layout phase
-- **In one line:** verify **layout phase** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map layout phase to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when layout phase changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: layout phase is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 9: draw phase
-- **In one line:** verify **draw phase** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map draw phase to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when draw phase changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: draw phase is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 10: frame clock
-- **In one line:** verify **frame clock** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map frame clock to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when frame clock changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: frame clock is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 11: inset
-- **In one line:** verify **inset** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map inset to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when inset changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: inset is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 12: back progress
-- **In one line:** verify **back progress** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map back progress to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when back progress changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: back progress is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 13: pane scaffold
-- **In one line:** verify **pane scaffold** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map pane scaffold to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when pane scaffold changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: pane scaffold is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 14: semantics
-- **In one line:** verify **semantics** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map semantics to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when semantics changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: semantics is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 15: text input
-- **In one line:** verify **text input** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map text input to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when text input changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: text input is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 16: lazy key
-- **In one line:** verify **lazy key** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map lazy key to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when lazy key changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: lazy key is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 17: content type
-- **In one line:** verify **content type** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map content type to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when content type changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: content type is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 18: profile
-- **In one line:** verify **profile** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map profile to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when profile changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: profile is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 19: trace
-- **In one line:** verify **trace** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map trace to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when trace changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: trace is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 20: state read
-- **In one line:** verify **state read** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map state read to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when state read changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: state read is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 21: restart scope
-- **In one line:** verify **restart scope** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map restart scope to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when restart scope changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: restart scope is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 22: slot table
-- **In one line:** verify **slot table** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map slot table to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when slot table changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: slot table is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 23: key
-- **In one line:** verify **key** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map key to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when key changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: key is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 24: effect key
-- **In one line:** verify **effect key** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map effect key to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when effect key changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: effect key is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 25: snapshot
-- **In one line:** verify **snapshot** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map snapshot to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when snapshot changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: snapshot is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 26: stable parameter
-- **In one line:** verify **stable parameter** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map stable parameter to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when stable parameter changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: stable parameter is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 27: modifier node
-- **In one line:** verify **modifier node** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map modifier node to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when modifier node changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: modifier node is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 28: layout phase
-- **In one line:** verify **layout phase** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map layout phase to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when layout phase changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: layout phase is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 29: draw phase
-- **In one line:** verify **draw phase** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map draw phase to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when draw phase changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: draw phase is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 30: frame clock
-- **In one line:** verify **frame clock** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map frame clock to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when frame clock changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: frame clock is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 31: inset
-- **In one line:** verify **inset** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map inset to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when inset changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: inset is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 32: back progress
-- **In one line:** verify **back progress** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map back progress to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when back progress changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: back progress is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 33: pane scaffold
-- **In one line:** verify **pane scaffold** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map pane scaffold to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when pane scaffold changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: pane scaffold is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 34: semantics
-- **In one line:** verify **semantics** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map semantics to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when semantics changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: semantics is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 35: text input
-- **In one line:** verify **text input** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map text input to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when text input changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: text input is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 36: lazy key
-- **In one line:** verify **lazy key** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map lazy key to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when lazy key changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: lazy key is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 37: content type
-- **In one line:** verify **content type** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map content type to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when content type changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: content type is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 38: profile
-- **In one line:** verify **profile** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map profile to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when profile changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: profile is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 39: trace
-- **In one line:** verify **trace** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map trace to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when trace changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: trace is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 40: state read
-- **In one line:** verify **state read** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map state read to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when state read changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: state read is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-### Compose UI verification card 41: restart scope
-- **In one line:** verify **restart scope** with a tool, not intuition.
-- The problem it solves: it gives one concrete boundary for ownership, invalidation, lifecycle, or frame work.
-- Why designed this way: Android is constrained by memory pressure, the frame deadline, process death, the user/security boundary, and fragmentation.
-- 🏗️ Internal working: map restart scope to a compiler group, SlotTable entry, snapshot record, modifier node, layout pass, draw pass, or platform callback.
-- ⚠️ Caveat: when restart scope changes at frame rate, narrow the read and move it to the latest usable phase.
-- 🧠 Misconception: restart scope is not magic; it has a concrete owner, key, and invalidation trigger.
-- ✅ Pro: once visible, it can be optimized surgically.
-- ❌ Con: hiding it behind globals or broad state makes performance and correctness worse.
-- 🎯 Use when the symptom matches; avoid when a simpler explicit parameter, state holder, or platform API is clearer.
-- 🔍 Observe with Layout Inspector, compiler reports, Perfetto, Macrobenchmark, release builds, LeakCanary, or TalkBack.
-- 📚 Re-check official docs and AndroidX release notes for version-sensitive details.
-
-## 🧩 Design patterns in play
-
-> 🧠 Compose UI APIs are intentionally small, but many are classic patterns with Android-specific constraints: frame deadlines, state restoration, accessibility, and device fragmentation.
-
-| Component | Pattern | Why it qualifies | Participants |
-|---|---|---|---|
-| Lazy item `key` + item provider | **Identity Map** 🟡 · [architectural pattern](../android-design-patterns/06-architectural-patterns.md) | Lazy layouts map stable item identity to remembered composition groups, scroll restoration, and item state. It is not GoF, but the identity mapping is the core correctness mechanism. | Key = item id; Entity = item composition + remembered slots; Owner = `LazyLayout` item provider / `Composer`; wiring = item lambda supplies key to lazy runtime. |
-| Lazy item `contentType` | **Flyweight / object reuse hint** 🟡 · [Flyweight](../android-design-patterns/04-structural-patterns.md#flyweight) | `contentType` lets the lazy runtime treat items of the same shape as compatible for reuse/subcomposition decisions. It is flyweight-like because common structure is shared/reused, but not a classic object pool exposed to app code. | Flyweight category = content type; Context = item data; Factory/owner = Lazy layout internals; wiring = app supplies type, runtime groups compatible items. |
-| `graphicsLayer` | **Proxy** 🟡 · [pattern](../android-design-patterns/04-structural-patterns.md#proxy) | A layer stands between Compose draw commands and final rendering, allowing transforms/alpha/clip to change without always re-recording content. It is proxy-like, not a business-object proxy. | Proxy = layer / RenderNode-backed boundary; Real subject = child drawing commands; Client = modifier chain; wiring = draw pipeline records content into layer. |
-| `drawWithCache` | **Memoization / Flyweight** 🟡 · [Flyweight](../android-design-patterns/04-structural-patterns.md#flyweight) | Expensive drawing objects are created once per size/state dependency set and reused across frames. It is not an unbounded cache; invalidation is tied to draw cache dependencies. | Cached product = `Path`, `Brush`, text layout; Owner = draw cache modifier node; Context = size + read state; wiring = cache block runs, then draw lambda reuses objects. |
-| `TextMeasurer` | **Strategy + cache** 🟡 · [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy) | Text measurement policy and cache are supplied to code that draws/measures custom text. The measurer owns layout cache decisions while callers provide constraints/style. | Context = custom text drawing/layout; Strategy/cache = `TextMeasurer`; Inputs = `AnnotatedString`, style, constraints; wiring = caller remembers measurer and calls measure. |
-| `MacrobenchmarkRule` | **Template Method** ✅ · [pattern](../android-design-patterns/05-behavioral-patterns.md#template-method) | The benchmark framework owns the measurement algorithm and calls app-provided setup/measure blocks at defined steps. | Abstract algorithm = `measureRepeated`; Hooks = `setupBlock` and measure block; Concrete participant = test code; wiring = rule invokes hooks across iterations. |
-| Baseline Profile generation | **Builder / recorded recipe** 🟡 · [Builder](../android-design-patterns/03-creational-patterns.md#builder) | A profile is built from representative flows into a declarative recipe ART can consume later. It is builder-like because test flows construct an artifact rather than the runtime object directly. | Builder = profile generation rule; Product = baseline profile file; Director = Macrobenchmark/Profile Gradle task; wiring = test actions record hot methods/classes. |
-| `Animatable` | **State object + Strategy** 🟡 · [State](../android-design-patterns/05-behavioral-patterns.md#state), [Strategy](../android-design-patterns/05-behavioral-patterns.md#strategy) | `Animatable` owns animated value/velocity state while animation specs provide algorithms such as spring/tween/keyframes. | Context = `Animatable`; Strategy = `AnimationSpec`; State = value + velocity + bounds; wiring = coroutine calls `animateTo` with spec. |
-| `NestedScrollConnection` | **Chain of Responsibility** ✅ · [pattern](../android-design-patterns/05-behavioral-patterns.md#chain-of-responsibility) | Scroll deltas travel through pre/post scroll and fling phases; each participant may consume part and pass the remainder. | Handler = child/parent `NestedScrollConnection`; Context = scroll delta/velocity; wiring = modifier chain and nested scroll dispatcher route events. |
-| `MaterialTheme` | **Abstract Factory + Context Object** 🟡 · [Abstract Factory](../android-design-patterns/03-creational-patterns.md#abstract-factory) | Material components read theme tokens to create consistent visual products. It is not a factory class, but theme tokens act as a scoped family of products. | Abstract products = colors, typography, shapes; Concrete factory/context = `MaterialTheme` locals; Clients = Material components; wiring = CompositionLocalProvider supplies tokens. |
-| `WindowInsets` modifiers | **Chain of Responsibility** 🟡 · [pattern](../android-design-patterns/05-behavioral-patterns.md#chain-of-responsibility) | Insets are applied and consumed down the tree; each modifier may handle some inset and pass remaining information to descendants. | Handler = `windowInsetsPadding` / `consumeWindowInsets`; Context = insets; wiring = parent modifiers consume before child modifiers read. |
-| `BackHandler` / `PredictiveBackHandler` | **Command + Chain of Responsibility** ✅ · [Command](../android-design-patterns/05-behavioral-patterns.md#command) | Back callbacks are command-like actions registered in priority order; enabled handlers can consume or allow navigation to continue. Predictive back adds progress/cancel state. | Command = handler lambda; Invoker = back dispatcher / Compose bridge; Receiver = navigation state; wiring = composition registers callbacks and dispatcher invokes top enabled handler. |
-| `semantics {}` | **Composite + Decorator** ✅ · [Composite](../android-design-patterns/04-structural-patterns.md#composite), [Decorator](../android-design-patterns/04-structural-patterns.md#decorator) | Semantics form a tree parallel to UI structure, and modifiers decorate nodes with roles, labels, actions, and merge rules. | Component = semantics node; Composite = semantics tree; Decorator = semantics modifier; wiring = modifier chain contributes properties consumed by accessibility/tests. |
-| `TextFieldState` | **State** ✅ · [pattern](../android-design-patterns/05-behavioral-patterns.md#state) | Text, selection, composition, and editing buffer state are held in a dedicated state object instead of split `String` callbacks. | State holder = `TextFieldState`; Context/client = `TextField` / `BasicTextField`; Transitions = edit operations and transformations; wiring = composable reads/writes state object. |
-| `AndroidX adaptive scaffolds` | **Composite / Coordinator** 🟡 · [Composite](../android-design-patterns/04-structural-patterns.md#composite) | Pane scaffolds compose list/detail/supporting panes and coordinate navigation/back/adaptation. They are coordinator-like layouts, not just containers. | Composite = scaffold; Children = panes; Coordinator = navigator/adaptive layout policy; wiring = window size/posture drives pane arrangement. |
-
-```mermaid
-flowchart LR
-    UserInput[Pointer/back/keyboard input] --> Handlers[Modifier chain / Back handlers]
-    Handlers --> State[Snapshot or navigation state]
-    State --> Composition[Composition / Lazy subcomposition]
-    Composition --> Layout[Measure and place]
-    Layout --> Draw[Draw modifiers / graphicsLayer]
-    Draw --> Render[RenderNode / RenderThread / GPU]
-    Theme[MaterialTheme locals] --> Composition
-    Insets[WindowInsets chain] --> Layout
-    Semantics[Semantics decorators] --> Accessibility[TalkBack/tests]
+```
+restartable skippable scheme("[androidx.compose.ui.UiComposable]") fun MessageRow(
+  stable message: Message
+  unstable thread: ChatThread       ← FLAGGED
+  stable modifier: Modifier? = @static Companion
+)
 ```
 
-### Pattern naming traps
+`ChatThread` is inferred as **unstable** because it contains `val participants: List<User>` — a Kotlin mutable-backed `List` interface — even though `User` is a stable data class.
 
-| SDK/API name | What it sounds like | More precise reading |
-|---|---|---|
-| `LazyColumn` | RecyclerView clone | 🟡 Lazy subcomposition engine; no public ViewHolder pool. |
-| `contentType` | MIME type | 🟡 Reuse compatibility category for item composition/layout shape. |
-| `graphicsLayer` | Always a GPU optimization | 🟡 Proxy/layer boundary with memory and overdraw trade-offs. |
-| `MaterialTheme` | Global theme singleton | 🟡 Scoped context/factory via CompositionLocals. |
-| `testTag` | Accessibility label | ❌ Testing hook only; semantics/content descriptions are user-facing. |
+**Step 2 — root cause.**  
+Every keystroke in the reply field rewrites `replyState`, which invalidates the parent `ChatScreen`. `ChatScreen` passes the same `chatThread` instance down, but because `ChatThread` is unstable, `$composer.changed(thread)` always returns `true` → `MessageRow` never skips.
+
+**Step 3 — fix.**  
+Replace `List<User>` with `ImmutableList<User>` (kotlinx-collections-immutable):
+
+```kotlin
+// before
+data class ChatThread(val id: String, val participants: List<User>)
+
+// after
+data class ChatThread(val id: String, val participants: ImmutableList<User>)
+```
+
+**Step 4 — re-measure.**  
+Re-run compiler metrics:
+
+```
+restartable skippable scheme("[androidx.compose.ui.UiComposable]") fun MessageRow(
+  stable message: Message
+  stable thread: ChatThread         ← now stable
+  stable modifier: Modifier? = @static Companion
+)
+```
+
+Layout Inspector shows 0 recompositions on `MessageRow` during keystroke. Macrobenchmark `FrameTimingMetric` drops p99 from 28 ms to 6 ms on a Pixel 6.
+
+---
+
+### `LazyColumn` missing-key bug: broken scroll animation, then fixed
+
+**Broken version:** a contact list that can be sorted by name or by last-active time.
+
+```kotlin
+// ❌ no key — identity is index-based
+LazyColumn {
+    items(contacts) { contact ->
+        var expanded by remember { mutableStateOf(false) }
+        ContactRow(contact, expanded, onToggle = { expanded = !expanded })
+    }
+}
+```
+
+**Observable consequence:**  
+User expands contact at index 2 (Alice). User switches sort order. Contacts reorder: Alice moves to index 7, Bob moves to index 2.
+
+- The `remember { mutableStateOf(false) }` at slot position 2 is now read by Bob's row.
+- **Bob's row appears expanded** (it inherited Alice's `expanded = true` state).
+- **Alice's row appears collapsed** (she gets Bob's `expanded = false`).
+- The expand/collapse animation animates the wrong row.
+
+**Fixed version:**
+
+```kotlin
+// ✅ stable unique key — identity follows the domain object
+LazyColumn {
+    items(contacts, key = { it.id }) { contact ->
+        var expanded by remember { mutableStateOf(false) }
+        ContactRow(contact, expanded, onToggle = { expanded = !expanded })
+    }
+}
+```
+
+With `key = { it.id }`, the `SlotTable` moves Alice's remembered slot with her domain identity. Alice stays expanded; Bob stays collapsed. The item-animator also uses the keys to drive `animateItemPlacement()` correctly — without keys the animator cannot distinguish a moved item from a removed+inserted item, producing a flash instead of a slide.
+
+---
+
+### Deferred-read refactor: `Modifier.offset { }` and `graphicsLayer { }`
+
+**Scenario:** a parallax header whose vertical offset tracks scroll position.
+
+**Before — read in composition:**
+
+```kotlin
+// ❌ reads scrollState.value during composition
+val scrollOffset = scrollState.value
+Box(
+    Modifier
+        .offset(y = (-scrollOffset * 0.5f).dp)
+        .graphicsLayer { alpha = 1f - scrollOffset / maxScroll }
+) { HeaderContent() }
+```
+
+Every pixel of scroll invalidates `HeaderContent`'s `RecomposeScope` → composition runs → layout runs → draw runs. 60 fps scroll = 60 recompositions/second on the whole header subtree.
+
+**After — deferred reads into layout and draw lambdas:**
+
+```kotlin
+// ✅ reads happen in layout phase (offset lambda) and draw phase (graphicsLayer lambda)
+Box(
+    Modifier
+        .offset { IntOffset(x = 0, y = (-scrollState.value * 0.5f).toInt()) }
+        .graphicsLayer { alpha = 1f - scrollState.value / maxScroll.toFloat() }
+) { HeaderContent() }
+```
+
+`Modifier.offset { ... }` — the lambda overload — runs during the **layout** (placement) phase. Compose registers `scrollState` as a dependency of the placement pass only. Scroll changes → placement re-runs → composition is **skipped**.  
+`graphicsLayer { ... }` — the lambda overload — runs during the **draw** (RenderNode properties) phase. Alpha changes without rerunning layout or composition.
+
+| Version | Phases triggered per scroll event |
+|---|---|
+| Before (read in composition) | Composition + Layout + Draw |
+| After (offset lambda) | Layout placement only |
+| After (graphicsLayer lambda) | Draw / layer properties only |
+
+**Caveat:** if `HeaderContent` also reads `scrollState.value` directly inside its own composable body, the optimisation is negated because that read still invalidates composition. Ensure fast-changing state is read only at the latest phase that actually needs it.
+
+---
+
+### Edge-to-edge migration: one screen, with the `consumeWindowInsets` double-padding bug
+
+**Screen: `ProfileScreen` inside a `Scaffold` with a bottom bar.**
+
+**Step 1 — call `enableEdgeToEdge()` in `Activity.onCreate()`:**
+
+```kotlin
+override fun onCreate(savedInstanceState: Bundle?) {
+    enableEdgeToEdge()   // sets transparent system bars, picks contrast policy
+    super.onCreate(savedInstanceState)
+    setContent { AppTheme { NavHost(...) } }
+}
+```
+
+**Step 2 — `Scaffold` handles top and bottom system bars:**
+
+```kotlin
+Scaffold(
+    bottomBar = { BottomNavigationBar() }
+) { innerPadding ->
+    // innerPadding encodes the space Scaffold has already consumed for
+    // the status bar (top) and navigation bar (bottom via bottomBar height).
+    ProfileContent(
+        modifier = Modifier.padding(innerPadding)
+    )
+}
+```
+
+**Step 3 — the double-padding bug.**
+
+Inside `ProfileContent`, a developer adds:
+
+```kotlin
+// ❌ BUG: Scaffold's innerPadding already consumed navigationBarsPadding.
+// This re-applies it, adding a second gap at the bottom.
+Column(Modifier.navigationBarsPadding()) { ... }
+```
+
+Symptom: on gesture-nav devices, the content has a double bottom gap — one from `Scaffold`'s inset consumption and one from the explicit modifier.
+
+**Fix — consume once, at the correct layer:**
+
+```kotlin
+// ✅ Scaffold consumes system bar insets via innerPadding.
+// Children use consumeWindowInsets to signal they are already handled.
+Scaffold(...) { innerPadding ->
+    ProfileContent(
+        modifier = Modifier
+            .padding(innerPadding)
+            .consumeWindowInsets(innerPadding)  // prevents descendants re-applying same insets
+    )
+}
+```
+
+`consumeWindowInsets(padding)` marks the padding values as consumed for the subtree, so any child that calls `windowInsetsPadding(WindowInsets.navigationBars)` sees zero remaining insets and adds no extra gap.
+
+**Test matrix:** gesture navigation (no nav bar height), 3-button nav (tall nav bar), hardware keyboard (IME inset), display cutout (extra top inset).
+
+---
+
+### Predictive back: progress-driven animation, and why `onBackPressed()` fails silently at targetSdk 36
+
+**Context:** at `targetSdk` 36 and above, `onBackPressed()` is **not called** for the back gesture on any device running Android 16+. Legacy `OnBackPressedCallback` objects registered via the pre-AndroidX API also fail silently — they receive no callback. The only contracts that work are `BackHandler` and `PredictiveBackHandler` via the AndroidX Activity APIs.
+
+**Implementation — progress-driven scale-and-fade animation:**
+
+```kotlin
+@Composable
+fun ProfileDetailScreen(onNavigateBack: () -> Unit) {
+    var backProgress by remember { mutableFloatStateOf(0f) }
+    val scale by animateFloatAsState(
+        targetValue = 1f - (backProgress * 0.08f),  // shrink 8% at full progress
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow)
+    )
+    val alpha by animateFloatAsState(
+        targetValue = 1f - (backProgress * 0.4f)    // fade 40% at full progress
+    )
+
+    PredictiveBackHandler(enabled = true) { progressFlow ->
+        // progressFlow emits BackEventCompat(progress, swipeEdge, touchX, touchY)
+        try {
+            progressFlow.collect { event ->
+                backProgress = event.progress   // 0f…1f as gesture progresses
+            }
+            // flow completes normally → user committed the gesture
+            onNavigateBack()
+        } catch (e: CancellationException) {
+            // user cancelled (lifted finger before threshold)
+            backProgress = 0f   // animate back to full size
+        }
+    }
+
+    Box(
+        Modifier
+            .graphicsLayer {             // deferred read: runs in draw phase only
+                scaleX = scale
+                scaleY = scale
+                this.alpha = alpha
+            }
+    ) {
+        DetailContent()
+    }
+}
+```
+
+**Key design points:**
+- Progress reads are deferred into `graphicsLayer { }`, so animation runs without recomposition per frame.
+- Destructive work (database delete, navigation pop) happens **only after the flow completes** (`onNavigateBack()` call), not at gesture start.
+- Cancellation resets state; `animate*AsState` springs back smoothly because it tracks velocity.
+- `BackHandler` (simpler) receives only the final commit event; use it when you need command-style back without animation.
+- `onBackPressed()` is **not called** at targetSdk 36 — old callbacks fail silently; migrating to `PredictiveBackHandler` is required, not optional.
 
 ## 🏗️ Staff-level internals: precise definitions and end-to-end traces
 
@@ -1606,6 +1257,23 @@ flowchart LR
 4. `OutputTransformation` changes presentation without corrupting the underlying text model.
 5. Text layout uses style, density, font resolver, constraints, and cached measurement where possible.
 6. Accessibility and autofill read semantics from the text field, not merely the visual text.
+
+## 🧩 Design patterns in play
+
+Compose UI and performance patterns map to recognisable design pattern vocabulary.
+
+| Compose UI mechanic | Pattern | Honesty | How components are linked |
+|---|---|---|---|
+| Lazy layout subcomposition | Virtual List / Flyweight | ✅ | Only visible items are composed; key+contentType drive slot reuse, analogous to RecyclerView's holder pool but at the composition level. |
+| `derivedStateOf` for scroll thresholds | Computed Property / Filter | ✅ | Absorbs high-frequency scroll ticks and emits only semantically meaningful changes to the composable. |
+| `Modifier.offset { }` / `graphicsLayer { }` lambdas | Deferred Evaluation | ✅ | Phase-aware lambdas defer reads to layout or draw, preventing composition from being the invalidated phase for every pixel change. |
+| `Animatable` with coroutines | State Machine + Command | 🟡 | Each animation target is a command; `snapTo`/`animateTo`/`stop` control the state machine; coroutine cancellation provides interruptibility. |
+| `PredictiveBackHandler` progress flow | Observer (cold Flow) | ✅ | Progress events are emitted by the system gesture; the composable observes and drives animation state; cancellation resets the observer. |
+| `enableEdgeToEdge` + `consumeWindowInsets` | Decorator chain with consumption | 🟡 | Each layer applies and then "consumes" its inset, preventing downstream layers from double-applying the same padding. |
+| `WindowSizeClass` branch | Strategy | ✅ | UI selects a layout strategy (single pane, list-detail, supporting pane) based on the current window class without hard-coding device names. |
+| Baseline Profile + Macrobenchmark | Profiling-Guided Optimisation | ✅ | Hot paths are identified by representative user flows and pre-compiled; measurement precedes optimisation. |
+| `DrawWithCache` / `TextMeasurer` | Flyweight + Cache | ✅ | Expensive objects (Path, Brush, text layout) are created once and retained in the modifier node's cache, reused across frames. |
+| `NavigableListDetailPaneScaffold` | Composite + Strategy | 🟡 | Scaffold composes navigation, pane visibility, and size-class-driven layout decisions; pane content is supplied by callers. |
 
 ## 🎤 Senior-level questions
 

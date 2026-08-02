@@ -139,49 +139,15 @@ class VM:ViewModel(){ val repo=Repo(Api()) }
 class AppContainer(app:Application){ val repo by lazy{ Repo(Db.create(app), Api.create()) }; fun vmFactory()=viewModelFactory{ initializer{ VM(repo) } } }
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure startup, generated code, and build tasks; intuition is often wrong.
-- Scope annotations are lifetime contracts, not decorations.
-- Avoid hidden lookup in domain/business classes; prefer constructor injection.
-- Keep runtime parameters explicit with factories or assisted injection.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Manual DI** is mainly about object creation; actually it is about lifetime, error timing, test seams, and startup cost.
-- DI does not require a framework; constructor injection is the core idea.
-- Generated DI does not remove architecture decisions; it makes graph mistakes louder.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Dependencies are explicit | More setup and vocabulary |
-| Tests can replace collaborators | Build/runtime overhead varies |
-| Lifetimes can be reviewed | Wrong scopes leak memory |
-| Errors can move earlier | Generated/runtime graph debugging needed |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| Class has collaborators | Object is a pure value | Direct construction |
-| Tests need fakes | No variation/test seam exists | Plain constructor |
-| Lifetime matters | Tiny leaf graph | Factory function |
-| Modules contribute bindings | Graph is small/manual | AppContainer |
 
 ### Topic-specific advanced notes
 
 - Do not let every class reach into the container; only composition roots should.
 - Activity context must never be stored in an Application-scoped container.
 - Manual factories multiply quickly with many features and assisted/runtime parameters.
-
-### 🔍 How to observe it
-
-- Inspect generated sources such as `Dagger*Component`, `*_Factory`, and Hilt classes.
-- Run Gradle Build Scan to see KSP/KAPT/Hilt aggregation cost.
-- Use Perfetto or Macrobenchmark for Application `onCreate` and first frame.
-- Use LeakCanary for context/scope leaks and unit tests for graph overrides.
 
 ### 📚 References
 
@@ -218,49 +184,15 @@ class Tracker @Inject constructor(val client:Client, val clock:Clock)
 @Component interface AppComponent{ fun tracker():Tracker }
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure startup, generated code, and build tasks; intuition is often wrong.
-- Scope annotations are lifetime contracts, not decorations.
-- Avoid hidden lookup in domain/business classes; prefer constructor injection.
-- Keep runtime parameters explicit with factories or assisted injection.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Dagger 2 internals** is mainly about object creation; actually it is about lifetime, error timing, test seams, and startup cost.
-- DI does not require a framework; constructor injection is the core idea.
-- Generated DI does not remove architecture decisions; it makes graph mistakes louder.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Dependencies are explicit | More setup and vocabulary |
-| Tests can replace collaborators | Build/runtime overhead varies |
-| Lifetimes can be reviewed | Wrong scopes leak memory |
-| Errors can move earlier | Generated/runtime graph debugging needed |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| Class has collaborators | Object is a pure value | Direct construction |
-| Tests need fakes | No variation/test seam exists | Plain constructor |
-| Lifetime matters | Tiny leaf graph | Factory function |
-| Modules contribute bindings | Graph is small/manual | AppContainer |
 
 ### Topic-specific advanced notes
 
 - The graph key is type plus qualifier.
 - Dagger 2 does not use runtime reflection scanning.
 - Compile-time errors are the feature, not a side effect.
-
-### 🔍 How to observe it
-
-- Inspect generated sources such as `Dagger*Component`, `*_Factory`, and Hilt classes.
-- Run Gradle Build Scan to see KSP/KAPT/Hilt aggregation cost.
-- Use Perfetto or Macrobenchmark for Application `onCreate` and first frame.
-- Use LeakCanary for context/scope leaks and unit tests for graph overrides.
 
 ### 📚 References
 
@@ -298,36 +230,9 @@ Components hold Providers; factories call constructors/provider methods; compone
 @Component.Factory interface F{ fun create(@BindsInstance app:Application):C }
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure startup, generated code, and build tasks; intuition is often wrong.
-- Scope annotations are lifetime contracts, not decorations.
-- Avoid hidden lookup in domain/business classes; prefer constructor injection.
-- Keep runtime parameters explicit with factories or assisted injection.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Dagger bindings and generated code** is mainly about object creation; actually it is about lifetime, error timing, test seams, and startup cost.
-- DI does not require a framework; constructor injection is the core idea.
-- Generated DI does not remove architecture decisions; it makes graph mistakes louder.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Dependencies are explicit | More setup and vocabulary |
-| Tests can replace collaborators | Build/runtime overhead varies |
-| Lifetimes can be reviewed | Wrong scopes leak memory |
-| Errors can move earlier | Generated/runtime graph debugging needed |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| Class has collaborators | Object is a pure value | Direct construction |
-| Tests need fakes | No variation/test seam exists | Plain constructor |
-| Lifetime matters | Tiny leaf graph | Factory function |
-| Modules contribute bindings | Graph is small/manual | AppContainer |
 
 ### Topic-specific advanced notes
 
@@ -335,12 +240,64 @@ Components hold Providers; factories call constructors/provider methods; compone
 - `@Provides` belongs around third-party builders or values needing logic.
 - Field injection is mainly for framework-created Android classes.
 
-### 🔍 How to observe it
+### 🔬 One binding resolved end to end
 
-- Inspect generated sources such as `Dagger*Component`, `*_Factory`, and Hilt classes.
-- Run Gradle Build Scan to see KSP/KAPT/Hilt aggregation cost.
-- Use Perfetto or Macrobenchmark for Application `onCreate` and first frame.
-- Use LeakCanary for context/scope leaks and unit tests for graph overrides.
+```kotlin
+// 1. Kotlin source — you write this
+interface AnalyticsLogger
+class FirebaseAnalyticsLogger @Inject constructor(
+    private val context: Application   // bound via @BindsInstance
+) : AnalyticsLogger
+
+@Module
+@InstallIn(SingletonComponent::class)
+interface AnalyticsModule {
+    @Binds  // abstract — no body, zero overhead vs @Provides
+    fun bindLogger(impl: FirebaseAnalyticsLogger): AnalyticsLogger
+}
+```
+
+Dagger (via KSP) resolves `AnalyticsLogger` → `FirebaseAnalyticsLogger` and generates:
+
+```java
+// 2. Generated: FirebaseAnalyticsLogger_Factory.java (conceptual)
+public final class FirebaseAnalyticsLogger_Factory
+        implements Factory<FirebaseAnalyticsLogger> {
+    private final Provider<Application> contextProvider;
+
+    public FirebaseAnalyticsLogger_Factory(Provider<Application> ctx) {
+        this.contextProvider = ctx;
+    }
+
+    @Override public FirebaseAnalyticsLogger get() {
+        return new FirebaseAnalyticsLogger(contextProvider.get());
+    }
+}
+
+// 3. Generated: DaggerSingletonComponent.java (conceptual — scope matters here)
+final class DaggerSingletonComponent implements SingletonComponent {
+    // DoubleCheck wraps the factory because @Singleton is on the component
+    private Provider<FirebaseAnalyticsLogger> firebaseAnalyticsLoggerProvider;
+    // DoubleCheck.provider() stores instance on first get() call and returns
+    // the cached reference on every subsequent call — one instance per
+    // component instance, not one global forever.
+    private Provider<AnalyticsLogger> analyticsLoggerProvider;
+
+    private void initialize(Application app) {
+        this.firebaseAnalyticsLoggerProvider = DoubleCheck.provider(
+            FirebaseAnalyticsLogger_Factory.create(
+                InstanceFactory.create(app)));
+        // @Binds is zero-cost at runtime: the binding IS the impl provider
+        this.analyticsLoggerProvider = firebaseAnalyticsLoggerProvider;
+    }
+
+    @Override public AnalyticsLogger analyticsLogger() {
+        return analyticsLoggerProvider.get();  // cached after first call
+    }
+}
+```
+
+`DoubleCheck` implements double-checked locking: the first `get()` call constructs the instance and stores it in a `volatile` field; every subsequent call reads from that field directly. Scope = one instance **per component instance**: if you create two `SingletonComponent`s you get two instances (which is why Hilt controls component lifecycle).
 
 ### 📚 References
 
@@ -377,49 +334,15 @@ Scoped providers are memoized, conceptually like DoubleCheck; unscoped bindings 
 @CheckoutScope class CheckoutDraft @Inject constructor()
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure startup, generated code, and build tasks; intuition is often wrong.
-- Scope annotations are lifetime contracts, not decorations.
-- Avoid hidden lookup in domain/business classes; prefer constructor injection.
-- Keep runtime parameters explicit with factories or assisted injection.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Scopes** is mainly about object creation; actually it is about lifetime, error timing, test seams, and startup cost.
-- DI does not require a framework; constructor injection is the core idea.
-- Generated DI does not remove architecture decisions; it makes graph mistakes louder.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Dependencies are explicit | More setup and vocabulary |
-| Tests can replace collaborators | Build/runtime overhead varies |
-| Lifetimes can be reviewed | Wrong scopes leak memory |
-| Errors can move earlier | Generated/runtime graph debugging needed |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| Class has collaborators | Object is a pure value | Direct construction |
-| Tests need fakes | No variation/test seam exists | Plain constructor |
-| Lifetime matters | Tiny leaf graph | Factory function |
-| Modules contribute bindings | Graph is small/manual | AppContainer |
 
 ### Topic-specific advanced notes
 
 - `@Singleton` in Dagger/Hilt means one per SingletonComponent instance.
 - Scope for correctness first; performance second and only after measurement.
 - Never app-scope objects holding Activity, Fragment, or View.
-
-### 🔍 How to observe it
-
-- Inspect generated sources such as `Dagger*Component`, `*_Factory`, and Hilt classes.
-- Run Gradle Build Scan to see KSP/KAPT/Hilt aggregation cost.
-- Use Perfetto or Macrobenchmark for Application `onCreate` and first frame.
-- Use LeakCanary for context/scope leaks and unit tests for graph overrides.
 
 ### 📚 References
 
@@ -456,49 +379,15 @@ class Repo @Inject constructor(val dispatcher:CoroutineDispatcher)
 class Repo @Inject constructor(@IoDispatcher val dispatcher:CoroutineDispatcher, val plugins:Set<@JvmSuppressWildcards Plugin>)
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure startup, generated code, and build tasks; intuition is often wrong.
-- Scope annotations are lifetime contracts, not decorations.
-- Avoid hidden lookup in domain/business classes; prefer constructor injection.
-- Keep runtime parameters explicit with factories or assisted injection.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Providers qualifiers multibindings assisted injection** is mainly about object creation; actually it is about lifetime, error timing, test seams, and startup cost.
-- DI does not require a framework; constructor injection is the core idea.
-- Generated DI does not remove architecture decisions; it makes graph mistakes louder.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Dependencies are explicit | More setup and vocabulary |
-| Tests can replace collaborators | Build/runtime overhead varies |
-| Lifetimes can be reviewed | Wrong scopes leak memory |
-| Errors can move earlier | Generated/runtime graph debugging needed |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| Class has collaborators | Object is a pure value | Direct construction |
-| Tests need fakes | No variation/test seam exists | Plain constructor |
-| Lifetime matters | Tiny leaf graph | Factory function |
-| Modules contribute bindings | Graph is small/manual | AppContainer |
 
 ### Topic-specific advanced notes
 
 - Use custom qualifiers over stringly `@Named` for important app policy.
 - Multibindings are killer for ViewModel factories, plugin registries, worker factories, and navigation contributions.
 - Assisted injection is for runtime parameters like IDs, not for dependencies you forgot to bind.
-
-### 🔍 How to observe it
-
-- Inspect generated sources such as `Dagger*Component`, `*_Factory`, and Hilt classes.
-- Run Gradle Build Scan to see KSP/KAPT/Hilt aggregation cost.
-- Use Perfetto or Macrobenchmark for Application `onCreate` and first frame.
-- Use LeakCanary for context/scope leaks and unit tests for graph overrides.
 
 ### 📚 References
 
@@ -535,36 +424,9 @@ interface Api; class Repo @Inject constructor(api:Api) // missing binding
 @Module @InstallIn(SingletonComponent::class) interface B{ @Binds fun api(impl:RetrofitApi):Api }
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure startup, generated code, and build tasks; intuition is often wrong.
-- Scope annotations are lifetime contracts, not decorations.
-- Avoid hidden lookup in domain/business classes; prefer constructor injection.
-- Keep runtime parameters explicit with factories or assisted injection.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Dagger errors and build cost** is mainly about object creation; actually it is about lifetime, error timing, test seams, and startup cost.
-- DI does not require a framework; constructor injection is the core idea.
-- Generated DI does not remove architecture decisions; it makes graph mistakes louder.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Dependencies are explicit | More setup and vocabulary |
-| Tests can replace collaborators | Build/runtime overhead varies |
-| Lifetimes can be reviewed | Wrong scopes leak memory |
-| Errors can move earlier | Generated/runtime graph debugging needed |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| Class has collaborators | Object is a pure value | Direct construction |
-| Tests need fakes | No variation/test seam exists | Plain constructor |
-| Lifetime matters | Tiny leaf graph | Factory function |
-| Modules contribute bindings | Graph is small/manual | AppContainer |
 
 ### Topic-specific advanced notes
 
@@ -572,12 +434,30 @@ interface Api; class Repo @Inject constructor(api:Api) // missing binding
 - Use `hilt { enableAggregatingTask = true }` where documented.
 - Options like `dagger.fastInit` and experimental error messages must be verified against current Dagger docs and measured.
 
-### 🔍 How to observe it
+### 🔬 One real error decoded
 
-- Inspect generated sources such as `Dagger*Component`, `*_Factory`, and Hilt classes.
-- Run Gradle Build Scan to see KSP/KAPT/Hilt aggregation cost.
-- Use Perfetto or Macrobenchmark for Application `onCreate` and first frame.
-- Use LeakCanary for context/scope leaks and unit tests for graph overrides.
+```
+error: [Dagger/MissingBinding] com.example.Api cannot be provided
+       without an @Provides-annotated method.
+
+com.example.Api is injected at
+    com.example.Repo(api)
+com.example.Repo is injected at
+    com.example.HomeViewModel(repo)
+com.example.HomeViewModel is provided at
+    com.example.AppComponent.homeViewModel()
+```
+
+Reading bottom-up, one line at a time:
+
+| Line | What it says | Cause | Fix |
+|---|---|---|---|
+| `AppComponent.homeViewModel()` | Entry-point the graph tried to satisfy | `HomeViewModel` is requested here | — |
+| `HomeViewModel(repo)` | `HomeViewModel` needs a `Repo` | `Repo` is constructor-injected | — |
+| `Repo(api)` | `Repo` needs an `Api` | `Api` has no `@Inject` constructor | — |
+| `Api cannot be provided` | **Root cause**: no binding for `Api` | It is an interface; Dagger can't construct it | Add `@Binds fun api(impl: RetrofitApi): Api` in a `@Module` installed in the right component |
+
+The error always ends at the **missing key** — the type Dagger has no factory for. Every line above it is the dependency chain that needed it. Adding the binding (or an `@Inject` constructor on a concrete class) resolves all lines at once.
 
 ### 📚 References
 
@@ -616,36 +496,9 @@ class Worker(...){ val repo=Global.repo }
 @HiltWorker class W @AssistedInject constructor(@Assisted ctx:Context,@Assisted p:WorkerParameters, repo:Repo):CoroutineWorker(ctx,p)
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure startup, generated code, and build tasks; intuition is often wrong.
-- Scope annotations are lifetime contracts, not decorations.
-- Avoid hidden lookup in domain/business classes; prefer constructor injection.
-- Keep runtime parameters explicit with factories or assisted injection.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Hilt** is mainly about object creation; actually it is about lifetime, error timing, test seams, and startup cost.
-- DI does not require a framework; constructor injection is the core idea.
-- Generated DI does not remove architecture decisions; it makes graph mistakes louder.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Dependencies are explicit | More setup and vocabulary |
-| Tests can replace collaborators | Build/runtime overhead varies |
-| Lifetimes can be reviewed | Wrong scopes leak memory |
-| Errors can move earlier | Generated/runtime graph debugging needed |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| Class has collaborators | Object is a pure value | Direct construction |
-| Tests need fakes | No variation/test seam exists | Plain constructor |
-| Lifetime matters | Tiny leaf graph | Factory function |
-| Modules contribute bindings | Graph is small/manual | AppContainer |
 
 ### Topic-specific advanced notes
 
@@ -653,13 +506,6 @@ class Worker(...){ val repo=Global.repo }
 - Multi-module Hilt modules should live near their implementation but install into the lifetime they need.
 - `@EntryPoint` is an escape hatch for non-Hilt classes, not a general service locator.
 - `@HiltWorker` requires the `Application` to implement `Configuration.Provider` and remove the default WorkManager initializer from the manifest so WorkManager picks up the Hilt-provided `WorkerFactory`.
-
-### 🔍 How to observe it
-
-- Inspect generated sources such as `Dagger*Component`, `*_Factory`, and Hilt classes.
-- Run Gradle Build Scan to see KSP/KAPT/Hilt aggregation cost.
-- Use Perfetto or Macrobenchmark for Application `onCreate` and first frame.
-- Use LeakCanary for context/scope leaks and unit tests for graph overrides.
 
 ### 📚 References
 
@@ -697,49 +543,15 @@ class UseCase{ val repo:Repo by inject() }
 val m = module { single<Repo>{ RealRepo(get()) }; factory{ UseCase(get()) }; viewModel{ VM(get()) } }
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure startup, generated code, and build tasks; intuition is often wrong.
-- Scope annotations are lifetime contracts, not decorations.
-- Avoid hidden lookup in domain/business classes; prefer constructor injection.
-- Keep runtime parameters explicit with factories or assisted injection.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Koin** is mainly about object creation; actually it is about lifetime, error timing, test seams, and startup cost.
-- DI does not require a framework; constructor injection is the core idea.
-- Generated DI does not remove architecture decisions; it makes graph mistakes louder.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Dependencies are explicit | More setup and vocabulary |
-| Tests can replace collaborators | Build/runtime overhead varies |
-| Lifetimes can be reviewed | Wrong scopes leak memory |
-| Errors can move earlier | Generated/runtime graph debugging needed |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| Class has collaborators | Object is a pure value | Direct construction |
-| Tests need fakes | No variation/test seam exists | Plain constructor |
-| Lifetime matters | Tiny leaf graph | Factory function |
-| Modules contribute bindings | Graph is small/manual | AppContainer |
 
 ### Topic-specific advanced notes
 
 - Prefer constructor injection for app classes even when Koin creates them.
 - Run `verify()` or annotation compiler checks in CI.
 - Koin Compose offers `koinInject()`, `koinViewModel()`, and Navigation 3 integration packages.
-
-### 🔍 How to observe it
-
-- Inspect generated sources such as `Dagger*Component`, `*_Factory`, and Hilt classes.
-- Run Gradle Build Scan to see KSP/KAPT/Hilt aggregation cost.
-- Use Perfetto or Macrobenchmark for Application `onCreate` and first frame.
-- Use LeakCanary for context/scope leaks and unit tests for graph overrides.
 
 ### 📚 References
 
@@ -777,49 +589,15 @@ plugins { id("trendy.di") } // no compatibility check
 fun createFormatter(clock:Clock, locale:Locale)=InvoiceFormatter(clock, locale)
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure startup, generated code, and build tasks; intuition is often wrong.
-- Scope annotations are lifetime contracts, not decorations.
-- Avoid hidden lookup in domain/business classes; prefer constructor injection.
-- Keep runtime parameters explicit with factories or assisted injection.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Other options** is mainly about object creation; actually it is about lifetime, error timing, test seams, and startup cost.
-- DI does not require a framework; constructor injection is the core idea.
-- Generated DI does not remove architecture decisions; it makes graph mistakes louder.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Dependencies are explicit | More setup and vocabulary |
-| Tests can replace collaborators | Build/runtime overhead varies |
-| Lifetimes can be reviewed | Wrong scopes leak memory |
-| Errors can move earlier | Generated/runtime graph debugging needed |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| Class has collaborators | Object is a pure value | Direct construction |
-| Tests need fakes | No variation/test seam exists | Plain constructor |
-| Lifetime matters | Tiny leaf graph | Factory function |
-| Modules contribute bindings | Graph is small/manual | AppContainer |
 
 ### Topic-specific advanced notes
 
 - kotlin-inject is KSP/KMP-friendly but does not give Hilt's Android hierarchy.
 - Official Square Anvil is legacy/maintenance for K1; Anvil-KSP forks are migration bets.
 - Plain factory functions remain the best choice for small leaf graphs.
-
-### 🔍 How to observe it
-
-- Inspect generated sources such as `Dagger*Component`, `*_Factory`, and Hilt classes.
-- Run Gradle Build Scan to see KSP/KAPT/Hilt aggregation cost.
-- Use Perfetto or Macrobenchmark for Application `onCreate` and first frame.
-- Use LeakCanary for context/scope leaks and unit tests for graph overrides.
 
 ### 📚 References
 
@@ -857,49 +635,15 @@ withContext(Dispatchers.IO){ }; val t=System.currentTimeMillis()
 class Exporter @Inject constructor(@IoDispatcher val io:CoroutineDispatcher, val clock:Clock, @ApplicationContext val app:Context)
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure startup, generated code, and build tasks; intuition is often wrong.
-- Scope annotations are lifetime contracts, not decorations.
-- Avoid hidden lookup in domain/business classes; prefer constructor injection.
-- Keep runtime parameters explicit with factories or assisted injection.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Cross-cutting concerns** is mainly about object creation; actually it is about lifetime, error timing, test seams, and startup cost.
-- DI does not require a framework; constructor injection is the core idea.
-- Generated DI does not remove architecture decisions; it makes graph mistakes louder.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Dependencies are explicit | More setup and vocabulary |
-| Tests can replace collaborators | Build/runtime overhead varies |
-| Lifetimes can be reviewed | Wrong scopes leak memory |
-| Errors can move earlier | Generated/runtime graph debugging needed |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| Class has collaborators | Object is a pure value | Direct construction |
-| Tests need fakes | No variation/test seam exists | Plain constructor |
-| Lifetime matters | Tiny leaf graph | Factory function |
-| Modules contribute bindings | Graph is small/manual | AppContainer |
 
 ### Topic-specific advanced notes
 
 - Wrong context qualifier is a leak risk, not style.
 - Feature flags should be observable and testable, not ambient static booleans.
 - Provider can defer circular-ish edges, but true cycles usually need ownership redesign.
-
-### 🔍 How to observe it
-
-- Inspect generated sources such as `Dagger*Component`, `*_Factory`, and Hilt classes.
-- Run Gradle Build Scan to see KSP/KAPT/Hilt aggregation cost.
-- Use Perfetto or Macrobenchmark for Application `onCreate` and first frame.
-- Use LeakCanary for context/scope leaks and unit tests for graph overrides.
 
 ### 📚 References
 
@@ -936,49 +680,15 @@ override fun onCreate(){ component.analytics().start(); component.ml().load() }
 class VM @Inject constructor(val analytics:Lazy<Analytics>, val model:Provider<Model>)
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure startup, generated code, and build tasks; intuition is often wrong.
-- Scope annotations are lifetime contracts, not decorations.
-- Avoid hidden lookup in domain/business classes; prefer constructor injection.
-- Keep runtime parameters explicit with factories or assisted injection.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Cost and performance** is mainly about object creation; actually it is about lifetime, error timing, test seams, and startup cost.
-- DI does not require a framework; constructor injection is the core idea.
-- Generated DI does not remove architecture decisions; it makes graph mistakes louder.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Dependencies are explicit | More setup and vocabulary |
-| Tests can replace collaborators | Build/runtime overhead varies |
-| Lifetimes can be reviewed | Wrong scopes leak memory |
-| Errors can move earlier | Generated/runtime graph debugging needed |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| Class has collaborators | Object is a pure value | Direct construction |
-| Tests need fakes | No variation/test seam exists | Plain constructor |
-| Lifetime matters | Tiny leaf graph | Factory function |
-| Modules contribute bindings | Graph is small/manual | AppContainer |
 
 ### Topic-specific advanced notes
 
 - Generated-class count matters less than code on the startup path, but both are measurable.
 - Prefer Lazy/Provider for expensive non-first-frame objects, then warm deliberately.
 - R8 keep rules should be minimal; broad rules increase APK/method cost.
-
-### 🔍 How to observe it
-
-- Inspect generated sources such as `Dagger*Component`, `*_Factory`, and Hilt classes.
-- Run Gradle Build Scan to see KSP/KAPT/Hilt aggregation cost.
-- Use Perfetto or Macrobenchmark for Application `onCreate` and first frame.
-- Use LeakCanary for context/scope leaks and unit tests for graph overrides.
 
 ### 📚 References
 
@@ -1016,49 +726,15 @@ Dagger→Hilt maps components/modules to Hilt components. Koin→Hilt replaces r
 class LegacyPaymentsAdapter @Inject constructor(val legacy:LegacyLocator):PaymentsGateway { override suspend fun pay(r:Req)=legacy.gateway().pay(r) }
 ```
 
-### ⚠️ Caveats & gotchas
-
-- Measure startup, generated code, and build tasks; intuition is often wrong.
-- Scope annotations are lifetime contracts, not decorations.
-- Avoid hidden lookup in domain/business classes; prefer constructor injection.
-- Keep runtime parameters explicit with factories or assisted injection.
-
 ### 🧠 Misconceptions
 
 - Everyone believes **Migration playbooks** is mainly about object creation; actually it is about lifetime, error timing, test seams, and startup cost.
-- DI does not require a framework; constructor injection is the core idea.
-- Generated DI does not remove architecture decisions; it makes graph mistakes louder.
-
-### ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Dependencies are explicit | More setup and vocabulary |
-| Tests can replace collaborators | Build/runtime overhead varies |
-| Lifetimes can be reviewed | Wrong scopes leak memory |
-| Errors can move earlier | Generated/runtime graph debugging needed |
-
-### 🎯 When to use / when to avoid
-
-| Use when | Avoid when | Use something else instead |
-|---|---|---|
-| Class has collaborators | Object is a pure value | Direct construction |
-| Tests need fakes | No variation/test seam exists | Plain constructor |
-| Lifetime matters | Tiny leaf graph | Factory function |
-| Modules contribute bindings | Graph is small/manual | AppContainer |
 
 ### Topic-specific advanced notes
 
 - Dagger → Hilt: migrate one entry point/module slice at a time.
 - Koin → Hilt: remove hidden lookup first; then convert bindings.
 - Sometimes the correct answer is not migrating; isolate the legacy graph and improve tests.
-
-### 🔍 How to observe it
-
-- Inspect generated sources such as `Dagger*Component`, `*_Factory`, and Hilt classes.
-- Run Gradle Build Scan to see KSP/KAPT/Hilt aggregation cost.
-- Use Perfetto or Macrobenchmark for Application `onCreate` and first frame.
-- Use LeakCanary for context/scope leaks and unit tests for graph overrides.
 
 ### 📚 References
 
