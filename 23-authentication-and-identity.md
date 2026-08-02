@@ -1073,7 +1073,6 @@ PKCE substitutes a **per-authorization** secret for the missing **per-client** s
 The asymmetry is the whole trick: the hash goes out through the untrusted channel, the preimage goes out through the trusted one.
 
 ### 4 · 🏗️ How it works internally
-
 ```mermaid
 sequenceDiagram
     participant App
@@ -1632,7 +1631,6 @@ OkHttp's `Authenticator` exists as a distinct hook from `Interceptor` because re
 That non-suspending signature is the awkward part of the design, and pretending otherwise produces broken sample code. `authenticate` is invoked on OkHttp's own I/O thread, synchronously, and it is *expected* to block — it is already off the main thread by construction. So bridging to suspending refresh code with `runBlocking` here is correct, and is one of the few places in an Android codebase where that is true.
 
 ### 4 · 🏗️ How it works internally
-
 ```mermaid
 sequenceDiagram
     participant A as Request A
@@ -1828,7 +1826,6 @@ The ordering constraints are real:
 | Emit signed-out | Last | The UI must not navigate before state is consistent |
 
 ### 4 · 🏗️ How it works internally
-
 ```mermaid
 sequenceDiagram
     participant UI
@@ -2178,7 +2175,6 @@ Each is a deliberately narrow answer:
 - **Block Store** solves a different problem entirely: carrying a session to a *new device* during setup, so the user does not re-authenticate on a phone they just restored.
 
 ### 4 · 🏗️ How it works internally
-
 **Firebase Auth token flow.** `FirebaseUser.getIdToken(forceRefresh)` returns a short-lived (≈1 hour) ID token; the SDK refreshes it transparently. Your backend verifies it with the Firebase Admin SDK — same discipline as [Sign in with Google](#sign-in-with-google): the client's claim that it is signed in means nothing until the server checks the signature. **Custom tokens** invert the direction: your existing backend mints a token that the client exchanges via `signInWithCustomToken`, letting you keep your own user database while using Firebase's client SDKs. **Account linking** attaches a second provider credential to the same UID, which is what stops "I signed in with Google and lost my email account".
 
 **SMS Retriever.** The message must contain your app's 11-character hash string, computed from package name + signing certificate — which means ✅ **the hash differs between debug, upload and Play App Signing keys**, exactly like [SHA fingerprints](#sign-in-with-google), and produces the same "works in debug, silent in production" failure. The flow: start the client, receive the code via a broadcast, extract it, verify server-side.
@@ -2369,7 +2365,6 @@ Four mechanisms, four distinct threat models:
 Managed configuration is a *push* channel rather than a login screen because the whole point is that the employee never configures anything. Certificate auth is stronger than a bearer token for one structural reason: a bearer token is a string that works wherever it is copied, while a private key generated in hardware cannot be copied at all. Step-up exists because session length and operation risk are independent axes — an hour-old session is fine for reading a balance and not fine for moving money.
 
 ### 4 · 🏗️ How it works internally
-
 **Managed configuration.** The EMM pushes a bundle; you read it via `RestrictionsManager.getApplicationRestrictions()` and re-read it on `ACTION_APPLICATION_RESTRICTIONS_CHANGED`, since IT can change it at any time. Declare the keys in `res/xml/app_restrictions.xml` so the EMM console can render a form.
 
 **mTLS.** `KeyChain.choosePrivateKeyAlias` shows the system chooser (or, on a managed device, is silently pre-granted by the DPC). You then build an `X509KeyManager` backed by `KeyChain.getPrivateKey` / `getCertificateChain` and hand it to OkHttp's `sslSocketFactory`. Crucially, the private key never leaves the keystore — signing happens inside it.
@@ -2725,7 +2720,7 @@ interface BiometricGate {
 ### 11 · 📚 References
 - MockWebServer: <https://github.com/square/okhttp/tree/master/mockwebserver>
 - Testing on Android: <https://developer.android.com/training/testing>
-- Related: [21 · Testing Strategy](21-testing-strategy.md) · [12 · Networking, Serialization & Images](12-networking-serialization-images.md)
+- Related: [17 · Testing](17-testing.md) · [12 · Networking, Serialization & Images](12-networking-serialization-images.md)
 
 ---
 
@@ -2878,7 +2873,7 @@ Logging the **last eight characters** of the signing fingerprint is the trick th
 - Digital Asset Links: <https://developers.google.com/digital-asset-links/v1/getting-started>
 - `BiometricManager` status codes: <https://developer.android.com/reference/androidx/biometric/BiometricManager>
 - Verifying Google ID tokens: <https://developers.google.com/identity/gsi/web/guides/verify-google-id-token>
-- Related: [21 · Testing Strategy](21-testing-strategy.md) · [25 · Release Engineering](25-release-engineering-and-play.md)
+- Related: [17 · Testing](17-testing.md) · [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md)
 
 ---
 

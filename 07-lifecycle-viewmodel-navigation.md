@@ -302,10 +302,11 @@ fun LocationManager.locationFlow(): Flow<Location> = callbackFlow {
 ### 10 · 🔍 How to observe it
 ```kotlin
 // Make subscribe/unsubscribe visible before and after the migration.
-viewModel.locationFlow
-    .onStart { Log.d("Collect", "subscribe @${SystemClock.uptimeMillis()}") }
-    .onCompletion { cause -> Log.d("Collect", "unsubscribe cause=$cause") }
-    .collect { … }
+suspend fun <T> Flow<T>.collectWithSubscriptionLogging() {
+    onStart { Log.d("Collect", "subscribe @${SystemClock.uptimeMillis()}") }
+        .onCompletion { cause -> Log.d("Collect", "unsubscribe cause=$cause") }
+        .collect { value -> Log.d("Collect", "value=$value") }
+}
 ```
 
 ```bash
@@ -407,7 +408,7 @@ For production adaptive layouts prefer the window-size-class / `currentWindowAda
 | "Android saves the ViewModel across rotation" | Nothing is saved. The `ViewModelStore` reference is handed from the dying Activity to its replacement through `ActivityThread` inside the same process. |
 | "`onConfigurationChanged` gives me what changed" | It gives you the complete new `Configuration`. Diffing is your job (`Configuration.diff()` / `updateFrom`). |
 | "`configChanges` is a performance optimisation" | You trade one Activity recreation for owning re-layout correctness on every axis, forever. It is almost always a net loss. |
-| "Locking orientation avoids the whole problem" | Not at targetSdk 36 on large screens, and never for font scale, locale or dark mode. |
+| "Locking orientation avoids the whole problem" | The request is ignored by default at targetSdk 36 on large screens and is never relevant to font scale, locale or dark mode. |
 
 ### 8 · ✅❌ Pros & cons
 | Aspect | ✅ Pro | ❌ Cost |
@@ -491,7 +492,7 @@ The parallel path — Loaders (`LoaderManager`, `AsyncTaskLoader`) — did solve
 7. `isChangingConfigurations()` is `true` for this window, so `onDestroy` skips `viewModelStore.clear()` and `onCleared()` is **not** called.
 
 **Process kill (LMKD, or `adb shell am kill`):**
-1. `SIGKILL`. No `onPause`, no `onStop`, no `onDestroy` — the process is simply gone.
+1. `SIGKILL` delivers no new lifecycle callback. A background Activity normally already received `onPause`/`onStop` and saved state; the kill itself does **not** call `onDestroy`.
 2. The `ViewModelStore` was heap memory in that process. It no longer exists.
 3. What survives is the `Bundle` from the last `onSaveInstanceState`, held in the `ActivityRecord` inside `system_server`.
 4. The user returns; a new process is forked and a new Activity is created with that `Bundle` passed to `onCreate`.
@@ -596,7 +597,7 @@ fun OrderDetailRoute() {
 ### 10 · 🔍 How to observe it
 ```kotlin
 // Identity tracing answers "same instance or new instance?" in one line of logcat.
-class OrderDetailViewModel(…) : ViewModel() {
+class TracedOrderDetailViewModel : ViewModel() {
     init { Log.d("VM", "created ${System.identityHashCode(this)}") }
     override fun onCleared() { Log.d("VM", "cleared ${System.identityHashCode(this)}") }
 }
@@ -688,7 +689,7 @@ class SearchViewModel(
 }
 
 @Composable
-fun SearchScreen(viewModel: SearchViewModel = viewModel()) {
+fun SearchScreen(viewModel: SearchViewModel) {
     val query by viewModel.query.collectAsStateWithLifecycle()
     // NOT `var query by remember { mutableStateOf("") }` — that survives
     // neither rotation nor process death, and the bug only shows up on the
@@ -710,7 +711,7 @@ adb shell am kill com.example.app
 
 ### 6 · ⚠️ Caveats & gotchas
 - **There is no safe per-screen byte ceiling.** The whole saved-state tree — every Fragment, nav entry and `rememberSaveable` value — contributes to a Binder transaction that shares the process's fixed ~1 MB buffer with other in-flight transactions. Keep it small and measure representative worst cases.
-- **Only `Bundle`-compatible values.** Primitives, `String`, arrays, `Parcelable`, `Serializable`, `Binder`. A `@Serializable` kotlinx class is **not** automatically `Bundle`-safe; it needs `@Parcelize`, a manual conversion, or a JSON string.
+- **Only saved-state-compatible values when assigned directly.** Primitives, `String`, arrays, `Parcelable`, `Serializable`, `Binder`. A kotlinx `@Serializable` class is **not** automatically safe for `handle[key] = value`; use `@Parcelize`, an explicit conversion, or the serialization-aware saved-state APIs.
 - **No defensive copy.** `savedState["filters"] = mutableListOf(...)` stores the reference; mutating that list later changes what gets saved, with no signal.
 - **Default args and restored state share one namespace.** A nav argument named `query` and a saved key named `query` collide; after a restore the saved value wins, which is usually right but is never obvious.
 - **`adb shell am force-stop` is the wrong tool.** It behaves like the user pressing "Force stop": it clears the task's saved state and puts the app into the stopped state. Only `am kill` simulates LMKD.
@@ -732,9 +733,9 @@ adb shell am kill com.example.app
 ### 8 · ✅❌ Pros & cons
 | Aspect | ✅ Pro | ❌ Cost |
 |---|---|---|
-| `SavedStateHandle` in the ViewModel | One state holder, no `Bundle` plumbing at call sites; guaranteed populated before the constructor body | Adds `Bundle`-type constraints to a class that is otherwise pure Kotlin |
+| `SavedStateHandle` in the ViewModel | One state holder, no `Bundle` plumbing at call sites; populated before the constructor body on the normal factory path | Adds saved-state type constraints to a class that is otherwise pure Kotlin |
 | `getStateFlow(key, default)` | Observable and saved in one declaration | Every emission is a map write; the whole map is re-parcelled at save time |
-| `rememberSaveable` | Restores Compose-local state with no ViewModel | A custom `Saver` per non-trivial type; silently no-ops if the key is unstable across recompositions |
+| `rememberSaveable` | Restores Compose-local state with no ViewModel | A custom `Saver` per non-trivial type; an unstable identity or key resets or mis-associates state |
 | Provider-based save | Nothing is copied until the system asks | Your provider runs on the main thread inside `onSaveInstanceState` — expensive serialization there is jank at exactly the wrong moment |
 | Bundle over Binder | Survives the process without any app-managed disk I/O or schema | Shared ~1 MB Binder buffer, no fixed safe per-state threshold, `TransactionTooLargeException`, and no versioning story |
 
@@ -752,15 +753,17 @@ adb shell am kill com.example.app
 ```kotlin
 // Measure the Bundle payload as a useful warning signal. Binder adds other
 // transaction overhead, and its process-wide buffer is shared.
-override fun onSaveInstanceState(outState: Bundle) {
-    super.onSaveInstanceState(outState)
-    if (BuildConfig.DEBUG) {
-        val parcel = Parcel.obtain()
-        try {
-            parcel.writeBundle(outState)
-            Log.d("SavedState", "instance state = ${parcel.dataSize()} bytes")
-        } finally {
-            parcel.recycle()
+class DebugSavedStateActivity : ComponentActivity() {
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (BuildConfig.DEBUG) {
+            val parcel = Parcel.obtain()
+            try {
+                parcel.writeBundle(outState)
+                Log.d("SavedState", "instance state = ${parcel.dataSize()} bytes")
+            } finally {
+                parcel.recycle()
+            }
         }
     }
 }
@@ -815,7 +818,7 @@ In 2017 the standard "observable value" for Android was a hand-rolled listener l
 ### 5 · Example
 ```kotlin
 // ❌ postValue on a progress stream: intermediate values are silently dropped.
-class UploadViewModel : ViewModel() {
+class PostValueUploadViewModel : ViewModel() {
     private val _progress = MutableLiveData<Int>()
     val progress: LiveData<Int> = _progress
 
@@ -834,7 +837,7 @@ class UploadViewModel : ViewModel() {
 }
 
 // ✅ Choose the semantics explicitly instead of inheriting them.
-class UploadViewModel : ViewModel() {
+class FlowUploadViewModel : ViewModel() {
 
     // Latest-state-wins, and honest about it. Assignment is thread-safe;
     // StateFlow conflates by equals(), which is the same trade-off made visible.
@@ -875,7 +878,7 @@ class UploadViewModel : ViewModel() {
 |---|---|
 | "`LiveData` is deprecated" | It is not. It is in maintenance and the documentation recommends Flow for Kotlin. Existing `LiveData` code is not a bug. |
 | "`LiveData` is thread-safe" | `postValue` may be called from any thread and `setValue` may not. Neither protects the *value* itself — a mutable object inside is as unsafe as anywhere else. |
-| "`SingleLiveEvent` solves the event problem" | It solves it for exactly one observer. Model one-off effects as a `Channel`/`SharedFlow` consumed once, or as state with an explicit "consumed" transition. |
+| "`SingleLiveEvent` solves the event problem" | It solves it for exactly one observer. Model one-off effects as a single-consumer `Channel`, or as state with an explicit "consumed" transition. |
 | "`LiveData` prevents all leaks" | Only `observe(owner, …)` does. `observeForever` is a leak by construction unless you remove it. |
 | "`StateFlow` is a drop-in replacement" | It requires an initial value, conflates by `equals()`, and has **no** lifecycle awareness of its own — you must pair it with `collectAsStateWithLifecycle`/`repeatOnLifecycle`. |
 | "`Transformations.map` runs eagerly" | Nothing runs until the *result* has an active observer. That laziness is what makes long transformation chains free when the screen is hidden. |
@@ -896,7 +899,7 @@ class UploadViewModel : ViewModel() {
 |---|---|---|
 | New Kotlin ViewModel exposing screen state | `StateFlow` + `collectAsStateWithLifecycle` | The consumer is Java or XML data binding → `LiveData`, or `asLiveData()` at the boundary |
 | Existing large `LiveData` codebase | Leave it; convert at the boundary as screens are touched | A screen already migrating to Compose → convert that screen's flows |
-| Progress, audit, or every-value streams | `SharedFlow` with an explicit buffer/overflow policy | Latest value only → `StateFlow` |
+| Progress, audit, or every-value streams | Choose explicitly: `StateFlow` for latest progress, a bounded `Channel` for one consumer, durable storage for audit | Broadcast only to active collectors → `SharedFlow` with explicit replay/buffer policy |
 | One-off effects (navigate, snackbar, toast) | A `Channel` consumed once, or state with an explicit consumed flag | Never `SingleLiveEvent` — it breaks with a second observer |
 | Sharing a value with a Java module | `LiveData`, or `StateFlow.asLiveData()` | Everything is Kotlin → skip the bridge |
 | Domain/data layer, or KMP shared code | `Flow` | Never `LiveData` — it is an Android-only artifact |
@@ -940,11 +943,11 @@ Nav2 was designed for Fragments and retro-fitted onto Compose. Its back stack li
 - **Testing requires the framework.** Asserting on navigation meant instantiating a `NavController` and a host.
 
 ### 3 · Why it was designed this way
-The premise is Compose's own: **state in, UI out**. If the back stack is a `SnapshotStateList<NavKey>` that *you* own, then `navigate` is `list.add`, `pop` is `list.removeLastOrNull`, "replace the flow" is `list.subList(…).clear()` plus adds, and a unit test is a list assertion with no Android dependency at all.
+The premise is Compose's own: **state in, UI out**. If the back stack is a `SnapshotStateList<T>` that *you* own, then `navigate` is `list.add`, `pop` is `list.removeLastOrNull`, "replace the flow" is `list.subList(…).clear()` plus adds, and a unit test is a list assertion with no Android dependency at all.
 
 The cost is deliberate: **you now own stack invariants directly** — root-pop policy, duplicate identity, auth redirects and deep-link seeding. Nav2 centralizes more transition and graph validation, but it can also be popped to no current destination and it does not deduplicate ordinary `navigate()` calls automatically.
 
-Two capabilities fall out of the choice rather than being bolted on: `Scene`s can read *several* entries from the list to build a multi-pane layout, and because the keys are `@Serializable`, the whole stack round-trips through `rememberSerializable` for free — surviving configuration change **and** process death.
+Two capabilities fall out of the choice rather than being bolted on: `Scene`s can read *several* entries from the list to build a multi-pane layout, and `rememberNavBackStack` can round-trip `@Serializable NavKey`s through `rememberSerializable` — surviving configuration change **and** process death.
 
 ### 4 · 🏗️ How it works internally
 - **Keys.** A key is any type, but `rememberNavBackStack` requires it to implement the marker interface `NavKey` and carry `@Serializable`, because it persists the stack through `rememberSerializable`. `rememberNavBackStack(Home)` returns a `NavBackStack<NavKey>`; for a sealed app-specific key hierarchy you write your own `rememberSerializable(serializer = serializer()) { NavBackStack(*elements) }`.
@@ -1041,16 +1044,24 @@ fun Iterable<NavKey>.hasOpenOrder(id: String): Boolean =
 ### 10 · 🔍 How to observe it
 ```kotlin
 // The stack is plain state, so observing it needs no library support at all.
-LaunchedEffect(Unit) {
-    snapshotFlow { backStack.toList() }
-        .collect { stack -> Log.d("Nav3", stack.joinToString(" > ") { it::class.simpleName ?: "?" }) }
+@Composable
+fun LogNavStack(backStack: List<NavKey>) {
+    LaunchedEffect(backStack) {
+        snapshotFlow { backStack.toList() }
+            .collect { stack ->
+                Log.d("Nav3", stack.joinToString(" > ") { it::class.simpleName ?: "?" })
+            }
+    }
 }
 
 // And a navigation test is a list assertion — no Activity, no NavController.
-@Test fun openingAnOrderPushesDetail() {
-    val stack = NavBackStack<NavKey>(OrderList)
-    stack.add(OrderDetail("A-17"))
-    assertEquals(listOf(OrderList, OrderDetail("A-17")), stack.toList())
+class NavStackTest {
+    @Test
+    fun openingAnOrderPushesDetail() {
+        val stack = NavBackStack<NavKey>(OrderList)
+        stack.add(OrderDetail("A-17"))
+        assertEquals(listOf(OrderList, OrderDetail("A-17")), stack.toList())
+    }
 }
 ```
 
@@ -1167,11 +1178,13 @@ fun AppNavNav3() {
 **Bottom navigation with per-tab back stacks** — the option block that makes Nav2 behave:
 
 ```kotlin
-navController.navigate(tabRoute) {
-    // Save the outgoing tab's stack and restore the incoming one.
-    popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-    launchSingleTop = true   // re-tapping a tab must not push a duplicate
-    restoreState = true
+fun NavController.selectTopLevel(tabRoute: Any) {
+    navigate(tabRoute) {
+        // Save the outgoing tab's stack and restore the incoming one.
+        popUpTo(graph.findStartDestination().id) { saveState = true }
+        launchSingleTop = true   // re-tapping a tab must not push a duplicate
+        restoreState = true
+    }
 }
 ```
 
@@ -1220,14 +1233,16 @@ navController.navigate(tabRoute) {
 ```kotlin
 // Destination-change tracing: the fastest way to see double-navigation and
 // unexpected re-entry.
-navController.addOnDestinationChangedListener { _, destination, args ->
-    Log.d("Nav2", "-> ${destination.route} args=$args")
-}
+fun NavController.installDebugLogging(owner: LifecycleOwner) {
+    addOnDestinationChangedListener { _, destination, args ->
+        Log.d("Nav2", "-> ${destination.route} args=$args")
+    }
 
-// Entry lifecycle, including the STARTED plateau during animated transitions.
-lifecycleScope.launch {
-    navController.currentBackStackEntryFlow.collect { entry ->
-        Log.d("Nav2", "entry ${entry.destination.route} state=${entry.lifecycle.currentState}")
+    // Entry lifecycle, including the STARTED plateau during animated transitions.
+    owner.lifecycleScope.launch {
+        currentBackStackEntryFlow.collect { entry ->
+            Log.d("Nav2", "entry ${entry.destination.route} state=${entry.lifecycle.currentState}")
+        }
     }
 }
 ```
@@ -1412,9 +1427,9 @@ Making it a **dispatcher with priorities and a LIFO stack of callbacks** rather 
 ### 4 · 🏗️ How it works internally
 - **Platform (API 33+):** `Window.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(priority, callback)`. `PRIORITY_DEFAULT` is 0; `PRIORITY_OVERLAY` is a much larger constant used by system-drawn overlays. **API 34+** adds `OnBackAnimationCallback` with `onBackStarted(BackEvent)`, `onBackProgressed(BackEvent)` and `onBackCancelled()`. `BackEvent` carries `touchX`, `touchY`, `progress` (0f–1f) and `swipeEdge` (`EDGE_LEFT`/`EDGE_RIGHT`).
 - **AndroidX bridge:** `OnBackPressedDispatcher` keeps its own `ArrayDeque<OnBackPressedCallback>` and registers exactly **one** platform callback with the window. Dispatch walks the deque in **LIFO order over `isEnabled == true` callbacks only** and stops at the first one — Chain of Responsibility. `addCallback(lifecycleOwner, callback)` ties registration to that owner and removes it at `ON_DESTROY`; the overload without an owner never removes itself.
-- The AndroidX dispatcher forwards the animation callbacks to `OnBackPressedCallback.handleOnBackStarted/Progressed/Cancelled`, using `BackEventCompat` so the same code runs on API 33 and below.
+- The AndroidX dispatcher forwards supported animation callbacks to `OnBackPressedCallback.handleOnBackStarted/Progressed/Cancelled`, using `BackEventCompat` for source compatibility; actual gesture progress is available only where the platform supplies it.
 - **Compose:** `BackHandler(enabled) { }` registers a plain callback through `LocalOnBackPressedDispatcherOwner`. `PredictiveBackHandler(enabled) { progress: Flow<BackEventCompat> -> … }` exposes the gesture as a `Flow`: **normal completion of `collect` means the gesture was committed**, and a `CancellationException` out of `collect` means the user cancelled.
-- **The dispatch decision.** If any enabled callback exists, the system hands back to your app and draws **no** system animation — you own the visuals. If none exists, the system performs its own cross-activity or cross-task animation. This is why an always-enabled callback both starves children *and* silently disables the system animation.
+- **The dispatch decision.** An enabled consuming callback at default/overlay priority hands back to your app and suppresses the system cross-activity/task animation — you own the visuals. If none exists, the system performs its animation. API 36's `PRIORITY_SYSTEM_NAVIGATION_OBSERVER` is the non-consuming exception.
 
 ### 5 · Example
 ```kotlin
@@ -1461,7 +1476,9 @@ fun EditorSheet(onDismiss: () -> Unit) {
         }
     }
 
-    Box(Modifier.graphicsLayer { scaleX = 1f - dragProgress * 0.1f; scaleY = scaleX }) { … }
+    Box(Modifier.graphicsLayer { scaleX = 1f - dragProgress * 0.1f; scaleY = scaleX }) {
+        // Sheet content.
+    }
 }
 ```
 
@@ -1509,7 +1526,9 @@ fun EditorSheet(onDismiss: () -> Unit) {
 ```kotlin
 // Is anything intercepting back right now? This one line explains most
 // "the system animation stopped working" reports.
-Log.d("Back", "enabled callbacks = ${onBackPressedDispatcher.hasEnabledCallbacks()}")
+fun ComponentActivity.logBackInterception() {
+    Log.d("Back", "enabled callbacks = ${onBackPressedDispatcher.hasEnabledCallbacks()}")
+}
 ```
 
 On Android 13–14, Developer options → **Predictive back animations** enables the system animation for testing. Android 15+ removed that developer toggle; animations appear when the app participates. `adb shell input keyevent KEYCODE_BACK` and Espresso's `pressBack()` deliver a **non-predictive** back with no progress, so they verify only the commit path — cancellation needs a real gesture on a gesture-navigation device.
@@ -1538,9 +1557,9 @@ On Android 13–14, Developer options → **Predictive back animations** enables
 
 ### 3 · Why it was designed this way
 - **Register early, launch later.** Registration is forced to happen before `STARTED` so the registry can restore pending results and re-attach callbacks *before* any result is delivered. The API throws if you register late rather than dropping results silently — a deliberate loud failure.
-- **The contract, not the caller, owns the Intent.** `ActivityResultContract<I, O>` turns "take a picture" into a function `Uri -> Boolean`. Encoding and parsing live in one testable object, and `getSynchronousResult` lets a contract answer without an Activity at all (`RequestPermission` returns immediately when the permission is already granted).
+- **The contract, not the caller, owns the Intent.** `ActivityResultContract<I, O>` turns "take a picture" into a function `Uri -> Boolean`. Encoding and parsing live in one testable object, and `getSynchronousResult` can answer without launching another Activity when, for example, a permission is already granted.
 - **Registry keys plus generated platform codes.** The registry correlates a stable registration key with an unused platform request code, so callers work with typed launchers rather than sharing a hand-managed integer namespace. The convenience API still depends on registrations occurring unconditionally in the same order after recreation.
-- **A registry on the owner** gives one place to hook `SavedStateRegistry`, which is the whole reason process death works.
+- **A registry on the owner** gives one place to hook `SavedStateRegistry`, making callback routing reconstructible after owner recreation. It does not save arbitrary fields captured by the callback.
 
 ### 4 · 🏗️ How it works internally
 - `ActivityResultRegistry` maintains `keyToRc: Map<String, Int>`, `rcToKey`, `keyToCallback`, `keyToLifecycleContainers`, `parsedPendingResults`, and a `pendingResults: Bundle`.
@@ -1661,8 +1680,11 @@ fun AvatarPicker(onPicked: (Uri) -> Unit) {
 ### 10 · 🔍 How to observe it
 ```kotlin
 // Prove the process-death path rather than assuming it.
-private val pickAvatar = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-    Log.d("Result", "delivered uri=$uri pid=${android.os.Process.myPid()}")
+class ResultDebugActivity : ComponentActivity() {
+    private val pickAvatar =
+        registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            Log.d("Result", "delivered uri=$uri pid=${android.os.Process.myPid()}")
+        }
 }
 // Enable "Don't keep activities", or run `adb shell am kill` while the picker
 // is in the foreground: the pid in the log differs from the pid that launched,

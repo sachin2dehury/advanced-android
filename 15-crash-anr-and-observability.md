@@ -1335,7 +1335,7 @@ class CrashSlot(
     val output: FileOutputStream,
 )
 
-class SlotPool(dir: File, count: Int = 3) : Closeable {
+class SlotPool(dir: File, count: Int = 1) : Closeable {
     private val slots: Array<CrashSlot>
     private val next = AtomicInteger(0)
 
@@ -1368,7 +1368,7 @@ class SlotPool(dir: File, count: Int = 3) : Closeable {
         slots = created.toTypedArray()
     }
 
-    /** Null once exhausted: three crashes in one process life is already pathological. */
+    /** Null once exhausted. The global re-entry guard captures only the first uncaught failure. */
     fun take(): CrashSlot? = next.getAndIncrement().let { if (it < slots.size) slots[it] else null }
 
     override fun close() {
@@ -1808,11 +1808,12 @@ class BreadcrumbRing(
     private val times = LongArray(capacity)
     private val levels = arrayOfNulls<String>(capacity)
     private val messages = arrayOfNulls<String>(capacity)
-    private val slotSequences = LongArray(capacity) { Long.MIN_VALUE }
+    private val slotSequences = AtomicLongArray(capacity)
     private val published = AtomicLong(0)
 
     init {
         require(capacity > 0)
+        for (i in 0 until capacity) slotSequences.set(i, Long.MIN_VALUE)
     }
 
     /** Called from normal execution — redaction and truncation happen HERE, not at crash time. */
@@ -1820,38 +1821,38 @@ class BreadcrumbRing(
     fun record(level: String, message: String) {
         val sequence = published.get()
         val i = Math.floorMod(sequence, capacity.toLong()).toInt()
-        slotSequences[i] = Long.MIN_VALUE
+        slotSequences.set(i, Long.MIN_VALUE)
         times[i] = System.currentTimeMillis()
         levels[i] = redactor.redact(level).take(16)
         messages[i] = redactor.redact(message).take(240)
-        slotSequences[i] = sequence
+        slotSequences.set(i, sequence)
         published.set(sequence + 1)
     }
 
     fun sequence(): Long = published.get()
 
     fun countAt(sequence: Long): Int =
-        minOf(sequence.coerceAtLeast(0), capacity.toLong()).toInt()
+        minOf(sequence.coerceAtLeast(0L), capacity.toLong()).toInt()
 
     fun timeAt(sequence: Long): Long {
         val i = Math.floorMod(sequence, capacity.toLong()).toInt()
-        if (slotSequences[i] != sequence) return 0L
+        if (slotSequences.get(i) != sequence) return 0L
         val value = times[i]
-        return if (slotSequences[i] == sequence) value else 0L
+        return if (slotSequences.get(i) == sequence) value else 0L
     }
 
     fun levelAt(sequence: Long): String? {
         val i = Math.floorMod(sequence, capacity.toLong()).toInt()
-        if (slotSequences[i] != sequence) return null
+        if (slotSequences.get(i) != sequence) return null
         val value = levels[i]
-        return if (slotSequences[i] == sequence) value else null
+        return if (slotSequences.get(i) == sequence) value else null
     }
 
     fun messageAt(sequence: Long): String? {
         val i = Math.floorMod(sequence, capacity.toLong()).toInt()
-        if (slotSequences[i] != sequence) return null
+        if (slotSequences.get(i) != sequence) return null
         val value = messages[i]
-        return if (slotSequences[i] == sequence) value else null
+        return if (slotSequences.get(i) == sequence) value else null
     }
 }
 
@@ -2269,7 +2270,7 @@ class MainThreadWatchdog(
                         val reportedStack = if (fullStack.size <= maxFrames) {
                             fullStack
                         } else {
-                            fullStack.copyOf(maxFrames)
+                            fullStack.copyOfRange(0, maxFrames)
                         }
                         onSuspectedAnr(
                             System.currentTimeMillis(),
@@ -2365,8 +2366,8 @@ Fingerprinting runs at **upload** time, in the next process, not in the handler 
 
 ### 6 · ⚠️ Caveats & gotchas
 - **The payload is bounded; `fsync` latency is not.** Even a 48 KB write can stall on unhealthy storage, and the process can still be killed mid-write.
-- **A slot pool that runs out silently drops reports.** Three is a deliberate choice: a process crashing four times has bigger problems, and refilling means allocating.
-- **Pre-opened slots consume file descriptors for the process lifetime.** Three is modest; close them explicitly in tests or if you support uninstalling the reporter at runtime.
+- **The sample reserves one single-use slot.** The global re-entry/concurrency guard records only the first uncaught failure; later concurrent failures chain without competing for the mutable encoder.
+- **A pre-opened slot consumes a file descriptor for the process lifetime.** Close it explicitly in tests or if you support uninstalling the reporter at runtime.
 - **Atomic publication depends on `rename(2)` semantics.** Keep tmp and target in the same directory/filesystem and use `Os.rename`, not a contractual assumption about `File.renameTo()`.
 - **Quarantine needs its own retention cap**, or a persistently rejected record becomes a permanent disk leak.
 - **The watchdog thread keeps the process alive in `Thread` accounting** but is a daemon, so it will not block JVM exit; it *will* show up in your own ANR traces, which is confusing until you recognise the name.

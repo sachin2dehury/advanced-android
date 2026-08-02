@@ -351,13 +351,13 @@ Lcom/example/delivery/feed/FeedItem;
 AGP does **not** ship that text file. R8/D8 compile the rules — rewriting them through the obfuscation map so they match the minified release code — into binary artefacts:
 
 - **APK:** `assets/dexopt/baseline.prof` plus `assets/dexopt/baseline.profm` (the metadata that lets `ProfileInstaller` translate the profile for the device's DEX files).
-- **AAB:** `BUNDLE-METADATA/com.android.tools.build.profiles/baseline.prof` plus `.profm`; Play places the profile into generated APKs.
+- **AAB:** `BUNDLE-METADATA/com.android.tools.build.profiles/baseline.prof`; Play uses the bundle metadata when producing installable APK sets.
 
 **Install → compilation.**
 
 | API level | How the profile reaches ART |
 |---|---|
-| 24–27 | `ProfileInstaller` (via its `InitializationProvider`) writes the embedded profile into the app's **current** profile on first run; a later background `dexopt` pass compiles it |
+| 24–27 | `ProfileInstaller`'s automatic initializer writes the embedded profile into the app's **current** profile on first run; a later background `dexopt` pass compiles it |
 | 28+ | package-manager / Play install flows can consume the packaged profile during install-time `dexopt`; installs that do not integrate it rely on `ProfileInstaller` to enqueue later compilation |
 
 **Startup Profiles are a different lever.** The same rule format, but consumed by R8 at build time to order classes within the DEX files so that startup-critical code lands in contiguous pages. Fewer page faults, less I/O, faster class loading — and it needs no runtime support at all. Baseline Profile = *what to AOT-compile*; Startup Profile = *where to put it*.
@@ -512,7 +512,7 @@ One frame, stage by stage:
 | Failure | Definition | Where you see it |
 |---|---|---|
 | **Missed vsync** | the frame was not ready when the compositor sampled; previous buffer repeats | Frame Timeline: actual frame extends past expected |
-| **Long frame** | frame duration exceeds the budget but the app keeps running | JankStats `isJank`, `FrameMetrics.TOTAL_DURATION` |
+| **Long frame** | frame duration exceeds the relevant deadline/budget | `FrameMetrics.TOTAL_DURATION`; JankStats reports according to its heuristic |
 | **Frozen frame** | a frame taking **> 700 ms** | Play Vitals frozen-frame rate |
 | *(for contrast)* **ANR** | input dispatch not handled within 5 s | ANR trace — see chapter 15 |
 
@@ -584,6 +584,7 @@ class BadgeView(context: Context) : View(context) {
 ### 6 · ⚠️ Caveats & gotchas
 - **Never hard-code 16.6 ms.** On a 120 Hz panel your budget is 8.3 ms, and modern devices switch refresh rate dynamically mid-session.
 - `frameData` handed to a `JankStats` listener is reused. Retaining it corrupts later frames.
+- JankStats' default heuristic is more tolerant than "one missed vsync" (by default, roughly twice the refresh-period duration). Use Frame Timeline when exact deadline misses matter.
 - The listener runs on the main thread on some API levels. Do not do I/O or string-building beyond a counter increment in it.
 - The *first* frame of a screen is often janky because of shader/pipeline compilation, not your code. Compare steady-state frames.
 - `Choreographer`'s "skipped frames" count is computed after the fact and over-reports during process startup and configuration changes.
@@ -1765,18 +1766,22 @@ A `FeedAdapter` with a shallow size of 48 bytes and a retained size of 180 MB is
 ```kotlin
 // Programmatic capture for hard-to-reproduce, long-running scenarios: dump on a
 // threshold rather than hoping a developer is watching at the right moment.
-class HeapDumpTripwire(private val context: Context) {
+class HeapDumpTripwire(context: Context) {
 
+    private val appContext = context.applicationContext
     private val thresholdBytes = Runtime.getRuntime().maxMemory() * 3 / 4
+    private var dumped = false
 
+    @MainThread
     fun checkAndDump(tag: String) {
         val runtime = Runtime.getRuntime()
         val used = runtime.totalMemory() - runtime.freeMemory()
-        if (used < thresholdBytes) return
+        if (used < thresholdBytes || dumped) return
+        dumped = true
 
         // Freezes the app for hundreds of ms and writes tens of MB —
         // QA and internal builds only, never a production rollout.
-        val file = File(context.cacheDir, "heap-${System.currentTimeMillis()}.hprof")
+        val file = File(appContext.cacheDir, "heap-${System.currentTimeMillis()}.hprof")
         Debug.dumpHprofData(file.absolutePath)
         Log.w("Perf", "heap dump for $tag: ${file.absolutePath} (${file.length()} bytes)")
     }
@@ -1842,7 +1847,7 @@ The radio's power curve is the key insight. A cellular modem does not turn on an
 
 ### 4 · 🏗️ How it works internally
 
-**Wake locks.** `PowerManager.newWakeLock(PARTIAL_WAKE_LOCK, "app:tag")` keeps the CPU running with the screen off. It is reference-counted by default, so an unbalanced `acquire()` is permanent. The abuse patterns are: acquiring without a timeout, acquiring on a path that can throw before `release()`, and acquiring "defensively" around work that the system would have kept awake anyway.
+**Wake locks.** `PowerManager.newWakeLock(PARTIAL_WAKE_LOCK, "app:tag")` keeps the CPU running with the screen off. It is reference-counted by default, so an unbalanced untimed `acquire()` remains held until release or process death. Common failures are missing a timeout, skipping `release()` on an exception path, and acquiring around work whose scheduler already manages wakefulness.
 
 **Android vitals threshold — with its denominator:** wake-lock use is *excessive* when **all non-exempt partial wake locks together are held for ≥ 2 hours in a 24-hour period**, and it affects your Play visibility when that occurs in **more than 5 % of app sessions across a 28-day window**. Vitals counts a lock only while the app is in the background or running a foreground service, and it exempts locks created by audio, location, and user-initiated `JobScheduler` APIs.
 
@@ -1862,7 +1867,7 @@ The radio's power curve is the key insight. A cellular modem does not turn on an
 ### 5 · Example
 ```kotlin
 // 🔴 Broken: reference-counted lock, no timeout, and an exception path that skips
-// release(). One 5xx and the CPU stays awake until the process dies.
+// release(). One exception and the CPU stays awake until the process dies.
 fun syncBad(pm: PowerManager) {
     val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "delivery:sync")
     lock.acquire()
@@ -1888,6 +1893,8 @@ class OrderSyncWorker(
     context: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(context, params) {
+    private val api = DeliveryGraph.api
+    private val orderDao = DeliveryGraph.orderDao
 
     override suspend fun doWork(): Result = try {
         // One batched call instead of one request per pending order amortises
