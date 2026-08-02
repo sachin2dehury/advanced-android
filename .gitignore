@@ -1,0 +1,46 @@
+# ---- OS ----
+.DS_Store
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# ---- Editors / IDEs ----
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+.history/
+
+# ---- Markdown / docs tooling ----
+node_modules/
+package-lock.json
+yarn.lock
+.cache/
+_site/
+site/
+.docusaurus/
+*.log
+
+# ---- Generated / exported docs ----
+out/
+dist/
+build/
+*.pdf
+*.html
+!index.html
+
+# ---- Temp / scratch ----
+tmp/
+temp/
+scratch/
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# ---- Local env ----
+.env
+.env.local
