@@ -2,7 +2,7 @@
 
 > Compose is the default direction for new UI, while the View system remains widespread in shipping apps. Its constraints — a mutable retained tree, main-thread traversal, and explicit recycling — also explain several choices Compose made differently.
 
-**In this chapter:** [Precise definitions](#precise-definitions) · [Rendering pipeline](#the-view-rendering-pipeline) · [Hardware acceleration](#hardware-acceleration--rendernodes) · [Layout containers](#layout-containers) · [Custom views](#custom-views) · [Touch dispatch](#touch-dispatch) · [View Binding](#view-binding) · [Data Binding](#data-binding-) · [RecyclerView architecture](#recyclerview-architecture) · [The four-level cache](#the-four-level-view-cache) · [RecyclerView performance](#recyclerview-performance) · [DiffUtil](#diffutil--listadapter) · [LayoutManagers](#layoutmanagers--helpers) · [Epoxy](#airbnb-epoxy-) · [Lottie](#lottie-) · [Other essentials](#other-view-world-essentials) · [Compose interop](#compose--view-interop) · [Patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+**In this chapter:** [Precise definitions](#precise-definitions) · [Rendering pipeline](#the-view--viewgroup-rendering-pipeline) · [Hardware acceleration](#hardware-acceleration--rendernodes) · [Layout containers](#layout-containers) · [Custom views](#custom-views) · [Touch dispatch](#touch-dispatch) · [View Binding](#view-binding) · [Data Binding](#data-binding-) · [RecyclerView architecture](#recyclerview-architecture) · [The four-level cache](#the-four-level-view-cache) · [RecyclerView performance](#recyclerview-performance) · [DiffUtil](#diffutil--listadapter) · [LayoutManagers](#layoutmanagers--helpers) · [Epoxy](#airbnb-epoxy-) · [Lottie](#lottie-) · [Other essentials](#other-view-world-essentials) · [Compose interop](#compose--view-interop) · [Patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
 
 ---
 
@@ -47,7 +47,7 @@ Terms in this chapter are used strictly. Where the community uses a word loosely
 
 ---
 
-## The View rendering pipeline
+## The View & ViewGroup rendering pipeline
 
 🟢 **Do this:** learn `performTraversals` once; almost every View-system performance question reduces to "how many times did measure run, and why?"
 

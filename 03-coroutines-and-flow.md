@@ -54,7 +54,7 @@ They reduce **memory pressure** by representing suspended work as objects, not p
 They fit **fragmentation** because Kotlin and AndroidX can evolve without platform releases.
 Google moved guidance away from RxJava not because RxJava is bad, but because coroutines are a better Kotlin-first default: compiler-supported suspension, structured concurrency, AndroidX scopes, clearer cancellation, and simpler repository APIs.
 
-### 4 · How it works internally
+### 4 · 🏗️ How it works internally
 `AsyncTask` wrapped a `FutureTask`, an executor, and a `Handler` posting callbacks to main.
 Its execution policy changed: serial initially, parallel after Donut, serial by default again after Honeycomb unless `executeOnExecutor(THREAD_POOL_EXECUTOR)` was used.
 Cancellation set a flag and optionally interrupted; `doInBackground()` still had to poll `isCancelled()`.
@@ -394,7 +394,7 @@ End-to-end thread hop from Main to IO and back:
 Internally, an unconfined event loop/reuse counter (`executeUnconfined`) prevents recursive unconfined resumes from growing the stack without bound.
 That is why `Unconfined` is useful for narrow tests and low-level machinery, but 🔺 rarely correct in app code.
 
-### 5 · Example: seeing it
+### 5 · Example — seeing it
 ```kotlin
 suspend fun cacheThenNetwork(id: String): User {
     localDao.find(id)?.let { return it }
@@ -459,7 +459,7 @@ Context elements compose by key.
 `plus` replaces elements with the same key, making local overrides predictable.
 Android needs exactly that: lifecycle owns cancellation, dispatcher owns thread choice, names aid debugging.
 
-### 4 · 🏗️ Internals
+### 4 · 🏗️ How it works internally
 ```kotlin
 interface CoroutineContext {
     operator fun <E : Element> get(key: Key<E>): E?
@@ -630,12 +630,12 @@ Before structure, screens launched orphan tasks.
 A rotated Activity could leave work running with stale references.
 One child could fail while siblings kept mutating partial state.
 
-### 3 · Why it was invented
+### 3 · Why it was designed this way
 It gives concurrent work lexical lifetime.
 Leaving a block means work started by the block is complete or cancelled.
 On Android this prevents leaked work, stale UI updates, and battery drain.
 
-### 4 · 🏗️ Rules
+### 4 · 🏗️ How it works internally — the rules
 | Construct | Failure direction | Waits children | Use |
 |---|---|---|---|
 | `coroutineScope` | Child failure cancels siblings and scope | Yes | All-or-nothing parallel tasks |
@@ -789,7 +789,7 @@ Killing threads at arbitrary bytecode locations is unsafe.
 Cooperative cancellation lets code release resources and preserve invariants.
 The price is discipline.
 
-### 4 · 🏗️ Internals
+### 4 · 🏗️ How it works internally
 Cancelling a `Job` records a cause and moves toward `Cancelling`.
 Children receive cancellation.
 Suspending APIs like `delay`, `withContext`, `await`, channel send/receive, and most Flow operators check the job and throw `CancellationException`.
@@ -804,7 +804,7 @@ Suspending APIs like `delay`, `withContext`, `await`, channel send/receive, and 
 | `withTimeout` | Cancels block and throws `TimeoutCancellationException` | Timeout is error |
 | `withTimeoutOrNull` | Cancels block and returns null | Timeout is expected absence |
 
-### 5 · Examples
+### 5 · Example
 ❌ **Tight CPU loop ignores cancellation**
 ```kotlin
 viewModelScope.launch(Dispatchers.Default) {
@@ -938,7 +938,7 @@ Dispatchers give structured thread selection without manual `Handler.post` every
 Dispatcher is a context element, so the same suspend API can run on Android Main, test schedulers, or custom executors.
 Main-safety moves responsibility down: the library that blocks chooses the dispatcher.
 
-### 4 · 🏗️ Internals
+### 4 · 🏗️ How it works internally
 A `CoroutineDispatcher` is a `ContinuationInterceptor`.
 It wraps continuations and chooses immediate run, looper enqueue, or pool dispatch.
 `withContext` merges context, checks cancellation, dispatches if needed, runs the block, then resumes the original continuation.
@@ -954,7 +954,7 @@ It wraps continuations and chooses immediate run, looper enqueue, or pool dispat
 
 📚 `Dispatchers.IO` docs specify elasticity, `limitedParallelism`, default parallelism of 64 or cores whichever is larger, and sharing threads with `Default`: <https://kotlinlang.org/api/kotlinx.coroutines/kotlinx-coroutines-core/kotlinx.coroutines/-dispatchers/-i-o.html>.
 
-### 5 · Examples
+### 5 · Example
 ```kotlin
 class InvoiceRepository(private val dao: InvoiceDao, private val io: CoroutineDispatcher) {
     suspend fun exportInvoice(id: InvoiceId): File = withContext(io) {
@@ -1063,7 +1063,7 @@ That leaks memory, burns battery, and updates invisible UI.
 Android has multiple lifetimes: process, application, worker, ViewModel, LifecycleOwner, Fragment view lifecycle, and Compose composition.
 Each integration API binds coroutine lifetime to the matching owner.
 
-### 4 · 🏗️ API map
+### 4 · 🏗️ How it works internally — the API map
 | API | Owner lifetime | Cancels/stops when | Default use |
 |---|---|---|---|
 | `viewModelScope` | `ViewModel` | `onCleared()` | Screen state surviving config changes |
@@ -1156,7 +1156,7 @@ A coroutine app needs safe boundaries that propagate cancellation both ways.
 Coroutines cannot force every Java API to become suspend-aware.
 Interop APIs convert at repository boundaries while preserving lifecycle cancellation.
 
-### 4 · 🏗️ API map
+### 4 · 🏗️ How it works internally — the API map
 | Adapter | Use for | Cancellation cleanup | Caveat |
 |---|---|---|---|
 | `suspendCoroutine` | non-cancellable one-shot callback | none | rarely enough on Android |
@@ -1166,7 +1166,7 @@ Interop APIs convert at repository boundaries while preserving lifecycle cancell
 | Rx adapters | Rx boundary | disposable bridge | migration boundary |
 | `runInterruptible` | interruptible blocking calls | thread interrupt | API must honor interrupt |
 
-### 5 · Examples
+### 5 · Example
 ```kotlin
 suspend fun <T : Any> Call<T>.awaitBody(): T = suspendCancellableCoroutine { cont ->
     enqueue(object : Callback<T> {
@@ -1255,7 +1255,7 @@ A single `suspend` result cannot model updates over time.
 Flow extends suspending functions to streams while preserving structured cancellation and sequential syntax.
 Backpressure is modeled by suspension rather than a separate reactive type hierarchy.
 
-### 4 · 🏗️ Internals
+### 4 · 🏗️ How it works internally
 `flow {}` creates a cold builder.
 The block runs when collected and emits by calling `emit(value)`.
 A normal flow preserves context: emission happens in the collector context unless changed upstream by `flowOn`.
@@ -1432,7 +1432,7 @@ Operators stay lazy and cold unless explicitly made hot.
 Most preserve sequential order and use suspension for backpressure.
 A few introduce concurrency: `buffer`, `flatMapMerge`, `flowOn`, `shareIn`, and `stateIn`.
 
-### 4 · Operator decision table
+### 4 · 🏗️ How it works internally — the operator decision table
 | Operator | Use | Android example | Internal/caveat |
 |---|---|---|---|
 | `map` | one input to one output | DTO to UI model | sequential; suspends if transform suspends |
@@ -1460,7 +1460,7 @@ A few introduce concurrency: `buffer`, `flatMapMerge`, `flowOn`, `shareIn`, and 
 | `stateIn` | cold to StateFlow | ViewModel UI state | needs scope, started, initial |
 | `shareIn` | cold to SharedFlow | shared ticker/events | needs scope/replay |
 
-### 5 · Classic comparisons
+### 5 · Example — classic comparisons
 #### `combine` vs `zip`
 | Question | `combine` | `zip` |
 |---|---|---|
@@ -1538,7 +1538,7 @@ Flow uses suspension as the default pressure signal: `emit` suspends until downs
 Channels expose the queue when you need direct send/receive or fan-in/fan-out.
 `Mutex` and `Semaphore` coordinate coroutines without parking OS threads.
 
-### 4 · 🏗️ Internals
+### 4 · 🏗️ How it works internally
 | Tool | Meaning | Use | Trap |
 |---|---|---|---|
 | `Channel.RENDEZVOUS` / `0` | no buffer; sender and receiver meet | handshake protocols | sender suspends |
@@ -1552,7 +1552,7 @@ Channels expose the queue when you need direct send/receive or fan-in/fan-out.
 | `Mutex` | suspending mutual exclusion | cache critical section | not `synchronized` |
 | `Semaphore` | suspending permits | API fan-out limit | FIFO resumption order (contractual) ≠ completion order after dispatch; not fairness magic |
 
-### 5 · Examples
+### 5 · Example
 ```kotlin
 sensorEvents
     .buffer(capacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -1671,7 +1671,7 @@ UI needs current state, events need delivery semantics, repositories may need sh
 `LiveData` predates coroutines and bakes lifecycle awareness into the observable.
 `Channel` models queue/hand-off rather than broadcast state.
 
-### 4 · Decision tables
+### 4 · 🏗️ How it works internally — the decision tables
 | Need | Best default | Why | Avoid |
 |---|---|---|---|
 | Screen state | `StateFlow<UiState>` | current value, Compose-friendly | `SharedFlow` as fake state |
@@ -1692,7 +1692,7 @@ UI needs current state, events need delivery semantics, repositories may need sh
 | Buffer | no extra beyond latest | `replay + extraBufferCapacity` |
 | Implementation note | lock; O(1) subscriber add; O(N) update | lock; O(1) subscriber add; O(N) emit |
 
-### 5 · Examples and event debate
+### 5 · Example — and the event debate
 ```kotlin
 data class ProfileUiState(val loading: Boolean = false, val name: String = "")
 private val _uiState = MutableStateFlow(ProfileUiState())
@@ -1792,7 +1792,7 @@ Real dispatchers, sleeps, timers, debounce, retry backoff, and Main dispatcher d
 Tests need to control scheduler time independently of wall-clock time.
 `runTest` creates a test scope and scheduler so delays can be skipped and child coroutines can be awaited before the test completes.
 
-### 4 · 🏗️ Internals and API map
+### 4 · 🏗️ How it works internally — and the API map
 | API | Role | Use | Caveat |
 |---|---|---|---|
 | `runTest` | creates `TestScope` and virtual-time scheduler | default coroutine test entry | uncaught child failures fail test |
@@ -1804,7 +1804,7 @@ Tests need to control scheduler time independently of wall-clock time.
 | `Dispatchers.setMain` | replace Main in JVM tests | ViewModel/Compose-adjacent tests | reset after test |
 | Turbine | Flow assertion library | hot/infinite flow assertions | extra test dependency |
 
-### 5 · Examples
+### 5 · Example
 ```kotlin
 interface AppDispatchers {
     val main: CoroutineDispatcher
@@ -1887,12 +1887,12 @@ Most coroutine bugs are lifetime bugs, cancellation bugs, backpressure bugs, or 
 Concurrency failures rarely crash at the origin.
 They appear as battery drain, duplicate requests, stale UI updates, jank, flaky tests, or memory leaks.
 
-### 3 · Why debugging needs special tools
+### 3 · Why it was designed this way — why debugging needs special tools
 Coroutine stacks are logical stacks reconstructed from continuations, not one physical blocked thread stack.
 Hot flows may keep producing with no visible UI.
 Dispatcher pools can be starved by blocking work that looks harmless in code review.
 
-### 4 · Failure-mode table
+### 4 · 🏗️ How it works internally — the failure-mode table
 | Failure | Symptom | Root cause | Fix |
 |---|---|---|---|
 | `GlobalScope` leak 🔴 | work continues after owner gone | no owner cancels it | owned scope or injected app scope |
@@ -1904,7 +1904,7 @@ Dispatcher pools can be starved by blocking work that looks harmless in code rev
 | swallowed cancellation | stale UI update | `runCatching` / broad catch | rethrow `CancellationException` |
 | mutable StateFlow state | UI does not update | in-place mutation / equals trap | immutable copies |
 
-### 5 · Debugging tools
+### 5 · Example — the debugging tools
 | Tool | What it shows | How to use |
 |---|---|---|
 | `-Dkotlinx.coroutines.debug` | coroutine id/name in thread names | JVM arg for local/debug runs |

@@ -3,7 +3,7 @@
 > Every Android engineer edits build files; very few can explain why a task re-ran. This chapter is about the machinery underneath: which phase your code runs in, how Gradle decides work can be skipped, how a cache key is actually derived, how to package build policy as software, and how R8 and App Bundles turn your module graph into bytes on a user's device.
 
 **In this chapter:**
-[Precise definitions](#precise-definitions) · [Execution model](#gradles-execution-model) · [Tasks, inputs & outputs](#tasks-inputs--outputs) · [The build cache](#the-build-cache) · [The configuration cache](#the-configuration-cache) · [Every other cache](#every-other-cache-in-an-android-build) · [Writing plugins](#writing-gradle-plugins) · [Version catalogs](#version-catalogs) · [Dependency management](#dependency-management) · [KAPT vs KSP](#kapt-vs-ksp) · [Build variants](#build-variants) · [R8](#r8-shrink-optimise-obfuscate-dex) · [Resource shrinking](#resource-shrinking--non-transitive-r-classes) · [Signing](#signing--play-app-signing) · [App Bundles](#app-bundles--split-delivery) · [Lint & static analysis](#lint--static-analysis) · [CI/CD](#cicd) · [Build-speed playbook](#a-build-speed-playbook) · [Patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+[Precise definitions](#precise-definitions) · [Execution model](#gradles-execution-model) · [Tasks, inputs & outputs](#tasks-inputs--outputs) · [The build cache](#the-build-cache) · [The configuration cache](#the-configuration-cache) · [Every other cache](#every-other-cache-in-an-android-build) · [Writing plugins](#writing-gradle-plugins) · [Version catalogs](#version-catalogs) · [Dependency management](#dependency-management) · [KAPT vs KSP](#kapt-vs-ksp) · [Build variants](#build-variants) · [R8](#r8-shrink-optimise-obfuscate-dex) · [Resource shrinking](#resource-shrinking--non-transitive-r-classes) · [Signing](#signing--play-app-signing) · [App Bundles](#app-bundles--split-delivery) · [Lint, ktlint & static analysis](#lint-ktlint--static-analysis) · [CI/CD](#cicd) · [Build-speed playbook](#a-build-speed-playbook) · [Patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
 
 ---
 
@@ -2770,7 +2770,7 @@ bundletool build-apks --bundle=app-release.aab --output=universal.apks --mode=un
 
 ---
 
-## Lint & static analysis
+## Lint, ktlint & static analysis
 
 **In one line for the interview:** Android Lint is a UAST/PSI-based analyser that understands the *Android* API surface and resource model — which is why it catches things a generic Kotlin linter never can — and the rest of the stack (ktlint, Spotless, detekt, Konsist, dependency analysis) covers formatting, complexity, architecture and dependency hygiene, each at a different point in the loop.
 
