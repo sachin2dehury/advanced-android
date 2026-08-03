@@ -30,13 +30,13 @@ Most production arguments are really definition arguments. Pin these down first.
 |---|---|---|
 | **Crash** | Process termination through Android's fatal uncaught-exception path or a fatal native signal. | "The app closed" also covers LMK kills, `finish()`, and user swipe-away — none of which are crashes. |
 | **Non-fatal** | An exception you caught and *chose* to report (`recordException`). The process keeps running. | Non-fatals do not affect Play Vitals and do not prove the user was affected. Thousands of them drown the crash list. |
-| **Exit** | The process ceased to exist, for any of ~18 reasons enumerated by `ApplicationExitInfo`. | A crash is one kind of exit. Most exits are perfectly normal cached-process reclamation. |
+| **Exit** | The process ceased to exist, for any reason enumerated by `ApplicationExitInfo`. | A crash is one kind of exit. Most exits are perfectly normal cached-process reclamation. |
 | **ANR** | The system observed that your app failed to complete a *specific system-dispatched operation* (input, broadcast, service start, provider publish, job callback) within that operation's timeout, and recorded it. | An ANR is not "the app was slow". It is a missed deadline on a system contract; a busy app that never receives input can be slow forever without an ANR. |
 | **User-perceived ANR** | Currently, only `Input dispatching timed out` ANRs. This is the core vital Play ranks on. | Broadcast/service ANRs still hurt users but are counted separately and do not gate discoverability the same way. |
 | **Jank** | A single frame that missed its presentation deadline (16.6 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz). | Jank is per-frame and recoverable. Tens of thousands of janky frames can occur with zero ANRs. |
-| **Frozen frame** | A frame that took longer than ~700 ms to render, in Play Vitals terminology. | Feels like a hang, is *not* an ANR, and will never appear in an ANR dashboard. |
+| **Frozen frame** | A frame that took longer than 700 ms to render, in Play Vitals terminology. | Feels like a hang, is *not* an ANR, and will never appear in an ANR dashboard. |
 | **User-perceived crash rate (Vitals)** | Percentage of **daily active users** who experienced at least one crash while actively using the app. | Crashlytics' "crash-free users" uses a different window, a different denominator, and only counts crashes its SDK saw. The two numbers will never match. |
-| **Tombstone** | The native crash report `debuggerd`/`crash_dump` writes to `/data/tombstones/`. Protobuf-encoded since Android 12. | It is not produced by your process; it is produced by a separate process that ptrace-attaches to yours. |
+| **Tombstone** | The native crash report `debuggerd`/`crash_dump` writes to `/data/tombstones/`. Android 12+ also writes a protobuf form, which is the form exposed through `ApplicationExitInfo`. | It is not produced by your process; it is produced by a separate process that ptrace-attaches to yours. |
 | **Breadcrumb** | A small, bounded, redacted event recorded during normal execution and attached to a later failure report. | It is not a log. Logcat is not uploaded; breadcrumbs are. Anything you put in one leaves the device. |
 
 ---
@@ -44,10 +44,10 @@ Most production arguments are really definition arguments. Pin these down first.
 ## Crashes on Android
 
 ### 1 · In one line
-A crash is the runtime deciding your process cannot safely continue — and Android's contract lets you *observe* that decision through exactly one global, static hook that you must decorate rather than replace.
+A crash is the runtime deciding your process cannot safely continue — and Android exposes one app-accessible global default hook that you must decorate rather than replace.
 
 ### 2 · The problem it solves
-Plain Java lets a thread die from an uncaught exception while the JVM keeps running. On a phone that is the worst possible outcome: the process still holds its window tokens, its `Surface`, its foreground-service slot, its wake locks, and its Binder threads, but nothing will ever draw again. The user sees a frozen black window they cannot dismiss, and the system cannot reclaim the resources because the process is technically alive.
+Plain Java lets a thread die from an uncaught exception while the JVM keeps running. On Android, a dead main thread leaves the window frozen; a dead background thread can leave shared state corrupt. In either case the still-live process keeps its system and kernel resources, so Android terminates the process instead of attempting partial recovery.
 
 Android's answer, installed before any app code runs, is to make "uncaught exception" mean "this process dies, deterministically, and the system is told why". `RuntimeInit` sets that up in every forked process, which is why even a `Hello World` with no error handling produces a `FATAL EXCEPTION` block in logcat, a DropBox entry, and an `ApplicationExitInfo` record with `REASON_CRASH`.
 
@@ -64,13 +64,13 @@ Two constraints forced the design.
 
 1. Zygote forks your process; `RuntimeInit.commonInit()` runs before `Application.onCreate()`. It installs *two* things: a **pre-handler** (`Thread.setUncaughtExceptionPreHandler`, a hidden platform API) whose only job is to write the `FATAL EXCEPTION` block to the crash log buffer, and the **default handler**, `KillApplicationHandler`.
 2. A thread throws. `Thread.dispatchUncaughtException` runs the pre-handler first, then `getUncaughtExceptionHandler()`, which resolves to the per-thread handler if one was set, otherwise the `ThreadGroup`, which delegates to the default handler.
-3. Because the pre-handler runs first and is not replaceable by app code, **logcat always shows the crash even when an app handler swallows it.** That asymmetry is a useful debugging fact: if logcat has a `FATAL EXCEPTION` but your crash SDK has nothing, an app handler ate it.
+3. Because the pre-handler runs first and is not replaceable through the public app API, logcat normally shows the crash even when an app handler swallows it. That asymmetry is useful: a `FATAL EXCEPTION` with no SDK report is evidence of broken handler chaining or capture.
 4. `KillApplicationHandler` calls `ActivityManager.getService().handleApplicationCrash(...)` with an `ApplicationErrorReport.ParcelableCrashInfo`. `AppErrors` in `system_server` decides whether to show the "app keeps stopping" dialog, writes a `data_app_crash` DropBox entry, and stores an `ApplicationExitInfo` record with `REASON_CRASH`.
 5. The handler then calls `Process.killProcess(Process.myPid())` and `System.exit(10)`.
 
 **Why chaining is not optional.** If you install a handler that does not forward, steps 4–5 do not run through the platform handler. Correct AMS attribution and process termination are no longer guaranteed, every SDK installed before you is disabled, and the process may linger with a dead main thread. Delegate first; `Runtime.getRuntime().halt(10)` is only the last resort when the previous handler is absent, throws, or unexpectedly returns. Unlike `System.exit()`, it skips shutdown hooks, which is what you want when state is already unsound.
 
-**The native path.** libc's `debuggerd_init` installs handlers for `SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP`, and `SIGSYS` in *every* process, on an alternate signal stack (`sigaltstack`) so a stack overflow can still be reported. The handler does almost nothing in-process: it hands off to a separate `crash_dump` process which `ptrace`-attaches, unwinds the crashing thread out-of-process, and writes a **tombstone** to `/data/tombstones/`. Out-of-process unwinding is the whole point — after memory corruption, in-process unwinding is exactly the code least likely to work.
+**The native path.** libc's `debuggerd_init` installs process-wide handlers for `SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGSTKFLT`, `SIGTRAP`, and `SIGSYS`, with `SA_ONSTACK`. `sigaltstack` state is per-thread, so the alternate stack is used only on threads for which one has actually been installed. The handler does almost nothing in-process: it hands off to a separate `crash_dump` process which `ptrace`-attaches, unwinds the crashing thread out-of-process, and writes a **tombstone** to `/data/tombstones/`. Out-of-process unwinding is the whole point — after memory corruption, in-process unwinding is exactly the code least likely to work.
 
 **The taxonomy that actually dominates real crash dashboards.**
 
@@ -79,7 +79,7 @@ Two constraints forced the design.
 | `NullPointerException` | Platform/Java interop returning `null` through a Kotlin non-null type | Kotlin may fail at a generated boundary check or at a later dereference, depending on how the platform type was inferred — inspect the deobfuscated source line rather than assuming the producer is on top |
 | `IllegalStateException` | Fragment/lifecycle contract violations (`commit()` after `onSaveInstanceState`, `ViewBinding` accessed after `onDestroyView`) | Usually a *timing* bug that only reproduces under memory pressure or slow devices |
 | `OutOfMemoryError` | Bitmap decode, unbounded cache, leaked Activities | The failing allocation is rarely the culprit; it is the last straw. Needs a heap dump, not a stack trace |
-| `TransactionTooLargeException` | > ~1 MB total across *all* concurrent Binder transactions in the process | The 1 MB is a per-process shared buffer, so an innocent `Intent` can fail because another thread is mid-transaction |
+| `TransactionTooLargeException` | Binder's roughly 1 MB per-process transaction buffer is exhausted by in-flight data | The buffer is shared, so an innocent `Intent` can fail because another thread is mid-transaction |
 | `NetworkOnMainThreadException` | Blocking network on the UI thread | Comes from the main thread's network policy/default target-SDK behavior, not the VM policy — it is deliberate enforcement, not a bug in the network stack |
 | `WindowManager$BadTokenException` | Showing a dialog against a finished Activity's token | Common in async callbacks that outlive the Activity |
 | `WindowLeaked` | Activity destroyed while a `Dialog`/`PopupWindow` is still attached | Logged by `WindowManagerGlobal`; on some paths it is a logged error rather than a fatal |
@@ -161,7 +161,7 @@ Install order matters: initialise Crashlytics/Sentry **before** your own handler
 | Choice | ✅ Pros | ❌ Cons / real cost |
 |---|---|---|
 | Chain to the previous handler | AMS attribution, DropBox entry, correct `ApplicationExitInfo` reason, other SDKs keep working | You cannot control what the successor does; a badly written vendor SDK can still hang the crash path |
-| Persist context in the handler | Turns an anonymous stack trace into a diagnosable report | Every byte written extends the window in which the process can die again; keep it under a few tens of KB |
+| Persist context in the handler | Turns an anonymous stack trace into a diagnosable report | Every byte written extends the failure path; enforce a fixed, tested byte budget |
 | Install a native signal handler | Captures failures that never reach Java in apps that ship native code | Async-signal-safety rules make it genuinely hard; a bad handler can corrupt or suppress the platform tombstone |
 | Do nothing (platform default only) | Zero code, zero size, zero risk | You get a logcat line on a device you do not own; Play gives you aggregated clusters days later |
 
@@ -198,9 +198,9 @@ In-app: `ActivityManager.getHistoricalProcessExitReasons()` (next section) is th
 An ANR is not "the app was slow" — it is `system_server` recording that a *specific dispatched operation* blew a *specific timeout*, and each operation has its own clock.
 
 ### 2 · The problem it solves
-The system hands your process work through Binder — input events, broadcasts, service starts, provider publishes, job callbacks — and it cannot proceed until you acknowledge. Without a deadline, one wedged app would stall input dispatch for the whole device, hold the broadcast queue so no other app receives `BOOT_COMPLETED`, or keep `system_server` blocked in a synchronous call.
+The platform dispatches input events, broadcasts, service starts, provider publishes, and job callbacks into your process, then tracks whether each operation completes. Without deadlines, one wedged app could leave input pending indefinitely, hold an ordered broadcast queue, or leave component startup permanently incomplete.
 
-ANR timeouts exist to bound *the system's* exposure to *your* slowness. The dialog the user sees is a side effect; the primary purpose is that `system_server` gets its thread back and moves on.
+ANR timeouts bound how long the relevant platform subsystem waits for your process to satisfy that contract. The dialog is only one possible consequence; recording the failure and allowing the system to recover or move on is the important part.
 
 ### 3 · Why it was designed this way
 The timeouts are deliberately generous and deliberately *different per operation*, because the cost of a false positive differs. Input has the tightest budget (5 s) because a user is physically waiting. Background broadcasts get 60 s because nobody is watching and killing a legitimate sync would be worse than waiting.
@@ -242,7 +242,7 @@ These are AOSP/Pixel defaults used for diagnosis, not compatibility contracts; O
 class BlockingPushReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         // onReceive runs on the MAIN thread. The 10 s clock is already running.
-        val payload = intent.getStringExtra("payload")
+        val payload = intent.getStringExtra("payload") ?: return
         database.messageDao().insertBlocking(payload)   // disk I/O + possible lock wait
         imageLoader.preloadBlocking(payload)            // network
     }                                                   // -> broadcast ANR under load
@@ -255,7 +255,7 @@ class EnqueuingPushReceiver : BroadcastReceiver() {
         // Enqueue only a small identifier/payload and return promptly.
         WorkManager.getInstance(context).enqueue(
             OneTimeWorkRequestBuilder<IngestMessageWorker>()
-                .setInputData(workDataOf("payload" to payload))   // Data has a ~10 KB cap
+                .setInputData(workDataOf("payload" to payload))   // Data is capped at 10,240 bytes
                 .setConstraints(
                     Constraints.Builder()
                         .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -294,7 +294,7 @@ class AsyncPushReceiver : BroadcastReceiver() {
 | "I can read `/data/anr` and self-report ANRs." | Not from a normal app on any release. Use `ApplicationExitInfo`, bugreports, or Play. |
 | "An ANR means the main thread was blocked for 5 s." | It means the *acknowledgement* did not arrive in 5 s. A main thread that is looping through a thousand fast messages never gets to the input event and ANRs while never blocking once. |
 | "`startForeground()` timeout is an ANR." | On current Android it is a `RemoteServiceException.ForegroundServiceDidNotStartInTimeException` crash. |
-| "Play's ANR rate and my SDK's ANR count should match." | Play collects system-side on all releases; third-party SDKs cannot report ANRs on Android 10 and below at all, and use different denominators everywhere else. |
+| "Play's ANR rate and my SDK's ANR count should match." | Play collects authoritative system-side ANRs on all releases. Crashlytics only gets system-attributed ANRs through `ApplicationExitInfo` on Android 11+, while watchdog-based SDK signals are only suspicions; denominators also differ. |
 
 ### 8 · ✅❌ Pros & cons
 | Approach to ANR data | ✅ Pros | ❌ Cons / real cost |
@@ -458,7 +458,7 @@ class SyncWorker @AssistedInject constructor(
 }
 ```
 
-> The original code called `api.sync(row)` *inside* `withTransaction`. Network latency inside a database transaction is the single most reliable way to turn a background job into a foreground ANR.
+> The original code called `api.sync(row)` *inside* `withTransaction`. Holding the transaction across network latency can block foreground database work long enough to produce an ANR.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **A `Runnable` main thread with a huge `schedstat` wait value is a device problem, not a code problem.** Fixing your code will not move the metric; reducing background thread count or `THREAD_PRIORITY` might.
@@ -479,7 +479,7 @@ class SyncWorker @AssistedInject constructor(
 ### 8 · ✅❌ Pros & cons
 | Evidence source | ✅ Pros | ❌ Cons |
 |---|---|---|
-| ANR trace | Exact cross-thread lock attribution; free; always present | One instant only; no timeline; no CPU history per frame |
+| ANR trace | Exact cross-thread lock attribution when collection succeeds; free | One instant only; collection can fail; no timeline or CPU history per frame |
 | Perfetto trace | Full timeline, scheduling, binder transactions, frame lifecycle | Must be captured *while reproducing*; tens of MB; steep learning curve |
 | `ApplicationExitInfo` trace | Same trace, retrievable in-app with your session context attached | API 30+; only after the user reopens |
 | Play cluster view | Deduplicated across millions of devices, device/OS breakdown | Sampled, delayed, no custom context |
@@ -514,7 +514,7 @@ In Perfetto, enable the `android_anr`, `sched`, `binder_driver`, and `android_fr
 API 30+ lets the *next* process ask the system why the *previous* one died — the only supported in-app source of truth for LMK kills, ANRs, native crashes, and force-stops.
 
 ### 2 · The problem it solves
-Before API 30, an app could observe exactly one class of death: a JVM exception on a thread it owned. Everything else — the low-memory killer, `SIGKILL` from the user's task switcher, an ANR, a native crash, a permission-change restart, the freezer — was indistinguishable from "the app was closed normally". Teams built elaborate sentinel-file heuristics that could not tell a swipe-away from a crash, and reported nonsense "crash-free" numbers as a result.
+Before API 30, Android exposed no supported post-hoc system record explaining a prior process death. A JVM handler could observe uncaught Java exceptions while the process was alive, and native SDKs could install signal machinery, but LMK kills, ANRs, force-stops, and many other exits remained indistinguishable after restart. Sentinel-file heuristics therefore confused ordinary exits with crashes.
 
 ### 3 · Why it was designed this way
 Only `system_server` knows why a process ended, and it knows *after* the process is gone. So the API is deliberately **post-hoc and pull-based**: a bounded ring of records per package, readable by the next process of that package. There is no callback and no broadcast, because there is no process left to deliver one to. The record is retained across the app's own restarts but not forever — the system keeps a small number of recent records (16 by default) per package.
@@ -595,7 +595,9 @@ class ExitReporter(private val context: Context, private val prefs: DataStore<Pr
         val am = context.getSystemService(ActivityManager::class.java)
 
         val events = am.getHistoricalProcessExitReasons(null, 0, 0)
-            .filter { it.timestamp > watermark }
+            // Inclusive comparison prevents losing a concurrent multi-process exit that
+            // receives the same millisecond timestamp. ExitKey deduplicates the replay.
+            .filter { it.timestamp >= watermark }
             .sortedBy { it.timestamp }
             .map(::toEvent)
 
@@ -621,8 +623,14 @@ class ExitReporter(private val context: Context, private val prefs: DataStore<Pr
                 ExitTraceFormat.NATIVE_TOMBSTONE_PROTO
             else -> null
         }
-        val trace = if (traceFormat == null) null else {
-            info.traceInputStream?.use { readAtMost(it, 64 * 1024) }
+        val trace = if (traceFormat == null) {
+            null
+        } else {
+            try {
+                info.traceInputStream?.use { readAtMost(it, 64 * 1024) }
+            } catch (_: IOException) {
+                null // A missing/unreadable trace must not block the rest of the exit batch.
+            }
         }
         return ExitEvent(
             key = ExitKey(
@@ -706,6 +714,7 @@ Persist `ExitBatch.events` to an idempotent local queue before calling `markPers
 ### 6 · ⚠️ Caveats & gotchas
 - **`setProcessStateSummary` is capped at 128 bytes** and throws `IllegalArgumentException` above it. Store an id you can join server-side, not the data itself.
 - **`getTraceInputStream()` returns different formats per reason.** Text for `REASON_ANR`; on API 31+, a **protobuf** tombstone for `REASON_CRASH_NATIVE` — parsing it needs the AOSP `tombstone.proto`, not a text reader.
+- **A retained exit can have no readable trace.** Treat a null/failed stream as missing evidence and continue processing the rest of the batch.
 - **History is small and shared across your processes.** Read early, durably queue the batch, and only then advance its watermark.
 - **The API is a `List` of records, not a stream.** Calling it on the main thread does a Binder round-trip that can take tens of ms with large records.
 - **`REASON_SIGNALED` with `SIGKILL` is ambiguous.** Use the other fields as evidence, but do not promote importance or description heuristics into a definitive source attribution.
@@ -747,6 +756,7 @@ adb shell dumpsys meminfo com.example.app             # PSS to correlate with RE
 
 ### 11 · 📚 References
 - `ApplicationExitInfo` reference and reason constants: <https://developer.android.com/reference/android/app/ApplicationExitInfo>
+- Android 17 app memory-limit reporting: <https://developer.android.com/about/versions/17/behavior-changes-all#memory-limiter>
 - `getHistoricalProcessExitReasons` on `ActivityManager`: <https://developer.android.com/reference/android/app/ActivityManager>
 - ANR guidance that recommends it: <https://developer.android.com/topic/performance/vitals/anr>
 - Native tombstone format: <https://source.android.com/docs/core/tests/debug/native-crash>
@@ -791,7 +801,7 @@ The two-policy split exists because the two classes of problem have different li
 | `detectContentUriWithoutPermission()` | Passing a content URI without granting permission |
 | `detectNonSdkApiUsage()` (API 28+) | Reflection on greylisted/blocklisted APIs |
 | `detectUnsafeIntentLaunch()` (API 31+) | Launching an `Intent` parsed from an untrusted source |
-| `detectIncorrectContextUse()` (API 30+) | UI APIs on a non-UI `Context` |
+| `detectIncorrectContextUse()` (API 31+) | UI APIs on a non-UI `Context` |
 
 **Penalties.** `penaltyLog()` writes to logcat; `penaltyDialog()` shows a dialog; `penaltyFlashScreen()` flashes the screen edges; `penaltyDeath()` terminates on a violation; `penaltyDeathOnNetwork()` throws for network; `penaltyDropBox()` files a DropBox entry; `penaltyListener(executor, listener)` (API 28+) gives you the `Violation` object programmatically — the hook that lets you sample violations into internal telemetry.
 
@@ -801,6 +811,7 @@ class ObservabilityApp : Application() {
     private val strictModeExecutor by lazy(LazyThreadSafetyMode.NONE) {
         Executors.newSingleThreadExecutor()
     }
+    private val reportedStrictModeViolation = AtomicBoolean(false)
 
     override fun onCreate() {
         super.onCreate()
@@ -829,16 +840,18 @@ class ObservabilityApp : Application() {
             .detectActivityLeaks()
             .detectFileUriExposure()
             .apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     detectIncorrectContextUse()
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     detectUnsafeIntentLaunch()
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    // Dogfood only: sample/rate-limit before forwarding every violation.
+                    // Dogfood only: one non-fatal sample per process prevents violation storms.
                     penaltyListener(strictModeExecutor) { violation ->
-                        Firebase.crashlytics.recordException(violation)
+                        if (reportedStrictModeViolation.compareAndSet(false, true)) {
+                            Firebase.crashlytics.recordException(violation)
+                        }
                     }
                 }
             }
@@ -928,9 +941,9 @@ On the platform side, `logd` was moved out of the kernel (it used to be a kernel
 
 ### 4 · 🏗️ How it works internally
 
-**Logcat.** `Log.d()` → `println_native` → a write to the `logd` socket → `logd` appends into the ring for that buffer. Buffers are separate: `main`, `system`, `crash`, `events`, `radio`, `kernel`. Each has a size cap (commonly 256 KB–1 MB per buffer, configurable via `adb logcat -G`). When full, the **oldest entries are dropped silently** — there is no error and no back-pressure to your process. A chatty app can evict its own earlier lines within seconds. `logd` also applies per-UID rate limiting, so a logging loop can get you throttled.
+**Logcat.** `Log.d()` → `println_native` → a write to the `logd` socket → `logd` appends into the selected ring buffer. Common buffers include `main`, `system`, `crash`, `events`, and `radio`; sizes are device-configurable with `adb logcat -G`. When full, the **oldest entries are dropped silently** — there is no error and no back-pressure to your process. A chatty app can evict its own earlier lines quickly. `logd` also applies rate limiting, so a logging loop can be throttled.
 
-**Log levels are not filters at the call site.** `Log.isLoggable(TAG, Log.DEBUG)` consults `log.tag.<TAG>` system properties, but almost nobody calls it — which means the string argument is *fully built* before `Log.d` decides anything. That is the real cost of debug logging: allocation and `StringBuilder` work on hot paths, in release, forever.
+**Log levels are not filters at the call site.** `Log.isLoggable(TAG, Log.DEBUG)` consults `log.tag.<TAG>` system properties, but `Log.d()` does not call it for you. Unless the caller checks first, the string argument is *fully built* before `Log.d()` is invoked. That is the real cost of debug logging: allocation and `StringBuilder` work on hot paths, in release, forever.
 
 **Timber's `DebugTree` tag derivation.** With no explicit tag, `DebugTree` obtains a stack trace to recover the calling class name. That stack capture allocates and is materially more expensive than a direct tagged log call. This is why `DebugTree` is a **debug-only** tree, and why release trees should not derive tags this way. (R8 also renames classes, so a derived tag in release would read `b.a` anyway.)
 
@@ -1000,7 +1013,7 @@ Timber.e(error, "payment authorisation failed provider=%s", providerName)
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
 |---|---|
-| "Logcat keeps my logs." | It is a ring buffer, per-buffer, a few hundred KB. Under load your lines are gone in seconds, with no notification. |
+| "Logcat keeps my logs." | It is a finite, device-configured ring buffer. Under load your earlier lines disappear without notification. |
 | "`-assumenosideeffects` removes the log line completely." | It removes the *call*. The `StringBuilder` that produced the argument survives unless R8 proves it pure — which string templates with method calls usually are not. |
 | "Debug logs are safe because they're debug." | Variant-conditional code is routinely shipped by accident, and a debug APK given to a partner is a data-leak vector. Redact at the call site. |
 | "Timber is a logging framework." | Timber is a *facade with a tree list*. It has no formatter, no appender, no file output, no async pipeline. That minimalism is the design. |
@@ -1010,7 +1023,7 @@ Timber.e(error, "payment authorisation failed provider=%s", providerName)
 | Option | ✅ Pros | ❌ Cons / real cost |
 |---|---|---|
 | `android.util.Log` directly | Zero dependency, platform-native | Tag boilerplate; no routing; stripping needs proguard rules per method |
-| Timber | ~50 KB of code, one API, variant-specific routing, trivially fakeable in tests | Another dependency; `DebugTree`'s stack capture is expensive if planted in release |
+| Timber | Small dependency, one API, variant-specific routing, trivially fakeable in tests | Another dependency; `DebugTree`'s stack capture is expensive if planted in release |
 | Custom `Tree` → Crashlytics | Turns existing log calls into breadcrumbs with no call-site change | Every forwarded line now leaves the device — PII review becomes mandatory |
 | Structured logging to a file | Survives the ring buffer, greppable in a bug report | You own rotation, size caps, encryption, and deletion; it is a data-retention obligation |
 
@@ -1073,10 +1086,12 @@ Crash reporting products exist to make the boring half reliable: writing a repor
 | Who uploads | The Crashlytics Gradle plugin, **automatically** for release builds (`mappingFileUploadEnabled`) | The `uploadCrashlyticsSymbolFile<Variant>` task, only when `nativeSymbolUploadEnabled = true` |
 | Join key | Mapping file ID injected into the APK | The ELF **build ID** of each `.so`, which must match the shipped binary exactly |
 | Common failure | Mapping never uploaded for a hotfix built off-CI | Symbols uploaded from a *different* build of the same version → build IDs differ → hex addresses forever |
-| Extra requirement | none | The **NDK must be installed** on the machine running the upload task, and `unstrippedNativeLibsDir` must point at the pre-strip output |
+| Extra requirement | none | The **NDK must be installed** on the upload machine. Standard CMake/ndk-build layouts are discovered automatically; set `unstrippedNativeLibsDir` only for custom/library-provided layouts |
 
 ```kotlin
 // app/build.gradle.kts
+import com.google.firebase.crashlytics.buildtools.gradle.CrashlyticsExtension
+
 plugins {
     id("com.google.firebase.crashlytics")
 }
@@ -1088,8 +1103,6 @@ android {
             configure<CrashlyticsExtension> {
                 mappingFileUploadEnabled = true    // R8 mapping.txt -> automatic
                 nativeSymbolUploadEnabled = true   // NDK symbols -> a SEPARATE task
-                unstrippedNativeLibsDir =
-                    file("build/intermediates/merged_native_libs/release/out/lib")
             }
         }
         debug {
@@ -1101,7 +1114,7 @@ android {
 ```
 ```bash
 # The native symbol task is NOT wired into assemble; CI must run it explicitly.
-./gradlew assembleRelease uploadCrashlyticsSymbolFileRelease
+./gradlew :app:assembleRelease :app:uploadCrashlyticsSymbolFileRelease
 ```
 
 **Custom keys, logs, and non-fatals.** Crashlytics accepts at most **64** custom key/value pairs and truncates keys or values beyond **1,024 characters**. `crashlytics.log()` appends to a rolling 64 KB session log. `recordException(t)` records a **non-fatal** on-device; non-fatals are normally batched with the next fatal report or sent when the app next launches. Only the most recent **eight** recorded non-fatals are retained for one session.
@@ -1165,7 +1178,7 @@ The debug build never crashed because nothing was renamed and nothing was inline
 | Myth | Reality |
 |---|---|
 | "`mappingFileUploadEnabled = true` also uploads NDK symbols." | Two independent mechanisms. Native needs `nativeSymbolUploadEnabled`, the NDK on the build machine, unstripped libs, and an explicit Gradle task. |
-| "Crashlytics reports ANRs." | It surfaces ANR information derived from `ApplicationExitInfo` on supported releases; it cannot see ANRs on Android 10 and below at all. Play Vitals is the authority. |
+| "Crashlytics reports ANRs." | It surfaces system-attributed ANR information through `ApplicationExitInfo` on Android 11+; it has no equivalent platform record on Android 10 and below. Play Vitals is the authority. |
 | "The crash uploads immediately." | It is written to disk and uploaded on the **next** app start. If the user uninstalls instead of reopening, you never see it. |
 | "Crash-free users of 99.9 % means we're fine." | It excludes ANRs, LMK kills, frozen frames, and every failure the SDK did not capture. |
 | "App Center is a reasonable alternative." | 🔴 **App Center is retired** — main services ended **31 Mar 2025** and Analytics/Diagnostics end **30 Jun 2026**. It must not be adopted for anything new; existing users must migrate. |
@@ -1219,16 +1232,16 @@ adb logcat -s FirebaseCrashlytics
 Vitals is the Play-owned quality signal collected on opted-in devices for every release, and the one tied directly to discoverability on Google Play.
 
 ### 2 · The problem it solves
-Every SDK-side metric shares one blind spot: it needs your code to be running. Crashes during startup before SDK init, ANRs on Android 10 and below, LMK kills, and battery misbehaviour are all invisible to your own telemetry. Vitals is collected by the platform and aggregated by Play, so it sees the failures your app was never alive to report — and it applies the same definitions to your competitors, which is what makes it a ranking input.
+Every SDK-side metric shares one blind spot: it needs your code to be running. Crashes before SDK init, authoritative pre-Android-11 ANR records, LMK kills, and battery enforcement signals are not available through ordinary in-process telemetry. Vitals is collected by the platform and aggregated by Play, so it sees failures your app was never alive to report — and it applies the same definitions across apps, which is what makes it a ranking input.
 
 ### 3 · Why it was designed this way
 The metrics are normalised **per daily active user**, not per session or per launch, because sessions are gameable: an app that crashes on launch has short sessions and would look *better* on a per-session denominator. A daily active user is one user on one device on one day, regardless of how many sessions.
 
-Play publishes **two** thresholds per core vital for the same reason: an app can be fine overall and catastrophic on one OEM's device. The per-model threshold exists so that a device-specific regression is surfaced and penalised only on those devices, rather than being averaged away.
+Play publishes **two** thresholds per core vital for the same reason: an app can be fine overall and catastrophic on one OEM's device. The per-model threshold lets Play surface and act on a device-specific regression without averaging it away.
 
 ### 4 · 🏗️ How it works internally
 
-Data is gathered by the platform (Play services + `system_server` signals) on devices where the user opted into sharing usage and diagnostics, then aggregated per package, per version, per device model, and per Android version. That opt-in dependency is why Vitals is **sampled** — the absolute counts are not your install base.
+Data is gathered by Android and the Google Play telemetry pipeline on devices where the user opted into sharing usage and diagnostics, then aggregated per package, per version, per device model, and per Android version. That opt-in dependency is why Vitals is **sampled** — the absolute counts are not your install base.
 
 **Core vitals — these affect discoverability.**
 
@@ -1241,19 +1254,19 @@ Data is gathered by the platform (Play services + `system_server` signals) on de
 
 Play additionally reports an **overall** crash/ANR rate (all crash types, not just user-perceived) and a **multiple-ANR rate** (users hitting ≥ 2 ANRs). These are diagnostic, not ranking inputs.
 
-**Other Vitals metrics — diagnostic, surfaced as warnings.**
+**Other Vitals metrics.** Most are diagnostic; excessive partial wake locks can also affect Play visibility at the threshold shown.
 
 | Metric | Definition |
 |---|---|
-| **Stuck partial wake locks** | A wake lock held for **≥ 2 hours cumulatively within a 24-hour period**, flagged when it affects **> 5 % of sessions over the trailing 28 days** |
+| **Excessive partial wake locks** | All non-exempt partial wake locks total **≥ 2 hours within a 24-hour period**; Play visibility can be affected when this occurs in **> 5 % of sessions over 28 days** |
 | **Excessive wakeups** | Sessions where the app schedules alarm wakeups above the Vitals rate threshold, draining battery in the background |
 | **Excessive background Wi-Fi / mobile data** | Network sent/received while the app has no foreground presence |
 | **Slow rendering** | Sessions where a significant share of frames exceed the frame budget |
-| **Frozen frames** | Sessions with frames taking longer than ~**700 ms** |
+| **Frozen frames** | Sessions with frames taking longer than **700 ms** |
 | **App startup time** | Cold/warm/hot start distributions against Play's excessive-start-time thresholds |
 | **Permission denials** | Users denying a permission, which usually means you asked at the wrong moment |
 
-**How it affects the store.** Exceeding an overall threshold makes the app less discoverable everywhere. Exceeding a per-model threshold makes it less discoverable *on those models* and can trigger a warning on the store listing. Play Console can also alert you when a metric spikes, and staged-rollout halting is the operational response.
+**How it affects the store.** Exceeding a core-vital threshold can reduce app visibility; a per-model breach can affect visibility on those models and can trigger a store-listing warning. Excessive partial wake locks can also affect visibility under their separate threshold. Play Console can alert on metric spikes, and staged-rollout halting is the operational response.
 
 ### 5 · Example
 ```kotlin
@@ -1264,18 +1277,33 @@ data class ReleaseHealth(
     val usersWithCrash: Int,
     val usersWithUserPerceivedAnr: Int,
 ) {
+    init {
+        require(dauSampled >= 0)
+        require(usersWithCrash in 0..dauSampled)
+        require(usersWithUserPerceivedAnr in 0..dauSampled)
+    }
+
     private fun rate(count: Int): Double =
         if (dauSampled == 0) 0.0 else count.toDouble() / dauSampled
 
     val crashRate: Double get() = rate(usersWithCrash)
     val anrRate: Double get() = rate(usersWithUserPerceivedAnr)
 
-    // Illustrative internal gate; choose the sample floor from your own power analysis.
-    fun rolloutDecision(): Decision = when {
-        dauSampled < 5_000 -> Decision.WaitForSignal        // not enough data to act on
-        crashRate > 0.0109 || anrRate > 0.0047 -> Decision.Halt      // Play thresholds hit
-        crashRate > 0.0055 || anrRate > 0.0024 -> Decision.Hold      // internal SLO breached
-        else -> Decision.Continue
+    // Supply release-specific values from your power analysis and internal SLO.
+    fun rolloutDecision(
+        minimumDau: Int,
+        internalCrashSlo: Double,
+        internalAnrSlo: Double,
+    ): Decision {
+        require(minimumDau > 0)
+        require(internalCrashSlo in 0.0..1.0)
+        require(internalAnrSlo in 0.0..1.0)
+        return when {
+            dauSampled < minimumDau -> Decision.WaitForSignal
+            crashRate > 0.0109 || anrRate > 0.0047 -> Decision.Halt
+            crashRate > internalCrashSlo || anrRate > internalAnrSlo -> Decision.Hold
+            else -> Decision.Continue
+        }
     }
 }
 
@@ -1291,7 +1319,7 @@ sync()
 wakeLock.release()
 
 // 🟢 Fixed — bounded timeout AND guaranteed release. The timeout is the backstop that
-// keeps a single bug from becoming a "stuck partial wake lock" over a 2-hour window.
+// keeps repeated leaks from crossing Vitals' cumulative two-hour threshold.
 wakeLock.acquire(30_000L)
 try { sync() } finally { if (wakeLock.isHeld) wakeLock.release() }
 ```
@@ -1312,13 +1340,13 @@ try { sync() } finally { if (wakeLock.isHeld) wakeLock.release() }
 | "My Crashlytics crash-free rate is 99.95 %, so Vitals will be fine." | Vitals also counts crashes before SDK init, on OS versions the SDK cannot instrument, and in processes the SDK is not installed in. |
 | "Vitals only matters for ranking." | The per-model warning is shown on your store listing — it is visible to users deciding whether to install. |
 | "Frozen frames will trigger an ANR." | A 700 ms frame is nowhere near the 5 s input-dispatch deadline. Frozen frames are a separate metric with separate causes. |
-| "Wake-lock warnings mean my code holds a lock forever." | The threshold is **cumulative** within a session — many short leaks add up to 2 hours just as well as one long one. |
+| "Wake-lock warnings mean my code holds one lock forever." | Vitals adds all non-exempt partial wake-lock time over 24 hours, so many shorter holds can cross the two-hour threshold. |
 
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Cons |
 |---|---|
 | Platform-collected: sees failures your SDK cannot | 1–2 day lag; useless for fast rollback decisions |
-| Identical definitions across all apps — genuinely comparable | Sampled; noisy below a few thousand DAU |
+| Identical definitions across all apps — genuinely comparable | Sampled; uncertainty grows quickly at low volume and must be quantified |
 | Per-device-model breakdown finds OEM-specific regressions | No custom keys, breadcrumbs, or app context whatsoever |
 | Free, no SDK, no APK size, no runtime cost | Cannot be extended, queried, or exported the way your own telemetry can |
 | Directly ties quality to discoverability, which makes it fundable | The link to ranking is not quantified — you cannot model the payoff |
@@ -1339,7 +1367,7 @@ Play Console → **Quality → Android vitals**, then **Crashes and ANRs**, **Ex
 - Crash rate metric and thresholds: <https://developer.android.com/topic/performance/vitals/crash>
 - ANR rate, user-perceived definition, and thresholds: <https://developer.android.com/topic/performance/vitals/anr>
 - Vitals overview: <https://developer.android.com/topic/performance/vitals>
-- Stuck partial wake locks: <https://developer.android.com/topic/performance/vitals/wakelock>
+- Excessive partial wake locks: <https://developer.android.com/topic/performance/vitals/wakelock>
 - Excessive wakeups: <https://developer.android.com/topic/performance/vitals/wakeup>
 - Rendering and frozen frames: <https://developer.android.com/topic/performance/vitals/render>
 - App start-up time: <https://developer.android.com/topic/performance/vitals/launch-time>
@@ -1354,7 +1382,7 @@ A crash reporter is a consent-aware, disk-first failure recorder plus a reliable
 > 🏗️ This is a reference design, not a drop-in library. App-specific contracts such as `CrashApi`, redaction, consent persistence, and Hilt bindings are shown as explicit interfaces. The JVM exposes no public allocation-free stack iterator: non-OOM capture is bounded **best effort**, and the OOM path deliberately omits the message and frames.
 
 ### 2 · The problem it solves
-You would build this for exactly four reasons: an on-prem/air-gapped or regulated environment where no vendor SDK may receive data; a consent regime no vendor SDK models; an existing internal incident pipeline you must feed; or — most commonly and most legitimately — to understand what Crashlytics is doing so you can debug it when it lies to you.
+Defensible reasons to build this include an on-prem/air-gapped or regulated environment where no vendor SDK may receive data; a consent regime no vendor SDK models; an existing internal incident pipeline you must feed; or a learning implementation used to understand and debug vendor behavior.
 
 The reason it is instructive is that the crash path violates normal engineering assumptions: allocation can fail, blocking can outlive the process, the network is unusable, the heap and stack may be damaged, and asynchronous work may never run.
 
@@ -1362,7 +1390,7 @@ The reason it is instructive is that the crash path violates normal engineering 
 
 | Requirement | Why it exists | Design consequence |
 |---|---|---|
-| Capture before process death | The process is milliseconds from `SIGKILL` | The handler must write **synchronously**; anything asynchronous will not run |
+| Capture before process death | The process is already on a terminal path; no later callback is guaranteed | The handler must write **synchronously**; anything asynchronous may never run |
 | Never crash itself | A throw inside the handler recurses or loses the original failure | `AtomicBoolean` re-entry guard, `try/catch` around everything, no reflection |
 | Minimise and bound allocation | The crash may be an `OutOfMemoryError`; public stack APIs allocate | Preallocate buffers/paths, omit the OOM message/frames, and treat capture as best effort |
 | Bounded write | The user is waiting and the kernel may be busy | Fixed byte budget, one `fsync`, no fallback copying |
@@ -1433,20 +1461,28 @@ class SlotPool(dir: File, ownerId: String, count: Int = 1) : Closeable {
             file.name.startsWith("$ownerId-") && file.extension == "tmp"
         }?.forEach { file -> file.delete() }
         val created = ArrayList<CrashSlot>(count)
-        try {
+        slots = try {
             repeat(count) {
                 val id = "$ownerId-${UUID.randomUUID()}"
                 val tmp = File(dir, "$id.tmp")
                 val target = File(dir, "$id.json")
-                created += CrashSlot(
-                    id = id,
-                    tmp = tmp,
-                    target = target,
-                    tmpPath = tmp.absolutePath,
-                    targetPath = target.absolutePath,
-                    output = FileOutputStream(tmp, false),
-                )
+                val output = FileOutputStream(tmp, false)
+                try {
+                    created += CrashSlot(
+                        id = id,
+                        tmp = tmp,
+                        target = target,
+                        tmpPath = tmp.absolutePath,
+                        targetPath = target.absolutePath,
+                        output = output,
+                    )
+                } catch (error: Throwable) {
+                    try { output.close() } catch (_: IOException) { }
+                    tmp.delete()
+                    throw error
+                }
             }
+            created.toTypedArray()
         } catch (error: Throwable) {
             created.forEach { slot ->
                 try { slot.output.close() } catch (_: IOException) { }
@@ -1454,7 +1490,6 @@ class SlotPool(dir: File, ownerId: String, count: Int = 1) : Closeable {
             }
             throw error
         }
-        slots = created.toTypedArray()
     }
 
     /** Null once exhausted. The global re-entry guard captures only the first uncaught failure. */
@@ -1492,17 +1527,17 @@ The fix is to bound the *inputs* and emit one complete, valid document. The enco
 ```kotlin
 /** Fixed-capacity ASCII JSON writer, allocated at reporter installation. */
 class AsciiJsonSink(maxBytes: Int) {
+    init {
+        // The minimum fallback has capped fields whose worst-case JSON Unicode expansion is ~3 KB.
+        require(maxBytes >= 4 * 1024)
+    }
+
     private val buffer = ByteArray(maxBytes)
     private val digits = ByteArray(24)
     private var length = 0
 
     var overflowed: Boolean = false
         private set
-
-    init {
-        // The minimum fallback has capped fields whose worst-case JSON Unicode expansion is ~3 KB.
-        require(maxBytes >= 4 * 1024)
-    }
 
     fun reset() {
         length = 0
@@ -1518,11 +1553,17 @@ class AsciiJsonSink(maxBytes: Int) {
     fun literal(text: String) { for (c in text) put(c.code) }
     fun key(name: String) { string(name); raw(':') }
 
-    /** Escaped JSON string, hard-capped at [maxChars] source characters. */
+    /** Escaped JSON string, hard-capped at [maxChars] UTF-16 code units. */
     fun string(value: String?, maxChars: Int = Int.MAX_VALUE) {
         if (value == null) { literal("null"); return }
         raw('"')
-        val end = minOf(value.length, maxChars)
+        var end = minOf(value.length, maxChars)
+        if (end > 0 && end < value.length &&
+            Character.isHighSurrogate(value[end - 1]) &&
+            Character.isLowSurrogate(value[end])
+        ) {
+            end--
+        }
         for (i in 0 until end) {
             when (val c = value[i]) {
                 '"' -> literal("\\\"")
@@ -1589,7 +1630,7 @@ class CrashEncoder(maxBytes: Int = 48 * 1024) {
         javaHeapMaxBytes: Long,
     ) {
         val outOfMemory = error is OutOfMemoryError
-        val type = error.javaClass.name
+        val type = if (outOfMemory) "java.lang.OutOfMemoryError" else error.javaClass.name
         val message = if (outOfMemory) {
             null
         } else {
@@ -1930,6 +1971,19 @@ fun interface TextRedactor {
     fun redact(value: String): String
 }
 
+private fun String.takeUtf16Safely(maxCodeUnits: Int): String {
+    require(maxCodeUnits >= 0)
+    if (length <= maxCodeUnits) return this
+    var end = maxCodeUnits
+    if (end > 0 &&
+        Character.isHighSurrogate(this[end - 1]) &&
+        Character.isLowSurrogate(this[end])
+    ) {
+        end--
+    }
+    return substring(0, end)
+}
+
 class BreadcrumbRing(
     capacity: Int,
     private val redactor: TextRedactor,
@@ -1952,8 +2006,8 @@ class BreadcrumbRing(
         val i = (sequence % capacity.toLong()).toInt() // sequence is monotonic and non-negative
         slotSequences.set(i, Long.MIN_VALUE)
         times[i] = System.currentTimeMillis()
-        levels[i] = redactor.redact(level).take(16)
-        messages[i] = redactor.redact(message).take(240)
+        levels[i] = redactor.redact(level).takeUtf16Safely(16)
+        messages[i] = redactor.redact(message).takeUtf16Safely(240)
         slotSequences.set(i, sequence)
         published.set(sequence + 1)
     }
@@ -1996,8 +2050,8 @@ class CustomKeys(
 
     @Synchronized
     fun put(name: String, value: String) {
-        val safeName = redactor.redact(name).take(64)
-        val safeValue = redactor.redact(value).take(240)
+        val safeName = redactor.redact(name).takeUtf16Safely(64)
+        val safeValue = redactor.redact(value).takeUtf16Safely(240)
         val count = publishedSize.get()
         for (i in 0 until count) {
             if (names.get(i) == safeName) {
@@ -2021,7 +2075,7 @@ The publication sequence advances only after a slot is populated, so a partially
 
 #### 4.5 What a session marker can and cannot prove
 
-The classic design writes `open-session.json` at start and deletes it on a clean shutdown, then treats "sentinel still present at next start" as a crash. **This is wrong**, and it is wrong in a way that inflates your crash rate by an order of magnitude. The sentinel survives all of:
+The classic design writes `open-session.json` at start and deletes it on a clean shutdown, then treats "sentinel still present at next start" as a crash. **This is wrong**, and can grossly inflate the reported crash rate. The sentinel survives all of:
 
 low-memory-killer reclamation · `am force-stop` · swipe-away from Recents · device reboot · app update · cached-process reclamation · battery removal · the freezer · a `SIGKILL` from any source.
 
@@ -2143,23 +2197,23 @@ at startup:
     // descriptor exhaustion, and more failure modes from the crash path.
     as each thread that must be covered starts:
         sigaltstack(thread_alt_stack)        // alternate signal stacks are per-thread
-    for sig in {SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS}:
+    for sig in {SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE, SIGSTKFLT, SIGTRAP, SIGSYS}:
         sigaction(sig, handler, SA_ONSTACK|SA_SIGINFO, save previous)
-    handling = 0                             // volatile sig_atomic_t
+    handling = clear                         // lock-free atomic_flag
 
 handler(sig, info, ucontext):
-    if handling != 0: _exit(128 + sig)
-    handling = 1
+    if atomic_flag_test_and_set(handling): _exit(128 + sig)
     save errno
     best-effort write loop for a fixed-size BINARY header; handle EINTR/short writes
     restore saved disposition for sig
-    unblock sig with pthread_sigmask
+    restore the pre-handler signal mask from ucontext, with sig unblocked
+        using pthread_sigmask
     restore errno
     raise(sig)                               // targets the calling/crashing thread
     _exit(128 + sig)                        // fallback only if re-delivery returns
 ```
 
-`write`, `open`, `sigaction`, `pthread_sigmask`, `raise`, and `_exit` are on POSIX's async-signal-safe list; `malloc`, C++ allocation, locks, JNI, and stdio are not. The fatal signal is normally blocked while its handler runs, so restoring the prior disposition and immediately calling `raise()` **without unblocking it** only queues the signal; an `_exit()` fallback would then suppress the prior handler and Android's `debuggerd` path. Preserving the previous action, signal mask, and crashing thread is subtle. Use a maintained NDK crash SDK rather than assuming every vendor uses the same Crashpad/Breakpad or helper-process implementation.
+`write`, `open`, `sigaction`, `pthread_sigmask`, `raise`, and `_exit` are on POSIX's async-signal-safe list; POSIX also permits C atomic operations when the atomic object is lock-free. Verify that condition for the target ABI rather than using a library-backed atomic or a mutex. `malloc`, C++ allocation, locks, JNI, and stdio are not safe here. The fatal signal is normally blocked while its handler runs, so restoring the prior disposition and immediately calling `raise()` **without unblocking it** only queues the signal; an `_exit()` fallback would then suppress the prior handler and Android's `debuggerd` path. Preserving the previous action, signal mask, and crashing thread is subtle. Use a maintained NDK crash SDK rather than assuming every vendor uses the same Crashpad/Breakpad or helper-process implementation.
 
 ### 5 · Example
 
@@ -2187,6 +2241,8 @@ data class PendingCrash(val id: String, val file: File)
 data class CrashUploadResponse(
     val code: Int,
     val acknowledgedIds: Set<String>,
+    /** IDs the server explicitly rejected as malformed or unsupported. */
+    val permanentlyRejectedIds: Set<String> = emptySet(),
 ) {
     val isSuccessful: Boolean get() = code in 200..299
 }
@@ -2205,7 +2261,7 @@ interface CrashQueue {
     fun delete(ids: Set<String>)
     fun deleteAll()
     fun hasPending(): Boolean
-    fun quarantine(ids: List<String>)
+    fun quarantine(ids: Set<String>)
 }
 
 // 🟢 Hilt route: @HiltWorker + @AssistedInject + HiltWorkerFactory + custom Configuration.
@@ -2237,24 +2293,30 @@ class CrashUploadWorker @AssistedInject constructor(
         } catch (io: IOException) {
             return@withContext Result.retry()           // transport failure: always retryable
         }
+        val submittedIds = batch.mapTo(mutableSetOf()) { it.id }
+        val acknowledged = response.acknowledgedIds intersect submittedIds
+        val rejected = response.permanentlyRejectedIds intersect submittedIds
 
         when {
             response.isSuccessful -> {
-                // Per-record acks make the upload idempotent: a batch that half-succeeded is
-                // safe to resend, and only acknowledged ids are deleted.
-                queue.delete(response.acknowledgedIds)
+                // Per-record outcomes make partial success idempotent. Never let a buggy
+                // response delete an id that was not in this request.
+                queue.delete(acknowledged)
+                queue.quarantine(rejected)
                 if (queue.hasPending()) Result.retry() else Result.success()
             }
             // Transient: back off and try again.
             response.code == 408 || response.code == 429 -> Result.retry()
             response.code in 500..599 -> Result.retry()
-            // Permanent: a rejected or malformed record will never succeed. Quarantine it so
-            // one poison report cannot burn the queue forever.
-            response.code in 400..499 -> {
-                queue.quarantine(batch.map { it.id })
-                Result.success()
+            // Quarantine only records the server identified individually. A batch-level 4xx
+            // is not proof that every record is poison (401/403 and 413 are common examples).
+            response.code in 400..499 && rejected.isNotEmpty() -> {
+                queue.quarantine(rejected)
+                if (queue.hasPending()) Result.retry() else Result.success()
             }
-            else -> Result.retry()
+            // Preserve the queue but stop automatic retries for an ambiguous permanent
+            // protocol/configuration failure. The next cold start can enqueue fresh work.
+            else -> Result.failure()
         }
     }
 }
@@ -2271,7 +2333,7 @@ class ObservabilityApp : Application(), Configuration.Provider {
             .build()
 }
 ```
-`CrashApi`, `CrashQueue`, and `CrashUploadConsent` need concrete Hilt bindings installed in `SingletonComponent`; `@HiltWorker` dependencies may only come from that component (or be unscoped). Initialise the crash-path `CrashCollectionGate` from the same persisted decision before installing the handler. Revocation must update that gate and delete pending files; the worker rechecks persisted consent so a previously scheduled upload cannot race past revocation. `withContext(Dispatchers.IO)` keeps blocking queue work off `CoroutineWorker`'s default dispatcher.
+`CrashApi`, `CrashQueue`, and `CrashUploadConsent` need concrete Hilt bindings installed in `SingletonComponent`; `@HiltWorker` dependencies may only come from that component (or be unscoped). Initialise the crash-path `CrashCollectionGate` from the same persisted decision before installing the handler. Revocation must update that gate, cancel the unique work, cancel any in-flight transport if supported, and delete pending files. The worker's persisted preflight check narrows the race but cannot eliminate a check-then-upload window by itself. `withContext(Dispatchers.IO)` keeps blocking queue work off `CoroutineWorker`'s default dispatcher.
 
 ```xml
 <!-- AndroidManifest.xml — a custom Configuration requires removing the default initializer. -->
@@ -2309,14 +2371,15 @@ The commonly published watchdog *claims* rate limiting and implements none: it p
 ```kotlin
 /** Sliding window over the last [maxEvents] acquisitions. */
 class RateLimiter(maxEvents: Int, private val windowMs: Long) {
-    private val capacity = maxEvents.also { require(it > 0) }
+    init {
+        require(maxEvents > 0)
+        require(windowMs > 0)
+    }
+
+    private val capacity = maxEvents
     private val stamps = LongArray(capacity)
     private var index = 0
     private var size = 0
-
-    init {
-        require(windowMs > 0)
-    }
 
     @Synchronized fun tryAcquire(): Boolean {
         val now = SystemClock.elapsedRealtime()
@@ -2369,6 +2432,7 @@ class MainThreadWatchdog(
     }
 
     fun start() {
+        check(running.get()) { "Watchdog is closed" }
         check(started.compareAndSet(false, true)) { "Watchdog already started" }
         thread.start()
     }
@@ -2467,6 +2531,8 @@ class MainThreadWatchdog(
 
 Register `UiVisibility` with `ProcessLifecycleOwner.get().lifecycle` on the main thread, then pass `visibility::isVisible`. Sequence numbers prevent stale queued callbacks from corrupting probe state, and only one unacknowledged probe is queued at a time. The visibility callback, stack capture, and report callback are contained so diagnostic code cannot become a fatal exception. Even with these guards, a watchdog report is a **suspicion**, not an ANR. Only `ApplicationExitInfo.REASON_ANR` confirms one.
 
+Keep `onSuspectedAnr` bounded to a local enqueue or file write. A blocking network callback would merely move the watchdog's failure mode onto its own thread.
+
 #### 5.3 Fingerprinting — a versioned policy whose code matches its prose
 
 The usual bug is prose that says "choose the most specific application-caused exception" sitting above code that does `generateSequence(t) { it.cause }.last()` — always the deepest cause, app-owned or not. That collapses every network failure in the app into one `SocketTimeoutException` issue with only OkHttp frames.
@@ -2544,6 +2610,7 @@ Fingerprinting runs at **upload** time, in the next process, not in the handler 
 - **The watchdog thread keeps the process alive in `Thread` accounting** but is a daemon, so it will not block JVM exit; it *will* show up in your own ANR traces, which is confusing until you recognise the name.
 - **Consent must gate the write, not just the upload.** Reports sitting in `filesDir` are personal data on the device.
 - **Revocation is an operation, not a boolean.** Update the atomic crash-path gate, cancel/neutralise scheduled upload, and delete pending, temporary, and quarantined records.
+- **Consent checks have a race window.** A worker can read "allowed" immediately before revocation. Cancel in-flight transport where possible and define server-side deletion semantics if policy requires stronger guarantees.
 - **Retention:** delete records older than N days on every start, or a user who is offline for a month accumulates megabytes.
 - **The handler cannot capture ANRs.** Apps cannot read `/data/anr`; API 30+ can retrieve a retained trace only after the process exits through `ApplicationExitInfo`.
 
@@ -2562,7 +2629,7 @@ Fingerprinting runs at **upload** time, in the next process, not in the handler 
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Cons / real cost |
 |---|---|
-| No third-party SDK sees your users' data — the only argument that survives scrutiny | ~1,500–2,500 lines plus a backend, a symbolication service, and dedup/storage |
+| No third-party SDK sees your users' data — the only argument that survives scrutiny | A substantial client implementation plus a backend, symbolication service, and dedup/storage |
 | Exact control over payload, redaction, retention, and deletion | You now own a data-retention and deletion-request obligation |
 | Fits an existing internal incident pipeline | No NDK unwinding unless you integrate a maintained native crash component |
 | Potentially smaller than a full vendor SDK if the scope stays minimal | No ANR coverage beyond `ApplicationExitInfo` — the same platform ceiling vendors face |
@@ -2598,9 +2665,9 @@ adb shell am force-stop com.example.app # REASON_USER_REQUESTED -> must classify
 
 ### 🔴 …and the honest verdict
 
-**You probably should not ship this.** Crashlytics, Sentry, and Bugsnag already solve out-of-process native unwinding, symbol storage keyed by build ID, grouping, deduplication, retention, alerting, velocity detection, consent tooling, and — the one people always underestimate — surviving a crash storm when a bad release makes ten million devices upload simultaneously.
+**You probably should not ship this.** Crashlytics, Sentry, and Bugsnag already solve out-of-process native unwinding, symbol storage keyed by build ID, grouping, deduplication, retention, alerting, velocity detection, consent tooling, and fleet-wide crash-storm load shedding.
 
-The value of building it is diagnostic literacy. Once you have written the handler, you know *why* a report shows up hours late, *why* a missing `mapping.txt` is unrecoverable, *why* your crash-free rate disagrees with Play's, *why* the SDK cannot see ANRs on Android 10, and *why* the one SDK that installed its handler without chaining silently deleted a week of data. That is worth a weekend. Shipping it is worth a year, and you will still be behind.
+The value of building it is diagnostic literacy. Once you have written the handler, you know *why* a report shows up hours late, *why* a missing `mapping.txt` is unrecoverable, *why* your crash-free rate disagrees with Play's, *why* Crashlytics has no system-attributed ANRs before Android 11, and *why* an SDK that installs its handler without chaining can erase another reporter's coverage. A prototype teaches those lessons; operating it as a production service is an ongoing product and reliability commitment.
 
 ### 11 · 📚 References
 - Uncaught-exception contract: <https://developer.android.com/reference/java/lang/Thread.UncaughtExceptionHandler>
@@ -2734,6 +2801,10 @@ Firebase.analytics.setConsent(
             else FirebaseAnalytics.ConsentStatus.DENIED,
         FirebaseAnalytics.ConsentType.AD_STORAGE to
             FirebaseAnalytics.ConsentStatus.DENIED,
+        FirebaseAnalytics.ConsentType.AD_USER_DATA to
+            FirebaseAnalytics.ConsentStatus.DENIED,
+        FirebaseAnalytics.ConsentType.AD_PERSONALIZATION to
+            FirebaseAnalytics.ConsentStatus.DENIED,
     )
 )
 Firebase.analytics.setAnalyticsCollectionEnabled(granted)
@@ -2769,7 +2840,7 @@ adb shell setprop debug.firebase.analytics.app .none.            # turn it off a
 | Amplitude / Mixpanel | Purpose-built funnels/cohorts, better exploratory UI | Priced per event or MTU; another SDK and another consent surface |
 | Segment-style routing | One instrumentation, many destinations | Adds a hop, a cost, and a second place consent can go wrong |
 | Self-hosted (PostHog etc.) | Full data ownership and residency control | You operate ingestion, storage, and dashboards |
-| Typed wrapper over any of the above | Vendor swap is one module; tests assert on typed events; consent in one place | ~200–400 lines and the discipline to keep the taxonomy curated |
+| Typed wrapper over any of the above | Vendor swap is one module; tests assert on typed events; consent in one place | Additional API/governance work and the discipline to keep the taxonomy curated |
 
 ### 9 · 🎯 When to use / avoid
 | Use | Avoid / use instead |
@@ -2812,12 +2883,14 @@ The SDK samples aggressively because uploading a trace per screen per session fr
 
 | Trace | What it measures |
 |---|---|
-| `_app_start` | From completion of `FirebasePerfProviderContentProvider.onCreate()` to the first Activity's `onResume()`; no trace for a process cold-started only by a service or receiver |
+| `_app_start` | Completion of Firebase Performance's documented early provider initialisation to the first Activity's `onResume()`; no trace for a process cold-started only by a service or receiver |
 | `_app_in_foreground` / `_app_in_background` | Session-level foreground/background durations |
 | Screen traces | Per-Activity frame statistics: slow frames (> 16 ms) and frozen frames (> 700 ms) |
 | Network requests | Response time, payload sizes, and response codes for `OkHttp` and `HttpURLConnection` calls, captured by the instrumentation plugin |
 
 **Custom traces.** `Trace` is a start/stop timer that can also carry counters (`incrementMetric`) and attributes (string dimensions you can filter by in the console). `HttpMetric` is the manual equivalent for a network client the plugin does not instrument.
+
+> 🟡 *Verify against current release notes.* Firebase's public trace-boundary page names an internal provider class, but that class is not an app-facing API and current SDK startup wiring is implementation-specific. Depend on the `_app_start` metric contract, not the provider's name.
 
 **Build-time cost and how to remove it.** The plugin's transform runs per variant. On large multi-module builds this is one of the more expensive plugins in the graph, and it hurts most where it matters least — the debug edit-build-run loop.
 
@@ -2898,7 +2971,7 @@ fun recordUpload(url: String, bytes: Long, block: () -> Int) {
 - **Sampling means small-N traces are noise.** A custom trace on a screen 0.1 % of users reach will not produce a usable distribution.
 - **Console processing is not guaranteed to be immediate.** Use local SDK logs to validate capture; use the console for aggregated field data.
 - **The plugin instruments *your* code paths, not the OS.** A slow frame caused by another app's background work still lands on your screen trace.
-- **`_app_start` does not begin at process fork.** It starts after `FirebasePerfProviderContentProvider.onCreate()` completes, so earlier provider work is outside this metric. Use Macrobenchmark/Perfetto for end-to-end startup.
+- **`_app_start` is not process-fork-to-fully-drawn.** It uses Firebase's SDK-defined early-start boundary and ends at the first `onResume()`, so it excludes some bootstrap work and usually ends before meaningful content. Use Macrobenchmark/Perfetto for end-to-end startup.
 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
@@ -2907,7 +2980,7 @@ fun recordUpload(url: String, bytes: Long, block: () -> Int) {
 | "It replaces Macrobenchmark." | Macrobenchmark is a controlled, reproducible, pre-merge regression gate. Firebase Perf is an uncontrolled field distribution. You need both. |
 | "It replaces JankStats." | Firebase Perf reports slow/frozen frame *counts* per screen. `JankStats` gives per-frame data with your own state attached, so you can attribute jank to a specific UI condition. |
 | "Network traces cover everything." | Only clients the plugin instruments. gRPC, WebSocket, and custom transports need `HttpMetric`. |
-| "`_app_start` is my complete cold-start time." | It starts after the Firebase performance provider and ends at first `onResume()`, usually before meaningful content. Use platform startup metrics and instrument your fully-drawn point. |
+| "`_app_start` is my complete cold-start time." | It uses an SDK-defined early-start point and ends at first `onResume()`, usually before meaningful content. Use platform startup metrics and instrument your fully-drawn point. |
 | "Traces are exact." | They are sampled. Treat them as distributions, not as an event log. |
 
 ### 8 · ✅❌ Pros & cons
@@ -2978,7 +3051,7 @@ dependencies {
     releaseImplementation("com.github.chuckerteam.chucker:library-no-op:<version>")
 }
 ```
-Both artefacts expose the same `ChuckerInterceptor` type, so the OkHttp wiring compiles in every variant while the release build contains an implementation that does nothing. R8 then removes the dead call entirely.
+Both artefacts expose the same `ChuckerInterceptor` type, so the OkHttp wiring compiles in every variant while the release build contains an implementation that does nothing. R8 can then remove no-op wiring that it proves dead; the safety property does not depend on that optimisation.
 
 **adb essentials.**
 
@@ -3063,7 +3136,7 @@ android {
 | "`debugImplementation` guarantees safety." | Only if nothing in a shared source set references it. The no-op-artefact pattern is what makes the wiring compile everywhere while shipping nothing. |
 | "Network Inspector shows what Chucker shows." | Chucker runs *on the device* and is available to testers with no cable and no Studio; the inspector needs a connected debuggable process. They are complements. |
 | "Test Lab replaces real-device testing." | It catches OEM/API-level breakage. It cannot reproduce thermal throttling, poor connectivity, or a two-year-old device with 400 apps installed. |
-| "A debug drawer is a nice-to-have." | It is usually the highest-leverage internal tool a team builds: forcing token expiry, empty states, and error paths turns a two-day repro into two taps. |
+| "A debug drawer is a nice-to-have." | It is often a high-leverage internal tool: forcing token expiry, empty states, and error paths makes otherwise difficult states deterministic. |
 
 ### 8 · ✅❌ Pros & cons
 | Tool | ✅ Pros | ❌ Cons / real cost |
@@ -3115,7 +3188,7 @@ Triage is a lookup table from *signal* to *evidence* to *decision* — its value
 At 02:00, with a metric moving and a rollout in flight, the failure mode is not ignorance — it is **searching**. Which dashboard, which filter, which artefact, who can halt the rollout. A playbook converts that search into a lookup, and converts "should we roll back?" from an argument into a pre-agreed threshold.
 
 ### 3 · Why it was designed this way
-Staged rollout exists because a percentage is a **circuit breaker**: at 1 % you have statistically useful signal within hours while 99 % of users are untouched. The halt criteria have to be written *before* the release, because during an incident everyone is motivated to interpret ambiguous data optimistically. Committing to numbers in advance is the entire mechanism.
+Staged rollout is a **circuit breaker**: a small initial percentage limits blast radius while the release accumulates its precomputed sample requirement. The halt criteria have to be written *before* the release, because during an incident everyone is motivated to interpret ambiguous data optimistically. Committing to numbers in advance is the entire mechanism.
 
 Rollout percentage cannot be *decreased* on Play, and users who took the new version keep it — so "halt" means stop new users receiving it, not undo. That asymmetry is why the criteria must be conservative and why a forward hotfix is usually faster than any rollback.
 
@@ -3150,6 +3223,8 @@ Rollout percentage cannot be *decreased* on Play, and users who took the new ver
 | Per-device-model crash or ANR rate | > **8 %** on any model with meaningful volume |
 | Non-crash guard (checkout/sign-in success) | Any drop outside the pre-agreed noise band |
 
+Only the bold Play thresholds are platform-defined. The signature and business thresholds above are example team policy and require release-specific sample/error bounds.
+
 There is no universal "5,000 DAU" significance floor. Compute the required sample from the baseline rate, minimum detectable regression, desired power, and sequential-testing policy; until that release-specific floor is reached, hold rather than promote.
 
 ### 5 · Example
@@ -3165,8 +3240,14 @@ data class StageMetrics(
     val anrRate: Double,            // user-perceived (input dispatch), per DAU
     val baselineCrashRate: Double,  // the currently stable release
     val worstModelCrashRate: Double,
+    val worstCrashModelSampledDau: Int,
+    val worstModelAnrRate: Double,
+    val worstAnrModelSampledDau: Int,
+    val minimumModelSampledDau: Int,
+    val crashRegressionConfirmed: Boolean,
     val checkoutSuccessRate: Double,
     val baselineCheckoutSuccessRate: Double,
+    val checkoutRegressionConfirmed: Boolean,
 )
 
 sealed interface RolloutAction {
@@ -3179,10 +3260,16 @@ fun evaluate(m: StageMetrics): RolloutAction = when {
     m.sampledDau < m.minimumSampledDau -> RolloutAction.Hold
     m.crashRate > 0.0109 -> RolloutAction.Halt("crash rate ${pct(m.crashRate)} > Play 1.09%")
     m.anrRate > 0.0047 -> RolloutAction.Halt("ANR rate ${pct(m.anrRate)} > Play 0.47%")
-    m.worstModelCrashRate > 0.08 -> RolloutAction.Halt("per-model crash rate > 8%")
-    m.crashRate > m.baselineCrashRate * 1.20 ->
+    m.worstCrashModelSampledDau >= m.minimumModelSampledDau &&
+        m.worstModelCrashRate > 0.08 ->
+        RolloutAction.Halt("per-model crash rate > 8%")
+    m.worstAnrModelSampledDau >= m.minimumModelSampledDau &&
+        m.worstModelAnrRate > 0.08 ->
+        RolloutAction.Halt("per-model ANR rate > 8%")
+    m.crashRegressionConfirmed && m.crashRate > m.baselineCrashRate * 1.20 ->
         RolloutAction.Halt("crash rate regressed 20% vs stable")
-    m.checkoutSuccessRate < m.baselineCheckoutSuccessRate - 0.01 ->
+    m.checkoutRegressionConfirmed &&
+        m.checkoutSuccessRate < m.baselineCheckoutSuccessRate - 0.01 ->
         RolloutAction.Halt("checkout success dropped >1pp with a clean crash rate")
     else -> RolloutAction.Promote
 }
@@ -3190,7 +3277,7 @@ fun evaluate(m: StageMetrics): RolloutAction = when {
 private fun pct(v: Double) = "%.3f%%".format(v * 100)
 ```
 
-The business guard on the last branch is the one teams forget: a release can be *more* stable and still be a disaster, because the crash you removed was the one that reset a broken cart. The 20 % comparison is a policy threshold, not a significance test; production automation should also require the chosen confidence/credible interval to cross the regression boundary.
+The business guard on the last branch is the one teams forget: a release can be *more* stable and still be a disaster, because the crash you removed was the one that reset a broken cart. The 20 % and one-point comparisons are policy thresholds; the two `...Confirmed` inputs represent the chosen confidence/credible-interval test crossing those boundaries.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **Vitals lags 1–2 days.** Your rollout tripwire must be SDK-side; Vitals is the verdict, not the alarm.
@@ -3206,7 +3293,7 @@ The business guard on the last branch is the one teams forget: a release can be 
 |---|---|
 | "Rolling back the release fixes it." | Play cannot un-install a version. Halt + hotfix is the only real path; a rollback only helps users who have not updated yet. |
 | "Crash-free rate is the release gate." | It misses ANRs, frozen frames, LMK kills, and every silent functional regression. Gate on a small set including a business metric. |
-| "1 % is too small to learn anything." | For a large app, 1 % is hundreds of thousands of users — plenty for crash rates, though not for rare funnels. |
+| "1 % is always enough to learn." | The useful sample depends on total DAU, baseline rate, and the effect size; compute it rather than reasoning from rollout percentage. |
 | "The on-call engineer decides whether to halt." | Halt criteria are decided before the release. On-call executes them. |
 | "One dashboard is the source of truth." | Vitals, your crash SDK, and your analytics disagree by design. Know which is authoritative for which question. |
 | "Fix forward is always faster." | Only if the release train is fast. If a hotfix takes 12 hours through review, halting sooner matters more. |
@@ -3214,7 +3301,7 @@ The business guard on the last branch is the one teams forget: a release can be 
 ### 8 · ✅❌ Pros & cons
 | Practice | ✅ Pros | ❌ Cons / real cost |
 |---|---|---|
-| Staged rollout with written halt criteria | Bounds blast radius; removes argument from the decision | Slows every release by days; needs enough DAU per stage |
+| Staged rollout with written halt criteria | Bounds blast radius; removes argument from the decision | Adds hold time; needs enough DAU per stage |
 | Automated evaluation against the Reporting API | Consistent, unemotional, runs at 02:00 | Needs API integration and maintenance; false halts erode trust |
 | A business-metric guard alongside crash/ANR | Catches silent functional regressions | Requires a stable, low-noise metric and an agreed noise band |
 | Per-model Vitals monitoring | Finds OEM-specific breakage the average hides | Noisy for low-volume models |
@@ -3283,16 +3370,16 @@ flowchart TD
 **A:** Four things, in order of how badly they bite. `ActivityManagerService` is never told through the crash path, so no crash DropBox entry is written and a later `ApplicationExitInfo` record is not guaranteed to say `REASON_CRASH`. Every handler installed before yours is silently disabled — including the crash SDK you are paying for. Android's terminal handler does not kill the process, so a main-thread failure can leave it holding windows, wake locks, and service state; a background-thread failure can leave corrupted state running. The next failure then occurs somewhere unrelated. The correct shape is bounded synchronous capture, delegation to the previous handler, and `Runtime.halt(10)` if that handler is absent, throws, or unexpectedly returns.
 
 **Q: Why did Android make ANR detection a system responsibility with per-operation timeouts, rather than a single global "app is slow" watchdog?**
-**A:** Because the cost of a false positive differs per operation. Input has a user physically waiting, so 5 s is right. A background sync broadcast has nobody watching, and killing a legitimate 30 s sync would be worse than waiting — hence 60 s. A single global timeout would have to be the maximum of all of them, making it useless for input, or the minimum, making it destructive for background work. The per-operation design also puts the deadline where the *system's* exposure is: each timeout bounds how long `system_server` waits on your process for that specific contract. Android 14 then made broadcast deadlines a *range* rather than a constant, because a CPU-starved low-end device was generating ANRs that told developers nothing actionable.
+**A:** Because the cost of a false positive differs per operation. Input has a user physically waiting, so 5 s is right. A background sync broadcast has nobody watching, and killing a legitimate 30 s sync would be worse than waiting — hence 60 s. A single global timeout would have to be the maximum of all of them, making it useless for input, or the minimum, making it destructive for background work. The per-operation design puts the deadline where the platform subsystem is awaiting completion of that specific contract. Android 14 then made broadcast deadlines a *range* rather than a constant, because a CPU-starved low-end device was generating ANRs that told developers nothing actionable.
 
 **Q: Why is `ApplicationExitInfo` a pull API with no callback?**
 **A:** Because there is no process left to call back into. The information only exists once the process is gone, and it is produced by `ActivityManagerService`, not by your app. A push design would require either resurrecting your process to deliver the news — which is exactly the battery behaviour the platform spent a decade eliminating — or a persistent listener process, which no app is allowed. So the API is a bounded per-package ring that the *next* process reads. The consequence you have to design around is that a user who never reopens the app is permanently invisible to you.
 
 **Q: Production. Play Vitals shows a rising ANR rate; Crashlytics shows nothing. Diagnose.**
-**A:** Expected, not contradictory. Third-party SDKs cannot report ANRs on Android 10 and below at all, and above that they depend on `ApplicationExitInfo`, which requires the user to relaunch. Vitals is collected system-side on every release. So: confirm in Vitals whether the ANRs are *user-perceived* (input dispatch) or broadcast/service, filter by version code and device model, pull traces from the ANR cluster, and separately add `ApplicationExitInfo` collection at startup so you get the trace plus your own session context. Do not "fix" the discrepancy — the dashboards answer different questions.
+**A:** Expected, not contradictory. Crashlytics relies on `ApplicationExitInfo` for system-attributed ANRs, so it has no such records on Android 10 and below and needs the user to relaunch on supported versions. Other SDK watchdogs can report suspected hangs, but those are not authoritative ANR records. Vitals is collected system-side on every release. So: confirm in Vitals whether the ANRs are *user-perceived* (input dispatch) or broadcast/service, filter by version code and device model, pull traces from the ANR cluster, and separately add `ApplicationExitInfo` collection at startup so you get the trace plus your own session context.
 
 **Q: Production. Crash-free users is 99.96 %, but support volume tripled after the release. Where do you look?**
-**A:** Everything that is not a crash. Frozen frames (~700 ms) feel like a hang and never appear in a crash dashboard. ANRs, which your SDK may not see. LMK kills — `ApplicationExitInfo.REASON_LOW_MEMORY` — which look to the user like the app "closing itself". And silent functional regressions: a funnel drop with a clean crash rate. The concrete sequence is Vitals ANR + frozen-frame views, `ApplicationExitInfo` reason histogram by version, then a GA4 funnel comparison filtered by version code. This is exactly why a release gate should include one business metric alongside crash and ANR rates.
+**A:** Everything that is not a crash. Frames over 700 ms feel like a hang and never appear in a crash dashboard. ANRs, which your SDK may not see. LMK kills — `ApplicationExitInfo.REASON_LOW_MEMORY` — which look to the user like the app "closing itself". And silent functional regressions: a funnel drop with a clean crash rate. The concrete sequence is Vitals ANR + frozen-frame views, `ApplicationExitInfo` reason histogram by version, then a GA4 funnel comparison filtered by version code. This is exactly why a release gate should include one business metric alongside crash and ANR rates.
 
 **Q: A release ships with unreadable obfuscated stacks. What went wrong, and what is the permanent fix?**
 **A:** `mapping.txt` for that exact build was never uploaded or was overwritten. R8 renaming is not reversible — without the mapping, those traces are permanently undecodable. Usually the cause is a release built outside CI, or a rebuild that produced a different mapping for the same `versionCode`. The permanent fix has three parts: `mappingFileUploadEnabled = true`, archiving `mapping.txt` as a release-blocking CI artefact keyed to `versionCode` *and* a build ID you also bake into `BuildConfig`, and making release builds impossible outside CI. Note that NDK symbols are a *separate* mechanism — they need `nativeSymbolUploadEnabled`, unstripped `.so` files whose ELF build IDs match the shipped binaries, the NDK installed on the upload machine, and an explicit `uploadCrashlyticsSymbolFile<Variant>` task that `assembleRelease` does not run for you.
@@ -3316,7 +3403,7 @@ flowchart TD
 **A:** Four reasons that are not stylistic. GA4 app streams support **500 distinctly named events per app user**; that is not a permanent project-wide slot pool, but an ungoverned taxonomy still fragments reports and can exhaust the cap for heavy users. Historical events cannot be retroactively renamed, so names need one reviewable location. Consent must be enforced at one boundary and at the SDK, and a sealed hierarchy lets tests assert on typed values instead of mocking a final SDK class. Vendor replacement is the fourth and weakest benefit.
 
 **Q: What does Play's "8 %" figure actually mean, and why does the distinction matter operationally?**
-**A:** It is the **per-phone-model** bad-behaviour threshold, for both crashes and ANRs. The overall thresholds are **1.09 %** of daily active users for user-perceived crashes and **0.47 %** for user-perceived ANRs. It matters because an app can sit comfortably under both overall thresholds while being catastrophic on one OEM device, and Play penalises discoverability *on those models* and can show a warning on the store listing. Averaging across models is exactly how that regression stays invisible — the per-model view is the first place to look when a metric moves without a code change.
+**A:** It is the **per-phone-model** bad-behaviour threshold, for both crashes and ANRs. The overall thresholds are **1.09 %** of daily active users for user-perceived crashes and **0.47 %** for user-perceived ANRs. It matters because an app can sit comfortably under both overall thresholds while being catastrophic on one OEM device; Play can reduce visibility on those models and show a store-listing warning. Averaging across models is exactly how that regression stays invisible — the per-model view is the first place to look when a metric moves without a code change.
 
 **Q: When would you genuinely build your own crash reporter?**
 **A:** Air-gapped, on-prem, or regulated deployments where no vendor may receive data; a consent regime no vendor SDK models; or feeding an existing internal incident pipeline. "We want more control" is not a reason. The honest cost is out-of-process native unwinding, symbol storage keyed by build ID, grouping and deduplication, retention and deletion obligations, and surviving a crash storm when a bad release makes millions of devices upload at once. The *educational* value is high and cheap: writing the handler is what teaches you why reports arrive hours late, why a lost `mapping.txt` is unrecoverable, and why your crash-free rate will never match Play's.
@@ -3330,11 +3417,11 @@ flowchart TD
 - 🔴 **Run the NDK symbol-upload task explicitly in CI** if you ship `.so` files — `assembleRelease` does not, and the ELF build IDs must match the shipped binaries exactly.
 - 🔴 **Never log PII, tokens, auth headers, full URLs with query parameters, or request/response bodies.** `adb logcat` needs no root, and crash breadcrumbs leave the device.
 - 🔴 **Redact before storing, not before uploading.** Anything sitting in `filesDir` is already personal data on the device.
-- 🔴 **Do no disk or network work in `ContentProvider.onCreate()`, `BroadcastReceiver.onReceive()`, or `Service.onCreate()`.** Those are the ~10 s and 20 s ANR deadlines, and they start before your first line runs.
+- 🔴 **Do no blocking disk or network work in `ContentProvider.onCreate()`, `BroadcastReceiver.onReceive()`, or `Service.onCreate()`.** Their platform deadlines vary by operation and process state, and the clock starts before your first line runs.
 - 🔴 **Never ship `StrictMode`, Chucker's real artefact, Stetho, or a debug drawer in release.** Use `debugImplementation` plus a `-no-op` release artefact, or a `src/debug` source set — not `if (BuildConfig.DEBUG)`.
 - 🔴 **Bound every crash payload before encoding**, never by truncating encoded bytes. `ByteArray.take()` returns `List<Byte>`; `String.take()` counts UTF-16 units.
 - 🔴 **Never classify a surviving sentinel file as a crash.** Correlate with `ApplicationExitInfo` or your crash rate is fiction.
-- 🔴 **Release the wake lock in a `finally`, and always pass a timeout to `acquire()`.** Vitals' stuck-wake-lock threshold is cumulative over a 24-hour session.
+- 🔴 **Release the wake lock in a `finally`, and always pass a timeout to `acquire()`.** Vitals totals all non-exempt partial wake locks over a 24-hour period.
 - 🟠 Enable `StrictMode` `penaltyLog()` in every debug build from day one; introduce `penaltyDeath()` one detector at a time, and never use `detectAll()`.
 - 🟠 Collect `ApplicationExitInfo` at startup and handle both `REASON_MEMORY_LIMITER` and `REASON_OTHER` with a description containing `MemoryLimiter:`; do not parse the rest of that unstable string.
 - 🟠 Plant `Timber.DebugTree()` only in debug — its stack-capturing tag derivation is expensive and yields obfuscated tags in release.

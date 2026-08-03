@@ -1134,7 +1134,7 @@ my-library-release.aar                    ← an ordinary zip; `unzip -l` it
 ├── libs/*.jar                            ← optional bundled local JARs
 ├── jni/
 │   ├── arm64-v8a/libexample.so
-│   └── x86_64/libexample.so              ← must be 16 KB-page aligned for Android 15+ devices
+│   └── x86_64/libexample.so              ← build/package for 16 KB page-size devices
 ├── proguard.txt                          ← from consumerProguardFiles; applied to the app's R8 run
 ├── lint.jar                              ← from lintPublish; loaded by the consumer's lint
 ├── public.txt                            ← declared-public resource subset
@@ -1211,7 +1211,7 @@ dependencies {
 - **Declaring one `<public>` resource makes every other resource private.** This is a cliff, not a slope: adding your first `public.xml` entry can produce a wall of `PrivateResource` lint errors in consumer projects.
 - **Manifest entries are not suggestions.** A `<uses-permission>` in your AAR appears in the consumer's merged manifest and their Play Console data declarations. If it is optional, document `tools:node="remove"` for consumers who do not want it.
 - **`minCompileSdk` in `aar-metadata.properties` is a hard gate.** Building against a brand-new `compileSdk` silently forces every consumer to upgrade theirs; set `aarMetadata { minCompileSdk = … }` deliberately if you can support older ones.
-- **Native `.so` files must be 16 KB-page aligned** for current devices, and must be built for the ABIs your consumers ship. An AAR carrying only `arm64-v8a` will fail at runtime on an x86_64 emulator.
+- **Native `.so` files need 16 KB-compatible ELF segment alignment and packaging** for 16 KB page-size devices, and must cover the ABIs consumers ship. An AAR carrying only `arm64-v8a` will fail at runtime on an x86_64 emulator.
 - **`classes.jar` is not minified.** Your library's dead code lives in the AAR and is removed (or not) by the *consumer's* R8 run. Broad keep rules in your `proguard.txt` directly cost them DEX size.
 - **A library `BuildConfig` is usually waste.** It adds a class to every consumer and its `DEBUG` field reflects *your* build type, not theirs — a persistent source of confusion. Turn it off.
 
@@ -1759,7 +1759,7 @@ repositories {
     flatDir { dirs("libs") }          // no POM, no .module, NO TRANSITIVE DEPENDENCIES
 }
 dependencies {
-    implementation(name = "payments-android-1.0.0", ext = "aar")
+    implementation(mapOf("name" to "payments-android-1.0.0", "ext" to "aar"))
 }
 // Your library's OkHttp dependency is not on the classpath.
 // Symptom: NoClassDefFoundError: okhttp3/OkHttpClient at the first network call.
@@ -1770,7 +1770,7 @@ dependencies { implementation(files("libs/payments-android-1.0.0.aar")) }
 
 ### 6 · ⚠️ Caveats & gotchas
 
-- **`mavenLocal()` is global mutable state.** A stale `1.0.0` from three weeks ago will be picked up by any project on the machine, and Gradle treats a non-snapshot local version as immutable, so it will not re-check. Use `-SNAPSHOT` versions locally, or a per-build local repo directory you can delete.
+- **`mavenLocal()` is global mutable state.** A stale `1.0.0` from three weeks ago can be picked up by any project on the machine, while overwriting that supposedly immutable coordinate invites cache-dependent results. Use `-SNAPSHOT` versions locally, or a disposable per-build repository directory.
 - **`mavenLocal()` first in the repository list can shadow a real dependency**, causing "works on my machine" that CI cannot reproduce. Add it only in a dedicated test-consumer project.
 - **Composite builds skip the publication pipeline.** They will never catch a missing `api` scope, a broken `singleVariant` block, an absent sources jar, or a `lintPublish` you forgot. Use them for iteration; use a published artifact for verification.
 - **`includeBuild` matches on `group:name`.** If your `artifactId` differs from the Gradle project name (very common — `:library` publishing `payments-android`), automatic substitution misses and Gradle silently resolves from the network. Declare `dependencySubstitution` explicitly.
@@ -1942,6 +1942,12 @@ afterEvaluate {
                         url.set("https://github.com/example/payments-android")
                     }
                 }
+            }
+        }
+        repositories {
+            maven {
+                name = "LocalTest"
+                url = uri(rootProject.layout.buildDirectory.dir("local-repo"))
             }
         }
     }

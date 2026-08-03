@@ -69,7 +69,7 @@ The **fragmentation** force dominates. A framework API is frozen at the API leve
 | Must degrade on old devices | Client libraries carry availability checks and resolution UI instead of just throwing. |
 
 ### 4 · 🏗️ How it works internally
-Your APK contains only client libraries (`com.google.android.gms:play-services-*`). Each library exposes typed `GoogleApi` subclasses that serialise a request, send it over Binder to a service inside the GMSCore process, and complete a `Task<T>` when the reply arrives. Internal connection-management classes in `com.google.android.gms.common.api.internal` own the actual `ServiceConnection`s, queue calls made before connection, and retry across GMSCore restarts. 🟡 The internal class names are obfuscated and change between releases; treat `Task<T>` and `GoogleApi` as the stable contract.
+Your APK contains client libraries (`com.google.android.gms:play-services-*`), not the service implementation. Many expose `GoogleApi`-style clients that serialise requests, cross Binder into GMSCore, and complete a `Task<T>` when a reply arrives; exact plumbing varies by API. Internal connection-management classes own the `ServiceConnection`s and recovery across GMSCore restarts. 🟡 Those internals are obfuscated and unstable; treat each API's public client and `Task<T>` results as the contract.
 
 Availability is a first-class API rather than an exception:
 
@@ -180,7 +180,7 @@ Three separate design decisions, each with a visible trade-off:
 |---|---|---|
 | BoM as a Gradle `platform()` | Version alignment is a *constraint* problem, not a dependency problem — you should still declare only what you use | One more indirection; the BoM does not tell you what you depend on |
 | Config as generated resources | Resources are per-variant, so debug and release can differ without runtime branching | Config is baked into the APK and visible to anyone who unzips it |
-| Auto-init via `ContentProvider` | The framework creates providers before `Application.onCreate`, so `Firebase.analytics` is usable there | You pay on every cold start; only the `Application` constructor/`attachBaseContext` run earlier, too early for a normal consent UI |
+| Auto-init via `ContentProvider` | The framework creates providers before `Application.onCreate`, so `Firebase.analytics` is usable there | You pay on every cold start; application construction/class initialisation and `attachBaseContext` can run earlier, still too early for a normal consent UI |
 
 ### 4 · 🏗️ How it works internally
 **Build time.** The `com.google.gms.google-services` plugin selects the `client` whose package name matches the current variant, then generates `values.xml` (and `global_tracker.xml` when that legacy Analytics configuration is present). Resources include `google_app_id`, `gcm_defaultSenderId`, `google_api_key` and `project_id`, plus optional values such as `google_storage_bucket`, `firebase_database_url`, `default_web_client_id` and service-specific keys. It fails the build if no client matches — which is exactly why `applicationIdSuffix ".debug"` breaks a build until you register the debug app in the console.
@@ -664,7 +664,7 @@ metric.start()
 try {
     val response = customTransport.send(request)
     metric.setHttpResponseCode(response.code)
-    metric.setResponsePayloadSize(response.bodyLength)
+    metric.setResponsePayloadSize(response.bodyLength.toLong())
 } finally {
     metric.stop()
 }
@@ -759,7 +759,7 @@ flowchart LR
 **A/B Testing** is Remote Config plus Analytics: variants are assigned by condition, exposure is logged as an Analytics event, and the goal metric is an Analytics metric. This is why A/B Testing silently produces nothing if Analytics collection is disabled.
 
 ### 5 · Example
-🔴 **Broken** — the most damaging Remote Config mistake there is. `fetchAndActivate` has a **60-second default timeout**; on a captive-portal Wi-Fi it blocks the main thread until the ANR watchdog or the timeout wins, whichever comes first.
+🔴 **Broken** — the most damaging Remote Config mistake there is. `fetchAndActivate` has a **60-second default timeout**; `runBlocking` can therefore hold the main thread for up to a minute and trigger an ANR after only a few seconds.
 
 ```kotlin
 class App : Application() {
@@ -778,8 +778,11 @@ class RemoteFlags(
     private val config: FirebaseRemoteConfig,
     private val onTemplatePending: (Set<String>) -> Unit,
 ) {
+    private var updateRegistration: ConfigUpdateListenerRegistration? = null
 
     fun initialise() {
+        if (updateRegistration != null) return
+
         Tasks.whenAll(
             config.setDefaultsAsync(R.xml.remote_config_defaults),
             config.setConfigSettingsAsync(
@@ -796,7 +799,7 @@ class RemoteFlags(
             config.fetch() // Network: persist a template for a later safe activation boundary.
         } // Never block cold-start UI on the network fetch.
 
-        config.addOnConfigUpdateListener(object : ConfigUpdateListener {
+        updateRegistration = config.addOnConfigUpdateListener(object : ConfigUpdateListener {
             override fun onUpdate(configUpdate: ConfigUpdate) {
                 // The SDK already fetched it. updatedKeys is advisory; activation is not selective.
                 onTemplatePending(configUpdate.updatedKeys)
@@ -815,6 +818,11 @@ class RemoteFlags(
         config.activate().addOnSuccessListener { activated ->
             if (activated) republishFlags()
         }
+    }
+
+    fun close() {
+        updateRegistration?.remove()
+        updateRegistration = null
     }
 }
 ```
@@ -998,7 +1006,7 @@ class PushSyncWorker @AssistedInject constructor(
         val entityId = inputData.getString("entity_id") ?: return Result.failure()
         return try {
             val entity = repository.refresh(entityId)   // network + DB, no time pressure here
-            notifier.show(entity)                        // POST_NOTIFICATIONS already checked
+            notifier.show(entity)                        // implementation checks POST_NOTIFICATIONS
             Result.success()
         } catch (e: IOException) {
             Result.retry()                               // WorkManager applies backoff
@@ -1162,7 +1170,7 @@ service cloud.firestore {
 - 🔴 Rules that end in `allow read, write: if request.auth != null` are the most common real-world Firebase breach: any signed-in user, including a throwaway anonymous account, reads everything.
 - Composite queries need composite indexes; the SDK's error message contains a console link to create one. That link is a production incident if you discover it after release.
 - Cloud Functions triggered from data changes retry on failure and can fire more than once — handlers must be idempotent.
-- App Check enforcement is a one-way door for old app versions: enable monitoring first, watch unverified traffic decline, and only then enforce.
+- App Check enforcement immediately rejects unverified old clients. Monitor first, watch unverified traffic decline, retain a rollback plan, and only then enforce.
 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
@@ -1197,7 +1205,7 @@ service cloud.firestore {
 - Firebase console → Firestore → Usage: reads/writes/deletes per day. A step change after a release is almost always a listener attached in the wrong lifecycle callback.
 - `FirebaseFirestore.setLoggingEnabled(true)` then `adb logcat -s Firestore` to see every query and listener attach.
 - `snapshot.metadata.isFromCache` / `hasPendingWrites` surfaced in a debug overlay.
-- Emulator Suite (`firebase emulators:start`) with rules unit tests in CI — the only way to test rules without production data.
+- Emulator Suite (`firebase emulators:start`) with rules unit tests in CI — the standard way to test rules locally without production data.
 - Set a **budget alert** on the Google Cloud project before launch, not after the first surprise invoice.
 
 ### 11 · 📚 References
@@ -1246,7 +1254,7 @@ class SessionRepository(
     private val auth: FirebaseAuth,
     private val api: BackendApi,
 ) {
-    // Attach a fresh, verifiable token to every backend call. Never send the UID.
+    // Attach the current valid, verifiable token to every backend call. Never send the UID.
     suspend fun authorisedHeader(): String {
         val user = auth.currentUser ?: throw NotSignedIn()
         val token = user.getIdToken(false).await().token ?: throw NotSignedIn()
@@ -1277,14 +1285,14 @@ class SessionRepository(
         }
     }
 }
-``` 
+```
 
 🔴 The failure this guards against: `api.sync(userId = auth.currentUser!!.uid)`. A client-supplied UID is an attacker-supplied UID. The backend must derive identity from the verified token, never from a parameter.
 
 ### 6 · ⚠️ Caveats & gotchas
 - ID tokens live about an hour. Claims change on refresh; rules can accept a revoked/disabled user's existing token until expiry, unless your backend performs the optional revoked-token check.
 - Anonymous users are real users with real data. Losing the anonymous UID (reinstall, data clear, failed link) loses that data permanently.
-- Phone auth costs money per verification and is a standard target for SMS-pumping fraud. Rate-limit it and enable App Check.
+- Phone auth costs money per verification and is a standard SMS-pumping target. Configure an SMS region policy and quotas, and keep Firebase Auth's Play Integrity/reCAPTCHA app verification working; App Check does not directly enforce Firebase Authentication requests.
 - Email enumeration protection changes the error codes returned on sign-in; error handling written against the old behaviour breaks silently.
 - Multi-provider users need a linking UX designed up front. Retrofitting it means UID migration, which means data migration.
 - The Admin SDK service-account key is a full-project credential. It never goes in the app, and never in the repo.
@@ -1326,6 +1334,7 @@ class SessionRepository(
 - Verify ID tokens on a server: <https://firebase.google.com/docs/auth/admin/verify-id-tokens>
 - Account linking: <https://firebase.google.com/docs/auth/android/account-linking>
 - Custom authentication: <https://firebase.google.com/docs/auth/android/custom-auth>
+- Phone auth and app verification: <https://firebase.google.com/docs/auth/android/phone-auth>
 - Credential Manager: <https://developer.android.com/identity/credential-manager>
 
 ---
@@ -1387,8 +1396,8 @@ android {
 }
 
 dependencies {
-    // Tester-feedback SDK must never reach production.
-    "betaImplementation"("com.google.firebase:firebase-appdistribution")
+    // Not covered by the Firebase BoM; the full tester SDK must never reach production.
+    "betaImplementation"("com.google.firebase:firebase-appdistribution:16.0.0-beta20")
 }
 ```
 
@@ -1574,7 +1583,8 @@ class BillingRepository(
         )
     }
 
-    fun launch(activity: Activity, details: ProductDetails, offerToken: String) {
+    @MainThread
+    fun launch(activity: Activity, details: ProductDetails, offerToken: String): BillingResult {
         val params = BillingFlowParams.newBuilder()
             .setProductDetailsParamsList(
                 listOf(
@@ -1587,7 +1597,11 @@ class BillingRepository(
             // Lets Play's fraud systems and your ledger attribute the purchase to an account.
             .setObfuscatedAccountId(backend.obfuscatedAccountId)
             .build()
-        client.launchBillingFlow(activity, params)   // main thread only
+        return client.launchBillingFlow(activity, params).also { result ->
+            if (result.responseCode != BillingClient.BillingResponseCode.OK) {
+                analytics.track(BillingFailed(result.responseCode))
+            }
+        }
     }
 }
 ```
@@ -1600,6 +1614,7 @@ class BillingRepository(
 - The three-day acknowledgement window begins when a purchase reaches `PURCHASED`; otherwise Play automatically refunds and revokes it. Subscription *renewals* do not need acknowledgement; the initial purchase does.
 - `PENDING` purchases are ordinary in markets with cash payment. Enabling pending purchases is mandatory for one-time products.
 - `launchBillingFlow` must run on the main thread with a live `Activity`, and returns only a launch result — the outcome arrives on the listener.
+- Obfuscated account/profile ids must be stable, non-PII values of at most 64 characters; the backend must compare the value returned by the Developer API rather than trusting a client parameter.
 - Test purchases behave differently from real ones (free, accelerated renewals, auto-cancel). Never conclude "acknowledgement works" from a licence-tester run alone.
 - Proration/replacement mode changes when the user is charged and how much. Getting it wrong is a refund queue and a review-score event. PBL 8.1 moved this to `SubscriptionProductReplacementParams.setReplacementMode`, deprecating `SubscriptionUpdateParams.setSubscriptionReplacementMode`.
 - Subscription state is not binary. Grace period means "still entitled, payment failing"; on hold means "not entitled, do not delete their data".
@@ -1662,7 +1677,7 @@ class BillingRepository(
 ## Play Integrity API
 
 ### 1 · In one line
-Play Integrity returns a signed verdict about the app binary, the device, the Play licence and the environment — decoded and enforced **on your server**, because a client-side integrity check is advisory at best. SafetyNet Attestation was fully shut down on **31 January 2025**; this is the only path.
+Play Integrity returns a signed verdict about the app binary, the device, the Play licence and the environment — decoded and enforced **on your server**, because a client-side integrity check is advisory at best. SafetyNet Attestation was fully shut down on **31 January 2025**; Play Integrity is Google's supported replacement.
 
 ### 2 · The problem it solves
 Some requests are worth attacking: redeeming a promotion, submitting a high score, claiming a referral bonus, unlocking content. The attacker's cheapest move is not to break your crypto but to run a modified APK, or an emulator farm, or a repackaged build from a third-party store. Nothing inside your app can detect that reliably, because the attacker controls everything inside your app.
@@ -1702,7 +1717,7 @@ The verdict is JSON decoded server-side. Google-hosted decryption works for both
 // Client: obtain a token bound to this specific action, then send it WITH the action.
 class IntegrityTokens(context: Context, private val cloudProjectNumber: Long) {
 
-    private val manager = IntegrityManagerFactory.createStandard(context)
+    private val manager = IntegrityManagerFactory.createStandard(context.applicationContext)
     private var provider: StandardIntegrityTokenProvider? = null
 
     // Warm up once, well before the protected action — this is the expensive part.
@@ -1725,13 +1740,19 @@ class IntegrityTokens(context: Context, private val cloudProjectNumber: Long) {
 }
 
 // 🔴 Wrong: the client decides. An attacker deletes this branch in five minutes.
-if (verdict.isDeviceCompromised()) finishAffinity()
+fun enforceOnClient(verdict: IntegrityVerdict, activity: Activity) {
+    if (verdict.isDeviceCompromised()) activity.finishAffinity()
+}
 
 // 🟢 Right: the client attaches evidence; the server decides and answers accordingly.
-val response = api.redeemPromo(
-    body = requestBody,
-    integrityToken = integrityTokens.tokenFor(requestBody),
-)
+suspend fun redeemPromo(
+    api: PromoApi,
+    integrityTokens: IntegrityTokens,
+    requestBody: String,
+): PromoResponse = api.redeemPromo(
+        body = requestBody,
+        integrityToken = integrityTokens.tokenFor(requestBody),
+    )
 ```
 
 Server-side policy should be **graduated**, not binary: log-only at first, then step up friction (extra verification, delayed reward, reduced limits) for weak verdicts, and hard-block only the combinations you have measured. A hard block on `UNLICENSED` alone will lock out users of legitimate enterprise-managed and pre-installed distributions.
@@ -1760,7 +1781,7 @@ Server-side policy should be **graduated**, not binary: log-only at first, then 
 | Signal quality | Signed by Google from data your process cannot see | Opaque: you cannot tell *why* a verdict came out weak |
 | Latency | Standard requests are fast enough for a request path | Requires a warm-up call and token caching |
 | Coverage | Supported devices with Play services and the Play Store | No signal on non-GMS devices; app/licensing verdicts weaken for sideloads or signed-out users |
-| Cost | No charge within the default 10,000-request daily quota | Higher-volume use needs eligibility, a quota request and deliberate sampling |
+| Cost | No charge within the default daily preparation/classic-request and decryption quotas | Higher-volume use needs eligibility, a quota request and deliberate sampling |
 | Safety | Remediation dialogs let users self-fix | Aggressive enforcement locks out legitimate users |
 
 ### 9 · 🎯 When to use / avoid
@@ -1827,12 +1848,15 @@ class ReviewPrompt(
     private val manager: ReviewManager,
     private val prefs: ReviewPrefs,
 ) {
-    fun maybeAsk(activity: Activity, signal: SatisfactionSignal) {
+    fun maybeAsk(activity: ComponentActivity, signal: SatisfactionSignal) {
         // Our own gating exists because the Play quota may silently suppress the dialog.
         if (!signal.isPositiveMoment || prefs.askedWithin(days = 90)) return
 
         manager.requestReviewFlow().addOnCompleteListener { request ->
             if (!request.isSuccessful) return@addOnCompleteListener
+            if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                return@addOnCompleteListener
+            }
             manager.launchReviewFlow(activity, request.result)
                 .addOnCompleteListener {
                     // Completion says NOTHING about whether the card showed or what was
@@ -1850,6 +1874,7 @@ class UpdatePrompt(
     private val manager: AppUpdateManager,
     private val launcher: ActivityResultLauncher<IntentSenderRequest>,
     private val onFlexibleUpdateReady: () -> Unit,
+    private val onUpdateFlowNotStarted: () -> Unit,
 ) {
     private val installListener = InstallStateUpdatedListener { state ->
         if (state.installStatus() == InstallStatus.DOWNLOADED) onFlexibleUpdateReady()
@@ -1873,25 +1898,24 @@ class UpdatePrompt(
             else -> return@addOnSuccessListener
         }
 
-        manager.startUpdateFlowForResult(
-            info,
-            launcher,
-            AppUpdateOptions.newBuilder(type).build(),
-        )
+        if (!start(info, type)) onUpdateFlowNotStarted()
     }
 
     fun onResume() = manager.appUpdateInfo.addOnSuccessListener { info ->
         when {
             info.updateAvailability() ==
                 UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS ->
-                manager.startUpdateFlowForResult(
-                    info,
-                    launcher,
-                    AppUpdateOptions.newBuilder(AppUpdateType.IMMEDIATE).build(),
-                )
+                if (!start(info, AppUpdateType.IMMEDIATE)) onUpdateFlowNotStarted()
             info.installStatus() == InstallStatus.DOWNLOADED -> onFlexibleUpdateReady()
         }
     }
+
+    private fun start(info: AppUpdateInfo, type: Int): Boolean =
+        manager.startUpdateFlowForResult(
+            info,
+            launcher,
+            AppUpdateOptions.newBuilder(type).build(),
+        )
 
     // Call only after showing UI that lets the user choose to restart.
     fun completeFlexibleUpdate() = manager.completeUpdate()
@@ -1921,7 +1945,7 @@ class UpdatePrompt(
 ### 8 · ✅❌ Pros & cons
 | Dimension | ✅ Pros | ❌ Cons |
 |---|---|---|
-| Review conversion | Far higher than a store redirect; less negative skew | Zero feedback signal; quota is opaque and unqueryable |
+| Review conversion | Avoids a store context switch and can improve response rate | Zero feedback signal; quota is opaque and unqueryable |
 | Update reach | Real installation, not a link and a hope | Only for Play-installed apps; nothing for sideloads or other stores |
 | Control | Priority and staleness let you tune aggressiveness | Priority is fixed at release; the UI is entirely Play's |
 | Integration | Small, task-based APIs | Immediate updates need `onResume` resumption handling |
@@ -1939,7 +1963,7 @@ class UpdatePrompt(
 - Internal app sharing gives a Play-installed build you can genuinely test both flows against.
 - `adb logcat -s PlayCore` for review/update flow lifecycle and error codes.
 - Play Console → Ratings for the review-rate effect over time (there is no per-call telemetry).
-- Log which branch your update policy picked (immediate/flexible/none) plus `clientVersionStalenessDays` — that is the only way to tune the thresholds.
+- Log which branch your update policy picked (immediate/flexible/none) plus `clientVersionStalenessDays`; this telemetry is needed to tune the thresholds.
 
 ### 11 · 📚 References
 - In-app reviews (guidelines and quotas): <https://developer.android.com/guide/playcore/in-app-review>
@@ -1993,7 +2017,7 @@ class ReleaseHealthGate(
     private val versionCode: Long = BuildConfig.VERSION_CODE.toLong(),
 ) {
     /**
-     * Server-side kill switch keyed by version code. Halting a rollout stops NEW installs;
+     * Remotely managed client kill switch keyed by version code. Halting stops NEW installs;
      * it does nothing for the users who already updated. This is what covers them.
      */
     fun isFeatureSafe(feature: String): Boolean {
@@ -2006,7 +2030,7 @@ class ReleaseHealthGate(
 The runbook this supports, in order: watch Crashlytics velocity and Play Vitals on the 1% ring → if bad, **halt the rollout** in the Console → flip the Remote Config kill switch so already-updated users stop hitting the broken path → fix forward with a new version code → resume a fresh staged rollout. Steps two and three are independent and must both exist; halting alone leaves every user who already updated on the broken build.
 
 ### 6 · ⚠️ Caveats & gotchas
-- Halting a rollout does not un-update anyone. Plan for a server-side kill switch for the users who already have the bad build.
+- Halting a rollout does not un-update anyone. Plan a remotely managed client switch and, where possible, a backend-enforced feature flag for users already on the bad build.
 - A running staged-rollout percentage cannot be decreased; halt it instead. A halted fully rolled-out release can later be resumed at any percentage.
 - The upload certificate and app signing certificate are different. Use the app-signing fingerprint each API requests: for example, SHA-1 for a Maps Android key restriction and SHA-256 for App Check.
 - Version codes must increase monotonically across all tracks. A test build with a high version code can block your next production release.
@@ -2163,7 +2187,7 @@ The model-download cause of `ModelNotReady` does not exist with the bundled arti
 - `adb logcat -s MLKit` (and the per-feature tags) to see model download and availability transitions.
 - Google Cloud console → APIs & Services → Metrics for Maps/Places request volume, plus a budget alert.
 - `adb shell dumpsys package com.google.android.gms | Select-String -Pattern "module"` to see which optional GMSCore modules are actually present on a test device.
-- Test every unbundled path on a **factory-reset device with a throttled network** — that is the only way to see the `ModelNotReady` branch.
+- Test every unbundled path on a **factory-reset device with a throttled network** — the most reliable way to reproduce the fresh-device `ModelNotReady` branch.
 
 ### 11 · 📚 References
 - ML Kit: <https://developers.google.com/ml-kit>
@@ -2239,15 +2263,15 @@ class RemoteConfigFlags(
 }
 
 // Every feature test uses this. No Firebase project, no emulator, no network, no flakiness.
-class FakeFlags(private val enabled: Set<Flag> = emptySet()) : FeatureFlags {
-    override fun isEnabled(flag: Flag) = flag in enabled
+class FakeFlags(private val overrides: Map<Flag, Boolean> = emptyMap()) : FeatureFlags {
+    override fun isEnabled(flag: Flag) = overrides[flag] ?: flag.default
     override fun observe(): Flow<Unit> = emptyFlow()
 }
 ```
 
 🔺 The version of this that is *not* worth writing is a `FirebaseAnalyticsWrapper` that exposes `logEvent(String, Bundle)`. It has the same shape as the SDK, so it buys neither testability nor portability — only an extra file.
 
-**Balanced verdict.** For a consumer Android app primarily distributed through Play: use Firebase Crashlytics, Analytics, Remote Config and FCM without hesitation — the alternatives cost more engineering than they save, and Crashlytics and FCM have no serious free equivalent. Use Play Billing and Play Integrity where Play distribution requires them. Be genuinely deliberate about Firestore, because its billing model punishes data-model mistakes non-linearly and it is the hardest product to leave. Put a port in front of analytics, flags, push and entitlements — four small interfaces — and accept the SDK directly everywhere else. If you serve non-GMS markets, plan replacements only for the capabilities that actually require GMS/Play; do not discard Firebase SDKs that officially work without it.
+**Balanced verdict.** For a consumer Android app primarily distributed through Play, Crashlytics, Analytics, Remote Config and FCM are strong defaults, but compare their policy, coverage and operational trade-offs with your requirements. Use Play Billing and Play Integrity where Play distribution requires them. Be genuinely deliberate about Firestore, because its billing model punishes data-model mistakes non-linearly and it is the hardest product to leave. Put a port in front of analytics, flags, push and entitlements — four small interfaces — and accept the SDK directly everywhere else. If you serve non-GMS markets, plan replacements only for the capabilities that actually require GMS/Play; do not discard Firebase SDKs that officially work without it.
 
 ### 6 · ⚠️ Caveats & gotchas
 - Over-abstraction is a real cost with no payoff. A one-method interface over a one-method SDK call is ceremony.
@@ -2273,7 +2297,7 @@ class FakeFlags(private val enabled: Set<Flag> = emptySet()) : FeatureFlags {
 | Velocity | Weeks of infrastructure work removed | Every removed decision is one you cannot revisit cheaply |
 | Cost at small scale | Free tiers cover most apps for a long time | Metered products scale super-linearly with bad data models |
 | Operations | Google runs it; no on-call for the backend | Their outage is your outage, with no lever to pull |
-| Quality | Crashlytics and FCM have no serious free equivalent | Data lives in an estate governed by someone else's terms |
+| Quality | Mature managed crash and push products with low setup cost | Data and delivery infrastructure live under another provider's terms |
 | Portability | Ports make analytics/flags/push/entitlements replaceable | Firestore and Play Billing are not meaningfully portable at all |
 
 ### 9 · 🎯 When to use / avoid
@@ -2338,25 +2362,25 @@ flowchart LR
 ## 🎤 Senior-level questions
 
 **Q1. Why does Google Play services exist as a separate APK instead of shipping these APIs in AOSP?**
-Because a framework API is frozen at the API level it shipped in, and OEM/carrier update cycles historically added 12–18 months of latency before it reached users. Moving the implementation into a Play-updated, privileged APK decouples API availability from the platform release, so a new capability reaches API 21 and API 37 devices on the same day. The price is that the implementation is proprietary and licensed, which is precisely why non-GMS devices exist as a category. The secondary win was structural: one process holding one push connection for all apps instead of N sockets with N keepalive timers.
+Because a framework API is frozen at the API level it shipped in, and OEM/carrier update cycles historically added 12–18 months of latency before it reached users. Moving the implementation into a Play-updated, privileged APK decouples API availability from the platform release, so a supported capability can reach many Android versions without an OEM system update. The price is that the implementation is proprietary and licensed, which is precisely why non-GMS devices exist as a category. The secondary win was structural: one process holding one push connection for all apps instead of N sockets with N keepalive timers.
 
 **Q2. Why is Firebase initialised from a `ContentProvider`, and what does that cost you?**
-Providers are installed by `ActivityThread` after `Application.attachBaseContext` but before `Application.onCreate`, which makes it the only hook that guarantees `Firebase.analytics` is usable from the first line of app code. The cost is twofold: it runs on the cold-start critical path, and — because any startup trace beginning in `Application.onCreate` cannot see it — that cost is invisible in most teams' startup measurements. It also runs before any consent dialog can exist, which is why the documented answer for consent-gated apps is the manifest collection flags plus runtime enablement, not provider removal.
+Providers are installed by `ActivityThread` after `Application.attachBaseContext` but before `Application.onCreate`, which guarantees `Firebase.analytics` is usable from `onCreate` onward. The cost is twofold: it runs on the cold-start critical path, and — because any startup trace beginning in `Application.onCreate` cannot see it — that cost is invisible in most teams' startup measurements. It also runs before any consent dialog can exist, which is why the documented answer for consent-gated apps is the manifest collection flags plus runtime enablement, not provider removal.
 
 **Q3. Why does Remote Config separate `fetch` from `activate` when `fetchAndActivate` exists?**
-So configuration cannot change under a user mid-flow. If fetched values went live immediately, the price shown on a product page could differ from the price at submit, and a feature could vanish between two screens of the same journey. The split lets the app download eagerly and swap at a safe boundary — next cold start, next screen, or per-key when you have decided a key is live-safe. `fetchAndActivate` is a convenience that discards that guarantee, which is fine at app start and wrong mid-session.
+So configuration cannot change under a user mid-flow. If fetched values went live immediately, the price shown on a product page could differ from the price at submit, and a feature could vanish between two screens of the same journey. The split lets the app download eagerly and swap the **whole template** at a safe boundary — next cold start, foreground, or navigation transition. `fetchAndActivate` is safe only when its completion is itself an intentional activation boundary; never block the main thread waiting for it.
 
 **Q4. Push notifications work in your test builds but users report that background pushes "do nothing". Diagnose it.**
 Almost certainly the payload contains a `notification` key. When the app is backgrounded, the SDK hands notification payloads to the system tray and `onMessageReceived` is not called; the `data` map, if present, arrives in the launcher `Activity`'s intent extras only when the user taps. In testing the app is in the foreground, so the callback fires and everything looks correct. The fix is to send **data-only** messages and build the notification yourself. While there, check `POST_NOTIFICATIONS` on API 33+, message priority against Doze, TTL, and whether `onDeletedMessages` is firing because more than 100 messages were pending.
 
 **Q5. A release ships, and 0.3% of purchases are silently refunded three days later. What happened?**
-Acknowledgement is not completing. Play auto-refunds and revokes any purchase not acknowledged within three days. The usual cause is acknowledging from the client on the `PurchasesUpdatedListener` path only: the process dies, the network fails, or the user backgrounds the app before the call lands, and nothing ever retries. The fix has two parts — acknowledge from the backend with retries after verifying with the Play Developer API, and call `queryPurchasesAsync` on every successful `BillingClient` connection so any purchase with `isAcknowledged == false` is re-submitted. Check the RTDN consumer too; an undrained Pub/Sub subscription produces exactly this signature.
+Acknowledgement is not completing. Play auto-refunds and revokes an initial purchase left unacknowledged for three days after it reaches `PURCHASED`. The usual cause is acknowledging from the client on the `PurchasesUpdatedListener` path only: the process dies, the network fails, or the user backgrounds the app before the call lands, and nothing ever retries. The fix has two parts — acknowledge from the backend with retries after verifying with the Play Developer API, and call `queryPurchasesAsync` on every successful `BillingClient` connection so any purchase with `isAcknowledged == false` is re-submitted. Check the RTDN consumer too; an undrained Pub/Sub subscription produces exactly this signature.
 
 **Q6. Why is server-side verification mandatory for Play Billing rather than a best practice?**
 Because the client is not a trust boundary and, more importantly, because the client is not *present* for most of the lifecycle. Refunds, renewals, grace periods, holds, chargebacks and family-sharing changes all occur while your app is not running, and only your backend can observe them via RTDN. Even ignoring modified APKs, a client-only integration cannot answer "is this user entitled right now" after a reinstall, on a second device, or after a refund. Server verification plus a ledger is what makes those cases work at all; anti-piracy is a side effect.
 
 **Q7. Your Firestore bill increased 40× after a release with no user growth. Where do you look first?**
-At listener lifecycle. Firestore bills per document read, and `addSnapshotListener` charges a full read of every matched document each time it attaches — so a listener moved from a ViewModel into a Composable or into `onStart` multiplies reads by screen entries. Second: unbounded queries where a `limit()` was dropped. Third: a listener that has been detached or offline for more than roughly half an hour re-attaching with a full re-read. Confirm in the Usage tab, reproduce with `setLoggingEnabled(true)`, and set a budget alert so the next one is caught in hours rather than at invoice time.
+At listener lifecycle. Firestore bills per document read, and `addSnapshotListener` charges a full read of every matched document each time it attaches — so a listener moved from a ViewModel into a Composable or into `onStart` multiplies reads by screen entries. Second: unbounded queries where a `limit()` was dropped. Third: with offline persistence enabled, a continuously registered listener disconnected for over 30 minutes is billed as a new query on reconnect (and without persistence, every reconnect is). Confirm in the Usage tab, reproduce with `setLoggingEnabled(true)`, and set a budget alert so the next one is caught in hours rather than at invoice time.
 
 **Q8. Crashlytics reports became unreadable after enabling R8 and adding an NDK module. What broke?**
 Two independent upload pipelines, both silently optional. Obfuscated JVM frames mean the R8 mapping file for that exact version code was not uploaded — check that the Crashlytics plugin is applied to that variant, that `mappingFileUploadEnabled` is set, and that the upload task actually ran in the same CI job that produced the artifact. Raw addresses in native frames mean the debug symbols were not uploaded — check `nativeSymbolUploadEnabled`, `debugSymbolLevel`, ABI splits, and CI credentials. Capture and symbolication are entirely separate concerns; you can have perfect capture and useless reports.
@@ -2371,16 +2395,16 @@ The verdict describes the app binary, the device integrity tier, the Play licenc
 Taxonomy drift: event or parameter names changed, became dynamic, or a second spelling was introduced from a different screen. Firebase Analytics enforces 500 distinct event names per app user/app instance; it is not a permanent project-wide pool, but `"view_$screenId"` can still exhaust an instance's limit and makes cross-version reports unusable. Verify what the SDK actually sends with DebugView, then confirm against BigQuery, which is the only raw export. The structural fix is a sealed `AppEvent` taxonomy behind an `Analytics` port, with a unit test asserting name uniqueness and format — so a new event is a code review, not a string literal.
 
 **Q12. Why does ML Kit offer both bundled and Play-services-delivered models, and how do you choose?**
-It is a download-size versus first-use-availability trade-off. Bundled models embed the TFLite model in the APK: larger download, but the feature works immediately and offline after install. Unbundled models live in Play services, shared across apps and auto-updated, so the APK stays small — but the first use can fail or wait while the model downloads, and that lands hardest on users with poor connectivity. Choose bundled when the feature is on a critical path (a scanner that *is* the product), unbundled when it is secondary, and if unbundled, declare the install-time `DEPENDENCIES` metadata so the download happens at install rather than at first tap.
+It is a download-size versus first-use-availability trade-off. Bundled models embed the TFLite model in the APK: larger download, but the feature works immediately and offline after install. Unbundled models live in Play services, shared across apps and auto-updated, so the APK stays small — but the first use can fail or wait while the model downloads, and that lands hardest on users with poor connectivity. Choose bundled when the feature is on a critical path (a scanner that *is* the product), unbundled when it is secondary, and if unbundled, declare the install-time `DEPENDENCIES` metadata so the download is requested during install rather than first requested at the initial tap.
 
 **Q13. How do you decide what to put behind an abstraction and what to use directly?**
 Abstract where the domain has its own concept and the vendor merely implements it — analytics events, push messages, feature flags, entitlements, identity. All four have a natural domain vocabulary, a plausible second implementation, and an obvious test fake, and it is the fake that pays for the abstraction on day one. Use the SDK directly where the vendor *is* the concept: nothing else can implement `launchBillingFlow` or Firestore's query semantics, so a wrapper with the same shape as the SDK buys nothing but a file. The observable metric is how many of your feature tests need Robolectric or an emulator.
 
 **Q14. A staged rollout at 5% shows a crash spike. Walk through the response.**
-Halt the rollout in the Play Console first — that stops new users receiving the build, and it is the fastest lever. It does *not* help anyone who already updated, so the second step is a server-side kill switch (Remote Config keyed on version code, or a backend feature flag) that disables the broken path for users already on it. Then diagnose from Crashlytics with the version-code filter, cross-check Vitals for the wider population, fix forward with a new version code, and restart a fresh staged rollout from a low percentage. Rollout percentages cannot be decreased, so "halt plus kill switch plus forward fix" is the only complete sequence.
+Halt the rollout in the Play Console first — that stops new users receiving the build, and it is the fastest lever. It does *not* help anyone who already updated, so next disable the path with a Remote Config switch for cooperating clients and, where possible, a backend-enforced flag. Then diagnose from Crashlytics with the version-code filter, cross-check Vitals for the wider population, fix forward with a new version code, and restart a fresh staged rollout from a low percentage. Rollout percentages cannot be decreased, so "halt plus kill switch plus forward fix" is the only complete sequence.
 
 **Q15. Your app must ship in a market with no Google Play services. What actually breaks, and what is the plan?**
-FCM, Maps, Play Integrity, Play Billing, in-app review/updates, Block Store and unbundled ML Kit disappear. Auth, Firestore, RTDB, Storage, Crashlytics, Performance and Remote Config officially work without Play services; Analytics keeps core event collection but loses some automatic insights. The plan is therefore capability-specific: replace push and store-owned commerce/UI, bundle ML models where needed, and keep the Firebase products that still meet requirements. The legitimate alternative is to declare the market unsupported — but do not base that decision on the false claim that all Firebase traffic uses GMSCore.
+FCM, Maps, Play Integrity, Play Billing, in-app review/updates, Block Store and unbundled ML Kit disappear. Core Auth, Firestore, RTDB, Storage, Crashlytics, Performance and Remote Config officially work without Play services, although individual Auth providers and their verification UX differ; Analytics keeps core event collection but loses some automatic insights. The plan is therefore capability-specific: replace push and store-owned commerce/UI, bundle ML models where needed, and keep the Firebase products that still meet requirements. The legitimate alternative is to declare the market unsupported — but do not base that decision on the false claim that all Firebase traffic uses GMSCore.
 
 ---
 
@@ -2389,14 +2413,14 @@ FCM, Maps, Play Integrity, Play Billing, in-app review/updates, Block Store and 
 - 🔴 **Never** trust the client. Verify Firebase ID tokens, Play purchase tokens and Play Integrity verdicts on your server, and derive identity from the token — never from a client-supplied UID.
 - 🔴 **Never** gate security, entitlement or paid access on Remote Config. It is product configuration, delivered to a client you do not control.
 - 🔴 **Never** block cold start on `fetchAndActivate`. Ship XML defaults that are shippable on their own and fetch asynchronously.
-- 🔴 Acknowledge or consume every Play purchase within three days, from your backend, with retries — and reconcile with `queryPurchasesAsync` on every successful `BillingClient` connection.
+- 🔴 Acknowledge or consume each initial/non-renewal Play purchase within three days after it reaches `PURCHASED`, from your backend with retries — and reconcile with `queryPurchasesAsync` on every successful connection.
 - 🔴 Grant entitlement only after backend verification of a `PURCHASED`, non-suspended purchase. `PENDING` means the user has not paid.
 - 🔴 Send **data-only** FCM messages when your code must run; a `notification` key means `onMessageReceived` is skipped whenever the app is backgrounded.
 - 🔴 Hand durable or extended FCM work to `WorkManager` with `enqueueUniqueWork`; the callback is on a worker thread but its execution window is still short.
 - 🔴 Test Firestore/Storage security rules in the Emulator Suite in CI. A rule ending `if request.auth != null` grants every signed-in user everything.
 - 🔴 Use the **app signing** certificate, not the upload certificate, and register the fingerprint each API actually requests: Maps Android uses SHA-1; App Check uses SHA-256; Auth varies by provider.
 - 🔴 Never incentivise a review, gate content or rewards on it, put the in-app review flow behind a CTA button, or ask "do you like the app?" beforehand.
-- 🟠 Use the Firebase BoM and declare artifacts without versions; if you must pin one above the BoM, comment why and set a removal date.
+- 🟠 Use the Firebase BoM and omit versions only for artifacts it actually constrains; App Distribution and other out-of-BoM SDKs still need explicit versions.
 - 🟠 Depend only on the `play-services-*` and Firebase artifacts you actually use, and re-check the dependency report when adding an SDK.
 - 🟠 Check `GoogleApiAvailability` at the feature boundary, not at app launch, and make the unavailable branch lead somewhere real.
 - 🟠 Disable Firebase data collection in the manifest and enable it at runtime after consent; measure startup from process start so the provider's cost is visible.
@@ -2407,10 +2431,10 @@ FCM, Maps, Play Integrity, Play Billing, in-app review/updates, Block Store and 
 - 🟠 Disable the Performance Monitoring instrumentation plugin for debug builds, and use constant trace names with low-cardinality attributes.
 - 🟠 Give every feature flag an owner and an expiry date, and delete the dead branch when the rollout finishes.
 - 🟠 Bind Firestore listeners to a lifecycle, bound every query with `limit()`, and prefer one-shot `get()` for data read once.
-- 🟠 Treat FCM tokens as rotating routing addresses: re-register on `onNewToken`, delete server-side on `UNREGISTERED`, and unregister on sign-out.
+- 🟠 Treat FCM tokens as rotating routing addresses: upload the current token at authenticated startup and on `onNewToken`, delete it on `UNREGISTERED`, and remove its user association on sign-out.
 - 🟠 Link anonymous users with `linkWithCredential` rather than signing out and in; a lost anonymous UID orphans that user's data permanently.
 - 🟠 Roll out Play Integrity and App Check enforcement telemetry-first, watching the verdict distribution before acting on it.
-- 🟠 Use a staged rollout with health gates for every production release, and pair "halt rollout" with a server-side kill switch in the runbook.
+- 🟠 Use staged rollout health gates, and pair "halt rollout" with a remotely controlled switch; enforce the switch on the backend where the affected path permits it.
 - 🟠 Set Google Cloud budget alerts and quotas before launch, and model costs at 10× current traffic.
 - 🟠 Keep Firebase and Play SDK types out of domain code; enforce it with a CI rule, and measure success by how few feature tests need an emulator.
 - 🟠 Decide explicitly whether non-GMS markets are supported, and write the decision down where the next engineer will find it.
