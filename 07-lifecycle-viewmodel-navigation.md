@@ -1424,7 +1424,7 @@ There was also a structural problem: `onBackPressed()` is a single override on t
 ### 3 · Why it was designed this way
 The system needs to know **before the gesture completes** whether the app will handle back, so it can decide whether to animate the app out of the way or let the app animate its own content. A callback that only fires at the end cannot supply that. Hence registration-in-advance (`registerOnBackInvokedCallback`) rather than notification-after-the-fact.
 
-Making it a **dispatcher with priorities and a LIFO stack of callbacks** rather than a single override fixes the coupling: a bottom sheet registers a callback while it is open and removes it when it closes, and the Activity knows nothing about it. Making this the targetSdk 36 default moves apps toward consistent system animations; a temporary manifest opt-out remains for migration.
+Making it a **dispatcher with priorities and a LIFO stack of callbacks** rather than a single override fixes the coupling: a bottom sheet registers a callback while it is open and removes it when it closes, and the Activity knows nothing about it. Making this the targetSdk 36 default moves apps toward consistent system animations; Android 16 offered a temporary manifest bridge for target-36 migrations, but that compatibility opt-out is unavailable once you target API 37.
 
 ### 4 · 🏗️ How it works internally
 - **Platform (API 33+):** `Window.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(priority, callback)`. `PRIORITY_DEFAULT` is 0; `PRIORITY_OVERLAY` is a much larger constant used by system-drawn overlays. **API 34+** adds `OnBackAnimationCallback` with `onBackStarted(BackEvent)`, `onBackProgressed(BackEvent)` and `onBackCancelled()`. `BackEvent` carries `touchX`, `touchY`, `progress` (0f–1f) and `swipeEdge` (`EDGE_LEFT`/`EDGE_RIGHT`).
@@ -1486,7 +1486,7 @@ fun EditorSheet(onDismiss: () -> Unit) {
 
 ### 6 · ⚠️ Caveats & gotchas
 - 🔴 **`onBackPressed()` overrides are dead under the targetSdk 36 default on Android 16+** — they compile, are not called, and fail silently.
-- **A temporary opt-out still exists.** `android:enableOnBackInvokedCallback="false"` disables predictive system animations and causes the platform to ignore `OnBackInvokedCallback`; AndroidX `OnBackPressedCallback` continues to work. Use it only as a migration bridge, not as a reason to keep legacy overrides.
+- **The manifest opt-out was only a target-36 migration bridge.** `android:enableOnBackInvokedCallback="false"` disables predictive system animations and causes the platform to ignore `OnBackInvokedCallback`; AndroidX `OnBackPressedCallback` continues to work. That compatibility escape hatch is unavailable at target 37.
 - **An always-enabled callback starves everything below it** *and* removes the system animation. Toggle `isEnabled`; never leave it permanently `true`.
 - **`addCallback(callback)` without an owner never unregisters**, so back keeps being consumed by a screen the user already left.
 - **Cancellation must restore state.** A sheet frozen at 60 % of its dismiss animation is the signature bug of a `PredictiveBackHandler` with no `catch`.
@@ -1500,7 +1500,7 @@ fun EditorSheet(onDismiss: () -> Unit) {
 |---|---|
 | "Predictive back is just a new animation" | It is a dispatch-model change. Registration must happen in advance so the system can decide who animates. |
 | "`BackHandler` gives me predictive progress" | `BackHandler` is the non-predictive callback. `PredictiveBackHandler` exposes the progress `Flow`. |
-| "If I don't want the animation I can ignore all of this" | Under the targetSdk 36 default your `onBackPressed()` is not called. The temporary manifest opt-out exists, but supported AndroidX callbacks are still the migration target. |
+| "If I don't want the animation I can ignore all of this" | Under the targetSdk 36 default your `onBackPressed()` is not called. The old manifest bridge was only for target-36 migration and is unavailable at target 37; supported AndroidX callbacks are still the target. |
 | "Back always pops the navigation stack" | `OnBackPressedDispatcher` is general-purpose; navigation registers a callback like any other component and any enabled callback above it wins. |
 | "I should migrate to the platform `OnBackInvokedCallback` directly" | AndroidX's dispatcher already performs the platform registration. Registering both is the bug, not the fix. |
 | "Swallowing `CancellationException` is always wrong" | In `PredictiveBackHandler` it is the documented cancellation signal for the gesture. This is the narrow exception, not a general licence. |
@@ -1512,7 +1512,7 @@ fun EditorSheet(onDismiss: () -> Unit) {
 | `addCallback(owner, cb)` | Automatic removal at `ON_DESTROY` | The owner-less overload compiles and leaks the callback |
 | `PredictiveBackHandler` | Real progress-driven UI; cancel is a first-class outcome | Every gesture runs your block; work inside it competes with a system animation for frame time |
 | Advance registration | The system knows who will handle back before the gesture ends | You must keep `isEnabled` in sync with state, and being wrong disables the system animation |
-| Default at targetSdk 36 | Consistent back behaviour across the OS, with a temporary migration opt-out | Legacy overrides fail silently when the default applies |
+| Default at targetSdk 36 | Consistent back behaviour across the OS, with only a short-lived target-36 migration bridge | Legacy overrides fail silently when the default applies |
 
 ### 9 · 🎯 When to use / avoid
 | Scenario | Recommendation | Use instead when… |
@@ -1771,10 +1771,10 @@ Check whether each tab has a separate back stack or whether `navigate()` repeate
 `postValue()` stores one pending value and posts a main-thread runnable; multiple background calls before dispatch are coalesced. That is fine for latest-state UI but wrong for progress logs, event streams, or animations that require every intermediate value. `setValue()` on main or `StateFlow`/`SharedFlow` with appropriate replay/buffer semantics makes the behavior explicit. The caveat is that even Flow needs lifecycle collection and backpressure/buffer decisions.
 
 ### 10. What changes with predictive back at targetSdk 36?
-Back is no longer a late callback; it is a system gesture with progress, cancellation, and commit. By default, for a target-36 app running on Android 16+, `onBackPressed()` is not called, so legacy code fails silently. Use `OnBackInvokedCallback`, AndroidX `OnBackPressedDispatcher`, or Compose `BackHandler`/`PredictiveBackHandler`. A temporary manifest opt-out disables predictive animations and platform callbacks while AndroidX callbacks continue, but it is only a migration bridge.
+Back is no longer a late callback; it is a system gesture with progress, cancellation, and commit. By default, for a target-36 app running on Android 16+, `onBackPressed()` is not called, so legacy code fails silently. Use `OnBackInvokedCallback`, AndroidX `OnBackPressedDispatcher`, or Compose `BackHandler`/`PredictiveBackHandler`. The old manifest switch disabled predictive animations and platform callbacks while AndroidX callbacks continued, but that was only a target-36 migration bridge and is unavailable at target 37.
 
 ### 11. Why did Google make predictive back the targetSdk 36 default rather than leaving it opt-in?
-Because the animation is cross-app: the system must render the *previous* activity or launcher behind the user's finger while the gesture is still cancellable. That requires knowing before commit whether the app intends to consume back. `onBackPressed()` cannot answer that because it arrives after the decision; callback registration is the advance declaration the compositor needs. Android 16 still provides a temporary opt-out, but the targetSdk default creates a migration ratchet toward consistent behavior.
+Because the animation is cross-app: the system must render the *previous* activity or launcher behind the user's finger while the gesture is still cancellable. That requires knowing before commit whether the app intends to consume back. `onBackPressed()` cannot answer that because it arrives after the decision; callback registration is the advance declaration the compositor needs. Android 16 briefly provided a target-36 migration bridge, but the targetSdk default still creates a ratchet toward consistent behavior and that compatibility opt-out is unavailable at target 37.
 
 ### 12. Production bug: a user picks a photo, and about one time in twenty the app comes back to an empty screen with no image and no error. Diagnose it.
 This is process death while the picker is foreground. Your process is backgrounded and eligible for LMKD; the picker returns to a *recreated* Activity. `registerForActivityResult` handles routing only if Activity/Fragment launchers are registered unconditionally in the same order on every creation; Compose launchers likewise need a stable composition position. Registering only inside a click path leaves no matching registration when the result returns. The picked URI and any callback state must also survive the heap: put reconstruction state in `SavedStateHandle`, and take a persistable read grant when long-lived Photo Picker access is required. Reproduce with `adb shell am kill <package>` while the picker is up.

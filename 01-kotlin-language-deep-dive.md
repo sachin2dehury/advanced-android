@@ -1586,7 +1586,7 @@ may not even have) and would silently change the delegate's own semantics. The t
 sharp edge, but it is a *predictable* one.
 
 Property delegation is an operator convention (`getValue`/`setValue`) rather than a fixed set
-of built-ins, so `lazy`, `Delegates.observable`, `SavedStateHandle`, Compose's
+of built-ins, so `lazy`, `Delegates.observable`, map-based delegates, Compose's
 `mutableStateOf`, and your own delegates all use one mechanism. `provideDelegate` was added
 later because some delegates need to run validation or registration **at declaration time**,
 knowing the owner and the property name.
@@ -1607,9 +1607,9 @@ Key facts:
 - Interface **default methods** are forwarded too, so adding a method upstream doesn't break
   compilation — and doesn't get your override either.
 
-**Property delegation.** `val userId: String by handle` lowers to:
+**Property delegation.** `val userId: String by argMap` lowers to:
 ```java
-private final SavedStateHandle userId$delegate;                    // ① hidden field
+private final Map userId$delegate;                                 // ① hidden field
 static final KProperty[] $$delegatedProperties = { …"userId"… };   // ② reflective descriptors
 public final String getUserId() {                                  // ③ accessor
     return (String) this.userId$delegate.getValue(this, $$delegatedProperties[0]);
@@ -1617,7 +1617,7 @@ public final String getUserId() {                                  // ③ access
 ```
 For a `var`, a setter calling `setValue(thisRef, property, value)` is added. The `KProperty`
 argument is what lets a delegate know the property's **name** (used by map delegation,
-`SavedStateHandle`, preference delegates).
+preference delegates, and custom wrappers around Android state holders).
 
 **`provideDelegate`.** If the delegate expression's type declares
 `operator fun provideDelegate(thisRef: T, property: KProperty<*>): D`, the compiler calls it
@@ -1682,12 +1682,12 @@ class CountingGreeterB(private val real: Greeter) : Greeter {
 }
 
 // ══ PROPERTY DELEGATION: what the IR lowering actually emits ═════════════
-class SearchViewModel(handle: SavedStateHandle) : ViewModel() {
-    val query: String by handle          // reads handle["query"] via the KProperty name
+class SearchArgs(private val argMap: Map<String, String>) {
+    val query: String by argMap          // reads argMap["query"] via the KProperty name
     val results by lazy { SearchIndex.load() }   // SYNCHRONIZED; retried if it throws
 }
 // Lowered (simplified):
-//   private final SavedStateHandle query$delegate;
+//   private final Map query$delegate;
 //   private final Lazy results$delegate;
 //   static final KProperty[] $$delegatedProperties = { …"query", "results"… };
 //   public final String getQuery()   { return (String) query$delegate.getValue(this, $$…[0]); }
@@ -1752,7 +1752,7 @@ class ClearOnDestroy<T : Any> : ReadWriteProperty<Fragment, T> {
 |---|---|
 | Composition with zero forwarder boilerplate | Self-calls inside the delegate silently skip your overrides |
 | New upstream interface methods keep compiling | …and keep bypassing your overrides — a silent behaviour gap |
-| One convention (`getValue`/`setValue`) powers `lazy`, `observable`, `SavedStateHandle`, Compose state | Extra field + `KProperty` descriptor + virtual call per property |
+| One convention (`getValue`/`setValue`) powers `lazy`, `observable`, map-based delegates, and Compose state | Extra field + `KProperty` descriptor + virtual call per property |
 | `provideDelegate` moves validation to declaration time | Delegate resolution is invisible in source; you must decompile to see the cost |
 | `lazy` gives correct double-checked locking without writing it | Three modes with genuinely different failure/retry semantics that are easy to confuse |
 
@@ -1762,7 +1762,7 @@ class ClearOnDestroy<T : Any> : ReadWriteProperty<Fragment, T> {
 | Decorating a **small, self-call-free** interface | Write explicit forwarders when the interface has default methods that self-call |
 | `by lazy` for an expensive, immutable, process-lifetime value | Use a nullable backing field when the value must be **cleared** (view bindings) |
 | `by lazy(NONE)` only where confinement is enforced (a `@MainThread`-annotated class) | Use the default `SYNCHRONIZED` unless you have measured the lock as a problem |
-| `SavedStateHandle`/`viewModels()`/`Delegates.observable` — well-tested library delegates | Don't write a custom delegate for something a simple `get()` accessor does |
+| `viewModels()`/`lazy`/`Delegates.observable` — well-tested library delegates | Don't write a custom delegate for something a simple `get()` accessor does |
 | `provideDelegate` for declaration-time validation or registration | Don't do I/O in `provideDelegate` — it runs during construction |
 
 ### 10 · 🔍 How to observe it

@@ -50,8 +50,8 @@ Say this in an interview and you've framed every follow-up question in your favo
 | A structured settings object with a schema | **Proto DataStore** 🟢 | [11](11-data-and-persistence.md) |
 | Queryable/relational data, offline SSoT | **Room** 🟢 | [11](11-data-and-persistence.md) |
 | Legacy key/values you haven't migrated | `SharedPreferences` 🔵 | [11](11-data-and-persistence.md) |
-| Secrets/tokens | Keystore-wrapped storage (verify current Jetpack Security guidance) | [18](18-security-and-privacy.md) · [23](23-authentication-and-identity.md) |
-| Large binaries / media | Files + `MediaStore`/SAF, store the **path** in the DB | [11](11-data-and-persistence.md) |
+| Secrets/tokens | Keystore-backed storage with backup exclusion (verify current Jetpack Security guidance) | [18](18-security-and-privacy.md) · [23](23-authentication-and-identity.md) |
+| Large binaries / media | Files + `MediaStore`/SAF, store the **URI or MediaStore id** in the DB | [11](11-data-and-persistence.md) |
 | Transient UI state | `ViewModel` / `remember` | [07](07-lifecycle-viewmodel-navigation.md) |
 | Must survive process death | `SavedStateHandle` / `rememberSaveable` / disk | [07](07-lifecycle-viewmodel-navigation.md) |
 
@@ -166,7 +166,7 @@ Say this in an interview and you've framed every follow-up question in your favo
 | **64K** | Method references per dex file |
 | **64 / 5** | OkHttp `Dispatcher` maxRequests / maxRequestsPerHost |
 | **100** | JobScheduler jobs per app |
-| **500** | Distinct Firebase Analytics event types |
+| **500** | Distinct Firebase Analytics event names per app instance / user |
 | **5 000 ms** | The canonical `SharingStarted.WhileSubscribed` timeout |
 | **48 dp** | Minimum touch target |
 | **-128..127** | `Integer` autobox cache range |
@@ -249,9 +249,9 @@ Each of these has bitten real apps. Know the fix.
 20. `targetSdk 36` without insets handling → content under the system bars.
 21. `targetSdk 36` still using `onBackPressed()` → back button does nothing.
 22. `screenOrientation="portrait"` ignored on `sw≥600dp` at API 36+.
-23. `PendingIntent` without `FLAG_IMMUTABLE` → crash on API 31+ (and a security hole).
+23. `PendingIntent` without an explicit mutability flag (`FLAG_IMMUTABLE` unless mutability is required) → crash on API 31+ and can become a security bug.
 24. Missing `android:exported` → install failure on API 31+.
-25. Missing `RECEIVER_EXPORTED`/`NOT_EXPORTED` on API 34+ → crash.
+25. Context-registered receiver missing `RECEIVER_EXPORTED`/`RECEIVER_NOT_EXPORTED` on API 34+ → crash.
 26. Foreground service without a declared type on API 34+ → crash.
 27. Not calling `startForeground()` within 5 s → `ForegroundServiceDidNotStartInTimeException`.
 28. `ImageProxy` not closed in CameraX `ImageAnalysis` → analyzer stalls.
@@ -435,7 +435,7 @@ Pattern explanations live in the sibling guide:
 - 🔴 Measure performance only in **release** builds on **low-end** devices.
 - 🔴 Keep `mapping.txt` for every shipped release.
 - 🔴 Never ship secrets in the APK; never log PII or tokens.
-- 🔴 Set `FLAG_IMMUTABLE` on `PendingIntent`s and declare `android:exported` explicitly.
+- 🔴 Set an explicit `PendingIntent` mutability flag (`FLAG_IMMUTABLE` unless mutability is required) and declare `android:exported` explicitly.
 - 🔴 Handle insets and predictive back — both are mandatory at `targetSdk 36`.
 - 🟠 Prefer the AndroidX/platform solution unless a third-party library clearly wins.
 - 🟠 Prefer fakes over mocks; test behaviour, not implementation.

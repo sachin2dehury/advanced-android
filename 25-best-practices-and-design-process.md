@@ -572,7 +572,7 @@ That test is the skeleton's contract. It fails if the dependency direction is wr
 - [Architecture recommendations](https://developer.android.com/topic/architecture/recommendations) — Google's own list, tiered "strongly recommended / recommended / optional".
 - [Core app quality checklist](https://developer.android.com/docs/quality-guidelines/core-app-quality) — the baseline this chapter's NFR table is calibrated against.
 - [09 · Architecture and Modularization](09-architecture-and-modularization.md) · [11 · Data and Persistence](11-data-and-persistence.md) · [14 · Performance and Memory](14-performance-and-memory.md)
-- Now in Android (`D:\Repos\nowinandroid`) is a working example of this topology: `:core:*`, `:feature:*`, and `build-logic/convention` with 16 convention plugins.
+- Now in Android (`nowinandroid/`) is a working example of this topology: `:core:*`, `:feature:*`, and `build-logic/convention` with 16 convention plugins.
 - The "walking skeleton" term is Alistair Cockburn's; the Android-specific value is that it forces process death, R8, and the release build into week one.
 
 ---
@@ -834,7 +834,7 @@ Repository unit tests with a fake DAO and fake remote covering pagination, dedup
 - [Architecture recommendations](https://developer.android.com/topic/architecture/recommendations) — the layer and state-ownership defaults a feature design should be checked against.
 - [Core app quality checklist](https://developer.android.com/docs/quality-guidelines/core-app-quality) — the constraints section's minimum bar.
 - [09 · Architecture and Modularization](09-architecture-and-modularization.md) · [11 · Data and Persistence](11-data-and-persistence.md) · [17 · Testing](17-testing.md) · [15 · Crash, ANR, Observability](15-crash-anr-and-observability.md)
-- Backpack's component standards (`D:\Repos\backpack-android\.github\copilot-instructions.md`) are a good example of design constraints written as *requirements* per area — accessibility, API design, tokens and strings, testing, documentation.
+- Backpack's component standards (`backpack-android/.github/copilot-instructions.md`) are a good example of design constraints written as *requirements* per area — accessibility, API design, tokens and strings, testing, documentation.
 
 ---
 
@@ -1193,7 +1193,7 @@ data object InboxRoute : AppNavKey
 - [Behavioural patterns · Memento](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#memento) — why an ADR is a Memento 🟡 and where the analogy stops.
 - [07 · Lifecycle, ViewModel, Navigation](07-lifecycle-viewmodel-navigation.md) — the Nav2/Nav3 trade-off the example ADR decides.
 - [09 · Architecture and Modularization](09-architecture-and-modularization.md) — the feature `api`/`impl` split the example depends on.
-- Now in Android's `AGENTS.md` (`D:\Repos\nowinandroid\AGENTS.md`) shows the lighter-weight alternative: architecture and module conventions recorded directly in a repo-root conventions file.
+- Now in Android's `AGENTS.md` (`nowinandroid/AGENTS.md`) shows the lighter-weight alternative: architecture and module conventions recorded directly in a repo-root conventions file.
 
 ---
 
@@ -1375,7 +1375,7 @@ fun PriceRow(
 - [Core app quality checklist](https://developer.android.com/docs/quality-guidelines/core-app-quality) — many review questions here are the per-PR form of one of its tests.
 - [Accessibility testing](https://developer.android.com/guide/topics/ui/accessibility/testing) — the manual pass a reviewer should ask for on any UI diff.
 - [14 · Performance and Memory](14-performance-and-memory.md) · [13 · Concurrency and Background Work](13-concurrency-and-background-work.md) · [16 · Gradle, Build, R8, Delivery](16-gradle-build-r8-delivery.md) · [17 · Testing](17-testing.md)
-- Backpack's component standards (`D:\Repos\backpack-android\.github\copilot-instructions.md`) encode this as a per-component checklist covering accessibility, API design, tokens and strings, testing, and documentation — a good model for turning review questions into written requirements.
+- Backpack's component standards (`backpack-android/.github/copilot-instructions.md`) encode this as a per-component checklist covering accessibility, API design, tokens and strings, testing, and documentation — a good model for turning review questions into written requirements.
 
 ---
 
@@ -1407,11 +1407,11 @@ And the reason a repo-root conventions file (`AGENTS.md`, `CONTRIBUTING.md`, `.g
 
 | File | What it encodes | Why it is a good model |
 |---|---|---|
-| `D:\Repos\nowinandroid\AGENTS.md` | Architecture, modules, build and test commands, instrumented-test setup, how to create tests, CI, and where code lives | Short, and every section answers a question a newcomer asks in week one |
-| `D:\Repos\backpack-android\.github\copilot-instructions.md` | Accessibility standards, API design principles, UI tokens and strings, testing requirements, documentation standards, Compose vs View, a component checklist | Each area is written as **Requirements**, so it is checkable rather than aspirational |
-| `D:\Repos\Android\.github\copilot-instructions.md` | Workflow rules and documentation precedence | Makes the *order of authority* explicit — which source wins when two disagree |
-| `D:\Repos\nowinandroid\build-logic\convention\` | 16 convention plugins: application, library, Compose, feature api/impl, Hilt, Room, lint, Jacoco, flavors, test, JVM library | Policy as code, split by concern rather than one god-plugin |
-| `D:\Repos\nowinandroid\gradle\libs.versions.toml` | Versions, libraries, plugins, and bundles | One diff shows every dependency change in a PR |
+| `nowinandroid/AGENTS.md` | Architecture, modules, build and test commands, instrumented-test setup, how to create tests, CI, and where code lives | Short, and every section answers a question a newcomer asks in week one |
+| `backpack-android/.github/copilot-instructions.md` | Accessibility standards, API design principles, UI tokens and strings, testing requirements, documentation standards, Compose vs View, a component checklist | Each area is written as **Requirements**, so it is checkable rather than aspirational |
+| `Android/.github/copilot-instructions.md` | Workflow rules and documentation precedence | Makes the *order of authority* explicit — which source wins when two disagree |
+| `nowinandroid/build-logic/convention/` | 16 convention plugins: application, library, Compose, feature api/impl, Hilt, Room, lint, Jacoco, flavors, test, JVM library | Policy as code, split by concern rather than one god-plugin |
+| `nowinandroid/gradle/libs.versions.toml` | Versions, libraries, plugins, and bundles | One diff shows every dependency change in a PR |
 
 **The conventions that are worth having, with the enforcement that makes each one real.** The enforcement column is the point: a convention in the left column with nothing in the right column is a preference.
 
@@ -1582,9 +1582,9 @@ The failure message matters as much as the assertion: it names the required acti
 
 ### 11 · 📚 References
 
-- `D:\Repos\nowinandroid\AGENTS.md` and `D:\Repos\nowinandroid\build-logic\convention\` — a working 16-plugin convention setup and a conventions file, both maintained by Google as part of the Now in Android sample.
-- `D:\Repos\backpack-android\.github\copilot-instructions.md` — component standards written as per-area **Requirements** (accessibility, API design, tokens and strings, testing, documentation).
-- `D:\Repos\Android\.github\copilot-instructions.md` — workflow rules and explicit documentation precedence.
+- `nowinandroid/AGENTS.md` and `nowinandroid/build-logic/convention/` — a working 16-plugin convention setup and a conventions file, both maintained by Google as part of the Now in Android sample.
+- `backpack-android/.github/copilot-instructions.md` — component standards written as per-area **Requirements** (accessibility, API design, tokens and strings, testing, documentation).
+- `Android/.github/copilot-instructions.md` — workflow rules and explicit documentation precedence.
 - [16 · Gradle, Build, R8, Delivery](16-gradle-build-r8-delivery.md) — convention plugin mechanics, the Variant API, and configuration cache constraints.
 - [Architecture recommendations](https://developer.android.com/topic/architecture/recommendations) — the defaults a conventions file should not have to restate.
 
@@ -2075,7 +2075,7 @@ Anti-patterns are not choices to weigh, so this table weighs the *countermeasure
 - [16 · Gradle, Build, R8, Delivery](16-gradle-build-r8-delivery.md) · [17 · Testing](17-testing.md) · [14 · Performance and Memory](14-performance-and-memory.md) · [21 · The Library Ecosystem](21-library-ecosystem.md)
 - [Android vitals](https://developer.android.com/topic/performance/vitals) — the production signal that makes "we'll fix performance later" measurable rather than arguable.
 - [Core app quality checklist](https://developer.android.com/docs/quality-guidelines/core-app-quality) — several rows above are the process form of one of its tests.
-- Now in Android's `build-logic/convention` (`D:\Repos\nowinandroid\build-logic\convention\`) — the concrete antidote to snowflake build configuration.
+- Now in Android's `build-logic/convention` (`nowinandroid/build-logic/convention/`) — the concrete antidote to snowflake build configuration.
 
 ---
 

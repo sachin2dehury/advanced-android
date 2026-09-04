@@ -43,7 +43,7 @@ Terms in this chapter are used strictly. Where the community uses a word loosely
 | **Payload** | An arbitrary object passed through `notifyItemChanged(position, payload)` describing *which part* of an item changed, delivered to the 3-arg `onBindViewHolder`. | "A partial update flag." |
 | **Predictive item animation** | RecyclerView's two-phase layout (pre-layout with the old data set, post-layout with the new) that lets `ItemAnimator` animate items into and out of positions that were never simultaneously on screen. | "Item animations." |
 | **Touch slop** | The distance in pixels a pointer must travel before the system treats the gesture as a scroll rather than a tap (`ViewConfiguration.scaledTouchSlop`, ~8 dp). | "Drag threshold." |
-| **Jank** | A frame that misses its vsync deadline (16.6 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz). | "Lag." |
+| **Jank** | User-visible cadence disruption caused by one or more frames missing their vsync deadlines during motion (16.6 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz). | "Lag." |
 
 ---
 

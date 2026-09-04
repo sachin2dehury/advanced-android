@@ -23,7 +23,7 @@ team using one word when they mean another.
 | Term | Precise definition | The trap it prevents |
 |---|---|---|
 | **Read-only** | A *reference type* that exposes no mutating members. `kotlin.collections.List` is read-only. | The object behind the reference can still be a `java.util.ArrayList` that someone else mutates. Read-only ≠ a guarantee about the object. |
-| **Immutable** | The *object* cannot change observable state after construction, through any reference. | `listOf(a, b)` is read-only but wraps a live array; `buildList { }` is *structurally frozen*, yet its elements can still mutate. |
+| **Immutable** | The *object* cannot change observable state after construction, through any reference. | On the JVM, multi-element `listOf(a, b, c)` is read-only but implemented as a fixed-size list backed by an array; `buildList { }` is *structurally frozen*, yet its elements can still mutate. |
 | **Persistent** | Immutable **plus** cheap "modified copy" operations that structurally share unchanged nodes. `PersistentList.add` returns a new list in ~O(log₃₂ n). | Assuming immutability implies O(n) copies, and therefore avoiding it. |
 | **Structurally frozen** | Size and element *slots* cannot change; the elements themselves may be mutable objects. | Calling `buildList` "immutable" and then mutating a `data class` inside it. |
 | **Stable (Compose)** | A type whose change behaviour the Compose compiler can reason about, so equality comparison is meaningful for skipping. | Confusing stability (a compiler contract) with immutability (a runtime property). |
@@ -1611,7 +1611,7 @@ for (i in 0..<n) hot(i)
 | Iterating indices | `for (i in items.indices)` or `0..<items.size` | `0..items.size - 1` |
 | Needing index **and** value | `for ((i, v) in items.withIndex())` | Manual counter, or indexing inside a for-each |
 | Counting down / removing while iterating | `for (i in items.lastIndex downTo 0)` | Forward iteration with `removeAt` (index shift bugs) |
-| Validating a bound | `require(x in min..max)` | `if (x < min || x > max)` |
+| Validating a bound | `require(x in min..max)` | `if (x < min \|\| x > max)` |
 | Continuous bounds (float, date, string) | `ClosedRange` + `in` (`0.0..1.0`, `start..end`) | Manual two-sided comparisons |
 | Producing numeric data | `IntArray(n) { }` / `IntArray(n).indices` | `(0..<n).map { }` (boxes every element) |
 | Hot inner loop | Range inline in the header | A hoisted `val range` |

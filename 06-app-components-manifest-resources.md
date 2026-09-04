@@ -518,7 +518,7 @@ class CheckoutActivity : ComponentActivity() {
 ### 6 · ⚠️ Caveats & gotchas
 - `onPause()` runs **before** the incoming activity's `onResume()` and delays it. Disk or network work there is a measurable navigation stutter.
 - Since `targetSdk` 36, orientation and resize locks are ignored on displays with `smallestWidth ≥ 600dp`, so "we don't handle rotation, we locked portrait" is no longer a strategy on tablets and foldables.
-- With `targetSdk` 36, predictive back is mandatory: `onBackPressed()` is no longer called. Use `OnBackPressedDispatcher` / `enableOnBackInvokedCallback`.
+- With `targetSdk` 36, predictive back is mandatory: `onBackPressed()` is no longer called. Migrate to `OnBackPressedDispatcher` / `BackHandler`; `enableOnBackInvokedCallback` was only the temporary manifest bridge.
 - `onSaveInstanceState`'s `Bundle` is parcelled through Binder into `system_server`'s memory — it counts against the ~1 MB per-process Binder buffer and against system memory for every app on the device. A few tens of KB is the honest ceiling.
 - Config-change recreation is not the same as process death. Testing rotation proves nothing about `adb shell am kill`.
 
@@ -2038,7 +2038,7 @@ Second, the merger **fails loudly on attribute conflicts** rather than picking a
 | `usesCleartextTraffic` | `false` at targetSdk 28+ | Setting `true` re-enables plaintext HTTP app-wide. Use `networkSecurityConfig` for a single legacy host instead. |
 | `networkSecurityConfig` | none | Per-domain trust anchors, certificate pinning, and debug-only overrides. See [18 · Security & privacy](18-security-and-privacy.md). |
 | `largeHeap` | `false` | 🔺 Requests a bigger heap **limit**. It lengthens GC pauses and hides leaks; justified only for genuinely large working sets (photo/video editing). |
-| `enableOnBackInvokedCallback` | `false` below targetSdk 33 | Opts into predictive back. At **targetSdk 36 predictive back is mandatory and `onBackPressed()` is no longer called** — migrate to `OnBackPressedDispatcher`. |
+| `enableOnBackInvokedCallback` | `false` below targetSdk 33 | Historical predictive-back opt-in below target 36; at target 36 it only remained as a temporary compatibility bridge when set `false`, and that opt-out is unavailable at target 37. Migrate to `OnBackPressedDispatcher` / `BackHandler`. |
 | `supportsRtl` | `false` | Without it, `start`/`end` attributes silently behave as `left`/`right`. |
 | `localeConfig` | none | Required for the system per-app language picker (API 33+). |
 | `intentMatchingFlags` | none | API 36+ Safer Intents opt-in; also settable per `<activity>`. |
@@ -2119,7 +2119,6 @@ android {
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:networkSecurityConfig="@xml/network_security_config"
         android:localeConfig="@xml/locales_config"
-        android:enableOnBackInvokedCallback="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.Shop">
 

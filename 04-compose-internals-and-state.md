@@ -28,7 +28,7 @@ These are the distinctions that matter in review and in interviews.
 | **Stable** | A compiler/runtime *contract*: the type may be mutable, but **if a public property changes, the Compose runtime will be notified**, and `equals()` is a trustworthy change signal. `MutableState` is the canonical stable-but-mutable type. | Immutable. Stable does **not** mean unchanging. |
 | **Immutable** | The stronger contract: no public property can *ever* change after construction and all methods are referentially transparent. Implies stable. | Stable. Every immutable type is stable; most stable types are not immutable. |
 | **Skippable** | The compiler generated a parameter comparison, so the runtime *may* skip the body when arguments compare equal. | Restartable. |
-| **Restartable** | The function has its own `RecomposeScope`, so recomposition can *start* at it rather than at its parent. `@Composable` functions returning a value (e.g. modifier factories) are not restartable. | Skippable. A function can be one, both, or neither. |
+| **Restartable** | The function has its own `RecomposeScope`, so recomposition can *start* at it rather than at its parent. | Skippable. A function can be one, both, or neither. |
 | **Positional memoization** | `remember` is keyed by **where the call is in the tree**, not by variable name or by the data. Two calls at two call sites are two independent memories; the same call site reached with different data reuses the same memory. | Caching by value. This is why `key()` exists. |
 | **Snapshot** | An isolated, internally consistent view of all snapshot state, identified by an integer id. Reads see one coherent version even while other threads write. | A copy of your data. Nothing is deep-copied; only changed `StateRecord`s are allocated. |
 
@@ -52,7 +52,7 @@ moves out of your code and into the framework.
 | **XML inflation cost** | `LayoutInflater` parses compiled binary XML, instantiates each tag (reflectively unless a `LayoutInflater.Factory2` intercepts), then resolves attributes through `TypedArray` — all on the main thread, once per Activity, Fragment, dialog and *view type*. `ViewStub` and `AsyncLayoutInflater` existed purely to dodge this bill. |
 | **Adapter boilerplate** | A list needed `Adapter` + `ViewHolder` + `getItemViewType` + `DiffUtil.ItemCallback` + `ListAdapter`, and the payload of that ceremony was the bind function — the exact place the two-sources-of-truth bug lives. |
 | **Custom-view difficulty** | `onMeasure` with bit-packed `MeasureSpec` ints, `onLayout`, `onDraw` with hand-pooled `Paint`, `onSaveInstanceState`/`BaseSavedState`, `declare-styleable` + `obtainStyledAttributes()` + `recycle()`, RTL through `onRtlPropertiesChanged`, accessibility through `ExploreByTouchHelper`. Getting all six right was a specialism. |
-| **Multi-pass measurement** | Nested weighted `LinearLayout` measures children twice per level, so cost grows exponentially with nesting depth. `ConstraintLayout` was created largely to flatten hierarchies away from this. |
+| **Multi-pass measurement** | Nested weighted `LinearLayout` measures children twice per level, so work multiplies with nesting depth and repeated parent/child remeasurement becomes expensive fast. `ConstraintLayout` was created largely to flatten hierarchies away from this. |
 
 ### 3 · Why it was designed this way
 The forcing constraint is the **frame budget** (16.6 ms at 60 Hz, 8.3 ms at 120 Hz). A naive
@@ -282,7 +282,7 @@ the key, or when the capture is an unstable object that would otherwise be compa
   intended behaviour, and it surprises people during refactors.
 * **`@Composable` is viral.** It propagates up the call chain like `suspend`, and cannot be
   called from a normal function, a `LaunchedEffect` body, or a click lambda.
-* **Composable functions that return a value are not restartable**, so a composable modifier
+* **Composable functions that return a value are not skippable**, so a composable modifier
   factory or `@Composable fun rememberFoo(): Foo` runs on *every* recomposition of its caller.
 * `@NonRestartableComposable` on a function that reads snapshot state silently promotes
   invalidation to the parent scope — a much bigger recomposition than you wanted.
@@ -1656,8 +1656,9 @@ that made `ConstraintLayout` necessary and that hierarchy-flattening advice exis
 Compose makes the phases explicit and *separately invalidatable* so the runtime can run the
 minimum: a changed colour is a draw-only invalidation, a changed offset is a layout-only
 invalidation, and only a changed structure needs composition. And Compose's layout contract —
-**a node may measure each child exactly once** — makes tree traversal linear in node count
-instead of exponential in depth. That is why Compose has no `WRAP_CONTENT`-vs-weight
+**a node may measure each child exactly once** — avoids the classic repeated double-measure
+pathology from weighted View hierarchies and keeps ordinary traversal proportional to node count.
+That is why Compose has no `WRAP_CONTENT`-vs-weight
 double-measure pathology; the cost is that some layouts genuinely need two looks at their
 children and must use explicit tools (`SubcomposeLayout`, `IntrinsicSize`, `BoxWithConstraints`),
 which are opt-in and visible in the source.
@@ -1745,7 +1746,8 @@ passing a function" idiom is the most portable version of the whole technique.
   identical in a diff and have completely different invalidation behaviour. This is a real review
   hazard.
 * `IntrinsicSize.Min`/`Max` asks children an extra question before the real measure pass — a
-  deliberate, bounded second look, not the exponential View-system behaviour, but not free either.
+  deliberate, bounded second look, not the unbounded repeated remeasurement pathology from
+  weighted View hierarchies, but not free either.
 * A `graphicsLayer` promotes the content to its own render layer: cheap to animate, but it costs
   GPU memory and forces an offscreen buffer when `alpha < 1f` combines with clipping.
 * Deferred reads help only if the value is *not* read in composition too; one stray read in the
@@ -2298,7 +2300,7 @@ Compose's runtime is unusually pattern-dense, but several of the popular labels 
 
 14. **Why is `Modifier.Node` preferred to `Modifier.composed { }`?**
     `composed {}` runs *composable* code to produce a modifier, so it can never be skipped
-    (composables returning values are not restartable), can never be hoisted out of composition,
+    (composables returning values are not skippable), can never be hoisted out of composition,
     allocates per recomposition, and resolves `CompositionLocal`s at the factory's call site
     rather than where the modifier is used — a genuine correctness difference, not just cost.
     `Modifier.Node` splits a cheap immutable description (`ModifierNodeElement`, compared by
@@ -2309,8 +2311,8 @@ Compose's runtime is unusually pattern-dense, but several of the popular labels 
 15. **Compose has no double-taxation problem like nested weighted `LinearLayout`. Why not, and
     what is the escape hatch?**
     The layout contract permits a node to measure each child exactly once, so a single top-down
-    pass sizes and places the tree and cost is linear in node count rather than exponential in
-    depth. Layouts that genuinely need more information must opt in visibly: `IntrinsicSize` asks
+    pass sizes and places the tree without the classic repeated double-measure cascade from
+    weighted View hierarchies. Layouts that genuinely need more information must opt in visibly: `IntrinsicSize` asks
     a bounded extra question, `BoxWithConstraints` and `SubcomposeLayout` defer composition into
     the layout phase. The trade-off is that those tools are noticeably more expensive and break
     the clean phase ordering — which is exactly why they are opt-in rather than the default.

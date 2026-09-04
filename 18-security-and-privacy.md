@@ -171,14 +171,14 @@ The trade-off is **granting authority versus friction**. Not every permission de
 
 | Level | Granted by | Revocable? | Examples | Notes |
 |---|---|---|---|---|
-| `normal` | Installer, automatically | ❌ (only by uninstall) | `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`* | Still must be declared, still shows in Play listings, still must appear in Data safety if it drives collection |
-| `dangerous` | The user, at runtime | ✅ | `CAMERA`, `RECORD_AUDIO`, `ACCESS_FINE_LOCATION`, `READ_CONTACTS` | Subject to denial, revoke, one-time grants and auto-reset |
+| `normal` | Installer, automatically | ❌ (only by uninstall) | `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE` | Still must be declared, still shows in Play listings, still must appear in Data safety if it drives collection |
+| `dangerous` | The user, at runtime | ✅ | `CAMERA`, `RECORD_AUDIO`, `ACCESS_FINE_LOCATION`, `READ_CONTACTS`, `POST_NOTIFICATIONS`* | Subject to denial, revoke, one-time grants and auto-reset |
 | `signature` | Certificate match with the declaring package | ❌ | Your own cross-app APIs; many platform-internal permissions | The strongest option you fully control |
 | `signature\|privileged` | Signature match **or** priv-app allowlist on the system partition | ❌ | Telephony/carrier/system controls | Unreachable for Play-distributed apps |
 | `signatureOrSystem` 🔵 | Legacy alias | ❌ | — | Superseded by `signature\|privileged`; do not write new manifests with it |
 | Permission + AppOps ("appop") | Permission declared, mode toggled in Settings | ✅ | `PACKAGE_USAGE_STATS`, `SCHEDULE_EXACT_ALARM`, `SYSTEM_ALERT_WINDOW` | `checkSelfPermission()` alone is not enough; see [Permission lifecycle](#permission-lifecycle--special-access) |
 
-\* `POST_NOTIFICATIONS` is a runtime `dangerous` permission from API 33 — listed here only because teams routinely assume notifications are `normal`. They were, until Android 13.
+\* `POST_NOTIFICATIONS` is a runtime `dangerous` permission from API 33. Older mental models often treat notifications as effectively install-time, which is no longer true.
 
 **Permission groups** are the part that trips people up. A group (`android.permission-group.LOCATION`, `…CONTACTS`, `…CAMERA`) is a *UI clustering hint*: it lets the system show one dialog when an app asks for closely related permissions in the same request. In the pre-Android-10 implementation, granting one member of a group effectively granted its siblings, and a great deal of app code was written assuming that. That behaviour was removed: since Android 10/11 the grant is recorded per permission, and code that requested `READ_EXTERNAL_STORAGE` and then quietly used `WRITE_EXTERNAL_STORAGE` began failing. The API surface says so explicitly — *don't assume any system behavior… a permission group merely helps the system minimize the number of system dialogs*.
 
@@ -1159,7 +1159,7 @@ class SessionStore(context: Context) {
 🟢 **Do this:** use Keystore to hold a *key that wraps* your secret, keep the ciphertext in ordinary app storage, and check `KeyInfo` for the security level rather than assuming hardware backing.
 
 ### 1 · In one line
-Android Keystore generates and uses keys inside a separate system process — and, on nearly all modern devices, inside the **TEE** or a discrete **StrongBox** secure element — so key material never enters your app's address space and cannot be extracted even by an attacker who fully owns your process.
+Android Keystore generates and uses keys inside a separate system process — and, on nearly all modern devices, inside the **TEE** or a discrete **StrongBox** secure element — so raw key material never enters your app's address space. An attacker who fully owns your process can still ask Keystore to use that key while they control the app; what they cannot do is extract the key bytes themselves.
 
 ### 2 · The problem it solves
 Before Keystore, an app that wanted to encrypt local data had to have the key somewhere: hardcoded in the APK (extractable with `strings`), derived from a device identifier (recoverable by anyone who can read the same identifier), or derived from a user password (which most apps did not have). Every scheme reduced to "the key is next to the ciphertext", which is not encryption, it is obfuscation. Worse, there was no way to bind a cryptographic operation to *user presence* — no way to say "this signature may only happen within 30 seconds of a fingerprint".

@@ -965,7 +965,7 @@ fun authenticatedClient(
 
 | Situation | Approach |
 |---|---|
-| Bearer token, server returns `401` | `Interceptor` (attach) + `Authenticator` (refresh) — the standard |
+| The server returns `401` for a bearer token | `Interceptor` (attach) + `Authenticator` (refresh) — the standard |
 | Server returns `403` for expiry | Interceptor-based refresh with your own loop guard; push back on the API design |
 | API key / HMAC signing, no expiry | Interceptor only; there is nothing to refresh |
 | Proxy authentication | `proxyAuthenticator(...)`, driven by `407` |
@@ -991,7 +991,7 @@ fun authenticatedClient(
 🟠 **A judgement call that is frequently misapplied.** Pinning has bricked more apps than it has saved.
 
 ### 1 · In one line
-Android already refuses user-installed CAs since API 24; `networkSecurityConfig` expresses trust policy declaratively with an expiry-based safety valve, and OkHttp's `CertificatePinner` adds a stricter, expiry-less constraint on top of normal chain validation — which is precisely why it is an operational hazard.
+For apps targeting API 24+, Android does not trust user-installed CAs by default; `networkSecurityConfig` expresses trust policy declaratively with an expiry-based safety valve, and OkHttp's `CertificatePinner` adds a stricter, expiry-less constraint on top of normal chain validation — which is precisely why it is an operational hazard.
 
 ### 2 · The problem it solves
 TLS trusts ~100+ root CAs. Any one of them can issue a certificate for your domain. Historically some did — through compromise (DigiNotar, 2011), through misissuance, or through corporate/state middleboxes deliberately installed in the trust store. For an app handling payments or health data, "any CA on earth can impersonate my backend" is a real threat. Pinning narrows trust to keys you actually control.
@@ -1169,9 +1169,9 @@ The dynamic-proxy choice predates annotation processing being ubiquitous: it wor
 
 **Error bodies are one-shot.** `HttpException.response()?.errorBody()` is a live `ResponseBody`; read it once, with `use {}`, and store the parsed result.
 
-**`@Url`.** A parameter annotated `@Url` supplies the whole URL and must be the *first* parameter, with no relative path in the method annotation. It resolves against the base URL, so a `@Url` of `https://cdn.example.com/x` escapes your API host entirely — which is why the auth interceptor must be able to opt out (see [Authentication & token refresh](#authentication--token-refresh)).
+**`@Url`.** A parameter annotated `@Url` supplies the whole URL and cannot be combined with a relative path in the method annotation. It can appear among the parameters like any other parameter. An absolute `@Url` such as `https://cdn.example.com/x` escapes your API host entirely — which is why the auth interceptor must be able to opt out (see [Authentication & token refresh](#authentication--token-refresh)).
 
-**`@Streaming`.** Without it, Retrofit buffers the **entire** response body into memory before handing it to the converter. With it, you get a live `ResponseBody` whose `source()`/`byteStream()` you must consume and close yourself. This is the difference between a 200 MB download working and OOMing.
+**`@Streaming`.** Without it, Retrofit buffers the **entire** body when your declared return type is a raw `ResponseBody`. With it, you get a live `ResponseBody` whose `source()`/`byteStream()` you must consume and close yourself. This is the difference between a 200 MB download working and OOMing. It does **not** change how a normal typed converter reads a JSON/XML payload.
 
 **R8.** Retrofit ships its own shrinker rules inside the artifact (`META-INF/proguard/retrofit2.pro`), so **R8 users get them automatically**; only legacy ProGuard users must add them manually. What R8 cannot infer is your *models*: Retrofit reads `Method.getGenericReturnType()`, so the `Signature` attribute must survive, and your converter's reflection or generated adapters must still find their fields. Reflection-based converters (Gson, `moshi-kotlin` reflective) need explicit keep rules for every DTO; codegen converters (Moshi KSP, kotlinx.serialization) largely do not.
 
@@ -2568,7 +2568,7 @@ Stetho occupied a third category — a Chrome DevTools bridge for network, view 
 
 **Where you attach matters.** As an *application* interceptor, `HttpLoggingInterceptor` shows the app's intent and runs once. As a *network* interceptor it shows the wire, including gzipped bodies and every redirect — see [The interceptor chain](#the-interceptor-chain).
 
-**Proxying a pinned app.** A MITM proxy presents a certificate signed by its own CA. Since API 24 apps do not trust user CAs, so you need `<debug-overrides><trust-anchors><certificates src="user"/>`. If you also use `CertificatePinner`, the proxy still fails — pinning is code, not config, so gate it on `BuildConfig.DEBUG` too. See [TLS & certificate pinning](#tls--certificate-pinning-).
+**Proxying a pinned app.** A MITM proxy presents a certificate signed by its own CA. Since apps targeting API 24+ do not trust user CAs by default, you need `<debug-overrides><trust-anchors><certificates src="user"/>`. If you also use `CertificatePinner`, the proxy still fails — pinning is code, not config, so gate it on `BuildConfig.DEBUG` too. See [TLS & certificate pinning](#tls--certificate-pinning-).
 
 ### 5 · Example
 

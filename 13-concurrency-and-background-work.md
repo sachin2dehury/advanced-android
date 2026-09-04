@@ -1782,7 +1782,7 @@ fun setUserAlarm(context: Context, atMillis: Long, showIntent: PendingIntent, fi
 ## Services & foreground services
 
 ### 1 · In one line
-A foreground service is **visible execution the user has agreed to** — it is the mechanism for work the user is watching, not a loophole for work you want the system to stop killing. (Component mechanics live in ch06; this section is about *choosing*.)
+A foreground service is **visible execution the user has agreed to** — it is the mechanism for work the user is watching, not a loophole for work you want the system to stop killing. (Component mechanics live in [06 · App Components, Manifest & Resources](06-app-components-manifest-resources.md); this section is about *choosing*.)
 
 ### 2 · The problem it solves
 Until API 26 a background `Service` was an open-ended execution request for as long as the process remained alive: apps started one and polled invisibly. The platform could not distinguish a music player from a tracker. Android 8.0 restricted background service starts, leaving two honest models: *the user can see ongoing work* (foreground service, with a mandatory notification) or *the system decides when* (job/work). Everything since — FGS types, start restrictions, timeouts, quotas — closes the gap between "declared a foreground service" and "actually doing something the user asked for".
@@ -2252,7 +2252,7 @@ class SyncSettingsFragment : Fragment() {
 - **Rate limiting is silent.** Posting a progress notification per chunk can exceed the limit and simply stop updating. Throttle progress updates to a few per second at most.
 - **Reusing a notification ID replaces the notification**; using a fresh ID per event floods the shade. Use a stable ID plus `setGroup()` and a summary notification.
 - `FLAG_UPDATE_CURRENT` updates *extras* only if the `Intent` is `filterEquals`-equal to the existing one — action, data, type, package, component, categories. **Extras are not part of equality**, so "different" intents that differ only in extras collide. Use distinct request codes.
-- **Trampolines fail silently-ish**: from API 31 the Activity start is blocked and logged, so the notification appears to do nothing on tap.
+- **Trampolines fail confusingly**: from API 31 the Activity start is blocked and logged, so the notification appears to do nothing on tap.
 - `setOngoing(true)` no longer guarantees undismissable on Android 14+.
 
 ### 7 · 🧠 Misconceptions
@@ -2306,7 +2306,7 @@ class SyncSettingsFragment : Fragment() {
 ## FCM as a background trigger
 
 ### 1 · In one line
-FCM is the standard Play-services mechanism for a server to wake a non-running app — and the correct use of that wake-up is to **enqueue work, not to do work**. (Full FCM coverage lives in [ch20 · Firebase & Play Services](20-firebase-and-play-services.md).)
+FCM is the standard Play-services mechanism for a server to wake a non-running app — and the correct use of that wake-up is to **enqueue work, not to do work**. (Full FCM coverage lives in [20 · Firebase & Play Services](20-firebase-and-play-services.md).)
 
 ### 2 · The problem it solves
 Polling on a mobile device is a battery catastrophe: every poll wakes the radio, and N apps polling independently multiply that cost. FCM replaces per-app polling with **one shared, always-on socket** owned by Google Play services. Your app pays no keep-alive cost, and the platform gets a single choke point where it can apply Doze-aware delivery policy.

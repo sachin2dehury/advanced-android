@@ -1284,7 +1284,7 @@ Every entry of your AAR becomes a task in someone else's build — manifest merg
 
 The historically painful part was the **R class**. Until AGP 8.0, `R` was *transitive*: a module's generated `R` re-exported every symbol from every dependency, recursively. In a 200-module app with a design-system AAR, `app.R` contained tens of thousands of fields, and every module's `R` had to be regenerated whenever any dependency's resources changed — so adding one colour to a leaf library recompiled most of the app. Non-transitive R classes fix this by making each module's `R` contain only its own resources; you reference someone else's with their package (`net.skyscanner.backpack.R.color.bpkSkyBlue`). Less to generate, and — the real win — an unrelated resource change no longer invalidates unrelated modules.
 
-`android.nonTransitiveRClass=true` is the default from AGP 8.0 onward. `D:\Repos\backpack-android\gradle.properties` explicitly pins `android.nonTransitiveRClass=false`. That setting controls Backpack's own generated/transitive `R` surface; it does **not** override the consuming app's `nonTransitiveRClass` setting, so do not infer the consumer's `R` shape from the publisher's property alone.
+`android.nonTransitiveRClass=true` is the default from AGP 8.0 onward. `backpack-android/gradle.properties` explicitly pins `android.nonTransitiveRClass=false`. That setting controls Backpack's own generated/transitive `R` surface; it does **not** override the consuming app's `nonTransitiveRClass` setting, so do not infer the consumer's `R` shape from the publisher's property alone.
 
 ### 3 · Why it was designed this way
 
@@ -1480,7 +1480,7 @@ cat app/build/outputs/mapping/release/configuration.txt
 - Android developers — *Create an Android library* (dependency configurations and consumption): <https://developer.android.com/studio/projects/android-library>
 - Android developers — Gradle Module Metadata and variant-aware resolution: <https://developer.android.com/build/publish-library/configure-pub-variants>
 - Android lint overview (how checks are discovered and run in a consumer build): <https://developer.android.com/studio/write/lint>
-- Local evidence: `D:\Repos\backpack-android\gradle.properties` (`android.nonTransitiveRClass=false`), `D:\Repos\backpack-android\Backpack\build.gradle.kts` (`api`/`implementation` split, `lintPublish`).
+- Local evidence: `backpack-android/gradle.properties` (`android.nonTransitiveRClass=false`), `backpack-android/Backpack/build.gradle.kts` (`api`/`implementation` split, `lintPublish`).
 
 ---
 
@@ -1650,7 +1650,7 @@ unzip -l native-codec-release.aar | grep prefab
 
 - Android developers — *Create an Android library*: AAR vs JAR and what each can contain: <https://developer.android.com/studio/projects/android-library>
 - Android developers — publication variants, software components, Gradle Module Metadata (the mechanism behind KMP and multi-variant publishing): <https://developer.android.com/build/publish-library/configure-pub-variants>
-- Local evidence: `D:\Repos\backpack-android\backpack-lint\build.gradle.kts` publishes a JVM module (`kotlin("jvm")`) for lint rules while `Backpack/build.gradle.kts` is an AAR.
+- Local evidence: `backpack-android/backpack-lint/build.gradle.kts` publishes a JVM module (`kotlin("jvm")`) for lint rules while `Backpack/build.gradle.kts` is an AAR.
 - Related: [22 · KMP and beyond](22-kmp-and-beyond.md).
 
 ---
@@ -1827,7 +1827,7 @@ find build/local-repo -type f | sort
 
 - Android developers — *Create an Android library*, "Use your library in other projects" (Maven repository, including a local directory, is the recommended sharing mechanism): <https://developer.android.com/studio/projects/android-library>
 - Gradle's composite-build and dependency-substitution behaviour is documented in the Gradle user manual (`includeBuild`, `dependencySubstitution`).
-- Local evidence: `D:\Repos\backpack-android\CONTRIBUTING.md` documents `./gradlew publishToMavenLocal -Pversion=x.x.x-SNAPSHOT` plus `mavenLocal()` in the consumer as the supported local-testing path.
+- Local evidence: `backpack-android/CONTRIBUTING.md` documents `./gradlew publishToMavenLocal -Pversion=x.x.x-SNAPSHOT` plus `mavenLocal()` in the consumer as the supported local-testing path.
 
 ---
 
@@ -2059,7 +2059,7 @@ A complete release directory contains `.aar`, `-sources.jar`, `-javadoc.jar`, `.
 - Android developers — publication variants, software components, and Gradle Module Metadata (`singleVariant`, `withSourcesJar`, `multipleVariants`): <https://developer.android.com/build/publish-library/configure-pub-variants>
 - Sonatype Central — component requirements: sources + javadoc jars, `.md5`/`.sha1` checksums, `.asc` signatures, required POM metadata, `-SNAPSHOT` reservation: <https://central.sonatype.org/publish/requirements/>
 - vanniktech Gradle Maven Publish Plugin — automatic AGP/KGP detection, in-memory GPG keys, checksum trimming: <https://vanniktech.github.io/gradle-maven-publish-plugin/central/>
-- Local evidence: `D:\Repos\backpack-android\gradle-maven-push.gradle` shows the same shape — `singleVariant("release") { withSourcesJar() }`, `afterEvaluate`, `from components.release`, and a full `pom { }` block.
+- Local evidence: `backpack-android/gradle-maven-push.gradle` shows the same shape — `singleVariant("release") { withSourcesJar() }`, `afterEvaluate`, `from components.release`, and a full `pom { }` block.
 
 ---
 
@@ -2148,7 +2148,7 @@ mavenPublishing {
 
 ```kotlin
 // ── GitHub Packages: what Backpack's checked-in publish script actually does. ─
-// D:\Repos\backpack-android\gradle-maven-push.gradle (Groovy, paraphrased to KTS)
+// backpack-android/gradle-maven-push.gradle (Groovy, paraphrased to KTS)
 publishing {
     repositories {
         maven {
@@ -2270,7 +2270,7 @@ Deployment status lives in the Portal and status API. A webhook can post `deploy
 - Sonatype Central — snapshot enablement, no-validation model, 90-day retention and repository URL: <https://central.sonatype.org/publish/publish-portal-snapshots/>
 - Sonatype Central — requirements (checksums, signatures, sources/javadoc, POM metadata, `-SNAPSHOT` reservation): <https://central.sonatype.org/publish/requirements/>
 - vanniktech plugin — Central Portal prerequisites (Portal account, registered namespace, GPG key), user tokens rather than login credentials, snapshot publishing: <https://vanniktech.github.io/gradle-maven-publish-plugin/central/>
-- Local evidence: `D:\Repos\backpack-android\gradle-maven-push.gradle` (GitHub Packages repository + credentials) and `.github\workflows\release.yml` (`./gradlew publish -Pversion=<tag>` on release publication).
+- Local evidence: `backpack-android/gradle-maven-push.gradle` (GitHub Packages repository + credentials) and `.github/workflows/release.yml` (`./gradlew publish -Pversion=<tag>` on release publication).
 
 ---
 
@@ -2573,7 +2573,7 @@ curl -sI https://repo1.maven.org/maven2/io/github/exampleorg/device-analytics-an
 - Sonatype Central — requirements: exactly which files and POM fields validation demands: <https://central.sonatype.org/publish/requirements/>
 - vanniktech plugin — Central Portal prerequisites, in-memory GPG key export, `publishToMavenCentral` vs `publishAndReleaseToMavenCentral`, snapshot behaviour: <https://vanniktech.github.io/gradle-maven-publish-plugin/central/>
 - Android developers — AGP publishing DSL used by the module build script: <https://developer.android.com/build/publish-library/configure-pub-variants>
-- Local evidence: `D:\Repos\backpack-android\.github\workflows\release.yml` — release-triggered build → component list → `./gradlew publish -Pversion=<tag>` → docs publication.
+- Local evidence: `backpack-android/.github/workflows/release.yml` — release-triggered build → component list → `./gradlew publish -Pversion=<tag>` → docs publication.
 
 ---
 
@@ -2835,7 +2835,7 @@ Lint is a **Visitor** over a merged program model, and its design follows from w
 - **`Scope`** on the `Implementation` declares which inputs a detector needs (`JAVA_FILE_SCOPE`, `RESOURCE_FILE_SCOPE`, `MANIFEST_SCOPE`, `ALL`). Narrow scopes let lint skip whole analysis phases and support incremental, single-file analysis in the IDE.
 - **Service registration** is the current discovery mechanism: the jar contains `META-INF/services/com.android.tools.lint.client.api.IssueRegistry`, whose line names your registry class. Lint 32.3 still accepts the legacy `Lint-Registry-v2` manifest attribute (Backpack uses it), but new checks should follow the service-loader format in the official API guide.
 - **`compileOnly` on `lint-api`** is mandatory because the consumer's lint provides the implementation. Bundling it would put two incompatible copies of the lint API in one classloader.
-- **`lintPublish` vs `lintChecks`** exists because the two use cases are genuinely different: `lintChecks` adds a check to *this* module's own analysis (useful for internal conventions); `lintPublish` packages it for downstream consumers. Most library rules are about *callers*, so `lintPublish` is the one you want — and it is exactly what `D:\Repos\backpack-android\Backpack\build.gradle.kts` does with `lintPublish(project(":backpack-lint"))`.
+- **`lintPublish` vs `lintChecks`** exists because the two use cases are genuinely different: `lintChecks` adds a check to *this* module's own analysis (useful for internal conventions); `lintPublish` packages it for downstream consumers. Most library rules are about *callers*, so `lintPublish` is the one you want — and it is exactly what `backpack-android/Backpack/build.gradle.kts` does with `lintPublish(project(":backpack-lint"))`.
 
 ### 4 · 🏗️ How it works internally
 
@@ -3120,7 +3120,7 @@ open test-consumer/build/reports/lint-results-release.html
 - Android developers — lint overview, running lint from Gradle, and where reports are written: <https://developer.android.com/studio/write/lint>
 - AndroidX API guidelines — `checks.md` in <https://android.googlesource.com/platform/frameworks/support/+/androidx-main/docs/api_guidelines/> covers shipping lint checks with a library
 - Current lint API guide — detector, registry and `META-INF/services` registration: <https://googlesamples.github.io/android-custom-lint-rules/api-guide.html>
-- Local evidence: `D:\Repos\backpack-android\backpack-lint\build.gradle.kts` — JVM lint module, `compileOnly(libs.lint.api)`, and the still-supported legacy `Lint-Registry-v2` attribute; `D:\Repos\backpack-android\Backpack\build.gradle.kts` — `lintPublish(project(":backpack-lint"))`.
+- Local evidence: `backpack-android/backpack-lint/build.gradle.kts` — JVM lint module, `compileOnly(libs.lint.api)`, and the still-supported legacy `Lint-Registry-v2` attribute; `backpack-android/Backpack/build.gradle.kts` — `lintPublish(project(":backpack-lint"))`.
 - Related: [17 · Testing](17-testing.md) for `LintDetectorTest` in a wider test strategy.
 
 ---
@@ -3305,7 +3305,7 @@ public fun PaymentClient.Companion.create(
 
 - AndroidX API guidelines — `dependencies.md` and `modules.md` in <https://android.googlesource.com/platform/frameworks/support/+/androidx-main/docs/api_guidelines/> cover dependency policy and module structure
 - Android developers — R8 keep-rule quality and the R8 Configuration Analyzer for auditing what your rules cost consumers: <https://developer.android.com/topic/performance/app-optimization/enable-app-optimization>
-- Local evidence: `D:\Repos\backpack-android\README.md` (install-first README), `CONTRIBUTING.md` (snapshot testing, `recordScreenshots`, local snapshot publishing), `.github\workflows\_build.yml` (detekt/lint/unit/instrumented/token/screenshot jobs).
+- Local evidence: `backpack-android/README.md` (install-first README), `CONTRIBUTING.md` (snapshot testing, `recordScreenshots`, local snapshot publishing), `.github/workflows/_build.yml` (detekt/lint/unit/instrumented/token/screenshot jobs).
 - Related: [17 · Testing](17-testing.md), [16 · Gradle, build, R8 & delivery](16-gradle-build-r8-delivery.md), [25 · Best practices & design process](25-best-practices-and-design-process.md).
 
 ---
@@ -3324,12 +3324,12 @@ The second problem is *reach*. A utility library has a handful of call sites per
 
 ### 3 · Why it was designed this way
 
-The practices that distinguish design-system engineering, with concrete evidence from `D:\Repos\backpack-android`:
+The practices that distinguish design-system engineering, with concrete evidence from `backpack-android/`:
 
-- **Tokens are generated, not hand-written.** `D:\Repos\backpack-android\Backpack\tokens.gradle.kts` and `backpack-compose`'s equivalent generate token sources; `_build.yml` has a **"Tokens check"** step that regenerates and commits drift. `.github\copilot-instructions.md` states the rule directly: *"Never modify auto generated tokens or create new ones."* A single upstream source of truth means design and code cannot disagree.
+- **Tokens are generated, not hand-written.** `backpack-android/Backpack/tokens.gradle.kts` and `backpack-compose`'s equivalent generate token sources; `_build.yml` has a **"Tokens check"** step that regenerates and commits drift. `.github/copilot-instructions.md` states the rule directly: *"Never modify auto generated tokens or create new ones."* A single upstream source of truth means design and code cannot disagree.
 - **Tokens are published as public resources**, not constants. Backpack's README documents `@dimen/bpkBorderRadiusSm`, `@color/bpkSkyBlue`, `@color/bpkTextPrimary`, `@dimen/bpkElevationSm`, `@dimen/bpkSpacingLg`, and `?bpkTextBaseSize` as the consumer-facing API. Resources resolve at runtime, so a token value change reaches consumers without recompilation — the opposite of `const val`.
 - **Theming is mandatory and enforced by API shape.** The README requires every component to live inside `BpkTheme` (an XML theme parent for Views, a Composable wrapper for Compose). Making the theme the container rather than a parameter means components read tokens from `CompositionLocal`/theme attributes, so re-theming needs no API change.
-- **Accessibility is a numeric contract, not an aspiration.** `.github\copilot-instructions.md` fixes the numbers: TalkBack support, keyboard operability with visible focus, **48 dp × 48 dp minimum touch targets with ≥8 dp spacing**, **4.5:1 text contrast** and **3:1 for UI controls and graphics**, **text scaling to 200%** without clipping or overlap, and programmatic announcement of error/loading/selection state.
+- **Accessibility is a numeric contract, not an aspiration.** `.github/copilot-instructions.md` fixes the numbers: TalkBack support, keyboard operability with visible focus, **48 dp × 48 dp minimum touch targets with ≥8 dp spacing**, **4.5:1 text contrast** and **3:1 for UI controls and graphics**, **text scaling to 200%** without clipping or overlap, and programmatic announcement of error/loading/selection state.
 - **API consistency is a written standard.** The same file mandates consistent parameter naming and ordering across components, sealed classes/enums for finite option sets, non-nullable-by-default parameters, and — the Compose-specific rule that most systems get wrong — *"Modifiers should be used to apply styles and behaviors to the container (parent component)… Modifier should never be used by children components."*
 - **Text is a parameter, never a resource.** *"Consumer should provide text related values via API parameters, not via string resources"* — content descriptions, labels, placeholders. A design system that hard-codes strings cannot be localised by its consumers.
 - **Governance is mechanical.** Component templates (`templates/`), a demo-app story per component, a per-component README with screenshots, and the checklist at the end of `copilot-instructions.md` make review a checklist rather than a debate.
@@ -3525,10 +3525,10 @@ Backpack's own CI is the reference implementation: a four-variant screenshot mat
 
 ### 11 · 📚 References
 
-- Local evidence — `D:\Repos\backpack-android\.github\copilot-instructions.md`: accessibility numbers (48 dp targets, 8 dp spacing, 4.5:1 text and 3:1 UI contrast, 200% text scaling), API design principles, token rules, the Compose-vs-Views policy, and the component checklist.
-- Local evidence — `D:\Repos\backpack-android\README.md`: Maven Central artifacts `backpack-android` / `backpack-compose`, mandatory `BpkTheme`, and tokens published as public resources.
-- Local evidence — `D:\Repos\backpack-android\.github\workflows\_build.yml`: detekt/lint, unit tests, instrumented tests, token check, and the default/dark/RTL/themed screenshot matrix; `CONTRIBUTING.md` for the snapshot review workflow and `./gradlew :app:recordScreenshots`.
-- Local evidence — `D:\Repos\backpack-android\Backpack\build.gradle.kts` (`api` dependencies + `lintPublish`), `backpack-lint\build.gradle.kts` (JVM lint module), `gradle-maven-push.gradle` (publication), `gradle.properties` (`android.nonTransitiveRClass=false`).
+- Local evidence — `backpack-android/.github/copilot-instructions.md`: accessibility numbers (48 dp targets, 8 dp spacing, 4.5:1 text and 3:1 UI contrast, 200% text scaling), API design principles, token rules, the Compose-vs-Views policy, and the component checklist.
+- Local evidence — `backpack-android/README.md`: Maven Central artifacts `backpack-android` / `backpack-compose`, mandatory `BpkTheme`, and tokens published as public resources.
+- Local evidence — `backpack-android/.github/workflows/_build.yml`: detekt/lint, unit tests, instrumented tests, token check, and the default/dark/RTL/themed screenshot matrix; `CONTRIBUTING.md` for the snapshot review workflow and `./gradlew :app:recordScreenshots`.
+- Local evidence — `backpack-android/Backpack/build.gradle.kts` (`api` dependencies + `lintPublish`), `backpack-lint/build.gradle.kts` (JVM lint module), `gradle-maven-push.gradle` (publication), `gradle.properties` (`android.nonTransitiveRClass=false`).
 - AndroidX Compose API guidelines live in `compose_api_guidelines/` under <https://android.googlesource.com/platform/frameworks/support/+/androidx-main/docs/api_guidelines/>
 - Related: [05 · Compose UI performance & adaptive](05-compose-ui-performance-and-adaptive.md), [17 · Testing](17-testing.md).
 

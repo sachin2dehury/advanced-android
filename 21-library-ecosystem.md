@@ -2114,7 +2114,7 @@ The Android problem was that `java.time` needed API 26, and apps supported API 2
 
 - **Core library desugaring** is a **D8/R8** transformation, not a support library. Enable `isCoreLibraryDesugaringEnabled = true` and add `coreLibraryDesugaring(...)`; D8 rewrites references to `java.time.*` (and `java.util.stream`, `java.util.Optional`, `ConcurrentHashMap` and more) into a bundled backport under the `j$.` package namespace, and packages the implementation into your DEX. On API 26+ the rewritten calls delegate to the platform. See [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md).
 - **Cost:** desugaring adds DEX. It is charged once for the whole app, and it also unlocks `java.util.stream`, `Optional` and try-with-resources on `AutoCloseable`, so the marginal cost of `java.time` specifically is small.
-- **Time-zone data.** On API 26+ `java.time` reads the platform's tzdb, which is updated by system and Play-services updates. Political time-zone changes therefore arrive without an app release on modern devices.
+- **Time-zone data.** On API 26+ `java.time` reads the platform's tzdb, which is updated by OS updates and, on supported releases, Google Play system updates/Mainline modules. Political time-zone changes therefore arrive without an app release on modern devices.
 
   > 🟡 *Verify: how the desugared library sources tzdb rules on **pre-API-26** devices (bundled snapshot vs platform data) determines whether an old device can be stale after a time-zone law change. Confirm against the current desugaring documentation and release notes before relying on either behaviour; the safe engineering answer is to never let the client be the authority on time.*
 

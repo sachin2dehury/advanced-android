@@ -253,3 +253,7 @@ trade-offs are durable. When they conflict, trust
 and [kotlinlang.org](https://kotlinlang.org/docs/home.html).
 
 **Related guide:** [Design Patterns for Android Developers](https://github.com/sachin2dehury/android-design-patterns/blob/main/README.md) — OOP, SOLID, and the full GoF catalogue with Android examples.
+
+## 📄 License
+
+Licensed under the [MIT License](LICENSE).

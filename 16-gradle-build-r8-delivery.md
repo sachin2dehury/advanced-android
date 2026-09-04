@@ -1302,7 +1302,7 @@ okhttp = { strictly = "[5.4,6.0[", prefer = "5.4.0" }
 [versions]
 agp = "9.3.0"
 kotlin = "2.4.10"
-ksp = "2.3.10"                 # KSP releases are versioned independently from Kotlin
+ksp = "2.4.10-<matching-ksp-release>"   # KSP still publishes Kotlin-coupled plugin versions; use the exact compatible suffix
 composeBom = "2026.06.01"
 coreKtx = "1.19.0"
 room = "2.8.4"
@@ -1391,7 +1391,7 @@ dependencyResolutionManagement {
 - `libs.versions.kotlin` returns a `Provider<String>` of the *declared* version, not the resolved one; do not use it to assert what the graph actually selected.
 - A catalog does not constrain the graph. Two modules can still end up on different versions of a transitive dependency; that is `platform()`'s job.
 - Sharing one giant catalog across an org couples release cadences; keep published catalogs to genuinely common infrastructure.
-- Modern KSP releases are versioned independently from Kotlin. Check the KSP compatibility notes when upgrading either, but do not invent a compound `<kotlin>-<ksp>` coordinate.
+- KSP versions remain coupled to a target Kotlin compiler version even though the suffix after the dash is KSP's own release number. Check the KSP compatibility notes when upgrading either; the compound `<kotlin>-<ksp>` coordinate is still the normal form.
 
 ### 7 · 🧠 Misconceptions
 | Everyone believes | Actually |
@@ -1747,10 +1747,10 @@ class RouteProcessorProvider : SymbolProcessorProvider {
 ### 6 · ⚠️ Caveats & gotchas
 - KAPT and KSP can coexist during migration, but a module with any KAPT processor still pays the fixed stub-generation phase; migrating other processors can reduce processor time without eliminating that phase.
 - KSP is stricter about Kotlin types than the stub model was; migrations commonly surface real nullability and generic-variance bugs that KAPT silently smoothed over.
-- Modern KSP releases use independent version numbers (for this baseline, KSP `2.3.10`), not the old compound `<kotlin>-<ksp>` scheme. Still check the compatibility notes when upgrading Kotlin or KSP.
+- Modern KSP releases still publish Kotlin-coupled plugin versions (for example `2.4.10-…`), not a standalone `2.3.x` line. Still check the compatibility notes when upgrading Kotlin or KSP.
 - An **aggregating** processor is not a bug — Hilt's component aggregation genuinely depends on all annotated types — but it caps incrementality; keep aggregating processors in as few modules as possible.
 - Generated sources live under `build/generated/ksp/<variant>/kotlin`; adding that path to `sourceSets` manually is usually a sign the plugin wiring is wrong.
-- KSP `2.3.x` is the KSP2 line. Remove obsolete KSP1 compatibility flags instead of carrying ambiguous migration state indefinitely.
+- The KSP2 line still publishes Kotlin-coupled plugin versions; remove obsolete KSP1 compatibility flags instead of carrying ambiguous migration state indefinitely.
 
 ### 7 · 🧠 Misconceptions
 | Everyone believes | Actually |

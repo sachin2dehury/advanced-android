@@ -2286,40 +2286,36 @@ fun EditorScreen(hasUnsavedChanges: Boolean, onDiscard: () -> Unit) {
 // ✅ Progress-driven back: scrub a scale+fade with the finger, reverse on cancel.
 @Composable
 fun PhotoDetailScreen(onNavigateBack: () -> Unit) {
-    // mutableFloatStateOf: written every frame of the gesture, so avoid boxing.
-    var backProgress by remember { mutableFloatStateOf(0f) }
+    val backProgress = remember { Animatable(0f) }
     var swipeFromLeft by remember { mutableStateOf(true) }
 
     PredictiveBackHandler(enabled = true) { progress: Flow<BackEventCompat> ->
         try {
             progress.collect { event ->
-                backProgress = event.progress                       // 0f … 1f
                 swipeFromLeft = event.swipeEdge == BackEventCompat.EDGE_LEFT
+                backProgress.snapTo(event.progress)                // 0f … 1f
             }
             // Flow completed normally ⇒ the user COMMITTED the gesture.
             // Destructive/navigational work belongs here, never inside collect.
             onNavigateBack()
-        } catch (cancellation: CancellationException) {
+        } catch (cancelled: CancellationException) {
             // User lifted the finger before the threshold ⇒ restore.
-            backProgress = 0f
-            throw cancellation          // keep structured concurrency honest
+            // In PredictiveBackHandler this cancellation is the API's "gesture
+            // abandoned" signal, so catching it to animate back is correct.
+            backProgress.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
         }
     }
 
-    // Smooth the raw finger progress; a spring makes the cancel snap-back feel physical.
-    val scale by animateFloatAsState(
-        targetValue = 1f - backProgress * 0.1f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "backScale",
-    )
-
     Box(
         Modifier
-            // Deferred read: the whole gesture animates without a single recomposition.
+            // Deferred read: progress is read in draw, so the gesture avoids
+            // composition/layout work while the finger moves.
             .graphicsLayer {
+                val progress = backProgress.value
+                val scale = 1f - progress * 0.1f
                 scaleX = scale
                 scaleY = scale
-                alpha = 1f - backProgress * 0.35f
+                alpha = 1f - progress * 0.35f
                 // Pivot away from the swiping edge, as the system animation does.
                 transformOrigin = TransformOrigin(if (swipeFromLeft) 1f else 0f, 0.5f)
             }
@@ -2331,16 +2327,18 @@ fun PhotoDetailScreen(onNavigateBack: () -> Unit) {
 
 - **Never commit destructive work inside `collect`.** Deleting a draft at progress 0.3 and then having
   the user cancel is data loss with no undo path.
-- **Re-throw `CancellationException`.** Swallowing it breaks structured concurrency and can leave the
-  handler in a state where the next gesture behaves oddly.
+- **Catch `CancellationException` only for the cancel path.** In `PredictiveBackHandler` it is the
+  API's gesture-abandoned signal, so restoring UI there is correct; outside that narrow case,
+  swallowing cancellation is still a bug.
 - **A permanently `enabled = true` handler blocks exiting the app.** Enablement must track real state;
   `BackHandler(enabled = true) { }` with an empty body is a shipped bug that makes back do nothing.
 - **Reading `backProgress` in composition destroys the frame budget** — the whole point is the
   `graphicsLayer` deferred read.
 - **Handler order is registration order, LIFO.** Two enabled handlers in the same subtree means the
   inner one wins; this bites when a dialog and its host both register.
-- **`android:enableOnBackInvokedCallback` in the manifest** was the pre-36 opt-in. It is not the
-  migration: it enables system animation, it does not make legacy `onBackPressed()` work.
+- **`android:enableOnBackInvokedCallback` in the manifest** was the pre-36 opt-in and target-36
+  migration bridge. It is not the migration: it does not make legacy `onBackPressed()` work, and
+  the compatibility opt-out is unavailable once you target API 37.
 - **Test the cancel path.** Most predictive-back bugs are in the abandoned-gesture branch, which
   manual testing skips.
 

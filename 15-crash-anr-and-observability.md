@@ -702,7 +702,7 @@ fun onScreenEntered(context: Context, screen: String, sessionId: String) {
     } else {
         var end = 128
         // Do not split a multi-byte UTF-8 sequence at the 128-byte boundary.
-        while (end > 0 && (encoded[end].toInt() and 0xC0) == 0x80) end--
+        while (end > 0 && (encoded[end - 1].toInt() and 0xC0) == 0x80) end--
         encoded.copyOf(end)
     }
     context.getSystemService(ActivityManager::class.java).setProcessStateSummary(summary)
