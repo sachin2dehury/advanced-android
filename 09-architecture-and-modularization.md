@@ -9,6 +9,22 @@
 
 ---
 
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Think of a scaled Android app as a **modern airport terminal**:
+> - **Unidirectional Data Flow (UDF)** is the **departure board & check-in desk loop**: passengers (`UI`) never climb up a ladder to change the letters on the departure board (`UiState`) themselves. They hand a boarding request (`Event` / `Intent`) to the check-in desk (`ViewModel`), which updates the central flight database (`Repository` / `Room`), and the departure board automatically refreshes from that database.
+> - **Offline-First Repository** means the departure board **always reads from the airport's local database (`Room`)**, never directly from a phone call to another city's control tower (`Retrofit`). Incoming radio updates write into the local database, and the database pushes changes to the screen. If the radio goes dead or the terminal restarts, the board still shows every flight.
+> - **Modularization (`:feature:*:api` vs `:impl` and `api` vs `implementation`)** is **fireproof doors between concourses**: when Concourse B (`:feature:bookmarks:impl`) remodels a gate interior (`implementation`), Concourse A (`:feature:foryou:impl`) doesn't have to shut down for inspection — because Concourse A only knows the public hallway sign (`:feature:bookmarks:api`), not the wiring behind the wall.
+
+| Architectural Pillar | What It Protects You From | The One Rule to Remember |
+|---|---|---|
+| **Unidirectional Data Flow (UDF)** | Race conditions and UI state drifting out of sync with business state | State flows **down** (`ViewModel` → `UI`); events flow **up** (`UI` → `ViewModel`) |
+| **Single Source of Truth (SSoT) & Offline-First** | Blank screens on flaky networks and lost user edits after process death | The network writes into `Room`/`DataStore`; the UI **only** observes `Room`/`DataStore` |
+| **State vs. One-Off Events** | Duplicate navigation on screen rotation or lost snackbars when backgrounded | If losing an event loses money or user progress, model it as **persisted state**, not a fire-and-forget channel |
+| **Module Boundaries (`:api` / `:impl`)** | 20-module recompilation cascades when a single network DTO or screen changes | Keep DTOs/entities `internal`, default to `implementation`, and split features into tiny `:api` contracts + `:impl` modules |
+
+---
+
 ## Precise definitions
 
 Most architecture arguments are vocabulary arguments. These are the definitions this chapter uses, and they are narrower than casual usage.
@@ -48,7 +64,7 @@ flowchart LR
   Event --> VM[State holder]
   VM --> Domain[Domain layer - optional]
   Domain --> Repo[Repository - SSoT owner]
-  Repo --> Local[(Room / DataStore)]
+  Repo --> Local["Room / DataStore (Disk)"]
   Repo --> Network[Network refresh]
   Local --> Repo --> VM --> State[Immutable UiState] --> UI[Compose / View] --> User
 ```
@@ -736,6 +752,19 @@ fun reduce(state: SearchUiState, action: SearchAction): Pair<SearchUiState, List
 
 The stale-response guard (`action.q != state.query`) is the concrete thing MVI buys: it is a *testable line* rather than an emergent property of operator choice.
 
+> 🌍 **Real-world analogy:** Think of `reduce(state, action)` as an **air-traffic control logbook with a single pen**. Only one controller can write a line at a time, and every entry must record `(Current Radar State + Incoming Pilot Radio Call) → (New Radar State + Outgoing Runway Instructions)`. If a pilot radios in a landing confirmation for a flight that was already diverted ten minutes ago (`action.q != state.query`), the controller sees the mismatch in the logbook immediately and discards the stale report.
+
+#### Step-by-Step Dry Run: UDF State-Reduction Loop Under Out-of-Order Network Responses
+
+Suppose the user types `"ko"` at `t = 0 ms` (which triggers a slow 400 ms network call) and then types `"kotlin"` at `t = 100 ms` (which triggers a fast 150 ms network call that returns at `t = 250 ms`, *before* the `"ko"` call finishes at `t = 400 ms`):
+
+| Step & Timestamp | Incoming `SearchAction` | `stateBefore` | Reducer / `flatMapLatest` Decision | `stateAfter` | Emitted `SearchEffect` |
+|---|---|---|---|---|---|
+| **1 · `t = 0 ms`** | `QueryChanged("ko")` | `query="", results=[], refresh=Idle` | Updates query to `"ko"`, marks refresh running, emits search effect | `query="ko", results=[], refresh=Running` | `[Search("ko")]` (starts Req #1, 400 ms) |
+| **2 · `t = 100 ms`** | `QueryChanged("kotlin")` | `query="ko", results=[], refresh=Running` | Updates query to `"kotlin"`, keeps refresh running (`flatMapLatest` cancels Req #1 here; MVI reducer updates `state.query`) | `query="kotlin", results=[], refresh=Running` | `[Search("kotlin")]` (starts Req #2, 150 ms) |
+| **3 · `t = 250 ms`** | `ResultsLoaded("kotlin", [A1, A2])` | `query="kotlin", results=[], refresh=Running` | `action.q == state.query` (`"kotlin" == "kotlin"` ✅) → accepts rows and clears loading spinner | `query="kotlin", results=[A1, A2], refresh=Idle` | `[]` |
+| **4 · `t = 400 ms`** | `ResultsLoaded("ko", [Old1, Old2, Old3])` *(late arrival)* | `query="kotlin", results=[A1, A2], refresh=Idle` | **Stale guard triggers:** `action.q != state.query` (`"ko" != "kotlin"` ❌) → drops stale payload without mutating state | `query="kotlin", results=[A1, A2], refresh=Idle` *(unchanged!)* | `[]` |
+
 ### 6 · ⚠️ Caveats & gotchas
 - **A reducer with any hidden side effect is not a reducer.** `analytics.track()`, `System.currentTimeMillis()`, `UUID.randomUUID()` inside `reduce` all break replay and make tests order-dependent. Pass the clock/id as part of the action.
 - **MVI does not remove races; it relocates them.** Two effects completing out of order still produce two actions in arbitrary order. You still need the stale-guard.
@@ -900,6 +929,20 @@ class OfflineFirstArticlesRepository @Inject constructor(
 ```
 
 The `idempotencyKey` is not decoration: WorkManager retries and process death both mean the same PATCH can be sent twice. Without a server-honoured key, a "toggle" endpoint would flip twice.
+
+> 🌍 **Real-world analogy:** An offline-first repository with an outbox table works like **paying with a cheque recorded in your personal ledger before the bank opens**. The moment you bookmark an article on a subway train, you write the new balance into your ledger (`articles` table with `SyncState.PENDING`) and slip the signed cheque (with the old balance noted on the stub for rollback) into your outgoing mailbag (`outbox` table) in a **single atomic pen stroke (`@Transaction`)**. Your screen reads the ledger and updates in 2 milliseconds. When the train reaches a station with cell signal, the courier (`WorkManager`) delivers the mailbag; if the bank rejects the cheque (`SyncOutcome.Rejected`), the courier reads the stub and restores the original balance in your ledger.
+
+#### Step-by-Step Dry Run: Offline-First Optimistic Write, Sync & Server-Reject Rollback
+
+Trace `setBookmarked(ArticleId("a42"), bookmarked = true)` when the user taps bookmark in a subway tunnel, then regains connectivity:
+
+| Step | Actor & Method | `articles` Table Row (`id="a42"`) | `outbox` Table | Room `observeArticles()` Flow / UI | Why It Survives Process Death |
+|---|---|---|---|---|---|
+| **0. Initial state** | Screen idle | `bookmarked=false, syncState=SYNCED` | Empty | UI shows hollow bookmark icon | Row is persisted on disk |
+| **1. User taps Bookmark (offline)** | `Repo.setBookmarked("a42", true)` inside `@Transaction` | Updated to `bookmarked=true, syncState=PENDING` | Inserts `OutboxEntry(entityId="a42", desired=true, previous=false, key="bookmark:a42:1700001")` | Room `InvalidationTracker` fires → UI renders filled bookmark icon (with subtle pending indicator) in ~2 ms | Both writes committed in one SQLite transaction; if `SIGKILL` hits now, `outbox` row still exists on disk |
+| **2. Work scheduled** | `workManager.enqueueUniqueWork(SYNC_WORK)` | `bookmarked=true, syncState=PENDING` | 1 pending row (`id=1`) | Unchanged | `WorkManager` persists the job in its own internal SQLite database |
+| **3a. Network returns (200 OK path)** | `OutboxWorker` calls `api.bookmark()` → `confirmOrRollback(Accepted)` | Updated to `bookmarked=true, syncState=SYNCED` | Row `id=1` deleted in same `@Transaction` | `InvalidationTracker` fires → UI clears pending indicator; bookmark stays filled | Idempotency key `"bookmark:a42:1700001"` prevents double-apply if worker retried |
+| **3b. Network returns (403/409 Rejected path)** | `OutboxWorker` gets rejection → `confirmOrRollback(Rejected)` | Restored to `bookmarked=false (entry.previous), syncState=FAILED` | Row `id=1` deleted in same `@Transaction` | `InvalidationTracker` fires → UI reverts to hollow bookmark icon and surfaces failure state | `entry.previous` lived in the `outbox` table on disk, not in volatile `ViewModel` RAM |
 
 **Conflict resolution — pick one deliberately:**
 
@@ -1539,7 +1582,6 @@ flowchart TD
     fyi[":feature:foryou:impl"]
     fyia[":feature:foryou:api"]
     bmi[":feature:bookmarks:impl"]
-    bma[":feature:bookmarks:api"]
     tpi[":feature:topic:impl"]
     tpa[":feature:topic:api"]
   end
@@ -1548,27 +1590,21 @@ flowchart TD
     data[":core:data"]
     domain[":core:domain"]
     model[":core:model"]
-    db[":core:database"]
-    net[":core:network"]
-    ds[":core:designsystem"]
-    ui[":core:ui"]
+    storage[":core:database + :core:network"]
+    ui[":core:ui + :core:designsystem"]
     nav[":core:navigation"]
   end
 
   app --> fyi & bmi & tpi
-  app --> fyia & bma & tpa
+  app --> fyia & tpa
   bmi -->|"navigates to topics"| tpa
   fyi --> tpa
-  fyi & bmi & tpi --> data
-  fyi & bmi & tpi --> ui
-  fyia & bma & tpa -->|"api(): NavKey is their ABI"| nav
-  ui --> ds
+  fyi & bmi & tpi --> data & ui
+  fyia & tpa -->|"api: NavKey is their ABI"| nav
   ui --> model
-  data --> db & net & model
+  data --> storage & model
   domain --> data & model
-  bl["build-logic (included build)"] -. "convention plugins" .-> app
-  bl -. "convention plugins" .-> features
-  bl -. "convention plugins" .-> cores
+  bl["build-logic (included build)"] -. "convention plugins" .-> app & features & cores
 ```
 
 Key structural facts, read from the repository:
@@ -2806,7 +2842,7 @@ dependencies {
 }
 ```
 
-**A useful intermediate state:** if a class is needed by both `:app` and a new module and you cannot yet decide where it belongs, **duplicate it temporarily** with a `// TODO(modularization): converge with X` comment and a tracking issue. Two copies for two weeks is cheaper than a stalled branch. Do not let it become permanent — the Konsist test in step 9 can assert the TODO count is decreasing.
+**A useful intermediate state:** if a class is needed by both `:app` and a new module and you cannot yet decide where it belongs, **duplicate it temporarily** with a `// TRACK-MODULARIZATION: converge with X` marker comment (or `@Deprecated("Converge during modularization")`) and a tracking issue. Two copies for two weeks is cheaper than a stalled branch. Do not let it become permanent — the Konsist test in step 9 can assert the `TRACK-MODULARIZATION` marker count is decreasing.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **Build time will get worse before it gets better.** Steps 1–5 add modules without removing much from `:app`. Communicate this or the effort loses support at exactly the wrong moment.
@@ -2987,7 +3023,5 @@ Cross-links: [sibling guide · structural patterns](https://github.com/sachin2de
 
 ---
 
-**Previous:** [08 · The Classic View System & RecyclerView ←](08-view-system-and-recyclerview.md)
-
-**Next:** [10 · Dependency Injection at Scale →](10-dependency-injection.md)
+**Previous:** [← 08 · The Classic View System & RecyclerView](08-view-system-and-recyclerview.md) · **Index:** [README](README.md) · **Next:** [10 · Dependency Injection at Scale →](10-dependency-injection.md)
 

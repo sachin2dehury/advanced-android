@@ -6,6 +6,19 @@
 
 ---
 
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Shipping app code is like cooking inside your own restaurant kitchen—if you change how a sauce is prepped, every cook in the room adapts on the next order. Shipping a **library or AAR** is like selling bottled sauce to 10,000 grocery stores: once the bottle is on the shelf, you cannot reach into customers' kitchens to change how they use it. Even a tiny change to the bottle's cap thread (`ABI` / bytecode method descriptor) means existing kitchen equipment (`already-compiled transitives`) fails to screw onto it (`NoSuchMethodError` at runtime).
+
+| If you are new to library design & publishing, start with this question | Jump to | Core rule to remember |
+|---|---|---|
+| *"Why did my innocent code change break a consumer with `NoSuchMethodError`?"* | [A binary-compatibility break gallery](#a-binary-compatibility-break-gallery) | Source compatibility ≠ binary compatibility. Default params, `data class`, and `const val` generate hidden bytecode contracts. |
+| *"How do I stop accidental ABI breaks in CI?"* | [Enforcing compatibility mechanically](#enforcing-compatibility-mechanically) | Enable `explicitApi()` and commit an ABI dump (`apiCheck` / `checkKotlinAbi`). |
+| *"What is actually inside an `.aar` vs a `.jar`?"* | [The AAR format — anatomy](#the-aar-format--anatomy) | An AAR bundles `classes.jar`, `res/`, `AndroidManifest.xml`, `proguard.txt` (`consumerProguardFiles`), `lint.jar`, and native `.so` files. |
+| *"How do I publish to Maven Central cleanly?"* | [Maven publishing end to end](#maven-publishing-end-to-end) & [A complete worked publication](#a-complete-worked-publication) | Publish `.pom` + `.module` + sources + javadoc + PGP `.asc` signatures via a tag-triggered CI pipeline. |
+
+---
+
 ## Precise definitions
 
 Get these exactly right; the rest of the chapter is mechanical once they are.
@@ -218,12 +231,20 @@ Each tool has a distinct compilation effect — this is why they are not interch
 
 The `$default` mechanism is worth walking once, because it explains half of this chapter. For `fun track(event: String, userId: String = "")` the compiler emits:
 
-```
+```text
 public final track(Ljava/lang/String;Ljava/lang/String;)V         // the real body
 public static synthetic track$default(Lcom/example/Analytics;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)V
 ```
 
 A Kotlin caller that omits `userId` compiles to `track$default(this, "checkout", null, 2, null)` — bit 1 set means "argument 1 was omitted, substitute the default". Notice what is **not** emitted: `track(Ljava/lang/String;)V`. That is why adding a default argument deletes an ABI entry.
+
+#### 🔍 Step-by-Step Dry Run: How Adding a Default Parameter Breaks Binary Compatibility
+
+| Step | Library v1.0 (`fun track(event: String)`) | Library v1.1 (`fun track(event: String, tag: String = "")`) | Pre-compiled SDK / Caller (compiled against v1.0) | Runtime Verdict |
+|---:|---|---|---|---|
+| **1. Emitted Bytecode** | `track(Ljava/lang/String;)V` | `track(Ljava/lang/String;Ljava/lang/String;)V` + `track$default(..., I, Object)V` | Constant pool hardcodes `track(Ljava/lang/String;)V` | Single-arg descriptor is gone in v1.1 |
+| **2. Link Resolution** | Exact match | Old 1-arg signature missing unless explicit overload is kept | ART looks up `track(Ljava/lang/String;)V` | ❌ `NoSuchMethodError` crash at call site |
+| **3. Safe Fix** | Keep `fun track(event: String) = track(event, "")` | Both 1-arg and 2-arg descriptors exist in `classes.dex` | Resolves 1-arg overload cleanly | ✅ Binary & source compatible |
 
 ### 5 · Example
 
@@ -592,7 +613,7 @@ KGP's `checkKotlinAbi` does the same job from the Kotlin compiler's own ABI mode
 
 The dump format is the part reviewers actually read:
 
-```
+```text
 public final class com/example/analytics/AnalyticsClient {
 	public fun <init> (Landroid/content/Context;)V
 	public final fun flush ()V
@@ -1299,25 +1320,19 @@ The consumer's build cannot simply "use" your AAR, because Android resources hav
 
 ```mermaid
 flowchart TD
-    A[implementation com.example:payments:1.2.0] --> B[Resolve via .module / POM]
-    B --> C{Variant attribute match<br/>usage · buildType · platform}
-    C --> D[Download + cache AAR]
-    D --> E[Artifact transform:<br/>unzip AAR to intermediates]
-    E --> F[classes.jar → compile & runtime classpath]
-    E --> G[res/ + R.txt → resource merger]
-    E --> H[AndroidManifest.xml → manifest merger]
-    E --> I[proguard.txt → R8 rule set]
-    E --> J[lint.jar → lint IssueRegistry]
-    E --> K[jni/*.so + assets/ → packaging]
-    G --> L[AAPT2 link → final resource IDs + R classes]
-    H --> M[merged AndroidManifest.xml]
-    F --> N[D8/R8]
-    I --> N
-    L --> O[APK / AAB]
-    M --> O
+    A["implementation com.example:payments:1.2.0"] --> B["Resolve .module / POM & match variant attributes"]
+    B --> D["Download + cache AAR"]
+    D --> E["Artifact transform:<br/>unzip AAR to intermediates"]
+    E --> F["classes.jar + proguard.txt"]
+    E --> G["res/ + R.txt + AndroidManifest.xml"]
+    E --> J["lint.jar → lint IssueRegistry"]
+    E --> K["jni/*.so + assets/ → packaging"]
+    G --> L["AAPT2 link + Manifest Merger"]
+    F --> N["D8 / R8 with consumer keep rules"]
+    L --> O["APK / AAB"]
     N --> O
     K --> O
-    J --> P[lint-results-release.html]
+    J --> P["lint-results-release.html"]
 ```
 
 The step most people never see is **artifact transforms**. Gradle does not unzip your AAR inside a task; it registers a transform from the `aar` artifact type to `classes.jar`, `android-res`, `android-manifest`, `android-consumer-proguard-rules`, `android-lint` and friends. Transform outputs are cached in `~/.gradle/caches/transforms-*` and shared across projects and builds. That is why the first build after adding a dependency is slow and every subsequent one is not, and why a corrupted transform cache produces baffling "class not found in a dependency that obviously has it" errors that a `--refresh-dependencies` or cache wipe fixes.
@@ -1856,19 +1871,19 @@ Central's requirements then define the rest of the payload, and each has a suppl
 
 ```mermaid
 flowchart TD
-    A["android { publishing { singleVariant('release') { withSourcesJar(); withJavadocJar() } } }"]
-      --> B["components['release'] — a SoftwareComponent<br/>with apiElements + runtimeElements variants"]
-    B --> C["MavenPublication.from(components['release'])"]
-    C --> D[generatePomFileForReleasePublication → .pom]
-    C --> E[generateMetadataFileForReleasePublication → .module]
-    C --> F[bundleReleaseAar → .aar]
-    C --> G[sourceReleaseJar / javaDocReleaseJar]
-    D --> H[signReleasePublication → .asc per file]
+    A["android publishing singleVariant release<br/>withSourcesJar and withJavadocJar"]
+      --> B["SoftwareComponent release<br/>apiElements + runtimeElements variants"]
+    B --> C["MavenPublication from release component"]
+    C --> D["generatePomFileForReleasePublication → .pom"]
+    C --> E["generateMetadataFileForReleasePublication → .module"]
+    C --> F["bundleReleaseAar → .aar"]
+    C --> G["sourceReleaseJar / javaDocReleaseJar"]
+    D --> H["signReleasePublication → .asc per file"]
     E --> H
     F --> H
     G --> H
-    H --> I[publish…PublicationTo…Repository]
-    I --> J[(Repository)]
+    H --> I["publish…PublicationTo…Repository"]
+    I --> J["Maven Repository"]
 ```
 
 Three details matter in practice:
@@ -2090,15 +2105,15 @@ Snapshots follow a different rule: after snapshot publishing is enabled for the 
 
 ```mermaid
 flowchart LR
-    A[Gradle publish task] -->|bundle: aar, pom, module, sources,<br/>javadoc, .asc, checksums| B[Central Portal deployment]
-    B --> C{Validation}
-    C -->|namespace, signatures, checksums,<br/>sources+javadoc, POM metadata| D[VALIDATED]
-    C -->|any check fails| E[FAILED → fix locally, new deployment]
-    D --> F{Publish or drop?}
-    F -->|Publish| G[PUBLISHING → PUBLISHED]
+    A["Gradle publish task"] -->|bundle aar, pom, module, sources,<br/>javadoc, .asc, checksums| B["Central Portal deployment"]
+    B --> C{"Validation"}
+    C -->|namespace, signatures, checksums,<br/>sources+javadoc, POM metadata| D["VALIDATED"]
+    C -->|any check fails| E["FAILED → fix locally, new deployment"]
+    D --> F{"Publish or drop?"}
+    F -->|Publish| G["PUBLISHING → PUBLISHED"]
     F -->|Drop| E
-    G --> H[(repo1.maven.org)]
-    H --> I[Mirrors + consumer Gradle caches]
+    G --> H["repo1.maven.org"]
+    H --> I["Mirrors + consumer Gradle caches"]
 ```
 
 Credentials are the piece most CI failures come down to: the Portal uses **user tokens**, not your login password. You generate a token username/password pair in the Portal and store those as CI secrets. Signing uses a separate PGP key whose *public* half must be discoverable on a keyserver so Central can verify the `.asc` files.
@@ -2304,17 +2319,17 @@ The single most important property is that **the tag is the trigger**. A tag is 
 
 ```mermaid
 flowchart TD
-    T[git tag v1.0.0 → push] --> W[GitHub Actions: on push tags v*]
+    T["git tag v1.0.0 → push"] --> W["GitHub Actions: on push tags v*"]
     W --> V["VERSION_NAME = tag minus leading v"]
-    V --> G1[apiCheck — ABI gate]
-    G1 --> G2[lintRelease + testReleaseUnitTest]
-    G2 --> G3[assembleRelease]
-    G3 --> S[Sign: in-memory PGP from secrets]
-    S --> U[Upload deployment → Central Portal]
-    U --> VAL{Portal validation}
-    VAL -->|failed| X[Deployment dropped · no version consumed]
-    VAL -->|passed| P[Publish → repo1.maven.org]
-    P --> R[Create GitHub release with notes + AAR]
+    V --> G1["apiCheck — ABI gate"]
+    G1 --> G2["lintRelease + testReleaseUnitTest"]
+    G2 --> G3["assembleRelease"]
+    G3 --> S["Sign: in-memory PGP from secrets"]
+    S --> U["Upload deployment → Central Portal"]
+    U --> VAL{"Portal validation"}
+    VAL -->|failed| X["Deployment dropped · no version consumed"]
+    VAL -->|passed| P["Publish → repo1.maven.org"]
+    P --> R["Create GitHub release with notes + AAR"]
 ```
 
 The gates run *before* signing deliberately: an ABI break, a failing test, or a lint error should never reach the point where a version number is consumed. Because a Portal deployment is transactional, a validation failure publishes nothing and the version remains available; the deployment stays `FAILED` until you drop it. A single bundle upload is therefore safer than a per-artifact loop.
@@ -3558,44 +3573,44 @@ Publishing is where a library's design decisions become permanent, so the patter
 
 ## 🎤 Senior-level questions
 
-**1. Why does adding a parameter with a default value break binary compatibility in Kotlin, when the equivalent overload in Java would not?**
-Kotlin emits the full-arity method and, when defaults exist, a synthetic `name$default` method whose descriptor includes bitmasks. Calls that omit defaults use `$default`; calls supplying all arguments use the full method. Adding a parameter changes the new full/default descriptors and, unless a compatibility overload is generated, removes the old descriptor that already-compiled clients invoke (`NoSuchMethodError`). Java's safe comparison is *adding an overload*, which leaves the old method intact. Do the same explicitly, use a correctly preserved `@JvmOverloads` overload, or use Kotlin 2.4's experimental `@IntroducedAt` version-overload support.
+1. **Why does adding a parameter with a default value break binary compatibility in Kotlin, when the equivalent overload in Java would not?**
+   - **Answer:** Kotlin emits the full-arity method and, when defaults exist, a synthetic `name$default` method whose descriptor includes bitmasks. Calls that omit defaults use `$default`; calls supplying all arguments use the full method. Adding a parameter changes the new full/default descriptors and, unless a compatibility overload is generated, removes the old descriptor that already-compiled clients invoke (`NoSuchMethodError`). Java's safe comparison is *adding an overload*, which leaves the old method intact. Do the same explicitly, use a correctly preserved `@JvmOverloads` overload, or use Kotlin 2.4's experimental `@IntroducedAt` version-overload support.
 
-**2. Why did AndroidX define beta — not rc — as the stage that promises production suitability?**
-Because the two stages answer different questions. AndroidX treats beta as the point where the API surface is finalised and the artifact is considered suitable for production use; rc exists for a verification period on an already-frozen surface. Putting the production promise at beta rather than rc gives consumers a long window to integrate and report problems *while there is still time to react*, instead of discovering issues in a stage that is meant to be change-free. It also creates honest pressure: shipping beta means committing to the API, so teams cannot use "still in beta" as an excuse to keep churning signatures.
+2. **Why did AndroidX define beta — not rc — as the stage that promises production suitability?**
+   - **Answer:** Because the two stages answer different questions. AndroidX treats beta as the point where the API surface is finalised and the artifact is considered suitable for production use; rc exists for a verification period on an already-frozen surface. Putting the production promise at beta rather than rc gives consumers a long window to integrate and report problems *while there is still time to react*, instead of discovering issues in a stage that is meant to be change-free. It also creates honest pressure: shipping beta means committing to the API, so teams cannot use "still in beta" as an excuse to keep churning signatures.
 
-**3. Why does Gradle need Module Metadata when the POM has served Maven for two decades?**
-A POM describes one artifact with one dependency list. It has no vocabulary for "the same library, compiled for a different platform", "API vs runtime classpath", "debug vs release", or "with or without sources". Every one of those is a *variant* with different dependencies and different attributes. The industry's pre-metadata workaround was to encode variants into coordinates (`-jvm`, `-android`) and make humans choose — which fails the moment a build resolves the same library transitively for two different consumers. `.module` moves the decision from the human to the resolution engine, which is why KMP, `api`/`implementation` separation, and AGP's build-type-aware resolution all depend on it.
+3. **Why does Gradle need Module Metadata when the POM has served Maven for two decades?**
+   - **Answer:** A POM describes one artifact with one dependency list. It has no vocabulary for "the same library, compiled for a different platform", "API vs runtime classpath", "debug vs release", or "with or without sources". Every one of those is a *variant* with different dependencies and different attributes. The industry's pre-metadata workaround was to encode variants into coordinates (`-jvm`, `-android`) and make humans choose — which fails the moment a build resolves the same library transitively for two different consumers. `.module` moves the decision from the human to the resolution engine, which is why KMP, `api`/`implementation` separation, and AGP's build-type-aware resolution all depend on it.
 
-**4. 🔬 A consumer upgraded from 1.4.0 to 1.4.1 — a patch — and their release build crashes with `NoSuchMethodError: com.example.Money.copy$default`. Diagnose it.**
-Someone added, removed or reordered a parameter in a public `data class`'s primary constructor. `data class` generates `copy`, `copy$default` and `componentN` functions whose descriptors are derived from the constructor, so a constructor change silently rewrites several ABI entries at once. It compiles, tests pass (they recompile), and only pre-compiled consumers fail. The fixes, in order: revert 1.4.1 and publish 1.4.2 restoring the old shape; add the new field as a non-constructor property or a new overload; and stop using `data class` in the public API — publish a regular class with an interface or explicit accessors so the generated surface is yours to control. Then add `apiCheck` to CI so the next one fails at PR time.
+4. **🔬 A consumer upgraded from 1.4.0 to 1.4.1 — a patch — and their release build crashes with `NoSuchMethodError: com.example.Money.copy$default`. Diagnose it.**
+   - **Answer:** Someone added, removed or reordered a parameter in a public `data class`'s primary constructor. `data class` generates `copy`, `copy$default` and `componentN` functions whose descriptors are derived from the constructor, so a constructor change silently rewrites several ABI entries at once. It compiles, tests pass (they recompile), and only pre-compiled consumers fail. The fixes, in order: revert 1.4.1 and publish 1.4.2 restoring the old shape; add the new field as a non-constructor property or a new overload; and stop using `data class` in the public API — publish a regular class with an interface or explicit accessors so the generated surface is yours to control. Then add `apiCheck` to CI so the next one fails at PR time.
 
-**5. 🔬 After adding your SDK, a consumer's build fails with `Duplicate class org.bouncycastle.jce.provider.BouncyCastleProvider found in modules jetified-bcprov-jdk15on-1.68 and jetified-bcprov-jdk18on-1.78`. Walk through the diagnosis.**
-Two different coordinates ship the same fully-qualified classes, so no version-conflict resolution can help — Gradle sees unrelated modules. Run `./gradlew :app:dependencies --configuration releaseRuntimeClasspath` and search for both names to find who pulls each. If both paths lead through *your* library, that is your bug: pick one and align. If yours pulls one and another SDK pulls the other, the consumer resolves it by excluding the older coordinate from whichever dependency is more tolerant, or by adding a constraint. The wrong answer is for you to shade/relocate BouncyCastle into your AAR: it duplicates the code in every consumer's DEX, breaks security-provider registration that resolves by class name, and hides the dependency from their CVE scanners. The right long-term answer is to expose the provider as a `compileOnly` integration point or to depend on the coordinate the ecosystem has standardised on.
+5. **🔬 After adding your SDK, a consumer's build fails with `Duplicate class org.bouncycastle.jce.provider.BouncyCastleProvider found in modules jetified-bcprov-jdk15on-1.68 and jetified-bcprov-jdk18on-1.78`. Walk through the diagnosis.**
+   - **Answer:** Two different coordinates ship the same fully-qualified classes, so no version-conflict resolution can help — Gradle sees unrelated modules. Run `./gradlew :app:dependencies --configuration releaseRuntimeClasspath` and search for both names to find who pulls each. If both paths lead through *your* library, that is your bug: pick one and align. If yours pulls one and another SDK pulls the other, the consumer resolves it by excluding the older coordinate from whichever dependency is more tolerant, or by adding a constraint. The wrong answer is for you to shade/relocate BouncyCastle into your AAR: it duplicates the code in every consumer's DEX, breaks security-provider registration that resolves by class name, and hides the dependency from their CVE scanners. The right long-term answer is to expose the provider as a `compileOnly` integration point or to depend on the coordinate the ecosystem has standardised on.
 
-**6. 🔬 Your SDK works in the consumer's debug build and crashes with `ClassNotFoundException` on a reflectively loaded class in release. What did you ship wrong?**
-You did not ship `consumerProguardFiles`. Debug builds are not minified, so reflection targets survive; release builds run R8, which cannot see reflective references and removes the class as unreachable. The rule is that keep rules for *your* internals are *your* responsibility, packaged as `proguard.txt` inside the AAR so they apply automatically. Verify by unzipping the AAR and checking `proguard.txt` exists and contains the right keeps, then reproduce with a minified consumer fixture in your own CI — the absence of that fixture is the deeper defect. Keep the rules narrow: a broad `-keep class com.example.**` disables optimisation for your whole package in every consumer's app.
+6. **🔬 Your SDK works in the consumer's debug build and crashes with `ClassNotFoundException` on a reflectively loaded class in release. What did you ship wrong?**
+   - **Answer:** You did not ship `consumerProguardFiles`. Debug builds are not minified, so reflection targets survive; release builds run R8, which cannot see reflective references and removes the class as unreachable. The rule is that keep rules for *your* internals are *your* responsibility, packaged as `proguard.txt` inside the AAR so they apply automatically. Verify by unzipping the AAR and checking `proguard.txt` exists and contains the right keeps, then reproduce with a minified consumer fixture in your own CI — the absence of that fixture is the deeper defect. Keep the rules narrow: a broad `-keep class com.example.**` disables optimisation for your whole package in every consumer's app.
 
-**7. 🔬 Your first KMP release published cleanly from a Linux runner. Android and JVM consumers are fine; the iOS team reports "no matching variant". What happened?**
-Do not diagnose this from the host alone: Kotlin 2.4 can publish pure-Kotlin Apple KLibs from Linux or Windows. First check that `iosArm64()`/`iosSimulatorArm64()` were declared, that their publications ran, and that the root `.module` contains `available-at` entries for `shared-iosarm64` and `shared-iossimulatorarm64`. If the module uses Apple cinterop or framework/CocoaPods tasks, those steps require macOS and may have been skipped or failed. Publish a new version with the missing target modules, assert the root metadata before release, and run Apple linking/tests on a Mac.
+7. **🔬 Your first KMP release published cleanly from a Linux runner. Android and JVM consumers are fine; the iOS team reports "no matching variant". What happened?**
+   - **Answer:** Do not diagnose this from the host alone: Kotlin 2.4 can publish pure-Kotlin Apple KLibs from Linux or Windows. First check that `iosArm64()`/`iosSimulatorArm64()` were declared, that their publications ran, and that the root `.module` contains `available-at` entries for `shared-iosarm64` and `shared-iossimulatorarm64`. If the module uses Apple cinterop or framework/CocoaPods tasks, those steps require macOS and may have been skipped or failed. Publish a new version with the missing target modules, assert the root metadata before release, and run Apple linking/tests on a Mac.
 
-**8. Your library exposes `const val SDK_VERSION = "1.4.0"`. A consumer upgraded to 1.5.0 and their crash reports still say 1.4.0. Why, and what should you have published?**
-`const val` is inlined into the *consumer's* bytecode at their compile time. Their code contains the literal `"1.4.0"` and will until they recompile — and even then only if they recompile the module that references it. `const` is therefore a permanent, unfixable commitment for anything that can change. Publish a `val` (a property with a getter, read at runtime) or a function. Reserve `const` for values that are genuinely immutable forever, and prefer not to use it at all in a public API.
+8. **Your library exposes `const val SDK_VERSION = "1.4.0"`. A consumer upgraded to 1.5.0 and their crash reports still say 1.4.0. Why, and what should you have published?**
+   - **Answer:** `const val` is inlined into the *consumer's* bytecode at their compile time. Their code contains the literal `"1.4.0"` and will until they recompile — and even then only if they recompile the module that references it. `const` is therefore a permanent, unfixable commitment for anything that can change. Publish a `val` (a property with a getter, read at runtime) or a function. Reserve `const` for values that are genuinely immutable forever, and prefer not to use it at all in a public API.
 
-**9. `apiCheck` was green, you shipped a minor version, and consumers reported broken behaviour. What class of change was it, and what would have caught it?**
-A behavioural break: same signatures, different semantics. The usual instances are changing which dispatcher a suspend function runs on, changing a returned collection from mutable to immutable, changing a `Flow` from hot to cold or from replaying to not replaying, changing an exception type, changing default parameter *values*, or tightening validation on an input that used to be accepted. ABI tooling is structurally blind to all of it. The gates that catch it are contract tests asserting the documented behaviour (including dispatcher, ordering, and exception type), a sample app built against the new version in CI, and — for anything visual — a screenshot matrix. Prevention is documentation: if the dispatcher is not written down, you cannot claim you did not change it.
+9. **`apiCheck` was green, you shipped a minor version, and consumers reported broken behaviour. What class of change was it, and what would have caught it?**
+   - **Answer:** A behavioural break: same signatures, different semantics. The usual instances are changing which dispatcher a suspend function runs on, changing a returned collection from mutable to immutable, changing a `Flow` from hot to cold or from replaying to not replaying, changing an exception type, changing default parameter *values*, or tightening validation on an input that used to be accepted. ABI tooling is structurally blind to all of it. The gates that catch it are contract tests asserting the documented behaviour (including dispatcher, ordering, and exception type), a sample app built against the new version in CI, and — for anything visual — a screenshot matrix. Prevention is documentation: if the dispatcher is not written down, you cannot claim you did not change it.
 
-**10. You published 1.4.0 to Maven Central twenty minutes ago and discovered the AAR is missing its `consumerProguardFiles`. What are your options?**
-Published Central coordinates are immutable and cannot be replaced. Publish 1.4.1 immediately, mark 1.4.0 as broken in your changelog/release notes, and steer consumers forward; you cannot edit the already-published POM or AAR into a relocation. The preventable point was `VALIDATED`: for a user-managed deployment, inspect/test the validated bundle before publishing. `publishToMavenCentral` uploads that manual deployment; `publishAndReleaseToMavenCentral` requests automatic publication and, unless configured for `PUBLISHED`, waits only through validation.
+10. **You published 1.4.0 to Maven Central twenty minutes ago and discovered the AAR is missing its `consumerProguardFiles`. What are your options?**
+    - **Answer:** Published Central coordinates are immutable and cannot be replaced. Publish 1.4.1 immediately, mark 1.4.0 as broken in your changelog/release notes, and steer consumers forward; you cannot edit the already-published POM or AAR into a relocation. The preventable point was `VALIDATED`: for a user-managed deployment, inspect/test the validated bundle before publishing. `publishToMavenCentral` uploads that manual deployment; `publishAndReleaseToMavenCentral` requests automatic publication and, unless configured for `PUBLISHED`, waits only through validation.
 
-**11. Your public API is suspend-based and a large Java consumer needs it. What do you actually publish?**
-Java cannot call a suspend function meaningfully — it compiles to a method taking a `Continuation` and returning `Object`/`COROUTINE_SUSPENDED`. Publish a Kotlin-first suspend API *and* a separate Java-facing surface: methods returning `ListenableFuture` (or `CompletableFuture` if your `minSdk` allows) plus callback overloads that take an `Executor` so the consumer controls the callback thread. Keep the Java surface a thin adapter over the suspend implementation so there is one behaviour, not two. For `Flow`, expose a subscription object with an explicit `cancel()`. Do not solve it with `@JvmStatic`/`@JvmOverloads` alone — those help with shape, not with the coroutine calling convention.
+11. **Your public API is suspend-based and a large Java consumer needs it. What do you actually publish?**
+    - **Answer:** Java cannot call a suspend function meaningfully — it compiles to a method taking a `Continuation` and returning `Object`/`COROUTINE_SUSPENDED`. Publish a Kotlin-first suspend API *and* a separate Java-facing surface: methods returning `ListenableFuture` (or `CompletableFuture` if your `minSdk` allows) plus callback overloads that take an `Executor` so the consumer controls the callback thread. Keep the Java surface a thin adapter over the suspend implementation so there is one behaviour, not two. For `Flow`, expose a subscription object with an explicit `cancel()`. Do not solve it with `@JvmStatic`/`@JvmOverloads` alone — those help with shape, not with the coroutine calling convention.
 
-**12. Why is `lintPublish` the right wiring for a library's checks, and what happens to a consumer on a much older AGP?**
-`lintChecks` applies a check to the declaring module's analysis only; `lintPublish` packages it into the AAR as `lint.jar` so it runs in consumers' builds. Register the `IssueRegistry` through `META-INF/services` (the legacy `Lint-Registry-v2` attribute is still accepted). `api = CURRENT_API` records the compile-time lint API, and `minApi` defaults to that value; lower it only after testing older lint versions. Incompatible consumers can reject the registry and report its `Vendor` details. `lint-api` remains `compileOnly` because the consumer's lint supplies the runtime.
+12. **Why is `lintPublish` the right wiring for a library's checks, and what happens to a consumer on a much older AGP?**
+    - **Answer:** `lintChecks` applies a check to the declaring module's analysis only; `lintPublish` packages it into the AAR as `lint.jar` so it runs in consumers' builds. Register the `IssueRegistry` through `META-INF/services` (the legacy `Lint-Registry-v2` attribute is still accepted). `api = CURRENT_API` records the compile-time lint API, and `minApi` defaults to that value; lower it only after testing older lint versions. Incompatible consumers can reject the registry and report its `Vendor` details. `lint-api` remains `compileOnly` because the consumer's lint supplies the runtime.
 
-**13. How should a library treat its `minSdk`, given that raising it breaks nobody's compilation?**
-Raising `minSdk` is a breaking change even though no signature moves: a consumer with a lower `minSdk` can no longer build against you at all, and their alternatives are to fork, pin, or drop users. Treat it as major-only, announce it at least one minor in advance in the changelog, and justify it with something concrete (an API you need, a support burden you are shedding) rather than fashion. The counterweight is honest: supporting an old floor costs you compatibility shims in every feature, so state a policy — for example, "we follow the Play `targetSdk` floor for `compileSdk` and raise `minSdk` only at majors" — and hold to it, because unpredictability is more expensive to consumers than any particular floor.
+13. **How should a library treat its `minSdk`, given that raising it breaks nobody's compilation?**
+    - **Answer:** Raising `minSdk` is a breaking change even though no signature moves: a consumer with a lower `minSdk` can no longer build against you at all, and their alternatives are to fork, pin, or drop users. Treat it as major-only, announce it at least one minor in advance in the changelog, and justify it with something concrete (an API you need, a support burden you are shedding) rather than fashion. The counterweight is honest: supporting an old floor costs you compatibility shims in every feature, so state a policy — for example, "we follow the Play `targetSdk` floor for `compileSdk` and raise `minSdk` only at majors" — and hold to it, because unpredictability is more expensive to consumers than any particular floor.
 
 ---
 
@@ -3629,4 +3644,4 @@ Raising `minSdk` is a breaking change even though no signature moves: a consumer
 
 ---
 
-**Next:** [25 · Best Practices & Design Process →](25-best-practices-and-design-process.md)
+**Previous:** [← 23 · Authentication & Identity](23-authentication-and-identity.md) · **Index:** [README](README.md) · **Next:** [25 · Best Practices & Design Process →](25-best-practices-and-design-process.md)

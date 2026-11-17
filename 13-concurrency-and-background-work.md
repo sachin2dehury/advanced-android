@@ -7,6 +7,20 @@
 
 ---
 
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Think of an Android app process as a **restaurant kitchen with one head chef (the Main Thread)** who must plate a dish every **8.3 ms to 16.6 ms** whenever the dining-room bell (`Choreographer` VSYNC) rings. Orders arrive on a single conveyor belt (`MessageQueue`) sorted by target timestamp (`when`), and the chef pulls them one by one (`Looper.loop()`). If you ask the head chef to drive across town to buy groceries (network I/O or disk queries on the main thread), the conveyor belt freezes, no plates go out (jank), and after 5 seconds the health inspector (`ActivityManagerService`) shuts the restaurant down (**ANR**). Prep cooks (`Dispatchers.IO`, `ThreadPoolExecutor`) handle slow prep in the back room, while night-shift delivery trucks (`WorkManager`, `JobScheduler`) haul heavy freight on the city's schedule—pausing whenever city-wide curfews (**Doze mode** and **App Standby Buckets**) close the roads.
+
+| Layer | What problem it solves | Primary tool | Survives process death? |
+|---|---|---|---|
+| **UI Event Loop** | Mutate views and draw frames without locks on a single thread | `Looper`, `MessageQueue`, `Handler`, `Choreographer` | ❌ No (lives in RAM) |
+| **In-Process Workers** | Move blocking I/O and CPU math off the main thread while the app is alive | Coroutines (`Dispatchers.IO`/`Default`), `ThreadPoolExecutor` | ❌ No (dies with process) |
+| **Visible Long-Running Work** | Keep the process elevated while performing a task the user is actively watching | `ForegroundService` (with mandatory `foregroundServiceType`) | 🟡 Only via explicit handoff |
+| **Deferrable Durable Work** | Guarantee eventual execution across process death, Doze, and device reboot | `WorkManager` (`WorkSpec` in Room → `JobScheduler`) | ✅ Yes (persisted in SQLite) |
+| **Exact Wall-Clock Triggers** | Fire at a specific calendar instant regardless of app state (alarms, reminders) | `AlarmManager` + `PendingIntent` | 🟡 Until reboot (must reschedule on `BOOT_COMPLETED`) |
+
+---
+
 ```mermaid
 flowchart LR
   subgraph InProcess["In-process: the message loop"]
@@ -182,7 +196,7 @@ Thread confinement was chosen over locking because the UI thread has a hard 16.6
 Storage in a `static ThreadLocal` (rather than a map keyed by thread) means lookup is a TLS read with no lock, which matters because `Handler` construction and `Looper.myLooper()` are on hot paths.
 
 ### 4 · 🏗️ How it works internally
-```
+```text
 Looper
  ├─ static ThreadLocal<Looper> sThreadLocal   // one Looper per thread, ever
  ├─ static Looper sMainLooper                 // set once by ActivityThread
@@ -333,7 +347,7 @@ handler.postDelayed({ updateBadge() }, 100)
 // 5. msg.recycleUnchecked() clears the fields and returns it to Message.sPool.
 ```
 
-```
+```text
 Main-thread timeline during a janky frame
  t=0 ms    ViewRootImpl.scheduleTraversals() → postSyncBarrier()   [sync msgs blocked]
  t=1 ms    handler.post(r) enqueued as a SYNCHRONOUS message behind the barrier
@@ -342,6 +356,19 @@ Main-thread timeline during a janky frame
  t=8–58 ms traversal occupies main for 50 ms (jank)
  t=58 ms   r finally dispatches; it was barrier-blocked first, then head-of-line blocked
 ```
+
+> 🌍 **Real-world analogy:** A sync barrier (`msg.target == null`) is like an **airport VIP security stanchion** dropped across the regular boarding line when the flight crew (`Choreographer`) arrives. Regular passengers (synchronous `Handler.post` messages) keep lining up behind the stanchion in timestamp order, but the gate agent (`MessageQueue.next()`) ignores them and scans down the line to wave through only badged crew members (`FLAG_ASYNCHRONOUS` frame messages) until the flight deck is ready and removes the stanchion (`removeSyncBarrier`).
+
+**Step-by-Step Dry Run: `Looper` + `MessageQueue` + VSYNC Sync Barrier**
+
+| Step / Time (`uptimeMillis`) | Actor & Call | `MessageQueue` Linked-List State (`head -> ...`) | `mBlocked` / `epoll` State | What Executes & Why |
+|---|---|---|---|---|
+| **1 · `t = 100 ms`** | Main thread idle | `[ msgA(sync, when=250, target=H1) ]` | `mBlocked = true`, sleeping in `nativePollOnce(timeout = 150 ms)` | Nothing due for 150 ms; kernel thread sleeps with zero CPU usage. |
+| **2 · `t = 102 ms`** | `View.invalidate()` → `ViewRootImpl.scheduleTraversals()` | `[ BARRIER(token=42, when=102, target=null) -> msgA(sync, when=250) ]` | Still `mBlocked = true` (barrier insert alone does not wake `epoll`) | `postSyncBarrier()` inserts a target-less message ahead of due work; `FrameDisplayEventReceiver` requests next VSYNC. |
+| **3 · `t = 104 ms`** | Background thread calls `handler.post(runnableB)` | `[ BARRIER(token=42) -> msgB(sync, when=104, target=H1) -> msgA(sync, when=250) ]` | Still `mBlocked = true` (`needWake = false` because `head.target == null` and `msgB` is synchronous) | `msgB` is linked behind the barrier. Because the barrier blocks synchronous messages, `nativeWake()` is skipped! |
+| **4 · `t = 108 ms`** | VSYNC arrives → `Choreographer` posts async frame message | `[ BARRIER(token=42) -> msgB(sync, 104) -> msgFrame(ASYNC, when=108, target=FrameHandler) -> msgA(sync, 250) ]` | `needWake = true` → `nativeWake()` writes to `eventfd`; `epoll_wait` wakes | `next()` sees `head.target == null` (barrier), skips synchronous `msgB`, finds `msgFrame` (`isAsynchronous == true`), and unlinks `msgFrame`. |
+| **5 · `t = 108 ms`** | `Looper.loopOnce()` dispatches `msgFrame` | `[ BARRIER(token=42) -> msgB(sync, 104) -> msgA(sync, 250) ]` | `mBlocked = false` (running on CPU) | `Choreographer.doFrame()` runs `CALLBACK_INPUT` → `CALLBACK_ANIMATION` → `CALLBACK_TRAVERSAL`. Inside `doTraversal()`, `removeSyncBarrier(42)` unlinks the barrier. |
+| **6 · `t = 114 ms`** | Frame finishes; `Looper` calls `queue.next()` | `[ msgB(sync, when=104) -> msgA(sync, when=250) ]` | `mBlocked = false` (`msgB.when <= 114`) | With the barrier gone, `msgB` at the head is immediately eligible and dispatches (`runnableB.run()`), then recycles into `Message.sPool`. |
 ```kotlin
 // Observing idle transitions without @hide APIs:
 // an IdleHandler tells you that nothing is due at this instant.
@@ -406,7 +433,7 @@ Framework scheduling and every `Handler.post {}` use `Message` envelopes, making
 The pool is a **static, intrusive, singly-linked free list** rather than a `Queue<Message>` for three reasons: the `next` field already exists for queue linkage so pooling costs zero extra memory; a static list means no per-thread or per-Handler pool bookkeeping; and the cap (50) bounds the worst case — an app that recycles a burst of 10,000 messages does not permanently retain 10,000 envelopes. Beyond 50, `recycleUnchecked()` simply drops the message on the floor and lets the GC take it. That is the honest trade-off: the pool smooths the *common* rate, it does not promise zero garbage.
 
 ### 4 · 🏗️ How it works internally
-```
+```text
 Message
  ├─ what, arg1, arg2 : Int      // primitive payload — free, no allocation
  ├─ obj              : Any?     // ⚠️ strong reference; the classic leak vector
@@ -568,7 +595,7 @@ class ScreenActivity : AppCompatActivity() {
 }
 ```
 **Exact retention chain:**
-```
+```text
 GC Root: system class
  └─ android.os.Looper.sMainLooper
      └─ Looper.mQueue                     (MessageQueue)
@@ -872,7 +899,7 @@ Thread-per-task does not survive contact with a mobile device: creation cost, st
 ### 3 · Why it was designed this way
 `ThreadPoolExecutor.execute()` implements a specific, non-obvious algorithm that prefers reusing core workers and queueing before creating additional threads:
 
-```
+```text
 if (workerCount < corePoolSize)          → start a new core thread
 else if (workQueue.offer(task))          → queued; done
 else if (workerCount < maximumPoolSize)  → start a new non-core thread
@@ -1155,7 +1182,7 @@ The central decision is **persist first, schedule second**. Every enqueue writes
 The price is a SQLite write on the enqueue path and an eventual-consistency model — which is precisely why WorkManager is documented for **deferrable** work and is the wrong tool for anything with a deadline.
 
 ### 4 · 🏗️ How it works internally
-```
+```text
 WorkManager.getInstance(context)  →  WorkManagerImpl
    ├─ WorkDatabase (Room)
    │    ├─ WorkSpec        id, worker class, state, input Data, constraints,
@@ -1173,6 +1200,18 @@ WorkManager.getInstance(context)  →  WorkManagerImpl
 ```
 **Enqueue path.** `enqueueUniqueWork(name, policy, request)` → validate → Room transaction writes `WorkSpec` + `WorkName` + `WorkTag` rows and applies the `ExistingWorkPolicy` → `Schedulers.schedule()` picks eligible specs → `SystemJobScheduler` translates constraints into a `JobInfo` and calls `JobScheduler.schedule()`. When the OS starts the job, `SystemJobService` → `Processor.startWork(specId)` → `WorkerWrapper` → `WorkerFactory.createWorker()` → `doWork()`. The `Result` is written back to the `WorkSpec` row, dependents are unblocked, and retries are rescheduled with the computed backoff.
 
+> 🌍 **Real-world analogy:** `WorkManager` works like a **certified courier ledger**. Before handing your package to the city transit authority (`JobScheduler`), the clerk writes the tracking number, address, and delivery rules into an indestructible ledger (`WorkDatabase` in SQLite). If the courier van breaks down mid-route (process kill), the city declares a weather curfew (**Doze mode**), or the whole city power grid restarts (device reboot), the clerk simply opens the ledger on startup and dispatches a fresh van for every row still marked `ENQUEUED`.
+
+**Step-by-Step Dry Run: `WorkManager` Enqueue → Doze Deferral → Retry → Completion**
+
+| Step / Event | `WorkSpec` Row in Room (`state`, `run_attempt_count`) | `JobScheduler` / Platform State | In-Process `Processor` / `Worker` | Why This Transition Is Safe |
+|---|---|---|---|---|
+| **1 · App calls `enqueueUniqueWork("sync", KEEP, req)`** | `state = ENQUEUED`, `attempts = 0`, `constraints = CONNECTED` | `SystemJobScheduler` registers `JobInfo(jobId=101, requiresNetwork=true)` with `system_server` | Idle (if currently offline) | SQLite commit happens *before* `JobScheduler.schedule()`, so a crash right here never loses the intent. |
+| **2 · User locks phone; device enters Deep Doze** | `state = ENQUEUED`, `attempts = 0` | `JobScheduler` holds job `101`; network is suspended and standby bucket quota is frozen | App process is cached/frozen or killed by `lmkd` | Neither RAM nor an alive process is needed; both Room and `system_server` retain the job metadata. |
+| **3 · Doze maintenance window opens (or user plugs in)** | `state = RUNNING`, `attempts = 1` (incremented in DB before `doWork()`) | `system_server` binds `SystemJobService` and invokes `onStartJob(101)` | `Processor` spawns `WorkerWrapper` → `HiltWorkerFactory` → `SyncWorker.doWork()` | Attempt count is persisted prior to work execution so crash loops are bounded. |
+| **4 · Server returns HTTP 503 (`Result.retry()`)** | `state = ENQUEUED`, `attempts = 1`, `last_enqueue_time = now` | Job `101` finishes; rescheduled with exponential backoff (`30s × 2^0 = 30s` minimum delay) | `CoroutineWorker` finishes cleanly and releases wakelock | Backoff is calculated from persisted `run_attempt_count = 1`, surviving process death between retries. |
+| **5 · Next eligible window → HTTP 200 (`Result.success()`)** | `state = SUCCEEDED`, `output = Data` (dependent `Dependency` rows unblocked) | Platform job slot released | `Processor` notifies `WorkInfo` `Flow`/`LiveData` collectors | Idempotent server key (`batchId`) prevents duplicate writes even if step 4 had partially succeeded. |
+
 **Key numbers (all enforced by the library, not by convention):**
 
 | Constant | Value | Behaviour when exceeded |
@@ -1185,17 +1224,12 @@ WorkManager.getInstance(context)  →  WorkManagerImpl
 | `WorkRequest.MAX_BACKOFF_MILLIS` | 5 hours | Larger values clamped down |
 | Default `BackoffPolicy` | **`EXPONENTIAL`** | `delay × 2^(runAttemptCount − 1)`, clamped to the range above |
 
-**Constraints** (`Constraints.Builder`): `setRequiredNetworkType` (`CONNECTED`, `UNMETERED`, `NOT_ROAMING`, `METERED`, `TEMPORARILY_UNMETERED`), `setRequiresCharging`, `setRequiresDeviceIdle` (API 23+), `setRequiresBatteryNotLow`, `setRequiresStorageNotLow`, plus content-URI triggers.
-
-**Policies.** `ExistingWorkPolicy`: `REPLACE` (cancel existing, enqueue new), `KEEP` (no-op if existing work is running/enqueued), `APPEND` (chain after, and *fail/cancel* if the prerequisite failed), `APPEND_OR_REPLACE` (chain after, but start fresh if the prerequisite failed or was cancelled). `ExistingPeriodicWorkPolicy`: `KEEP`, `UPDATE` (updates the spec while preserving enqueue time), and `CANCEL_AND_REENQUEUE` (the clearer replacement for deprecated `REPLACE`; resets the schedule).
-
-**Chaining.** `beginWith(a).then(b).then(c).enqueue()` writes `Dependency` rows; `WorkContinuation.combine(listOf(cont1, cont2))` joins branches. Output `Data` of a parent becomes input of the child (merged by an `InputMerger`, `OverwritingInputMerger` by default).
-
-**Expedited work.** `setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)` maps to `JobInfo.setExpedited(true)` on API 31+; on older releases WorkManager falls back to a foreground service, which is why an expedited `CoroutineWorker` must implement `getForegroundInfo()`.
-
-**Hilt wiring** — all parts are required (see the example below): `@HiltWorker` + `@AssistedInject` on the Worker, `HiltWorkerFactory` injected into a `Configuration.Provider` on your `Application`, and **removal of `androidx.work.WorkManagerInitializer` from `androidx.startup.InitializationProvider`** in the manifest so App Startup does not initialise WorkManager with the default factory first. Omissions fail at runtime, either during WorkManager lookup or Worker construction.
-
-**Testing.** `WorkManagerTestInitHelper.initializeTestWorkManager(context, config)` installs WorkManager with the `Configuration` you supply; use a `SynchronousExecutor` there when the test needs inline execution. `getTestDriver(context)` returns a `TestDriver` whose `setAllConstraintsMet(id)`, `setInitialDelayMet(id)`, and `setPeriodDelayMet(id)` drive scheduler state deterministically instead of sleeping.
+- **Constraints** (`Constraints.Builder`): `setRequiredNetworkType` (`CONNECTED`, `UNMETERED`, `NOT_ROAMING`, `METERED`, `TEMPORARILY_UNMETERED`), `setRequiresCharging`, `setRequiresDeviceIdle` (API 23+), `setRequiresCharging`, `setRequiresBatteryNotLow`, `setRequiresStorageNotLow`, plus content-URI triggers.
+- **Policies.** `ExistingWorkPolicy`: `REPLACE` (cancel existing, enqueue new), `KEEP` (no-op if existing work is running/enqueued), `APPEND` (chain after, and *fail/cancel* if the prerequisite failed), `APPEND_OR_REPLACE` (chain after, but start fresh if the prerequisite failed or was cancelled). `ExistingPeriodicWorkPolicy`: `KEEP`, `UPDATE` (updates the spec while preserving enqueue time), and `CANCEL_AND_REENQUEUE` (the clearer replacement for deprecated `REPLACE`; resets the schedule).
+- **Chaining.** `beginWith(a).then(b).then(c).enqueue()` writes `Dependency` rows; `WorkContinuation.combine(listOf(cont1, cont2))` joins branches. Output `Data` of a parent becomes input of the child (merged by an `InputMerger`, `OverwritingInputMerger` by default).
+- **Expedited work.** `setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)` maps to `JobInfo.setExpedited(true)` on API 31+; on older releases WorkManager falls back to a foreground service, which is why an expedited `CoroutineWorker` must implement `getForegroundInfo()`.
+- **Hilt wiring** — all parts are required (see the example below): `@HiltWorker` + `@AssistedInject` on the Worker, `HiltWorkerFactory` injected into a `Configuration.Provider` on your `Application`, and **removal of `androidx.work.WorkManagerInitializer` from `androidx.startup.InitializationProvider`** in the manifest so App Startup does not initialise WorkManager with the default factory first. Omissions fail at runtime, either during WorkManager lookup or Worker construction.
+- **Testing.** `WorkManagerTestInitHelper.initializeTestWorkManager(context, config)` installs WorkManager with the `Configuration` you supply; use a `SynchronousExecutor` there when the test needs inline execution. `getTestDriver(context)` returns a `TestDriver` whose `setAllConstraintsMet(id)`, `setInitialDelayMet(id)`, and `setPeriodDelayMet(id)` drive scheduler state deterministically instead of sleeping.
 ### 5 · Example
 ```kotlin
 // --- 1. A user-visible, long-running Worker: Hilt-injected and idempotent. ---
@@ -2170,15 +2204,11 @@ Two design choices drive everything else. First, **importance is a property of t
 
 Set both channel importance and compat priority when supporting pre-26 devices. On API 26+ notification priority is ignored, and `NotificationCompat` does **not** create a missing channel for you.
 
-**Channel rules that surprise people:** after registration, app code cannot change a channel's importance or other alerting behavior; deleting and recreating a channel with the same ID does **not** reset the user's settings; `NotificationChannelGroup` only groups the settings UI, not the notifications.
-
-**`PendingIntent` mutability.** From API 31 you must pass exactly one of `FLAG_IMMUTABLE` or `FLAG_MUTABLE`; omitting both throws `IllegalArgumentException`. Default to `FLAG_IMMUTABLE` — a mutable `PendingIntent` handed to another app lets that app fill in the unset fields and act as you. `FLAG_MUTABLE` is needed only for genuine fill-in cases such as `RemoteInput` replies and bubbles.
-
-**Full-screen intents.** `setFullScreenIntent()` requires `USE_FULL_SCREEN_INTENT`, **added in API 29** as a normal permission. Android 14 narrowed eligibility: for apps installed on 14+, the permission is granted by default only to apps whose function is calling or alarms; everyone else must send the user to `ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT` and check `NotificationManager.canUseFullScreenIntent()`. Without it the notification degrades to a heads-up, which is a UX change, not a crash.
-
-**Foreground-service notifications** are ordinary notifications with extra rules: one must be supplied for the life of the service, it should use a channel of at least `IMPORTANCE_LOW`, and on Android 14+ the user can dismiss most ongoing notifications without stopping the service.
-
-**Android 16** adds `Notification.ProgressStyle` and Live Updates — a first-class, system-styled representation of ongoing user-initiated progress (delivery, rideshare, navigation) that can be promoted to more prominent surfaces. It is the right home for the "long user-visible operation" case that previously abused custom layouts.
+- **Channel rules that surprise people:** after registration, app code cannot change a channel's importance or other alerting behavior; deleting and recreating a channel with the same ID does **not** reset the user's settings; `NotificationChannelGroup` only groups the settings UI, not the notifications.
+- **`PendingIntent` mutability.** From API 31 you must pass exactly one of `FLAG_IMMUTABLE` or `FLAG_MUTABLE`; omitting both throws `IllegalArgumentException`. Default to `FLAG_IMMUTABLE` — a mutable `PendingIntent` handed to another app lets that app fill in the unset fields and act as you. `FLAG_MUTABLE` is needed only for genuine fill-in cases such as `RemoteInput` replies and bubbles.
+- **Full-screen intents.** `setFullScreenIntent()` requires `USE_FULL_SCREEN_INTENT`, **added in API 29** as a normal permission. Android 14 narrowed eligibility: for apps installed on 14+, the permission is granted by default only to apps whose function is calling or alarms; everyone else must send the user to `ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT` and check `NotificationManager.canUseFullScreenIntent()`. Without it the notification degrades to a heads-up, which is a UX change, not a crash.
+- **Foreground-service notifications** are ordinary notifications with extra rules: one must be supplied for the life of the service, it should use a channel of at least `IMPORTANCE_LOW`, and on Android 14+ the user can dismiss most ongoing notifications without stopping the service.
+- **Android 16** adds `Notification.ProgressStyle` and Live Updates — a first-class, system-styled representation of ongoing user-initiated progress (delivery, rideshare, navigation) that can be promoted to more prominent surfaces. It is the right home for the "long user-visible operation" case that previously abused custom layouts.
 
 ### 5 · Example
 ```kotlin
@@ -2329,7 +2359,7 @@ Play services holds a persistent connection, receives the message, and dispatche
 
 **The handoff pattern** — the only pattern worth memorising:
 
-```
+```text
 FCM message ──▶ onMessageReceived (short window, background thread)
                       │
                       ├─ validate + dedupe by message id
@@ -2457,30 +2487,34 @@ The concurrency stack is not one pattern; it is a set of small, recognisable sha
 > ⚠️ **Naming trap.** `android.os.Handler` has nothing to do with the *Handler* role in [Chain of Responsibility](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md#chain-of-responsibility). A `Handler` does not forward unhandled messages to a successor; `Message.target` names exactly one recipient. The only chain-shaped thing here is `Handler.Callback` returning `false` to fall through to `handleMessage()` — one link, not a chain.
 
 ```mermaid
-classDiagram
-    class Looper { -MessageQueue mQueue -Thread mThread +prepare() +loop() +quitSafely() }
-    class MessageQueue { -Message mMessages -boolean mBlocked +next() +enqueueMessage(Message, long) +postSyncBarrier() }
-    class Message { +Handler target +Runnable callback +long when +Message next +obtain() +recycle() }
-    class Handler { -Looper mLooper -Callback mCallback +post(Runnable) +sendMessageAtTime() +dispatchMessage(Message) }
-    class IdleHandler { <<interface>> +queueIdle() bool }
-    class Choreographer { +postCallback(int, Object, Object) +postFrameCallback() }
-    class Executor { <<interface>> +execute(Runnable) }
-    class ThreadPoolExecutor { -BlockingQueue queue -ThreadFactory factory -RejectedExecutionHandler handler }
-    class WorkManager { +enqueue(WorkRequest) +getWorkInfoByIdFlow(UUID) }
-    class Scheduler { <<interface>> +schedule(WorkSpec...) }
-    class ListenableWorker { +startWork()* }
-    class Worker { +doWork() Result }
+flowchart LR
+    subgraph EventLoop["In-Process Event Loop"]
+        Looper["Looper<br/>mQueue, mThread<br/>prepare / loop / quitSafely"]
+        MessageQueue["MessageQueue<br/>mMessages, mBlocked<br/>next / enqueueMessage / postSyncBarrier"]
+        Message["Message<br/>target, callback, when, next<br/>obtain / recycle"]
+        Handler["Handler<br/>mLooper, mCallback<br/>post / sendMessageAtTime / dispatchMessage"]
+        IdleHandler["IdleHandler (interface)<br/>queueIdle"]
+        Choreographer["Choreographer<br/>postCallback / postFrameCallback"]
+    end
+    subgraph ThreadPools["Executors & Worker Hierarchy"]
+        Executor["Executor (interface)<br/>execute"]
+        ThreadPoolExecutor["ThreadPoolExecutor<br/>queue, factory, handler"]
+        WorkManager["WorkManager<br/>enqueue / getWorkInfoByIdFlow"]
+        Scheduler["Scheduler (interface)<br/>schedule"]
+        ListenableWorker["ListenableWorker<br/>startWork"]
+        Worker["Worker<br/>doWork"]
+    end
 
-    Looper --> MessageQueue : owns
-    MessageQueue --> Message : singly-linked, ordered by when
-    Message --> Handler : target
-    Handler --> Looper : bound at construction
-    MessageQueue --> IdleHandler : notifies when empty
-    Choreographer --> Handler : async messages + sync barrier
-    Executor <|-- ThreadPoolExecutor
-    WorkManager --> Scheduler : delegates
-    ListenableWorker <|-- Worker
-    Worker ..> Executor : runs on
+    Looper -->|owns| MessageQueue
+    MessageQueue -->|singly-linked by when| Message
+    Message -->|target| Handler
+    Handler -->|bound at construction| Looper
+    MessageQueue -->|notifies when empty| IdleHandler
+    Choreographer -->|async messages + sync barrier| Handler
+    Executor -->|implemented by| ThreadPoolExecutor
+    WorkManager -->|delegates| Scheduler
+    ListenableWorker -->|extended by| Worker
+    Worker -.->|runs on| Executor
 ```
 
 🧠 **Structural insight:** every durable mechanism in this chapter is the same idea at a different scale — **reify the work as data, put it in an ordered store, and let an owner drain it**. `Handler` stores a `Message` in a heap queue drained by one `Looper`; WorkManager stores a `WorkSpec` in an app database; `JobScheduler` stores a `JobInfo` in `system_server`. Location determines lifetime: messages die with the process, both schedulers outlive the app process, WorkManager rebuilds after reboot, and a direct platform job crosses reboot only with `setPersisted(true)`.
@@ -2543,4 +2577,4 @@ classDiagram
 
 ---
 
-**Next:** [14 · Performance, Memory & Leaks →](14-performance-and-memory.md)
+**Previous:** [← 12 · Networking, Serialization & Images](12-networking-serialization-images.md) · **Index:** [README](README.md) · **Next:** [14 · Performance, Memory & Leaks →](14-performance-and-memory.md)

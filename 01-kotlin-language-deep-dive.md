@@ -63,6 +63,24 @@ flowchart LR
 
 ---
 
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Think of the Kotlin compiler as a **flat-pack furniture factory** and the Android runtime (ART) as the **delivery truck and apartment**. In the showroom (your `.kt` source code), you see sleek, high-level designs: `data class`, `value class`, `inline fun`, `by lazy`, and `suspend`. But the delivery truck (JVM bytecode / DEX) only accepts basic wooden planks and screws (classes, static methods, primitive fields, and `Object` references). Every Kotlin feature is a **compiler blueprint** that unpacks a clean one-liner into those raw planks before the truck ever leaves the factory. If you don't know how many planks a feature unpacks into, you won't understand why your truck hits the 64K method limit or why your apartment takes longer to furnish at app startup.
+
+### Compass: How to read this chapter if you're new
+1. **Start with the "What the compiler emits" lens:** For every Kotlin keyword you use daily (`val`, `data`, `object`, `inline`), ask one question: *"What Java classes and methods did the compiler secretly write for me?"*
+2. **Focus on the 3 everyday traps first:** Master [Null safety & platform types](#null-safety-and-platform-types), [Value class boxing](#value-class-and-jvminline-boxing-rules), and [Exceptions & `runCatching`](#exceptions-result-and-runcatching) before worrying about variance or K2 FIR phases.
+3. **Use the Decompiler as your X-ray:** You never have to memorize bytecode rules. In Android Studio, open **Tools ▸ Kotlin ▸ Show Kotlin Bytecode ▸ Decompile** on a 5-line scratch file to see the exact Java equivalent in 10 seconds.
+
+| If you are new to Kotlin internals, start with this question | Jump to | Core rule to remember |
+|---|---|---|
+| *"How does `.kt` source turn into Android DEX?"* | [Compilation model](#compilation-model-k2fir-ir-bytecode-ksp2-and-kapt) | K2/FIR resolves types; IR lowers sugar into JVM classes; D8 (debug) or R8 (release) compiles to DEX. |
+| *"Why did Java code crash my non-null Kotlin parameter?"* | [Null safety & platform types](#null-safety-and-platform-types) | Kotlin inserts `Intrinsics.checkNotNullParameter` at public boundaries; platform types (`T!`) bypass compile-time checks. |
+| *"When does a `@JvmInline value class` actually allocate?"* | [Value class boxing rules](#value-class-and-jvminline-boxing-rules) | It stays unboxed in exact-type slots, and boxes when erased (`List<T>`, `Any`, interfaces) or when a primitive value class is made nullable (`Cents?`). |
+| *"Why did `runCatching` break coroutine cancellation?"* | [Exceptions, `Result` & `runCatching`](#exceptions-result-and-runcatching) | `runCatching` catches `Throwable`, swallowing `CancellationException` unless you rethrow it first. |
+
+---
+
 ## Precise definitions
 
 Terms this chapter uses in their strict sense. Sloppiness here is the root of most senior
@@ -70,18 +88,18 @@ interview failures.
 
 | Term | Precise definition | Kotlin/Android consequence |
 |---|---|---|
-| **Erasure** | The JVM discards generic type arguments after compilation; only the raw class survives in the runtime type. | `is List<String>` does not compile; `as List<String>` is an unchecked cast that fails *later*, at the first element use. |
-| **Reification** | Preserving a type argument at the call site by copying the function body there. | Only `inline fun <reified T>` gets it. It is a compile-time trick, not a runtime capability. |
-| **Boxing** | Representing a value as a heap object because a reference is required. | Applies to primitives *and* to `@JvmInline value class` — the rule is "used as another type". |
-| **Binary compatibility (ABI)** | Already-compiled callers keep linking without recompiling. | `copy()`, `componentN()`, `const val` values, inline function bodies, and JVM names are all ABI. |
-| **Source compatibility** | Existing source still compiles against the new version. | Adding a sealed subtype is source-breaking for exhaustive `when` even when binaries still link. |
-| **Platform type (`T!`)** | A type from Java with *unknown* nullability; the compiler applies neither non-null nor nullable rules and lets the caller choose. | It is not `T?` with a friendlier name — it is an unchecked promise, and the crash lands at your first non-null use. |
-| **Declaration-site variance** | `in`/`out` declared once on the class, applying to every use. | Kotlin-only concept; translated to Java wildcards at parameter positions. |
-| **Use-site variance (projection)** | `in`/`out` applied at one usage: `List<out User>`. | The Kotlin equivalent of a Java wildcard. |
-| **Stable vs immutable** | *Immutable* = the observable value can never change. *Stable* (Compose) = the type's equality and change notifications can be trusted. | `List<T>` is read-only, **not** immutable and **not** automatically Compose-stable. |
-| **Thread-safe vs atomic vs visible** | Thread-safe preserves invariants under concurrency; atomic is indivisible for one operation; visible means another thread will observe the write. | `@Volatile` gives visibility, not compound atomicity. `lazy(SYNCHRONIZED)` makes *initialisation* thread-safe, not the initialised object. |
-| **Bridge method** | A synthetic method the compiler emits with the *erased* signature, delegating to the real override. | Explains extra methods in dex and `synthetic`/`bridge` flags in decompiled output. |
-| **Intrinsic check** | A generated call to `kotlin.jvm.internal.Intrinsics` that enforces a Kotlin-only rule at a JVM boundary. | Why a Kotlin NPE stack trace often points at a method *entry* line, not at the dereference. |
+| **Erasure** | **Plain English:** The compiler checks generic types like `<String>` while building, then throws the label away so the runtime only sees a raw container. Formally, the JVM discards generic type arguments after compilation; only the raw class survives in the runtime type. | `is List<String>` does not compile; `as List<String>` is an unchecked cast that fails *later*, at the first element use. |
+| **Reification** | **Plain English:** Keeping a generic type `<T>` alive at runtime by pasting the function's code directly into the caller where the real type is known. Formally, preserving a type argument at the call site by copying the function body there. | Only `inline fun <reified T>` gets it. It is a compile-time trick, not a runtime capability. |
+| **Boxing** | **Plain English:** Wrapping a lightweight primitive or value inside a heap-allocated object envelope so it can fit into a generic or nullable slot. Formally, representing a value as a heap object because a reference is required. | Applies to primitives *and* to `@JvmInline value class` — the rule is "used as another type". |
+| **Binary compatibility (ABI)** | **Plain English:** Upgrading a library `.jar`/`.aar` without forcing existing compiled callers to recompile. Formally, already-compiled callers keep linking without recompiling. | `copy()`, `componentN()`, `const val` values, inline function bodies, and JVM names are all ABI. |
+| **Source compatibility** | **Plain English:** Upgrading a library without breaking code when callers hit "Rebuild Project". Formally, existing source still compiles against the new version. | Adding a sealed subtype is source-breaking for exhaustive `when` even when binaries still link. |
+| **Platform type (`T!`)** | **Plain English:** A mystery value coming from unannotated Java code that might be null or non-null, where Kotlin steps back and lets you guess at your own risk. Formally, a type from Java with *unknown* nullability; the compiler applies neither non-null nor nullable rules and lets the caller choose. | It is not `T?` with a friendlier name — it is an unchecked promise, and the crash lands at your first non-null use. |
+| **Declaration-site variance** | **Plain English:** Marking a generic class as producer-only (`out`) or consumer-only (`in`) once at the class definition so every caller gets safe subtyping automatically. Formally, `in`/`out` declared once on the class, applying to every use. | Kotlin-only concept; translated to Java wildcards at parameter positions. |
+| **Use-site variance (projection)** | **Plain English:** Restricting a specific variable or parameter to read-only (`out`) or write-only (`in`) for one function call, even if the class itself is mutable. Formally, `in`/`out` applied at one usage: `List<out User>`. | The Kotlin equivalent of a Java wildcard. |
+| **Stable vs immutable** | **Plain English:** *Immutable* means a value can never change; *Stable* means Compose can reliably detect whether it changed and safely skip redrawing. Formally, *Immutable* = the observable value can never change; *Stable* (Compose) = the type's equality and change notifications can be trusted. | `List<T>` is read-only, **not** immutable and **not** automatically Compose-stable. |
+| **Thread-safe vs atomic vs visible** | **Plain English:** *Visible* means other threads see your latest write; *Atomic* means one step happens all-at-once; *Thread-safe* means a whole component stays valid when multiple threads use it together. Formally, thread-safe preserves invariants under concurrency; atomic is indivisible for one operation; visible means another thread will observe the write. | `@Volatile` gives visibility, not compound atomicity. `lazy(SYNCHRONIZED)` makes *initialisation* thread-safe, not the initialised object. |
+| **Bridge method** | **Plain English:** A hidden forwarding method generated by the compiler so generic overrides still work after type erasure. Formally, a synthetic method the compiler emits with the *erased* signature, delegating to the real override. | Explains extra methods in dex and `synthetic`/`bridge` flags in decompiled output. |
+| **Intrinsic check** | **Plain English:** An automatic null-check guard (`checkNotNullParameter`) that Kotlin inserts at the top of public functions to stop Java callers from sneaking `null` in. Formally, a generated call to `kotlin.jvm.internal.Intrinsics` that enforces a Kotlin-only rule at a JVM boundary. | Why a Kotlin NPE stack trace often points at a method *entry* line, not at the dereference. |
 
 ---
 
@@ -144,6 +162,17 @@ lowering is a tree-to-tree pass:
 | Delegated properties | A `$delegate` field + `$$delegatedProperties` array of `KProperty` |
 | Covariant overrides | Synthetic **bridge** methods with the erased signature |
 
+> 🌍 **Real-world analogy:** K2/FIR and IR lowerings work like an **architectural CAD pipeline**. FIR is the 3D building inspector that checks whether the doors, load-bearing walls, and wiring obey building codes (types, nullability, smart casts). Once approved, the IR backend is the prefabrication plant that converts fancy architectural features into standard shipping containers (`$default` static methods, `Continuation` state machines, and `INSTANCE` singletons) that any JVM or Android truck can carry.
+
+**Step-by-step dry run: K2/FIR → IR → Bytecode → R8 pipeline for `Greeting("Hi").message()`**
+
+| Stage | Input artifact | Transformation / Check performed | Emitted representation |
+|---|---|---|---|
+| **1. `RAW_FIR` → `BODY_RESOLVE`** | `fun message(name: String = "Android") = "$prefix, $name"` | Infers return type `String`; verifies `prefix` and `name` are non-null `String`s. | Typed FIR tree with resolved `String` return type and default value expression. |
+| **2. IR Default-Arg Lowering** | Typed FIR / IR function | Generates bitmask dispatcher for optional parameter #0 (`mask & 1 != 0`). | `message(String)` + `static message$default(Greeting, String, int, Object)` |
+| **3. JVM Codegen** | Lowered IR tree | Inserts boundary null checks (`Intrinsics.checkNotNullParameter`) and string concatenation. | `Greeting.class` with 2 methods + constructor check. |
+| **4. D8 (Debug) vs R8 (Release)** | `Greeting.class` | **D8:** Translates 1:1 to Dalvik opcodes.<br/>**R8:** Sees `name` is always defaulted at the single call site, inlines `message$default`, and dead-strips the unused branch. | **Debug DEX:** 3 methods.<br/>**Release DEX:** Inlined constant string at call site. |
+
 **KSP2 vs KAPT.** KSP runs *rounds*: round 1 sees your declarations; any files a processor
 writes become input to round 2; this repeats until a round generates nothing new, then a
 final `finish()`/`onError()` call runs. KSP2 (the K2-based implementation, and the standard
@@ -185,9 +214,9 @@ class Greeting(private val prefix: String) {
 //       return this.prefix + ", " + name;                     // ② no StringBuilder here:
 //    }                                                        //    indy string concat on
 //                                                             //    modern JVM targets
-//    // ③ default-argument shim — bit 1 set means "caller omitted `name`"
+//    // ③ default-argument shim — bit 0 set means "caller omitted `name`"
 //    public static String message$default(Greeting self, String name, int mask, Object marker) {
-//       if ((mask & 2) != 0) { name = "Android"; }
+//       if ((mask & 1) != 0) { name = "Android"; }
 //       return self.message(name);
 //    }
 // }
@@ -325,12 +354,12 @@ class ProfileHeaderFixed(intent: Intent) {
 
 // ── The three "assert non-null" tools are NOT interchangeable ─────────────
 fun render(state: UiState?, cached: User?) {
-    val s = state!!                       // NullPointerException, no message. 🔺
-    val u = cached ?: User.ANONYMOUS      // recover — no throw at all. 🟢
-    val v = requireNotNull(cached) {      // IllegalArgumentException + your message. 🟢
+    val forcedState = state!!             // NullPointerException, no message. 🔺
+    val fallbackUser = cached ?: User.ANONYMOUS // recover — no throw at all. 🟢
+    val verifiedUser = requireNotNull(cached) { // IllegalArgumentException + your message. 🟢
         "cached user must be primed before render()"
     }
-    val w = checkNotNull(cached)          // IllegalStateException — for *our own* invariants
+    val checkedUser = checkNotNull(cached) // IllegalStateException — for *our own* invariants
 }
 ```
 
@@ -977,6 +1006,20 @@ class RecentsCache {
     fun snapshot(): List<UserId> = ids.map(::UserId)         // box only when handing out
 }
 ```
+
+> 🌍 **Real-world analogy:** A `@JvmInline value class` is like a **gift card code**. When you text the 16-digit code directly to a friend who expects a gift card (`fun loadProfile(id: UserId)`), you just send the raw string—no physical envelope needed (**unboxed**). The moment you put that gift card into a mixed mailbag (`List<UserId>`), hand it to a courier who only carries standard parcels (`Any` or an interface), or leave the slot potentially empty (`UserId? = null`), the post office forces you to slip the code inside a physical cardboard envelope (`new UserId(raw)`) so it has a standard parcel shape (**boxed**).
+
+**Step-by-step state & allocation trace: `@JvmInline value class UserId(val raw: String)` vs `@JvmInline value class Cents(val amount: Long)`**
+
+| Step | Kotlin Call Site | Static Type Seen by Compiler | Emitted JVM Bytecode Equivalent | Heap Wrapper Allocated? |
+|---|---|---|---|---|
+| **1** | `val id = UserId("u-42")` | `UserId` (exact non-null) | `String id = UserId.constructor-impl("u-42");` | **No (0 allocs)** — raw `String` reference kept in local slot |
+| **2** | `loadProfile(id)` | `UserId` parameter | `loadProfile-hash(id);` | **No (0 allocs)** — passed as raw `String` |
+| **3** | `val maybeId: UserId? = null` vs `val maybeCents: Cents? = Cents(500L)` | Nullable `UserId?` (non-null ref carrier) vs `Cents?` (primitive carrier) | `String maybeId = null;` vs `Cents maybeCents = Cents.box-impl(500L);` | **`UserId?`: No** (`null` reference represents `null`); **`Cents?`: Yes (+1 `Cents` box)** because primitive `long` has no `null` bit pattern |
+| **4** | `val list = listOf(id)` | `List<UserId>` (erased `List<Object>`) | `Arrays.asList(UserId.box-impl(id));` | **Yes (+1 `UserId` wrapper)** — generic `T` erases to `Object` |
+| **5** | `val first = list[0]` | `UserId` (unboxed at read) | `String first = ((UserId) list.get(0)).unbox-impl();` | **No new alloc** — unboxes wrapper back to raw `String` |
+
+> 🔗 **Curiosity Bridge:** Value classes wrap a *single* field without allocation, but what happens when you model domain entities with *multiple* fields? Next, let's inspect how `data class` and `data object` generate structural equality, `copy()`, and `componentN()` methods—and why those generated methods can silently freeze your library's binary compatibility.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **Mangled names break reflection-based frameworks.** A `value class` parameter turns
@@ -3955,21 +3998,11 @@ is resolved at build time and a real synthetic class is emitted into the dex. So
 `invokedynamic`, so lambdas are free" is **false for Android** — each distinct lambda still
 materialises as a class in your APK.
 
-**Multidex.** Exceeding 64K method references in one dex file historically required the
-multidex support library; with `minSdk` 21+ the platform loads multiple dex files natively, so
-the modern cost is not a crash but **size, class-load time, and a harder-to-optimise app**.
-
-**R8 is what makes this tractable.** It removes unreachable classes and methods, inlines small
-ones, merges classes, and renames everything to short names (which shrinks the string pool
-significantly). Anything you make un-analysable — reflection by name, `@Keep`, broad keep rules
-— is excluded from all of that.
-
-**`@Keep` is a shrinking opt-out.** `androidx.annotation.Keep` (honoured by AGP's default R8
-config) prevents removal *and* renaming — and therefore also prevents inlining, merging, and
-most optimisation of that element and, transitively, whatever it reaches.
-
-**Baseline Profiles** are the complementary lever: they don't reduce size, they tell ART which
-methods to AOT-compile at install time, removing interpretation and JIT from the startup path.
+> 🧠 **Reframe — Why Android's post-bytecode pipeline changes the rules:**
+> - **Multidex:** Exceeding 64K method references in one dex file historically required the multidex support library; with `minSdk` 21+ the platform loads multiple dex files natively, so the modern cost is not a crash but **size, class-load time, and a harder-to-optimise app**.
+> - **R8 is what makes this tractable:** It removes unreachable classes and methods, inlines small ones, merges classes, and renames everything to short names (which shrinks the string pool significantly). Anything you make un-analysable — reflection by name, `@Keep`, broad keep rules — is excluded from all of that.
+> - **`@Keep` is a shrinking opt-out:** `androidx.annotation.Keep` (honoured by AGP's default R8 config) prevents removal *and* renaming — and therefore also prevents inlining, merging, and most optimisation of that element and, transitively, whatever it reaches.
+> - **Baseline Profiles are the complementary lever:** They don't reduce size; they tell ART which methods to AOT-compile at install time, removing interpretation and JIT from the startup path.
 
 ### 5 · Example
 
@@ -4125,22 +4158,16 @@ enum class LoadState { Idle, Loading, Error }     // class + $VALUES + values() 
 | `inline fun` + `reified` | **Template Method** 🟡 | The inline function fixes the algorithm's skeleton and the lambda parameter supplies the varying step — resolved statically instead of by subclassing. | Template = the inline function body; hook = the lambda parameter; binding = compile-time substitution, not virtual dispatch. |
 
 ```mermaid
-classDiagram
-  class Component {
-    <<interface>>
-    +operation()
-  }
-  class ConcreteComponent {
-    +operation()
-  }
-  class DelegatingWrapper {
-    -delegate : Component
-    +operation()
-  }
-  Component <|.. ConcreteComponent
-  Component <|.. DelegatingWrapper
-  DelegatingWrapper o--> Component : by delegate
-  note for DelegatingWrapper "Kotlin `by` generates one forwarding method per interface member.<br/>The delegate's own internal calls still target the delegate."
+flowchart TD
+  Component["Component (interface)<br/>+operation()"]
+  ConcreteComponent["ConcreteComponent<br/>+operation()"]
+  DelegatingWrapper["DelegatingWrapper<br/>-delegate : Component<br/>+operation()"]
+  Note["Kotlin 'by' generates one forwarding method per interface member.<br/>The delegate's own internal calls still target the delegate."]
+
+  ConcreteComponent -. "implements" .-> Component
+  DelegatingWrapper -. "implements" .-> Component
+  DelegatingWrapper -- "by delegate" --> Component
+  DelegatingWrapper --- Note
 ```
 
 ---
@@ -4222,4 +4249,4 @@ classDiagram
 
 ---
 
-**Previous:** [00 · Introduction ←](00-introduction.md) · **Next:** [02 · Kotlin Standard Library & Everyday APIs →](02-kotlin-stdlib-and-apis.md)
+**Previous:** [00 · Introduction ←](00-introduction.md) · **Index:** [README](README.md) · **Next:** [02 · Kotlin Standard Library & Everyday APIs →](02-kotlin-stdlib-and-apis.md)

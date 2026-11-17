@@ -1,18 +1,44 @@
 # 🤖 Advanced Android — The Deep Guide (Kotlin · Compose · Platform)
 
-A **reference-grade, internals-first** guide to Android engineering. This is the advanced
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+A **beginner-accessible, staff-depth, internals-first** guide to Android engineering. This is the advanced
 sibling of [`android-design-patterns`](https://github.com/sachin2dehury/android-design-patterns/blob/main/README.md): where that
 guide teaches *how to structure code*, this one teaches **how the platform actually works,
-why every API is shaped the way it is, and what breaks at scale**.
+why every API is shaped the way it is, and what breaks at scale**—starting every chapter with a **60-second beginner mental model and everyday analogy** before diving into bytecode, runtime mechanics, and production state traces.
 
-> **Every major topic answers the same 11 questions:** one-line summary · the problem it
-> solves · **why it was designed this way** · **how it works internally** · a real example ·
+> **Every major topic answers the same 11 questions** (plus 🌍 real-world analogies and 🔍 step-by-step dry-run traces on core mechanisms): one-line summary · the problem it
+> solves · **why it was designed this way (forcing constraint & invariant)** · **🏗️ how it works internally** · 💻 concrete example ·
 > ⚠️ caveats · 🧠 misconceptions · ✅❌ pros & cons · 🎯 when to use / avoid ·
 > 🔍 how to observe it with a tool · 📚 official references.
 
-> **New here? Start with [00 · Introduction](00-introduction.md)** — it gives you the one
+> **New here? Start with [00 · Introduction](00-introduction.md)** — it gives you the Plain-English Jargon Translator and the one
 > mental model ("the five forces") that makes the other 26 chapters derivable rather than
 > memorisable.
+
+---
+
+## 🧭 Choose Your Path (Start in 2 Minutes)
+
+| Who you are / What you want right now | Start here | Recommended follow-up track |
+|---|---|---|
+| 🌱 **New to Android internals** (*"Explain how Android works without drowning me in jargon"*) | [00 · Introduction & Jargon Translator](00-introduction.md#beginner-quick-start--plain-english-jargon-translator) | `00 → 01 → 03 → 04 → 06 → 07 → 09 → 11 → 12` (read each chapter's **🌱 Beginner Mental Model** first) |
+| 🛠️ **Building a new production app from scratch** (*"Give me the right defaults & architecture"*) | [25 · Best Practices & Design Process](25-best-practices-and-design-process.md) | `25 → 09 → 10 → 11 → 12 → 05 → 17` |
+| ⚡ **Debugging jank, slow startup, or ANRs** (*"My app stutters or crashes in Play Vitals"*) | [14 · Performance, Memory & Leaks](14-performance-and-memory.md) | `14 → 15 → 04 → 05 → 13 → 16` |
+| 🎤 **Preparing for Senior / Staff interviews** (*"I need crisp mental models, trade-offs & dry runs"*) | [26 · Cheatsheet & Interview Bank](26-cheatsheet-and-interview.md) | `00 → 01 → 03 → 04 → 07 → 09 → 14 → 19 → 26` |
+
+---
+
+## 🗺️ How the 27 Chapters Fit Together
+
+```mermaid
+flowchart TD
+    F["1. Foundations & Kotlin<br/>00 Intro · 01 Kotlin · 02 Stdlib · 03 Coroutines & Flow"] --> UI["2. UI & Lifecycle<br/>04 Compose Runtime · 05 Compose UI · 06 Components · 07 Lifecycle/Nav · 08 Views"]
+    UI --> ARCH["3. Architecture & Data<br/>09 Modularization · 10 DI/Hilt · 11 Room/DataStore · 12 Network/Images"]
+    ARCH --> RT["4. Runtime Quality & OS Internals<br/>13 Background/Looper · 14 Perf/Memory · 15 ANR/Crashes · 19 OS/Binder/ART"]
+    RT --> ENG["5. Build, Testing, Security & Ecosystem<br/>16 Gradle/R8 · 17 Testing · 18 Security · 20 Firebase · 21 Libraries · 22 KMP · 23 Auth · 24 Publishing"]
+    ENG --> MASTERY["6. Synthesis & Interview Mastery<br/>25 Design Process & Checklists · 26 Cheatsheet & Interview Bank"]
+```
 
 ---
 

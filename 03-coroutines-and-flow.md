@@ -7,22 +7,35 @@
 
 ---
 
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Think of Android's Main (UI) Thread as the **only barista at a busy coffee shop** who both takes customer orders (touch events, drawing frames every 8–16 ms) and brews specialty drinks.
+> - **Blocking (`Thread.sleep` / synchronous I/O on Main):** The barista puts bread in the toaster and **stands there staring at it for 3 minutes**, refusing to talk to the next customer in line. After 5 seconds of ignoring customers, the health inspector shuts the shop down (**ANR — Application Not Responding**).
+> - **Suspending (`suspend` + Coroutines):** The barista puts the bread in the toaster, sticks a numbered **sticky note (`Continuation`)** on the counter saying *"Step 1 done; when the toaster dings, butter the toast and hand it to Alice"*, and immediately turns back to serve the next customer. The thread is **released**, not blocked. When the background oven finishes (`Dispatchers.IO`), the barista reads the sticky note and picks up at `label = 1`.
+
+### Compass: How to read this chapter if you're new
+1. **Demystify `suspend` first:** Read [Suspend functions, Continuations, and the generated state machine](#suspend-functions-continuations-and-the-generated-state-machine) to see how `suspend` is just a compiler-generated `when (label)` state machine—not a magic background thread.
+2. **Learn the tree of ownership:** Read [Structured concurrency](#structured-concurrency) and [Cancellation, timeouts, and cleanup](#cancellation-timeouts-and-cleanup) to understand why every coroutine lives inside a parent `Job` (like `viewModelScope`) and why catching `CancellationException` breaks that contract.
+3. **Separate one-shot calls from streams:** Use `suspend fun` for a single request/response, `Flow` for a stream of values, `StateFlow` for current screen state (the scoreboard), and `SharedFlow`/`Channel` for one-off signals.
+
+---
+
 ## Precise definitions
 
 | Term | Precise definition | Senior-level trap |
 |---|---|---|
-| **Suspending** | A suspend function may save its continuation and release the underlying thread when it cannot immediately proceed, returning `COROUTINE_SUSPENDED`. A suspend function that completes synchronously returns its result directly without yielding the thread. | `suspend` does not imply background work. A suspend function can block if its body blocks. |
-| **Blocking** | The current OS thread waits and cannot run other work. | Blocking Main causes jank/ANR; blocking Default steals CPU workers; blocking IO still consumes pool capacity. |
-| **Cold Flow** | A `Flow` whose upstream block starts separately for each collector. | Two collectors can run two network calls unless you share with `shareIn`/`stateIn`. |
-| **Hot Flow** | A producer/source that exists independently of any one collector. | Lifetime is owned by a scope or object, so it can leak/burn battery when scoped wrongly. |
-| **Structured concurrency** | Child work is attached to a parent scope; parent waits for children; cancellation/errors propagate by defined rules. | Creating a fresh `Job()` often breaks structure rather than improving it. |
-| **Backpressure** | How downstream demand/capacity regulates upstream production; Flow's default mechanism is **suspending `emit`** so the producer waits until downstream is ready. | `buffer`, `conflate`, and `collectLatest` are explicit semantic changes; each trades suspension for memory, drops, or cancellation. |
-| **Conflation** | Keeping only the latest value while older intermediate values are skipped. | Correct for progress/state; wrong for audit logs, payments, or every-event streams. |
-| **Rendezvous** | A zero-capacity channel hand-off where send and receive meet. | Sender suspends until a receiver is ready. |
-| **Cooperative cancellation** | Cancellation is observed at **cancellable** suspension points or explicit checks such as `ensureActive`. Not every suspension point is cancellable — only those that check the job. | Tight CPU loops and non-cancellable suspending APIs ignore cancellation until they check. |
-| **Dispatcher** | Coroutine execution policy that intercepts continuations and decides where they resume. | It is not necessarily a dedicated thread pool. |
-| **Executor** | Java abstraction that accepts `Runnable`s. | Can back a dispatcher via `asCoroutineDispatcher`, but lacks coroutine job semantics. |
-| **Thread pool** | A set of OS threads executing queued work. | Coroutines are scheduled onto pools; they are not themselves threads. |
+| **Suspending** | **Plain English:** Pausing a function partway through by saving its progress in an object (`Continuation`) and freeing the current thread to do other work. Formally, a suspend function may save its continuation and release the underlying thread when it cannot immediately proceed, returning `COROUTINE_SUSPENDED`. A suspend function that completes synchronously returns its result directly without yielding the thread. | `suspend` does not imply background work. A suspend function can block if its body blocks. |
+| **Blocking** | **Plain English:** Freezing the current OS thread in place until an operation finishes so no other code or UI frame can run on that thread. Formally, the current OS thread waits and cannot run other work. | Blocking Main causes jank/ANR; blocking Default steals CPU workers; blocking IO still consumes pool capacity. |
+| **Cold Flow** | **Plain English:** A lazy stream blueprint (like a recipe) that starts fresh from the beginning for every collector that subscribes. Formally, a `Flow` whose upstream block starts separately for each collector. | Two collectors can run two network calls unless you share with `shareIn`/`stateIn`. |
+| **Hot Flow** | **Plain English:** A live broadcast (like a radio station or scoreboard) that exists and holds/emits values regardless of whether any collector is listening. Formally, a producer/source that exists independently of any one collector. | Lifetime is owned by a scope or object, so it can leak/burn battery when scoped wrongly. |
+| **Structured concurrency** | **Plain English:** Organising async work into a family tree where child tasks cannot outlive their parent scope, and cancelling the parent cancels all children automatically. Formally, child work is attached to a parent scope; parent waits for children; cancellation/errors propagate by defined rules. | Creating a fresh `Job()` often breaks structure rather than improving it. |
+| **Backpressure** | **Plain English:** What happens when a producer emits items faster than the collector can process them; in Flow, `emit()` simply suspends the producer until the collector catches up. Formally, how downstream demand/capacity regulates upstream production; Flow's default mechanism is **suspending `emit`** so the producer waits until downstream is ready. | `buffer`, `conflate`, and `collectLatest` are explicit semantic changes; each trades suspension for memory, drops, or cancellation. |
+| **Conflation** | **Plain English:** Dropping intermediate updates when the consumer is slow so it always jumps straight to the newest value. Formally, keeping only the latest value while older intermediate values are skipped. | Correct for progress/state; wrong for audit logs, payments, or every-event streams. |
+| **Rendezvous** | **Plain English:** A direct hand-to-hand pass with zero buffer storage—the sender waits until a receiver arrives to take the item. Formally, a zero-capacity channel hand-off where send and receive meet. | Sender suspends until a receiver is ready. |
+| **Cooperative cancellation** | **Plain English:** Cancellation is a polite request flag (`Job.cancel()`), not a kill switch—running code must check the flag or hit a suspending point to actually stop. Formally, cancellation is observed at **cancellable** suspension points or explicit checks such as `ensureActive`. Not every suspension point is cancellable — only those that check the job. | Tight CPU loops and non-cancellable suspending APIs ignore cancellation until they check. |
+| **Dispatcher** | **Plain English:** The traffic controller that decides which thread or thread pool a coroutine runs and resumes on (`Main`, `IO`, `Default`). Formally, a coroutine execution policy that intercepts continuations and decides where they resume. | It is not necessarily a dedicated thread pool. |
+| **Executor** | **Plain English:** Java's classic task runner that accepts `Runnable` callbacks and runs them on threads. Formally, a Java abstraction that accepts `Runnable`s. | Can back a dispatcher via `asCoroutineDispatcher`, but lacks coroutine job semantics. |
+| **Thread pool** | **Plain English:** A pre-created team of OS worker threads that pull tasks from a queue so you don't pay the cost of creating a new thread per task. Formally, a set of OS threads executing queued work. | Coroutines are scheduled onto pools; they are not themselves threads. |
 
 ---
 ## Async history: callbacks, AsyncTask, Loaders, RxJava, coroutines
@@ -221,6 +234,16 @@ private class LoadProfileContinuation(
 | `COROUTINE_SUSPENDED` | Sentinel saying control returned; result will arrive later. |
 | `DispatchedContinuation` | Wrapper that resumes through the dispatcher when needed. |
 | Lightweight creation | Mostly object/context setup, not an OS thread stack. |
+
+> 🌍 **Real-world analogy:** A compiled `suspend` function is like a **video game save-file (`Continuation`) with a checkpoint number (`label`)**. When your character reaches a locked door (`api.fetchUser` waiting on the network), the game saves your inventory (`L$0 = id`) and sets `label = 1` on the save-file, then closes the game so your computer can run other apps (returns `COROUTINE_SUSPENDED` to free the Main thread). When the network key arrives, `resumeWith(user)` reloads that exact save-file, jumps straight to `case 1:` in the `when (label)` switch, puts `user` into your inventory, and plays on to checkpoint 2.
+
+**Step-by-step state machine trace: `loadProfile(UserId("u-42"))` across 2 suspension points**
+
+| Phase / Call | `cont.label` (Entry → Exit) | Spilled Fields on `LoadProfileContinuation` | Return Value to Caller | Thread Activity |
+|---|---|---|---|---|
+| **1. Initial call** `loadProfile("u-42", parentCont)` | `0 → 1` | `L$0 = UserId("u-42")`<br/>`result = null` | `COROUTINE_SUSPENDED` | Main thread starts `fetchUser`, sees it is async, and **returns immediately** to draw the next UI frame. |
+| **2. First resume** `cont.resumeWith(Success(User))` | `1 → 2` | `L$0 = User("u-42")`<br/>`result = User("u-42")` | `COROUTINE_SUSPENDED` | `invokeSuspend` re-enters `loadProfile` at `label == 1`, unpacks `User`, spills it to `L$0`, starts `fetchPosts`, and suspends again. |
+| **3. Second resume** `cont.resumeWith(Success(posts))` | `2 → done` | `L$0 = User("u-42")`<br/>`result = List<Post>` | `Profile(user, posts)` | `invokeSuspend` re-enters at `label == 2`, combines spilled `user` (`L$0`) + `posts` (`result`), and resumes `parentCont` with `Profile`. |
 
 ### 4.1 · Deep trace: one suspend function from call to resume
 
@@ -1381,6 +1404,23 @@ That coroutine collects the cold upstream and writes into a `StateFlowImpl` or `
 `SharingStarted` is a strategy object that observes subscription count and emits commands such as start, stop, and replay expiration.
 `WhileSubscribed(5_000)` delays the stop command so a configuration-change collector gap does not restart upstream.
 
+> 🌍 **Real-world analogy:**
+> - **Cold `Flow`** is an **on-demand espresso machine**: nothing happens until someone walks up and presses `collect()`, and two people pressing `collect()` brew two separate cups.
+> - **`StateFlow`** is a **stadium scoreboard**: it always shows the current score (`value`), late arrivals immediately see the current score upon walking in, and if the score changes twice while you blink (`1 → 2 → 3`), you only see `3` (**conflation**) and identical updates (`3 → 3`) are ignored.
+> - **`SharedFlow`** is a **public-address announcement system with an optional tape recorder (`replay`)**: every listener currently in the room hears every announcement, and `extraBufferCapacity` lets slow listeners catch up without muting fast ones.
+
+**Step-by-step emission trace: `StateFlow` vs `SharedFlow(replay = 0, extraBufferCapacity = 2)` with a slow collector**
+
+| Timeline Event | Producer Action | `MutableStateFlow(initial = S0)` | `MutableSharedFlow(replay = 0, extraBuffer = 2)` | Why It Matters on Android |
+|---|---|---|---|---|
+| **T0: Collector subscribes** | *(Idle)* | Collector immediately receives **`S0`** | Collector waits (nothing replayed because `replay = 0`) | `StateFlow` guarantees a screen always has initial state to render on first frame. |
+| **T1: Emit `S1`** | `emit(S1)` / `.value = S1` | `_state` becomes `S1`; collector starts slow 50 ms render of `S1`. | `S1` delivered to collector; collector starts slow 50 ms processing of `S1`. | Both deliver `S1` when the collector is idle. |
+| **T2 (10 ms): Rapid `S2`, then `S3`** | Producer emits `S2`, then `S3` while collector is still busy on `S1` | `S2` is **overwritten** by `S3` in the single atomic slot. (`S2` is dropped!) | Both `S2` and `S3` are queued in the 2-slot ring buffer `[S2, S3]`. | `StateFlow` conflates intermediate UI states (`loading=true` → `loading=false`); `SharedFlow` preserves buffered events. |
+| **T3 (30 ms): Duplicate `S3`** | Producer emits `S3` again (`S3 == S3`) | **Dropped immediately** (`oldState == newState` check returns true). | Queued/suspends! `SharedFlow` **does not deduplicate** by `equals()`. | Repeated snackbar/haptic triggers work on `SharedFlow` but are swallowed by `StateFlow`. |
+| **T4 (50 ms): Collector finishes `S1`** | *(Idle)* | Collector wakes up and reads only **`S3`** (skipped `S2` and duplicate `S3`). | Collector drains **`S2`**, then **`S3`** in order. | Use `StateFlow` for screen state; use buffered `SharedFlow`/`Channel` when intermediate steps must not vanish. |
+
+> 🔗 **Curiosity Bridge:** Now that you know how cold `Flow`, `StateFlow`, and `SharedFlow` handle emissions and slow collectors, how do you transform, combine, debounce, or switch streams without introducing race conditions? Let's walk through the Flow operator field guide.
+
 ### 6 · ⚠️ Caveats & gotchas
 - Cold flows repeat work per collector.
 - Hot flows never complete by default.
@@ -1997,7 +2037,7 @@ Dispatcher pools can be starved by blocking work that looks harmless in code rev
 
 This is the single most common coroutine pattern on Android. Here is what happens at every layer.
 
-```
+```kotlin
 viewModelScope.launch { repo.load() }
 ```
 
@@ -2121,24 +2161,25 @@ For the broader pattern vocabulary, cross-read [Creational patterns](https://git
 | `SharingStarted` | Strategy | ✅ | `Eagerly`, `Lazily`, `WhileSubscribed` | `stateIn`/`shareIn` delegate start/stop policy to an interchangeable strategy. |
 
 ```mermaid
-classDiagram
-    class CoroutineScope { +CoroutineContext coroutineContext }
-    class CoroutineContext { +get(Key) +plus(Context) }
-    class Job { +cancel() +invokeOnCompletion() }
-    class Continuation { +CoroutineContext context +resumeWith(Result) }
-    class ContinuationInterceptor { +interceptContinuation() }
-    class CoroutineDispatcher { +isDispatchNeeded() +dispatch() }
-    class DispatchedContinuation { -Continuation delegate -CoroutineDispatcher dispatcher +resumeWith() }
-    class Flow { +collect(FlowCollector) }
-    class FlowCollector { +emit(value) }
+flowchart TD
+    CoroutineScope["CoroutineScope<br/>+CoroutineContext coroutineContext"]
+    CoroutineContext["CoroutineContext<br/>+get(Key) +plus(Context)"]
+    Job["Job<br/>+cancel() +invokeOnCompletion()"]
+    Continuation["Continuation<br/>+CoroutineContext context<br/>+resumeWith(Result)"]
+    ContinuationInterceptor["ContinuationInterceptor<br/>+interceptContinuation()"]
+    CoroutineDispatcher["CoroutineDispatcher<br/>+isDispatchNeeded() +dispatch()"]
+    DispatchedContinuation["DispatchedContinuation<br/>-Continuation delegate<br/>-CoroutineDispatcher dispatcher<br/>+resumeWith()"]
+    Flow["Flow<br/>+collect(FlowCollector)"]
+    FlowCollector["FlowCollector<br/>+emit(value)"]
+
     CoroutineScope --> CoroutineContext
     CoroutineContext --> Job
     CoroutineContext --> ContinuationInterceptor
-    ContinuationInterceptor <|-- CoroutineDispatcher
+    CoroutineDispatcher -. "extends" .-> ContinuationInterceptor
     CoroutineDispatcher --> DispatchedContinuation
     DispatchedContinuation --> Continuation
-    Job --> Job : parent/child
-    Flow --> FlowCollector : emits to
+    Job -- "parent/child" --> Job
+    Flow -- "emits to" --> FlowCollector
     Continuation --> CoroutineContext
 ```
 
@@ -2189,5 +2230,8 @@ classDiagram
 - [ ] **Hard rule:** Replace `Dispatchers.Main` in local JVM tests with `Dispatchers.setMain` and reset it after the test.
 - [ ] **Judgement call:** Add `CoroutineName` to long-lived scopes and important launches before debugging production-like traces.
 - [ ] **Hard rule:** Verify performance claims with Perfetto or profiling, not intuition from coroutine syntax.
-**Next:** [04 · Jetpack Compose Internals & State →](04-compose-internals-and-state.md)
+
+---
+
+**Previous:** [02 · Kotlin Standard Library & Everyday APIs ←](02-kotlin-stdlib-and-apis.md) · **Index:** [README](README.md) · **Next:** [04 · Jetpack Compose Internals & State →](04-compose-internals-and-state.md)
 

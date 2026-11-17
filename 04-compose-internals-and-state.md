@@ -11,6 +11,22 @@
 
 ---
 
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Imagine a **live theatre director's prompt book** (the `SlotTable`) vs. **building a physical movie set out of bricks** (the legacy Android `View` system). In the old View system, `LayoutInflater` built heavy physical props (`TextView`, `Button`) once, and whenever the story changed you had to walk onto the stage and manually repaint each prop (`textView.setText(...)`)—if you forgot to wipe a prop when recycling a row, yesterday's paint stayed on screen. In Compose, your `@Composable` functions are **stage directions** read top-to-bottom. As the director reads the script, they jot notes into numbered margins of the prompt book (`SlotTable` slots). When a single line of dialogue (`MutableState`) changes, the director doesn't rebuild the theatre or re-read the whole script—they flip straight to the exact page (`RecomposeScope`) that read that line, check whether the actors' cues (`$changed` bitmask) actually changed, and skip every unchanged scene in $O(1)$ time.
+
+### Compass: How to read this chapter if you're new
+
+| Concept | Plain-English Role | The #1 Question It Answers |
+|---|---|---|
+| **Compose Compiler Plugin** | Rewrites `@Composable` functions to accept a hidden `Composer` cursor and `$changed` bitmask. | *"How does a plain Kotlin function know whether it can skip running its body?"* |
+| **`SlotTable` (Gap Buffer)** | Two flat arrays (`groups` + `slots`) with a sliding empty gap that stores `remember`ed values by call position. | *"Why does inserting an item at the top of a list without `key()` attach the wrong state to every row below it?"* |
+| **Snapshot System (MVCC)** | Versioned state records (`StateRecord`) that track which `RecomposeScope` read which variable. | *"How can a background thread update state safely while the UI thread is mid-frame?"* |
+| **Side Effects (`LaunchedEffect`, etc.)** | Lifecycle-bound escape hatches that run *after* composition commits. | *"Why must I never fire a network call or analytics event directly inside a `@Composable` body?"* |
+| **Three Phases (`Composition → Layout → Drawing`)** | The per-frame pipeline where reading state later skips earlier work. | *"Why does `Modifier.offset { }` run at 120 Hz without recomposing a single widget?"* |
+
+---
+
 ## Precise definitions
 
 Compose vocabulary is routinely used loosely, and the loose usage is the source of the bugs.
@@ -18,19 +34,19 @@ These are the distinctions that matter in review and in interviews.
 
 | Term | Precise meaning | Not the same as |
 |---|---|---|
-| **Composition** | The runtime's persistent, tree-shaped record of *which* composables ran, in what nesting, plus every value they remembered. Physically it is a `SlotTable`. | The act of running composables — that is *composing*. |
-| **Initial composition** | The first execution that populates the `SlotTable` for a subtree. | Recomposition, which only *updates* an existing `SlotTable`. |
-| **Recomposition** | Re-executing a subset of composable bodies to update an existing Composition. Costs CPU. | Redrawing. A recomposition may produce zero layout or draw work. |
-| **Invalidation** | *Marking* a `RecomposeScope` dirty because state it read changed. Nearly free, happens at write time, synchronously. | Recomposition, which happens later, batched, on the next frame. Many invalidations can collapse into one recomposition — or into none if the scope left the Composition. |
-| **Composition (phase)** | Deciding **what** UI exists: runs your `@Composable` bodies, emits/updates `LayoutNode`s. | Layout. Emitting a node is not measuring it. |
-| **Layout (phase)** | Deciding **where**: one measure + place pass over the node tree. | Composition. `Modifier.offset { }` changes layout without recomposing. |
-| **Drawing (phase)** | Deciding **how it renders**: recording draw commands into a canvas / render node. | Layout. `graphicsLayer { alpha = … }` changes drawing without re-measuring. |
-| **Stable** | A compiler/runtime *contract*: the type may be mutable, but **if a public property changes, the Compose runtime will be notified**, and `equals()` is a trustworthy change signal. `MutableState` is the canonical stable-but-mutable type. | Immutable. Stable does **not** mean unchanging. |
-| **Immutable** | The stronger contract: no public property can *ever* change after construction and all methods are referentially transparent. Implies stable. | Stable. Every immutable type is stable; most stable types are not immutable. |
-| **Skippable** | The compiler generated a parameter comparison, so the runtime *may* skip the body when arguments compare equal. | Restartable. |
-| **Restartable** | The function has its own `RecomposeScope`, so recomposition can *start* at it rather than at its parent. | Skippable. A function can be one, both, or neither. |
-| **Positional memoization** | `remember` is keyed by **where the call is in the tree**, not by variable name or by the data. Two calls at two call sites are two independent memories; the same call site reached with different data reuses the same memory. | Caching by value. This is why `key()` exists. |
-| **Snapshot** | An isolated, internally consistent view of all snapshot state, identified by an integer id. Reads see one coherent version even while other threads write. | A copy of your data. Nothing is deep-copied; only changed `StateRecord`s are allocated. |
+| **Composition** | **Plain English:** The runtime's saved memory of your UI tree and every `remember`ed value inside it. Formally, the runtime's persistent, tree-shaped record of *which* composables ran, in what nesting, plus every value they remembered. Physically it is a `SlotTable`. | The act of running composables — that is *composing*. |
+| **Initial composition** | **Plain English:** The very first pass that builds the `SlotTable` from scratch for a screen or subtree. Formally, the first execution that populates the `SlotTable` for a subtree. | Recomposition, which only *updates* an existing `SlotTable`. |
+| **Recomposition** | **Plain English:** Re-running only the `@Composable` functions whose state inputs changed so the `SlotTable` stays up to date. Formally, re-executing a subset of composable bodies to update an existing Composition. Costs CPU. | Redrawing. A recomposition may produce zero layout or draw work. |
+| **Invalidation** | **Plain English:** Raising a cheap flag on a composable scope the instant a state value it read is written. Formally, *marking* a `RecomposeScope` dirty because state it read changed. Nearly free, happens at write time, synchronously. | Recomposition, which happens later, batched, on the next frame. Many invalidations can collapse into one recomposition — or into none if the scope left the Composition. |
+| **Composition (phase)** | **Plain English:** Step 1 of a frame—running `@Composable` functions to decide *what* UI nodes exist. Formally, deciding **what** UI exists: runs your `@Composable` bodies, emits/updates `LayoutNode`s. | Layout. Emitting a node is not measuring it. |
+| **Layout (phase)** | **Plain English:** Step 2 of a frame—measuring every node's width/height and placing it at `(x, y)`. Formally, deciding **where**: one measure + place pass over the node tree. | Composition. `Modifier.offset { }` changes layout without recomposing. |
+| **Drawing (phase)** | **Plain English:** Step 3 of a frame—issuing canvas drawing commands (`drawRect`, `drawText`) to render pixels. Formally, deciding **how it renders**: recording draw commands into a canvas / render node. | Layout. `graphicsLayer { alpha = … }` changes drawing without re-measuring. |
+| **Stable** | **Plain English:** A promise that Compose will be notified if the object ever changes, and that `equals()` can be trusted to decide whether to skip. Formally, a compiler/runtime *contract*: the type may be mutable, but **if a public property changes, the Compose runtime will be notified**, and `equals()` is a trustworthy change signal. `MutableState` is the canonical stable-but-mutable type. | Immutable. Stable does **not** mean unchanging. |
+| **Immutable** | **Plain English:** A rock-solid guarantee that nothing inside the object can ever change after it is constructed. Formally, the stronger contract: no public property can *ever* change after construction and all methods are referentially transparent. Implies stable. | Stable. Every immutable type is stable; most stable types are not immutable. |
+| **Skippable** | **Plain English:** A composable the runtime is allowed to bypass completely when its inputs haven't changed. Formally, the compiler generated a parameter comparison, so the runtime *may* skip the body when arguments compare equal. | Restartable. |
+| **Restartable** | **Plain English:** A composable that acts as a checkpoint where recomposition can begin directly without re-running its parent. Formally, the function has its own `RecomposeScope`, so recomposition can *start* at it rather than at its parent. | Skippable. A function can be one, both, or neither. |
+| **Positional memoization** | **Plain English:** Remembering values based on *which line and loop index* called `remember`, rather than by variable name. Formally, `remember` is keyed by **where the call is in the tree**, not by variable name or by the data. Two calls at two call sites are two independent memories; the same call site reached with different data reuses the same memory. | Caching by value. This is why `key()` exists. |
+| **Snapshot** | **Plain English:** A freeze-frame view of all Compose state variables so one thread never sees half-updated data from another thread. Formally, an isolated, internally consistent view of all snapshot state, identified by an integer id. Reads see one coherent version even while other threads write. | A copy of your data. Nothing is deep-copied; only changed `StateRecord`s are allocated. |
 
 ---
 
@@ -253,6 +269,18 @@ for tiny wrappers that always delegate, wrong for anything that reads state), an
 letting the compiler omit group bookkeeping — this is why `MaterialTheme.colorScheme` is nearly
 free to read.
 
+> 🌍 **Real-world analogy:** Think of `$changed` and `$dirty` as an **airport security pre-check stamp**. If the caller already knows a parameter is a compile-time constant (`"Submit"`), it stamps `01` (*"Pre-checked: definitely unchanged"*) on the boarding pass so the callee doesn't even open the bag (`$composer.changed(x)` is skipped). If the caller isn't sure (`00`), the callee opens the bag, compares the item against the locker (`SlotTable` slot), and updates the stamp (`01` unchanged or `10` changed) before deciding whether to run the scene or jump straight to the exit (`skipToGroupEnd()`).
+
+#### Step-by-Step Dry Run: `$changed` & `$dirty` Bitmask Evaluation Across 3 Frames
+
+Suppose `Greeting(name = userName, onClick = stableClick)` is called across three frames:
+
+| Frame & Scenario | Caller passes `$changed` | `$composer.changed(name)` Slot Check | Resulting `$dirty` Bitmask | Branch Taken (`skipping` check) | Runtime Cost |
+|---|---|---|---|---|---|
+| **Frame 1: Initial composition** (`userName = "Ada"`) | `0b0000` (unknown) | Writes `"Ada"` to empty slot #0 → returns `true` (changed) | `0b0100` (param 1 marked changed) | `!$composer.skipping` is `true` → **Executes body**, emits `Text("Ada")` | Allocates group + slots in `SlotTable` |
+| **Frame 2: Parent recomposes, same `"Ada"`** | `0b0000` (unknown) | Compares `"Ada" == "Ada"` in slot #0 → returns `false` (equal) | `0b0010` (all params proven equal) | `$dirty == 0b0010 && $composer.skipping` → Calls **`skipToGroupEnd()`** | **$O(1)$ cursor jump**; zero child execution |
+| **Frame 3: Parent recomposes, new `"Grace"`** | `0b0000` (unknown) | Compares `"Grace" == "Ada"` in slot #0 → overwrites slot with `"Grace"`, returns `true` | `0b0100` (param 1 changed) | `$dirty != 0b0010` → **Executes body**, updates `Text("Grace")` | Re-runs `Greeting` body only |
+
 ### 5 · Example
 The bitmask is why *how you pass a lambda* changes measured performance:
 
@@ -411,6 +439,18 @@ O(m) once per recomposition, not per item — and anchors keep every moved group
 `RecomposeScope`s valid. In lazy layouts the same mechanism is reached through
 `items(key = { it.id })`; omitting it falls back to index identity and reproduces the bug above.
 
+> 🌍 **Real-world analogy:** A gap buffer is like a **train with three empty flatcars coupled together right where the loading crane is standing**. As long as you load or unload cargo right under the crane (the current composition cursor), it takes zero effort. If a new shipment suddenly needs to be inserted near the front of the train (`key("N")` inserted at index 1), the crew shifts the intervening cars once (`System.arraycopy`) so the empty flatcars sit at index 1, drops the new container in, and every existing container keeps its original shipping label (`Anchor`).
+
+#### Step-by-Step State Trace: `SlotTable` Gap Buffer During Initial Composition vs. Keyed Insert
+
+| Step | Event | Cursor `currentGroup` | `groups` Array (Keys & Sizes) | `slots` Array (`gapStart..gapEnd` = `_`) | `Anchor` for Item `"C"` |
+|---|---|---|---|---|---|
+| **1. Initial Composition** | Compose `["A", "B", "C"]` (`C` is expanded) | `3` (end of list) | `[g("A"), g("B"), g("C"), _, _]` | `[false, false, true, _, _]` (`gapStart = 3, gapLen = 2`) | Points to index `2` (`slots[2] = true`) |
+| **2. Recompose (`["A", "N", "B", "C"]`) — Step A** | Visit index 0: key `"A"` matches `groups[0]` | `1` | `[g("A"), g("B"), g("C"), _, _]` | `[false, false, true, _, _]` (gap unchanged) | Points to index `2` |
+| **3. Recompose — Step B (Gap Shift)** | Visit index 1: key `"N"` ≠ `groups[1]` (`"B"`). Runtime moves gap to index 1 via `arraycopy` | `1` | `[g("A"), _, _, g("B"), g("C")]` | `[false, _, _, false, true]` (`gapStart = 1, gapLen = 2`) | Updated to index `4` (`gapStart + gapLen`) |
+| **4. Recompose — Step C (Insert `"N"`)** | Write new group `g("N")` into the first gap slot | `2` | `[g("A"), g("N"), _, g("B"), g("C")]` | `[false, false, _, false, true]` (`gapStart = 2, gapLen = 1`) | Still points to index `4` (`slots[4] = true`) |
+| **5. Recompose — Step D (`"B"` and `"C"`)** | Visit indices 2 & 3: keys `"B"` and `"C"` match shifted groups; parameters equal → skip! | `4` (done) | `[g("A"), g("N"), _, g("B"), g("C")]` | `[false, false, _, false, true]` | `"C"` retains `true` (expanded!) without losing state |
+
 ### 5 · Example
 ```kotlin
 data class Message(val id: String, val author: String, val body: String)
@@ -534,19 +574,15 @@ same frame gives you the new value from the snapshot, but the UI has not been up
 flowchart TD
   W["state.value = x<br/>(any thread)"] --> P{"policy says<br/>equivalent?"}
   P -- yes --> STOP["no-op"]
-  P -- no --> R["new StateRecord in current snapshot"]
-  R --> A["snapshot apply / global advance"]
-  A --> O["apply observer:<br/>changed state objects"]
-  O --> I["invalidate RecomposeScopes<br/>that read them"]
-  I --> C["Recomposer.awaitWorkAvailable()"]
-  C --> F["withFrameNanos on Choreographer"]
+  P -- no --> R["new StateRecord in snapshot<br/>+ snapshot apply"]
+  R --> O["apply observer:<br/>invalidate reader RecomposeScopes"]
+  O --> F["Recomposer awaits<br/>withFrameNanos on Choreographer"]
   F --> D{"scope still<br/>in composition?"}
   D -- no --> DROP["discard"]
   D -- yes --> E["run updateScope lambda"]
   E --> S{"params equal &&<br/>composer.skipping?"}
   S -- yes --> K["skipToGroupEnd()"]
-  S -- no --> B["execute body, emit changes"]
-  B --> AP["applyChanges → LayoutNode tree"]
+  S -- no --> B["execute body + applyChanges<br/>to LayoutNode tree"]
 ```
 
 * On Android the `MonotonicFrameClock` is backed by `Choreographer`, so composition happens in
@@ -1137,7 +1173,7 @@ fun ReplyEditor(threadId: String, onAutoSave: (DraftReply) -> Unit) {
 ### 10 · 🔍 How to observe it
 Prove saved-state behaviour without waiting for a real low-memory kill:
 
-```
+```bash
 adb shell am kill <package>                                  # process death, saved state kept
 adb shell settings put global always_finish_activities 1     # activity recreation on every leave
 ```
@@ -1510,7 +1546,7 @@ Composition and emits nothing, letting the compiler skip group bookkeeping entir
 **`stabilityConfigurationFile`** is the escape valve for types you do not own. It is a text file
 of fully-qualified names (wildcards allowed) that the compiler will treat as stable:
 
-```
+```text
 # stability_config.conf
 kotlin.collections.*
 java.time.LocalDate
@@ -1623,7 +1659,7 @@ composeCompiler {
 
 Then grep the output for the functions on your hot path:
 
-```
+```powershell
 Get-Content build\compose_compiler\app_release-composables.txt | Select-String "unstable"
 ```
 
@@ -2373,4 +2409,4 @@ Compose's runtime is unusually pattern-dense, but several of the popular labels 
 
 ---
 
-**Next:** [05 · Compose UI, Performance & Adaptive Design →](05-compose-ui-performance-and-adaptive.md)
+**Previous:** [← 03 · Coroutines & Flow](03-coroutines-and-flow.md) · **Index:** [README](README.md) · **Next:** [05 · Compose UI, Performance & Adaptive Design →](05-compose-ui-performance-and-adaptive.md)

@@ -7,6 +7,20 @@
 
 ---
 
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Think of an Android screen as a **theatre stage production**:
+> - **The `Activity` / `Fragment` / Composable** is the **cardboard stage set**. Every time the user rotates the phone or switches to dark mode, the stage crew tears the set down and builds a brand-new one matching the new dimensions (`Configuration`).
+> - **The `ViewModel`** is the **stage manager standing in the wings** (inside the same theatre building — your Linux process). While the stage crew swaps the cardboard set during a rotation, the stage manager stays standing right there holding the script and live props (`StateFlow`, coroutines).
+> - **Process death (`SIGKILL`)** is the **entire theatre building closing overnight** when the city needs electricity elsewhere. The stage manager (`ViewModel`) goes home too — your process heap is wiped.
+> - **`SavedStateHandle` / `rememberSaveable`** is a **laminated cue card** locked in City Hall (`system_server`) across the street. It only fits a few lines of notes (the current scene number, search query, or selected item ID), not the whole prop warehouse — so when a new theatre crew opens the next morning, they read the cue card and fetch the heavy props from the **warehouse on disk (`Room` / `DataStore`)**.
+
+| What the user does | What Android destroys | What survives automatically | What you must use to keep state |
+|---|---|---|---|
+| **Rotates phone / toggles dark mode / resizes window** | `Activity`, `Fragment` views, non-saveable `remember` state | `ViewModel` (in-memory handoff), `SavedStateHandle`, Disk (`Room`/`DataStore`) | `ViewModel` for live screen state & coroutines; `rememberSaveable` for tiny UI widget state |
+| **Leaves app in background → OS kills process for RAM → returns from Recents** | **Entire Linux process heap** (every `ViewModel`, singleton, and coroutine) | `Bundle` stored in `system_server` (`SavedStateHandle` / `rememberSaveable`) + Disk (`Room`/`DataStore`) | `SavedStateHandle` for small reconstruction keys (IDs, query, tab); `Room`/`DataStore` for drafts and user data |
+| **Swipes app away from Recents or calls `finish()`** *(Note: on Android 12+, Back at the root launcher activity moves the task to background rather than finishing it)* | Process heap **and** the task's saved `Bundle` | Disk (`Room`/`DataStore`) and Server | `Room` / `DataStore` / Server (anything not persisted is gone for good) |
+
 ```mermaid
 flowchart LR
 VM[ViewModel] -->|config change: yes| NewUI[Recreated UI]
@@ -64,6 +78,20 @@ Three deliberate trade-offs:
 - **Where events come from.** `ComponentActivity` uses `Activity.registerActivityLifecycleCallbacks` on API 29+, and injects a headless `ReportFragment` on older releases to observe the real Activity callbacks.
 - **`Fragment` has two owners.** `Fragment` itself is a `LifecycleOwner` spanning `onAttach`→`onDetach`. `getViewLifecycleOwner()` returns a *separate* registry created in `onCreateView` and driven to `DESTROYED` in `onDestroyView`. A back-stacked Fragment therefore sits at `CREATED` on one owner and `DESTROYED` on the other, simultaneously.
 - **`ProcessLifecycleOwner`** is a singleton registry fed by `ActivityLifecycleCallbacks` across the whole process. It counts started and resumed Activities and applies a **700 ms** delay before dispatching `ON_PAUSE`/`ON_STOP`, so an Activity→Activity handoff or a rotation does not momentarily look like "the user left the app". It never dispatches `ON_DESTROY`.
+
+> 🌍 **Real-world analogy:** `LifecycleRegistry` works like an **airlock elevator with a catch-up escalator**. Every passenger (`LifecycleObserver`) must pass through every floor in order (`INITIALIZED` → `CREATED` → `STARTED` → `RESUMED`). If the cabin is already at floor 4 (`RESUMED`) when a late passenger steps in, the registry doesn't teleport them to floor 4 — it walks them up floor by floor (`ON_CREATE` → `ON_START` → `ON_RESUME`) so their initialization hooks always run in the exact same sequence. When descending, passengers exit in reverse order (`ON_PAUSE` → `ON_STOP` → `ON_DESTROY`).
+
+#### Step-by-Step Dry Run: Late Observer Catch-Up & Teardown in `LifecycleRegistry`
+
+Suppose `OrdersFragment`'s view lifecycle is already at `RESUMED`, and code registers a `ConnectivityBanner` observer late (for example, after an async feature-flag check completes):
+
+| Step | Trigger / Action | `registry.state` | `observer.state` | Event Dispatched to Observer | Why this invariant holds |
+|---|---|---|---|---|---|
+| **0** | `addObserver(banner)` called while screen is visible | `RESUMED` | `INITIALIZED` (initial state assigned on entry) | *(none yet)* | Every new observer starts at `INITIALIZED` (unless registry is already `DESTROYED`). |
+| **1** | Catch-up loop iteration 1 (`Event.upFrom(INITIALIZED)`) | `RESUMED` | `INITIALIZED` → `CREATED` | `ON_CREATE` | `observer.state < targetState`, so registry replays `ON_CREATE`. |
+| **2** | Catch-up loop iteration 2 (`Event.upFrom(CREATED)`) | `RESUMED` | `CREATED` → `STARTED` | `ON_START` (`banner` registers network callback) | Observer reaches `STARTED` and acquires its active resource. |
+| **3** | Catch-up loop iteration 3 (`Event.upFrom(STARTED)`) | `RESUMED` | `STARTED` → `RESUMED` | `ON_RESUME` | `observer.state == registry.state`; `sync()` converges and exits. |
+| **4** | User navigates to detail screen (`Fragment` pushed to back stack) | `RESUMED` → `DESTROYED` (for `viewLifecycleOwner`) | `RESUMED` → `STARTED` → `CREATED` → `DESTROYED` | `ON_PAUSE`, then `ON_STOP` (`banner` unregisters callback), then `ON_DESTROY` | Downward pass walks backward (`Event.downFrom`) step by step; `Fragment` instance stays `CREATED`, but `viewLifecycleOwner` reaches `DESTROYED`. |
 
 ### 5 · Example
 ```kotlin
@@ -665,6 +693,20 @@ Before `SavedStateHandle` (lifecycle 2.2, 2019) the state you had to preserve wa
 | Room / DataStore / files | ✅ | ✅ | ✅ | Durable user and business data |
 | Server | ✅ | ✅ | ✅ (and across devices) | The source of truth |
 
+> 🌍 **Real-world analogy:** Comparing `ViewModel` and `SavedStateHandle` is like comparing **your open laptop RAM** to **a sticky note stuck to the monitor**. Closing and reopening a browser window (`Activity` rotation) leaves your laptop RAM (`ViewModelStore`) untouched. Pulling the laptop's battery (`SIGKILL` process death) wipes RAM instantly, but when the laptop boots back up, the sticky note (`SavedStateHandle` restored from `system_server`'s `Bundle`) tells you which document ID and search query to reopen from the hard drive (`Room`).
+
+#### Step-by-Step Dry Run: Rotation vs. Process Death vs. Back Press
+
+Trace a `SearchViewModel` holding both an in-memory `resultsCache: List<Hit>` (ViewModel field) and `savedState["query"] = "compose"` (`SavedStateHandle`):
+
+| Step | Event | `Activity` Instance | `ViewModelStore` (in-process heap) | `SavedStateHandle["query"]` | `system_server` Task `Bundle` | User-Visible Outcome |
+|---|---|---|---|---|---|---|
+| **1. Initial input** | User types `"compose"`; search completes | `Activity@101` (`RESUMED`) | `Store@A` holds `SearchVM@501` (`resultsCache` = 20 hits) | `"compose"` (in-memory map) | Empty (not yet saved) | 20 results shown on screen |
+| **2a. Device rotates** | `onStop` → `onSaveInstanceState` → `onDestroy` (`isChangingConfigurations = true`) → `onCreate` | `Activity@101` destroyed; `Activity@202` created | **Retained!** `Store@A` handed directly to `Activity@202` via `NonConfigurationInstances`; `onCleared()` **not** called | `"compose"` (same `SearchVM@501` instance) | Serialized `Bundle` (`query="compose"`) recorded | Instant render from `SearchVM@501.resultsCache` with zero network/DB re-query |
+| **2b. Background + LMKD Kill** | User presses Home (`onStop` + `performSave`), then OS sends `SIGKILL` (`adb shell am kill`) | Process `PID 4100` killed without `onDestroy` | **Destroyed!** `Store@A` and `SearchVM@501` vanish with the process heap | Gone from app RAM, but preserved in `system_server` | Holds parcelled `Bundle` (`query="compose"`) in `ActivityRecord` | App is in background; user is in another app |
+| **2c. Return from Recents after kill** | User selects app in Recents; Zygote forks `PID 5200`; `onCreate(savedInstanceState)` | Fresh `Activity@303` in new process `PID 5200` | Fresh `Store@B` creates new `SearchVM@602` | `performRestore` + `createSavedStateHandle()` pre-populates `"compose"` before constructor body | Handed back to `PID 5200` over Binder | `SearchVM@602` reads `"compose"` immediately and re-queries `repository.search("compose")` |
+| **2d. Explicit `finish()` or swipe-away from Recents** *(on Android 12+, system Back at the root launcher activity only moves the task to background)* | `finish()` → `onDestroy` (`isChangingConfigurations = false`) | `Activity@303` destroyed | `Store@B.clear()` runs → `viewModelScope` cancelled → `onCleared()` runs | Cleared with `SearchVM@602` | Task record removed from `system_server` | Next launcher tap is a clean cold start (`query = ""`) |
+
 ### 5 · Example
 ```kotlin
 class SearchViewModel(
@@ -806,7 +848,7 @@ In 2017 the standard "observable value" for Android was a hand-rolled listener l
 - `observeForever(observer)` uses an `AlwaysActiveObserver` that is always active and **never** self-removes. Every `observeForever` needs a matching `removeObserver`.
 - `setValue(v)` asserts the main thread, does `mVersion++`, then `dispatchingValue(null)` which walks the observer map and calls `considerNotify` on each. The `mDispatchInvalidated` flag restarts the walk if an observer changes the value re-entrantly, so the last write wins and no observer sees a stale value.
 - `postValue(v)` is the interesting one:
-  ```
+  ```java
   synchronized (mDataLock) { postTask = (mPendingData == NOT_SET); mPendingData = v; }
   if (!postTask) return;                       // a Runnable is already queued
   ArchTaskExecutor.postToMainThread(mPostValueRunnable);
@@ -1815,4 +1857,6 @@ Saved state is marshalled into a `Bundle` and sent through Binder to `system_ser
 - [ ] 🟠 Build synthetic back stacks with `TaskStackBuilder` for notification and deep-link entry points so Up has somewhere to go.
 - [ ] 🟠 Log the identity hash of the `ViewModelStore` and the owner in debug builds; the "which owner am I actually attached to" question is otherwise guesswork.
 
-**Next:** [08 · The Classic View System & RecyclerView →](08-view-system-and-recyclerview.md)
+---
+
+**Previous:** [← 06 · App Components, Manifest & Resources](06-app-components-manifest-resources.md) · **Index:** [README](README.md) · **Next:** [08 · The Classic View System & RecyclerView →](08-view-system-and-recyclerview.md)

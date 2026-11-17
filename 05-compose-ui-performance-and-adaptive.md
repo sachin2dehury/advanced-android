@@ -33,6 +33,26 @@ Compose UI, why is it dropping frames, and why does it look wrong on a foldable?
 
 ---
 
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Think of a Compose frame as a **three-station restaurant kitchen** that has exactly **8.3 milliseconds** (at 120 Hz) to plate a dish:
+> 1. **Station 1 — The Menu Planner (`Composition`):** Decides *what* dishes are on the ticket (`LayoutNode` tree).
+> 2. **Station 2 — The Expediter (`Layout` — Measure & Place):** Decides *how big* each plate is and *where* it sits on the tray (`(x, y)` coordinates).
+> 3. **Station 3 — The Garnish & Heat Lamp (`Drawing` & `RenderNode`):** Paints the sauce and slides the finished tray to the runner (`RenderThread` → GPU).
+>
+> The #1 beginner mistake in Compose performance is **sending a ticket all the way back to Station 1 (`Composition`) just to slide a plate two inches to the left**. When you read a changing scroll offset inside a `@Composable` function body, the Menu Planner rewrites the ticket, the Expediter re-measures the plates, and the Garnish station repaints from scratch on every single pixel of scroll. When you move that state read into a lambda (`Modifier.offset { }` or `Modifier.graphicsLayer { }`), only Station 2 or Station 3 wakes up—and Station 1 sleeps through the entire scroll gesture.
+
+### Compass: How to read this chapter if you're new
+
+| Topic Area | Plain-English Goal | Where to Jump First |
+|---|---|---|
+| **The 3-Phase Pipeline** | Stop recomposing when you only meant to move or fade a node. | [Deferred reads & the phase model](#deferred-reads--the-phase-model) |
+| **Compiler & Skipping Diagnostics** | Read compiler reports + Layout Inspector to prove *why* a node recomposed. | [Diagnosing recomposition](#diagnosing-recomposition) |
+| **Lazy Lists & Rendering** | Keep `LazyColumn` smooth with stable `key`s, `contentType`, and zero draw allocations. | [Lazy layouts](#lazy-layouts) · [The rendering path](#the-rendering-path) |
+| **Android 16 (`targetSdk` 36) Contracts** | Handle mandatory edge-to-edge insets, predictive back, and adaptive window size classes. | [Edge-to-edge](#edge-to-edge-mandatory-at-targetsdk-36) · [Predictive back](#predictive-back-mandatory-at-targetsdk-36) · [Adaptive & large screens](#adaptive--large-screens) |
+
+---
+
 ## Precise definitions
 
 Most Compose performance arguments are people using the same word for different things. These are
@@ -40,17 +60,17 @@ the distinctions that decide whether your fix is aimed at the right phase.
 
 | Term | Precise meaning | What it is **not** |
 |---|---|---|
-| **Frame deadline** | The wall-clock budget per frame at the display's refresh rate: 16.6 ms @ 60 Hz, 11.1 ms @ 90 Hz, 8.3 ms @ 120 Hz. Includes UI thread *and* RenderThread work for that frame. | Not "how long `onDraw` took". A frame can miss the deadline with a 2 ms UI thread and a 30 ms GPU queue. |
-| **Dropped frame** | A frame that was not presented at its scheduled vsync because the pipeline was not finished. The previous frame is shown again. | Not automatically visible. A single dropped frame during a static screen is invisible. |
-| **Jank** | *User-perceptible* cadence disruption caused by dropped frames during motion. Perception needs motion plus enough consecutive/near misses. | Not a synonym for "dropped frame". Not a synonym for "slow". |
-| **Frozen frame** | A frame that took **≥ ~700 ms** (Play Console / Android vitals threshold). The UI is visibly stuck. | Not an ANR. ANR is a *watchdog* verdict (5 s input dispatch); a frozen frame does not imply the main thread was unresponsive to input dispatch. |
-| **Recomposition** | Re-running a `@Composable` function body for an invalidated `RecomposeScope` and writing the diff into the slot table. Produces a new/updated **node tree**. | Not redrawing. A recomposition that changes nothing measurable may not cause layout or draw at all. |
-| **Relayout** | Re-running measure and/or placement for a `LayoutNode` subtree. Triggered by `invalidateMeasurement()` / `invalidatePlacement()` — including from a deferred read in a `Modifier.offset { }` lambda with **no** recomposition. | Not caused only by recomposition. |
-| **Redraw** | Re-recording a `LayoutNode`'s draw commands into its `RenderNode` display list, then re-rendering. Triggered by `invalidateDraw()`, `drawWithCache` invalidation, or a `graphicsLayer` lambda read. | Not the same as the GPU re-rasterising. `RenderNode` property changes (alpha, translation, scale) re-render **without** re-recording. |
-| **Stable (Compose)** | The compiler can prove that `equals` is consistent with observable change, so `$composer.changed()` is a valid skip test. Marked by `@Stable`/`@Immutable`, inferred for primitives, `String`, function types, and all-stable data classes. | Not "immutable". `MutableState` is *stable* and very much mutable — it just notifies. |
-| **Immutable** | No public property can change after construction, ever. `@Immutable` is a stronger promise than `@Stable`. | Not "declared with `val`". `val list: List<T>` may be backed by a `MutableList`. |
-| **Skippable** | A composable whose parameters are all stable, so the runtime may skip the call entirely when no parameter changed. | Not the same as restartable. All `@Composable` functions returning `Unit` with no inline restriction are *restartable*; only some are *skippable*. |
-| **Deferred read** | Reading snapshot state inside a lambda that the runtime invokes during layout or draw, so the read is recorded against *that* phase's observer instead of the composition observer. | Not laziness for its own sake — it moves the invalidation target, it does not remove work. |
+| **Frame deadline** | **Plain English:** The strict countdown timer (8.3 ms at 120 Hz, 16.6 ms at 60 Hz) before the screen refreshes. Formally, the wall-clock budget per frame at the display's refresh rate: 16.6 ms @ 60 Hz, 11.1 ms @ 90 Hz, 8.3 ms @ 120 Hz. Includes UI thread *and* RenderThread work for that frame. | Not "how long `onDraw` took". A frame can miss the deadline with a 2 ms UI thread and a 30 ms GPU queue. |
+| **Dropped frame** | **Plain English:** A frame that missed the vsync bus, forcing the display to repeat the previous frame for one cycle. Formally, a frame that was not presented at its scheduled vsync because the pipeline was not finished. The previous frame is shown again. | Not automatically visible. A single dropped frame during a static screen is invisible. |
+| **Jank** | **Plain English:** A visible stutter or hitch the user actually notices during scrolling or animation. Formally, *user-perceptible* cadence disruption caused by dropped frames during motion. Perception needs motion plus enough consecutive/near misses. | Not a synonym for "dropped frame". Not a synonym for "slow". |
+| **Frozen frame** | **Plain English:** A catastrophic pause where the UI freezes for at least 700 ms. Formally, a frame that took **≥ ~700 ms** (Play Console / Android vitals threshold). The UI is visibly stuck. | Not an ANR. ANR is a *watchdog* verdict (5 s input dispatch); a frozen frame does not imply the main thread was unresponsive to input dispatch. |
+| **Recomposition** | **Plain English:** Re-running a `@Composable` function to update the `SlotTable` and node tree when state it read changes. Formally, re-running a `@Composable` function body for an invalidated `RecomposeScope` and writing the diff into the slot table. Produces a new/updated **node tree**. | Not redrawing. A recomposition that changes nothing measurable may not cause layout or draw at all. |
+| **Relayout** | **Plain English:** Re-measuring sizes or re-calculating `(x, y)` positions of nodes without re-running `@Composable` functions. Formally, re-running measure and/or placement for a `LayoutNode` subtree. Triggered by `invalidateMeasurement()` / `invalidatePlacement()` — including from a deferred read in a `Modifier.offset { }` lambda with **no** recomposition. | Not caused only by recomposition. |
+| **Redraw** | **Plain English:** Re-recording canvas drawing commands when visual appearance changes without changing size or position. Formally, re-recording a `LayoutNode`'s draw commands into its `RenderNode` display list, then re-rendering. Triggered by `invalidateDraw()`, `drawWithCache` invalidation, or a `graphicsLayer` lambda read. | Not the same as the GPU re-rasterising. `RenderNode` property changes (alpha, translation, scale) re-render **without** re-recording. |
+| **Stable (Compose)** | **Plain English:** A type whose changes Compose can track and whose `equals()` check is guaranteed trustworthy for skipping. Formally, the compiler can prove that `equals` is consistent with observable change, so `$composer.changed()` is a valid skip test. Marked by `@Stable`/`@Immutable`, inferred for primitives, `String`, function types, and all-stable data classes. | Not "immutable". `MutableState` is *stable* and very much mutable — it just notifies. |
+| **Immutable** | **Plain English:** An object whose public properties can never change after construction. Formally, no public property can change after construction, ever. `@Immutable` is a stronger promise than `@Stable`. | Not "declared with `val`". `val list: List<T>` may be backed by a `MutableList`. |
+| **Skippable** | **Plain English:** A composable the runtime can skip calling when its inputs match the previous pass. Formally, a composable whose parameters are all stable, so the runtime may skip the call entirely when no parameter changed. | Not the same as restartable. All `@Composable` functions returning `Unit` with no inline restriction are *restartable*; only some are *skippable*. |
+| **Deferred read** | **Plain English:** Delaying a state `.value` read until a layout or draw lambda so Compose skips earlier phases. Formally, reading snapshot state inside a lambda that the runtime invokes during layout or draw, so the read is recorded against *that* phase's observer instead of the composition observer. | Not laziness for its own sake — it moves the invalidation target, it does not remove work. |
 
 > 🟢 Rule of thumb: name the *phase* before proposing a fix. "The list janks" is not a diagnosis;
 > "placement re-runs 60×/s because the header reads `scrollState.value` in composition" is.
@@ -747,6 +767,20 @@ Phases still run in order within a frame — you cannot read layout results duri
 is why `onGloballyPositioned`/`onSizeChanged` deliver results *after* the fact and writing state from
 them can cause an extra frame.
 
+> 🌍 **Real-world analogy:** Think of `SnapshotStateObserver` as **four separate clipboard sign-in sheets**—one hung at the door of the Menu Planner (`Composition`), one at the Measuring Table (`Layout — measure`), one at the Plating Counter (`Layout — placement`), and one at the Heat Lamp (`Draw / RenderNode`). Whichever room is currently active when your code opens `scrollState.value` is the room where your name gets written down. Next frame, when `scrollState.value` changes, the kitchen manager only pages the room whose clipboard has your name on it.
+
+#### Step-by-Step Phase Trace: `Composition → Layout → Drawing` State-Read Matrix
+
+Suppose `scrollY` (`MutableIntState`) ticks from `100` to `104` during a 120 Hz fling. Here is the exact runtime trace depending on **where** `scrollY.intValue` is read:
+
+| Where `scrollY.intValue` is Read | Active Read Observer / Scope | Step 1: Composition (`RecomposeScope`) | Step 2a: Layout (`measure`) | Step 2b: Layout (`place`) | Step 3a: Draw (`Canvas` display list) | Step 3b: `RenderThread` (`RenderNode` props) | Typical CPU Cost per Frame |
+|---|---|---|---|---|---|---|---|
+| **`@Composable` body:** `Modifier.offset(y = scrollY.intValue.dp)` | Composition read observer (`Recomposer`) | 🔄 **Runs** (re-executes function, diffs `SlotTable`) | 🔄 **Runs** (if constraints/modifier changed) | 🔄 **Runs** | 🔄 **Runs** | 🔄 **Runs** | Highest (~0.5–3.0 ms illustrative) |
+| **Measure block:** `Modifier.layout { m, c -> val p = m.measure(c.offset(vertical = -scrollY.intValue)) ... }` | `onCommitAffectingMeasure` | ⏭️ **Skipped** (0 recompositions) | 🔄 **Runs** (`invalidateMeasurement()`) | 🔄 **Runs** (`invalidatePlacement()`) | ⏭️ **Skipped** (unless size changed) | 🔄 **Runs** | Medium |
+| **Placement lambda:** `Modifier.offset { IntOffset(0, -scrollY.intValue) }` | `onCommitAffectingLayoutModifier` | ⏭️ **Skipped** (0 recompositions) | ⏭️ **Skipped** (child size unchanged) | 🔄 **Runs** (`invalidatePlacement()`) | ⏭️ **Skipped** (display list reused) | 🔄 **Runs** | Low (~50–150 µs illustrative) |
+| **Draw block:** `Modifier.drawBehind { drawRect(..., topLeft = Offset(0f, -scrollY.intValue.toFloat())) }` | `onCommitAffectingDraw` | ⏭️ **Skipped** | ⏭️ **Skipped** | ⏭️ **Skipped** | 🔄 **Runs** (`invalidateDraw()`, re-records display list) | 🔄 **Runs** | Low |
+| **Layer block:** `Modifier.graphicsLayer { translationY = -scrollY.intValue.toFloat() }` | Layer property observer | ⏭️ **Skipped** | ⏭️ **Skipped** | ⏭️ **Skipped** | ⏭️ **Skipped** (existing display list kept!) | 🔄 **Updates `RenderNode` matrix only** | Near-zero UI thread cost |
+
 ### 5 · Example
 
 A parallax header, before and after, with the measured consequence:
@@ -931,33 +965,32 @@ present, or because the runtime inserted one) has an associated `RenderNode`
 blocking handoff), translates them to Skia/`SkiaRecordingCanvas` operations, and submits to the GPU.
 A frame misses its deadline if *either* thread overruns, which is why UI-thread-only profiling lies.
 
-**Overdraw.** Every opaque pixel written more than once is wasted bandwidth. In Compose the usual
-sources are: a `Surface` with a background inside another `Surface` with a background; a full-screen
-`Box(Modifier.background(...))` behind an opaque `Scaffold`; and scrim/gradient overlays drawn over
-already-opaque content.
+Key rendering mechanics that dominate frame time after composition and layout finish:
 
-**`clipToBounds` and layers.** `Modifier.clipToBounds()` sets the clip on the layer, cheap and
-rectangular. `Modifier.clip(RoundedCornerShape(16.dp))` on non-rectangular shapes may force an
-offscreen pass — a rounded-corner clip on a large scrolling image is a classic bandwidth sink; a
-rounded-corner *background* on the same node is nearly free.
+- **Overdraw.** Every opaque pixel written more than once is wasted bandwidth. In Compose the usual
+  sources are: a `Surface` with a background inside another `Surface` with a background; a full-screen
+  `Box(Modifier.background(...))` behind an opaque `Scaffold`; and scrim/gradient overlays drawn over
+  already-opaque content.
+- **`clipToBounds` and layers.** `Modifier.clipToBounds()` sets the clip on the layer, cheap and
+  rectangular. `Modifier.clip(RoundedCornerShape(16.dp))` on non-rectangular shapes may force an
+  offscreen pass — a rounded-corner clip on a large scrolling image is a classic bandwidth sink; a
+  rounded-corner *background* on the same node is nearly free.
+- **`drawWithCache`.** `Modifier.drawBehind { }` executes its lambda **every draw**. `drawWithCache { }`
+  executes its *outer* block only when size or read state changes, and its `onDrawBehind`/
+  `onDrawWithContent` block per draw — so `Path`, `Brush`, and shader objects are built once.
+- **Text measurement.** Text is the most expensive common Compose operation: font resolution → shaping
+  (HarfBuzz) → line breaking → `TextLayoutResult`. `Text()` caches its layout across recompositions
+  when style/constraints/text are unchanged. If you measure text manually in a draw or layout lambda,
+  `rememberTextMeasurer()` returns a `TextMeasurer` with an internal LRU cache — without it you re-shape
+  every frame.
 
-**`drawWithCache`.** `Modifier.drawBehind { }` executes its lambda **every draw**. `drawWithCache { }`
-executes its *outer* block only when size or read state changes, and its `onDrawBehind`/
-`onDrawWithContent` block per draw — so `Path`, `Brush`, and shader objects are built once.
-
-**Text measurement.** Text is the most expensive common Compose operation: font resolution → shaping
-(HarfBuzz) → line breaking → `TextLayoutResult`. `Text()` caches its layout across recompositions
-when style/constraints/text are unchanged. If you measure text manually in a draw or layout lambda,
-`rememberTextMeasurer()` returns a `TextMeasurer` with an internal LRU cache — without it you re-shape
-every frame.
-
-**Why release + R8 + Baseline Profiles is mandatory before judging any of this.** Compose is a
-library of many small methods on the hot path. In a debug build, none of it is AOT-compiled for your
-call graph; ART interprets, then JITs after enough invocations. R8 additionally inlines, removes dead
-composable branches, and changes DEX layout. A Baseline Profile pre-compiles the startup and
-scroll-critical methods so the first frames are not interpreted. The practical consequence: **debug
-Compose can be several times slower than release on first-run paths**, and the *ranking* of costs
-differs, not just the magnitude. A conclusion drawn in debug is not evidence.
+> 💡 **Why release + R8 + Baseline Profiles is mandatory before judging any of this:** Compose is a
+> library of many small methods on the hot path. In a debug build, none of it is AOT-compiled for your
+> call graph; ART interprets, then JITs after enough invocations. R8 additionally inlines, removes dead
+> composable branches, and changes DEX layout. A Baseline Profile pre-compiles the startup and
+> scroll-critical methods so the first frames are not interpreted. The practical consequence: **debug
+> Compose can be several times slower than release on first-run paths**, and the *ranking* of costs
+> differs, not just the magnitude. A conclusion drawn in debug is not evidence.
 
 ### 5 · Example
 
@@ -1781,33 +1814,29 @@ several internal ones (content colour, text style, ripple/indication configurati
 `MaterialTheme.colorScheme.primary` is a `CompositionLocal` read, which registers the reading scope
 as a dependent — swapping the theme recomposes exactly the readers.
 
-**Colour system.** Five key colours (primary, secondary, tertiary, neutral, neutral-variant) each
-expand into a 13-tone tonal palette; roles (`primary`, `onPrimary`, `primaryContainer`,
-`onPrimaryContainer`, `surface`, `surfaceContainerHighest`, …) select tones per light/dark scheme.
-The "on" pairing is the contrast contract: text on `primaryContainer` must use `onPrimaryContainer`.
-
-**Dynamic colour** (`dynamicLightColorScheme(context)` / `dynamicDarkColorScheme(context)`) is
-available on **API 31+**. The platform extracts source colours from the wallpaper, runs the HCT/tonal
-palette algorithm, and exposes them as system colour resources; the Compose functions read those.
-Because it requires a `Context`, it is a runtime call, and it must be guarded by an SDK check with a
-static fallback scheme.
-
-**Dark theme.** `isSystemInDarkTheme()` reads the configuration's UI mode as snapshot state, so a
-system theme change recomposes the theme automatically. M3 dark schemes are *not* inverted light
-schemes — surfaces get lighter with elevation via `surfaceContainer*` roles rather than a translucent
-white overlay.
-
-**Custom design systems.** The same mechanism, your own types:
-`staticCompositionLocalOf` (no recomposition tracking — cheaper, but changing the value recomposes
-the entire content lambda) versus `compositionLocalOf` (tracked — only readers recompose). Use
-`staticCompositionLocalOf` for values that never change after being provided (a brand palette
-object), `compositionLocalOf` for values that change at runtime (a density-derived spacing scale that
-follows a user setting).
-
-**Material 3 Expressive** is documented by Google as the next evolution of Material Design 3 —
-research-backed updates to theming, components, motion and typography, implemented in the same
-`androidx.compose.material3` artifact and complementing the Android 16 visual style. It is not a
-separate library.
+- **Colour system.** Five key colours (primary, secondary, tertiary, neutral, neutral-variant) each
+  expand into a 13-tone tonal palette; roles (`primary`, `onPrimary`, `primaryContainer`,
+  `onPrimaryContainer`, `surface`, `surfaceContainerHighest`, …) select tones per light/dark scheme.
+  The "on" pairing is the contrast contract: text on `primaryContainer` must use `onPrimaryContainer`.
+- **Dynamic colour** (`dynamicLightColorScheme(context)` / `dynamicDarkColorScheme(context)`) is
+  available on **API 31+**. The platform extracts source colours from the wallpaper, runs the HCT/tonal
+  palette algorithm, and exposes them as system colour resources; the Compose functions read those.
+  Because it requires a `Context`, it is a runtime call, and it must be guarded by an SDK check with a
+  static fallback scheme.
+- **Dark theme.** `isSystemInDarkTheme()` reads the configuration's UI mode as snapshot state, so a
+  system theme change recomposes the theme automatically. M3 dark schemes are *not* inverted light
+  schemes — surfaces get lighter with elevation via `surfaceContainer*` roles rather than a translucent
+  white overlay.
+- **Custom design systems.** The same mechanism, your own types:
+  `staticCompositionLocalOf` (no recomposition tracking — cheaper, but changing the value recomposes
+  the entire content lambda) versus `compositionLocalOf` (tracked — only readers recompose). Use
+  `staticCompositionLocalOf` for values that never change after being provided (a brand palette
+  object), `compositionLocalOf` for values that change at runtime (a density-derived spacing scale that
+  follows a user setting).
+- **Material 3 Expressive** is documented by Google as the next evolution of Material Design 3 —
+  research-backed updates to theming, components, motion and typography, implemented in the same
+  `androidx.compose.material3` artifact and complementing the Android 16 visual style. It is not a
+  separate library.
 
 > 🟡 *Individual M3 APIs — including expressive components and motion schemes — may require opt-in
 > via `@OptIn(ExperimentalMaterial3Api::class)` or ship in the `material3` alpha/expressive channel.
@@ -2898,33 +2927,29 @@ provides layout and rendering; `Text` adds theme-derived colour and typography.
 
 ### 4 · 🏗️ How it works internally
 
-**Rendering path for text**: `AnnotatedString` + `TextStyle` → font resolution
-(`FontFamily.Resolver`, which may suspend for downloadable fonts) → shaping → line breaking under the
-incoming `Constraints` → `TextLayoutResult` (per-line metrics, per-character offsets, `getBoundingBox`,
-`getOffsetForPosition`) → draw. Shaping dominates, so `Text` caches the `TextLayoutResult` and reuses
-it when text, style, constraints, density and layout direction are unchanged.
-
-**`AnnotatedString`** is a `String` plus three range lists: `SpanStyle` ranges (character-level:
-colour, weight, `fontSize`, `textDecoration`), `ParagraphStyle` ranges (block-level: alignment, line
-height, text direction), and generic annotations — including `LinkAnnotation.Url` /
-`LinkAnnotation.Clickable`, which make links first-class: they are focusable, keyboard-activatable
-and exposed to accessibility, which the old `ClickableText` + `pointerInput` approach never was.
-
-**`TextFieldState`** holds the text, the selection range, and the IME composition range.
-`rememberTextFieldState(initialText)` is `rememberSaveable`-backed, so it survives configuration
-change and process death. Reading it (`state.text`) is a snapshot read; editing goes through
-`state.edit { … }` or the IME pipeline. `SecureTextField` builds on it with obfuscation policy for
-passwords. `TextFieldLineLimits.SingleLine` / `MultiLine(minHeightInLines, maxHeightInLines)`
-replaces the ambiguous `singleLine`/`maxLines`/`minLines` triple, and `KeyboardActionHandler`
-replaces `KeyboardActions`.
-
-**Fonts.** `FontFamily(Font(R.font.inter_regular, FontWeight.Normal))` for bundled fonts;
-downloadable fonts resolve asynchronously through a provider (Google Fonts) with
-`androidx.compose.ui.text.googlefonts`, requiring a certificate declaration in resources. Async
-resolution means the first frame may render a fallback — budget for it rather than blocking.
-
-**`autoSize`** shrinks text to fit its constraints instead of ellipsising — useful for headline
-slots with unpredictable localised lengths.
+- **Rendering path for text**: `AnnotatedString` + `TextStyle` → font resolution
+  (`FontFamily.Resolver`, which may suspend for downloadable fonts) → shaping → line breaking under the
+  incoming `Constraints` → `TextLayoutResult` (per-line metrics, per-character offsets, `getBoundingBox`,
+  `getOffsetForPosition`) → draw. Shaping dominates, so `Text` caches the `TextLayoutResult` and reuses
+  it when text, style, constraints, density and layout direction are unchanged.
+- **`AnnotatedString`** is a `String` plus three range lists: `SpanStyle` ranges (character-level:
+  colour, weight, `fontSize`, `textDecoration`), `ParagraphStyle` ranges (block-level: alignment, line
+  height, text direction), and generic annotations — including `LinkAnnotation.Url` /
+  `LinkAnnotation.Clickable`, which make links first-class: they are focusable, keyboard-activatable
+  and exposed to accessibility, which the old `ClickableText` + `pointerInput` approach never was.
+- **`TextFieldState`** holds the text, the selection range, and the IME composition range.
+  `rememberTextFieldState(initialText)` is `rememberSaveable`-backed, so it survives configuration
+  change and process death. Reading it (`state.text`) is a snapshot read; editing goes through
+  `state.edit { … }` or the IME pipeline. `SecureTextField` builds on it with obfuscation policy for
+  passwords. `TextFieldLineLimits.SingleLine` / `MultiLine(minHeightInLines, maxHeightInLines)`
+  replaces the ambiguous `singleLine`/`maxLines`/`minLines` triple, and `KeyboardActionHandler`
+  replaces `KeyboardActions`.
+- **Fonts.** `FontFamily(Font(R.font.inter_regular, FontWeight.Normal))` for bundled fonts;
+  downloadable fonts resolve asynchronously through a provider (Google Fonts) with
+  `androidx.compose.ui.text.googlefonts`, requiring a certificate declaration in resources. Async
+  resolution means the first frame may render a fallback — budget for it rather than blocking.
+- **`autoSize`** shrinks text to fit its constraints instead of ellipsising — useful for headline
+  slots with unpredictable localised lengths.
 
 > 🟡 *`autoSize` (and its `TextAutoSize` step-based configuration) and the `LinkAnnotation` APIs have
 > landed relatively recently; confirm availability in the Compose BOM version you are on before
@@ -3512,6 +3537,4 @@ Cross-links go to the sibling guide:
 
 ---
 
-**Previous:** [04 · Compose Internals & State ←](04-compose-internals-and-state.md)
-
-**Next:** [06 · App Components, Manifest & Resources →](06-app-components-manifest-resources.md)
+**Previous:** [← 04 · Compose Internals & State](04-compose-internals-and-state.md) · **Index:** [README](README.md) · **Next:** [06 · App Components, Manifest & Resources →](06-app-components-manifest-resources.md)

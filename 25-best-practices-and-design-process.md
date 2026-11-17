@@ -6,6 +6,19 @@
 
 ---
 
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Building a production Android app without an engineering process is like constructing a 30-storey building by letting each floor's crew choose their own plumbing, wiring, and fire exits. Everything looks fast in week two—until you turn on the water and discover the pipes don't line up (`screen-first design`). A Staff-grade design process lays the foundation and structural load limits first (`Non-Functional Requirements` + `Walking Skeleton`), installs automated smoke detectors (`CI Lint` + `apiCheck` + `Macrobenchmark`), and opens the building one floor at a time (`Staged Rollout` + `Kill Switches`).
+
+| If you are new to Android engineering process, start with this question | Jump to | Core rule to remember |
+|---|---|---|
+| *"What order should I design a new app or feature in?"* | [Designing an app](#designing-an-app-from-scratch) & [Designing a feature](#designing-a-feature) | Fix non-functional constraints and the data contract *before* drawing screens, then ship a 1-slice walking skeleton. |
+| *"How do we stop repeating the same PR comments?"* | [The master best-practices checklist](#the-master-best-practices-checklist) | Promote rules from tribal memory → written checklist → CI blocking lint/test → compiler-enforced types. |
+| *"Why can't we just roll back a bad Google Play release?"* | [Quality gates & release](#quality-gates--release) | Play rollouts can be **halted**, never reversed for already-updated users—pair every risky change with a remote kill switch and numeric halt criteria. |
+| *"How do I level up systematically in my first 90 days?"* | [The 30/60/90 plan](#the-306090-plan) | Days 1–30 Measure baselines → Days 31–60 Systematize into CI gates → Days 61–90 Multiply across the team. |
+
+---
+
 ## Precise definitions
 
 Process words are used loosely and then argued about. These are the definitions this chapter uses.
@@ -389,13 +402,13 @@ Ordering the design around those forces is not bureaucracy; it is the only order
 
 ```mermaid
 flowchart TD
-    A[Product framing: users, jobs, success metric] --> B[Non-functional requirements]
-    B --> C[Domain model + backend contract]
-    C --> D[Architecture + module topology]
-    D --> E[Tech-stack decision record]
-    E --> F[Walking skeleton: one vertical slice]
-    F --> G[Instrumentation from day one]
-    G --> H[Release plan + staged rollout]
+    A["Product framing: users, jobs, success metric"] --> B["Non-functional requirements"]
+    B --> C["Domain model + backend contract"]
+    C --> D["Architecture + module topology"]
+    D --> E["Tech-stack decision record"]
+    E --> F["Walking skeleton: one vertical slice"]
+    F --> G["Instrumentation from day one"]
+    G --> H["Release plan + staged rollout"]
     H -->|production evidence| B
 ```
 
@@ -1598,38 +1611,36 @@ Pre-merge gates protect `main`, pre-release gates protect the release candidate,
 
 ### 2 · The problem it solves
 
-Without staged rollout, a release is a single irreversible event: 100% of users receive a build whose behaviour on real devices you have inferred rather than measured. Emulators do not reproduce OEM behaviour, your test devices are newer than your users' devices, and the config delta between staging and production — flags, remote config, A/B allocations, certificate chains — is exactly where configuration-sensitive bugs live.
+Without staged rollout, a release is a single irreversible event: the entire install base receives a build whose behaviour on real devices you have inferred rather than measured. Emulators do not reproduce OEM behaviour, your test devices are newer than your users' devices, and the config delta between staging and production — flags, remote config, A/B allocations, certificate chains — is exactly where configuration-sensitive bugs live.
 
 The gate structure solves a second problem: which check runs where. Running the full pre-release matrix on every commit makes CI so slow that developers batch changes or route around it; running only fast checks before release ships R8 breakage, because minification is not exercised in debug builds at all.
 
 ### 3 · Why it was designed this way
 
-Three separate constraints produce three tiers.
+Three separate constraints produce three tiers:
 
-**Pre-merge is bounded by human attention.** Once a pre-merge gate exceeds roughly five minutes, developers context-switch away and return to a stale branch, so the gate's real cost is measured in lost focus rather than CPU. That budget only buys lint, unit tests for changed modules, `apiCheck`, and a screenshot diff.
+- **Pre-merge is bounded by human attention.** Once a pre-merge gate exceeds roughly five minutes, developers context-switch away and return to a stale branch, so the gate's real cost is measured in lost focus rather than CPU. That budget only buys lint, unit tests for changed modules, `apiCheck`, and a screenshot diff.
+- **Pre-release is bounded by release cadence.** It runs once per candidate, so 20–40 minutes is affordable. That budget buys the things that cannot be afforded per commit: the full instrumented matrix across API levels, Macrobenchmark against the previous baseline, the minified consumer smoke test, and the Play pre-launch report.
+- **Rollout is bounded by irreversibility.** Google Play has no rollback: a halted rollout stops new users receiving the build, but everyone who already updated stays on it. The only forward path is a higher version code. That single property is why halt criteria must be numeric and agreed *before* the ramp — a threshold argued about while the graph moves is decided by whoever argues hardest.
 
-**Pre-release is bounded by release cadence.** It runs once per candidate, so 20–40 minutes is affordable. That budget buys the things that cannot be afforded per commit: the full instrumented matrix across API levels, Macrobenchmark against the previous baseline, the minified consumer smoke test, and the Play pre-launch report.
-
-**Rollout is bounded by irreversibility.** Google Play has no rollback: a halted rollout stops new users receiving the build, but everyone who already updated stays on it. The only forward path is a higher version code. That single property is why halt criteria must be numeric and agreed *before* the ramp — a threshold argued about while the graph moves is decided by whoever argues hardest.
-
-The Play thresholds themselves are the outer bound, not the target. Android vitals defines **user-perceived crash rate** and **user-perceived ANR rate** as core vitals, each with an overall bad-behaviour threshold and a separate per-device-model threshold; exceeding either can reduce your app's visibility on Play. Your internal alert thresholds must be tighter, both because you want to catch a regression before Play notices and because Vitals lags your own SDK-side signal by a day or two.
+> 💡 **Play Vitals as outer bounds, not targets:** Android vitals defines **user-perceived crash rate** and **user-perceived ANR rate** as core vitals, each with an overall bad-behaviour threshold and a separate per-device-model threshold; exceeding either can reduce your app's visibility on Play. Your internal alert thresholds must be tighter, both because you want to catch a regression before Play notices and because Vitals lags your own SDK-side signal by a day or two.
 
 ### 4 · 🏗️ How it works internally
 
 ```mermaid
 flowchart LR
-    PR[Pull request] --> PM[Pre-merge: 5 min]
-    PM --> Main[main]
-    Main --> RC[Release candidate]
-    RC --> PRel[Pre-release: 20-40 min]
-    PRel --> Internal[Internal track]
-    Internal --> Closed[Closed testing]
-    Closed --> Canary[1%]
-    Canary --> Ramp[5 → 25 → 50%]
-    Ramp --> Full[100%]
-    Canary --> Halt[Halt + kill switch + forward hotfix]
+    PR["Pull request"] --> PM["Pre-merge: 5 min"]
+    PM --> Main["main"]
+    Main --> RC["Release candidate"]
+    RC --> PRel["Pre-release: 20-40 min"]
+    PRel --> Internal["Internal track"]
+    Internal --> Closed["Closed testing"]
+    Closed --> Canary["1%"]
+    Canary --> Ramp["5 → 25 → 50%"]
+    Ramp --> Full["100%"]
+    Canary --> Halt["Halt + kill switch + forward hotfix"]
     Ramp --> Halt
-    Full --> Monitor[Post-release monitoring]
+    Full --> Monitor["Post-release monitoring"]
 ```
 
 **Gate placement, and why each check sits where it does:**
@@ -1667,11 +1678,11 @@ flowchart LR
 | Ramp | 5 → 25 → 50% | ≥ 24 h each | Same criteria, **plus** any single device model or API level breaching its own threshold |
 | Full | 100% | 48 h watch | Same criteria; prepare a forward hotfix rather than expecting a rollback |
 
-Play's documented bad-behaviour thresholds sit above all of those: user-perceived crash rate above **1.09%** and user-perceived ANR rate above **0.47%** of daily active users overall, with a much higher per-device-model bound (on the order of **8%** for a single phone model) that exists to catch a device-specific failure that is invisible in the aggregate. Also monitor excessive partial wake locks — it is a core vital too, and it is the one teams forget until visibility drops.
+Play's documented bad-behaviour thresholds sit above all of those: user-perceived crash rate above **1.09%** and user-perceived ANR rate above **0.47%** of daily active users (DAU) overall, with a much higher per-device-model bound (on the order of **8%** for a single phone model) that exists to catch a device-specific failure that is invisible in the aggregate. Also monitor excessive partial wake locks — it is a core vital too, and it is the one teams forget until visibility drops.
 
 **When the canary breaks — the first thirty minutes:**
 
-1. Halt the rollout in Play Console *before* investigating. Halting is free; a further 10% of users is not.
+1. Halt the rollout in Play Console *before* investigating. Halting is free; a further 10% rollout slice is not.
 2. Open Android vitals filtered to the new version code only. Blended-version data hides the signal.
 3. If a kill switch covers the regressed path, toggle it and watch for 15 minutes; that is usually faster than any code fix.
 4. Post version, exposure, crash/ANR rate, top stack trace, and rollout state in the incident channel — that message is what stops five people investigating in parallel.
@@ -1729,7 +1740,7 @@ Two details carry the weight. `BaselineProfileMode.Require` turns "we forgot to 
 
 | Dimension | Tiered gates + staged rollout | Ship to 100% on green CI |
 |---|---|---|
-| Blast radius of a bad build | ~1% of users for ~24 h | 100% within hours |
+| Blast radius of a bad build | ~1% rollout cohort for ~24 h | 100% within hours |
 | Time to full rollout | 4–7 days | Hours |
 | CI cost | +2–6 min per PR; 20–40 min per candidate | Minimal |
 | Operational cost | Someone must watch dashboards during each ramp | None until the incident |
@@ -2093,15 +2104,13 @@ The second problem is that improvement without evidence cannot be defended. "We 
 
 ### 3 · Why it was designed this way
 
-The three phases are ordered by dependency, not by difficulty.
+The three phases are ordered by dependency, not by difficulty:
 
-**Measure first (days 1–30)** because you cannot prioritise without a baseline, and because a baseline captured before you change anything is the only honest before/after you will ever get. Every action in phase one produces a number or an artefact.
+- **Measure first (days 1–30)** because you cannot prioritise without a baseline, and because a baseline captured before you change anything is the only honest before/after you will ever get. Every action in phase one produces a number or an artefact.
+- **Systematise second (days 31–60)** because a fix that is not encoded regresses. This phase converts findings into gates, tests, docs, and plugins — the stage-3-and-4 promotions from the master checklist.
+- **Multiply third (days 61–90)** because at senior and staff level your output is other people's output. This phase is about review facilitation, mentoring, and getting a quality metric adopted by people who do not report to you.
 
-**Systematise second (days 31–60)** because a fix that is not encoded regresses. This phase converts findings into gates, tests, docs, and plugins — the stage-3-and-4 promotions from the master checklist.
-
-**Multiply third (days 61–90)** because at senior and staff level your output is other people's output. This phase is about review facilitation, mentoring, and getting a quality metric adopted by people who do not report to you.
-
-Every entry is dated and produces an artefact, because "read chapter 14" has no completion criterion and "record the three largest retained object sets from a heap dump after a five-minute session" does.
+> 💡 **Completion rule:** Every entry is dated and produces an artefact, because "read chapter 14" has no completion criterion and "record the three largest retained object sets from a heap dump after a five-minute session" does.
 
 ### 4 · 🏗️ How it works internally
 
@@ -2286,41 +2295,41 @@ The direction of dependency matters: conventions and ADRs live in the repository
 
 ## 🎤 Senior-level questions
 
-**Q: Why must non-functional requirements be fixed before UI design, rather than in parallel?**
-**A:** Because UI states become promises. Once a screen shows a list with optimistic mark-read and an offline empty state, the backend must support cursor pagination and idempotent writes, storage must be durable across process death, and the release must be gated on a startup budget that includes the extra initialisation. Deciding offline behaviour, `minSdk`, startup budget, privacy posture, form factors, and locale scope first is not process ceremony — it is the only order in which those decisions are independent of each other. The caveat: a visual prototype can absolutely be built first; the mistake is letting the prototype's assumptions become the contract without anyone deciding they should.
+1. **Why must non-functional requirements be fixed before UI design, rather than in parallel?**
+   - **Answer:** Because UI states become promises. Once a screen shows a list with optimistic mark-read and an offline empty state, the backend must support cursor pagination and idempotent writes, storage must be durable across process death, and the release must be gated on a startup budget that includes the extra initialisation. Deciding offline behaviour, `minSdk`, startup budget, privacy posture, form factors, and locale scope first is not process ceremony — it is the only order in which those decisions are independent of each other. The caveat: a visual prototype can absolutely be built first; the mistake is letting the prototype's assumptions become the contract without anyone deciding they should.
 
-**Q: Why is a walking skeleton better than building each layer completely before moving to the next?**
-**A:** A layer-complete approach defers all integration risk to the end, and integration is where Android-specific failures live: dependency direction, DTO mapping, Room migration paths, R8 behaviour, threading, and process-death restore. A skeleton exercises every seam while there is almost nothing to change. The trade-off is real — the first slice takes longer and shows less — and the failure mode is over-building it into a framework. Keep it thin: one query, one repository, one state holder, one test.
+2. **Why is a walking skeleton better than building each layer completely before moving to the next?**
+   - **Answer:** A layer-complete approach defers all integration risk to the end, and integration is where Android-specific failures live: dependency direction, DTO mapping, Room migration paths, R8 behaviour, threading, and process-death restore. A skeleton exercises every seam while there is almost nothing to change. The trade-off is real — the first slice takes longer and shows less — and the failure mode is over-building it into a framework. Keep it thin: one query, one repository, one state holder, one test.
 
-**Q: A rollout at 25% shows ANRs rising while crash-free sessions are flat. What do you do, and what does that pattern tell you?**
-**A:** Halt first, investigate second; halting is free and each additional percentage point is not. The pattern — ANRs without crashes — points at main-thread blocking rather than a logic error: a slow Room migration on first launch after update, a synchronous disk read added to startup, lock contention, binder stalls into `system_server`, or a broadcast receiver doing work. Filter Vitals by this version code only, then segment by device model and API level, because an ANR concentrated on one OEM's build will be invisible in the aggregate. If a kill switch covers the new path, toggle it and watch for 15 minutes before writing any code. Remember Vitals lags one to two days, so your own SDK-side signal is the one to gate on.
+3. **A rollout at 25% shows ANRs rising while crash-free sessions are flat. What do you do, and what does that pattern tell you?**
+   - **Answer:** Halt first, investigate second; halting is free and each additional percentage point is not. The pattern — ANRs without crashes — points at main-thread blocking rather than a logic error: a slow Room migration on first launch after update, a synchronous disk read added to startup, lock contention, binder stalls into `system_server`, or a broadcast receiver doing work. Filter Vitals by this version code only, then segment by device model and API level, because an ANR concentrated on one OEM's build will be invisible in the aggregate. If a kill switch covers the new path, toggle it and watch for 15 minutes before writing any code. Remember Vitals lags one to two days, so your own SDK-side signal is the one to gate on.
 
-**Q: A feature passes QA and fails in production after process death. Where is the design gap?**
-**A:** State ownership was never decided. The state lives in the ViewModel or in composition, both of which survive configuration change and neither of which survives process death; only `SavedStateHandle`, `rememberSaveable`, DataStore, Room, or the server do. QA did not catch it because rotation is not process death and swiping from Recents deletes the saved `Bundle` rather than exercising it — the reproduction is backgrounding the app and then `adb shell am kill <package>`. The fix is a written policy per screen: what the user would be angry to lose goes to durable storage, what is merely inconvenient goes to saved state, and the rest is legitimately transient.
+4. **A feature passes QA and fails in production after process death. Where is the design gap?**
+   - **Answer:** State ownership was never decided. The state lives in the ViewModel or in composition, both of which survive configuration change and neither of which survives process death; only `SavedStateHandle`, `rememberSaveable`, DataStore, Room, or the server do. QA did not catch it because rotation is not process death and swiping from Recents deletes the saved `Bundle` rather than exercising it — the reproduction is backgrounding the app and then `adb shell am kill <package>`. The fix is a written policy per screen: what the user would be angry to lose goes to durable storage, what is merely inconvenient goes to saved state, and the rest is legitimately transient.
 
-**Q: Why does an ADR have to be immutable, when a wiki page could just be kept current?**
-**A:** Because the question an ADR answers is "what did we believe when we chose this?", and a current-state document cannot answer it. The most expensive failure ADRs prevent is accidental reversal: an engineer sees a constraint that looks arbitrary, removes it as cleanup, and re-introduces the incident it prevented. That only works if the record preserves the context as it was, including alternatives that were rejected for reasons which may no longer apply. A wiki page edited into its new form erases exactly the information you needed. Superseding rather than editing keeps the timeline intact; the cost is that you must maintain statuses, and a stale "Accepted" ADR is worse than none.
+5. **Why does an ADR have to be immutable, when a wiki page could just be kept current?**
+   - **Answer:** Because the question an ADR answers is "what did we believe when we chose this?", and a current-state document cannot answer it. The most expensive failure ADRs prevent is accidental reversal: an engineer sees a constraint that looks arbitrary, removes it as cleanup, and re-introduces the incident it prevented. That only works if the record preserves the context as it was, including alternatives that were rejected for reasons which may no longer apply. A wiki page edited into its new form erases exactly the information you needed. Superseding rather than editing keeps the timeline intact; the cost is that you must maintain statuses, and a stale "Accepted" ADR is worse than none.
 
-**Q: Your team has many flaky tests and developers have started ignoring CI. Diagnose the organisational failure and fix it.**
-**A:** CI has lost authority because it no longer carries information. Flakiness teaches a specific lesson — a red build is an opinion — and once learned it applies to real failures too, so genuine regressions merge. The fix is sequenced: stop adding gates, quarantine every flake with a named owner and a deadline, track flake rate as a visible metric, and rewrite or delete the ones that cannot be stabilised. Technically, nearly all Android flakiness is non-determinism in the test rather than in the environment: wall-clock delays instead of `runTest` virtual time, real dispatchers instead of injected ones, unpinned JDK font metrics under a JVM screenshot renderer, animations not disabled, or non-deterministic dark-mode detection. The trade-off is short-term velocity loss; the alternative is a permanently advisory build.
+6. **Your team has many flaky tests and developers have started ignoring CI. Diagnose the organisational failure and fix it.**
+   - **Answer:** CI has lost authority because it no longer carries information. Flakiness teaches a specific lesson — a red build is an opinion — and once learned it applies to real failures too, so genuine regressions merge. The fix is sequenced: stop adding gates, quarantine every flake with a named owner and a deadline, track flake rate as a visible metric, and rewrite or delete the ones that cannot be stabilised. Technically, nearly all Android flakiness is non-determinism in the test rather than in the environment: wall-clock delays instead of `runTest` virtual time, real dispatchers instead of injected ones, unpinned JDK font metrics under a JVM screenshot renderer, animations not disabled, or non-deterministic dark-mode detection. The trade-off is short-term velocity loss; the alternative is a permanently advisory build.
 
-**Q: Why phrase a code-review checklist as questions rather than rules?**
-**A:** A rule ("the ViewModel must not hold a Context") is answered by scanning for a symbol; a question ("what holds a reference to this object, and can that holder outlive the screen?") forces the reviewer to reason about lifetime across files, which is where the defect actually is. Rules also compose badly: the leak you ship is usually a combination — a listener registered in `onCreate`, removed in `onDestroyView`, on an object retained by a singleton — that no single rule names. The counter-argument is real: questions are slower and harder for a junior reviewer, which is exactly why everything mechanical should be automated so the human budget is spent here.
+7. **Why phrase a code-review checklist as questions rather than rules?**
+   - **Answer:** A rule ("the ViewModel must not hold a Context") is answered by scanning for a symbol; a question ("what holds a reference to this object, and can that holder outlive the screen?") forces the reviewer to reason about lifetime across files, which is where the defect actually is. Rules also compose badly: the leak you ship is usually a combination — a listener registered in `onCreate`, removed in `onDestroyView`, on an object retained by a singleton — that no single rule names. The counter-argument is real: questions are slower and harder for a junior reviewer, which is exactly why everything mechanical should be automated so the human budget is spent here.
 
-**Q: Why centralise Gradle configuration in convention plugins instead of letting each module configure itself?**
-**A:** Because Android build policy is cross-cutting — SDK levels, Java and Kotlin options, desugaring, resource prefixes, lint, test options, Compose setup, publishing — and duplicating it across N modules means an AGP upgrade is N edits against N slightly-drifted files. A convention plugin is a Facade over AGP and KGP plus a Template Method for module configuration: one edit, applied everywhere, in code that can be tested with `ProjectBuilder` or TestKit. Now in Android splits this into sixteen plugins by concern rather than one large one, which matters because a module that needs only library configuration should not inherit Compose and Hilt setup. The failure mode is over-abstraction: without explicit extension points, a module with a legitimate difference copies the plugin's contents into its own build file and you get drift *plus* a plugin.
+8. **Why centralise Gradle configuration in convention plugins instead of letting each module configure itself?**
+   - **Answer:** Because Android build policy is cross-cutting — SDK levels, Java and Kotlin options, desugaring, resource prefixes, lint, test options, Compose setup, publishing — and duplicating it across N modules means an AGP upgrade is N edits against N slightly-drifted files. A convention plugin is a Facade over AGP and KGP plus a Template Method for module configuration: one edit, applied everywhere, in code that can be tested with `ProjectBuilder` or TestKit. Now in Android splits this into sixteen plugins by concern rather than one large one, which matters because a module that needs only library configuration should not inherit Compose and Hilt setup. The failure mode is over-abstraction: without explicit extension points, a module with a legitimate difference copies the plugin's contents into its own build file and you get drift *plus* a plugin.
 
-**Q: A team consistently ships features that pass every test and fail in production. What systemic gaps does that indicate?**
-**A:** The test environment does not model production along at least three axes. **Build:** tests run against debug builds, so R8 shrinking, obfuscation, and missing keep rules are never exercised — the fix is a minified smoke test on a real device as a release gate. **Device:** one emulator API level does not represent the user API-level and OEM distribution — the fix is a pre-launch report plus a matrix at min, current, and target API. **Configuration:** flags, remote-config values, A/B allocations, and certificate chains differ between staging and production, and configuration-sensitive bugs only appear when real configuration meets real users — which is precisely what a 1% canary is for. A fourth, often missed: tests run with "Don't keep activities" off and unlimited network, so process death and slow networks are never in the matrix.
+9. **A team consistently ships features that pass every test and fail in production. What systemic gaps does that indicate?**
+   - **Answer:** The test environment does not model production along at least three axes. **Build:** tests run against debug builds, so R8 shrinking, obfuscation, and missing keep rules are never exercised — the fix is a minified smoke test on a real device as a release gate. **Device:** one emulator API level does not represent the user API-level and OEM distribution — the fix is a pre-launch report plus a matrix at min, current, and target API. **Configuration:** flags, remote-config values, A/B allocations, and certificate chains differ between staging and production, and configuration-sensitive bugs only appear when real configuration meets real users — which is precisely what a 1% canary is for. A fourth, often missed: tests run with "Don't keep activities" off and unlimited network, so process death and slow networks are never in the matrix.
 
-**Q: A feature flag saved you during an incident, and six months later the codebase is full of dead branches. What went wrong, and what is the mechanism that prevents it?**
-**A:** The flag had no expiry and no owner, so cleanup — the only stage with no visible customer — never happened. Each live flag doubles the reasoning and test surface of the code it guards, and two overlapping flags produce four states of which your tests cover one. The mechanism is to make the flag a typed registry entry with an expiry date and add a unit test that fails once any flag is past it, with a failure message that names deletion (not extension) as the required action. Separately, distinguish a flag from a kill switch: a kill switch is permanent by design, documented in the runbook, and rehearsed — it should never be on the expiry list, and conflating the two is why teams either keep everything forever or delete something they needed at 2 a.m.
+10. **A feature flag saved you during an incident, and six months later the codebase is full of dead branches. What went wrong, and what is the mechanism that prevents it?**
+    - **Answer:** The flag had no expiry and no owner, so cleanup — the only stage with no visible customer — never happened. Each live flag doubles the reasoning and test surface of the code it guards, and two overlapping flags produce four states of which your tests cover one. The mechanism is to make the flag a typed registry entry with an expiry date and add a unit test that fails once any flag is past it, with a failure message that names deletion (not extension) as the required action. Separately, distinguish a flag from a kill switch: a kill switch is permanent by design, documented in the runbook, and rehearsed — it should never be on the expiry list, and conflating the two is why teams either keep everything forever or delete something they needed at 2 a.m.
 
-**Q: How do you decide whether a rule belongs in a lint rule, a test, a review question, or nowhere?**
-**A:** By asking what evidence could prove the rule was violated. If a static pattern proves it (`GlobalScope`, the no-arg `Handler()` constructor, a hardcoded user-visible string), it is a lint or detekt rule — deterministic and free forever. If only runtime behaviour proves it (a migration works, state survives process death, startup is within budget), it must be a test or a benchmark, because no static check can establish it. If the answer depends on where the team is going (is this the right module? does this abstraction earn its keep?), it stays a human review question permanently. And if no evidence could distinguish compliance from violation, the rule is a preference and belongs nowhere — that last case is the most common and the least often admitted.
+11. **How do you decide whether a rule belongs in a lint rule, a test, a review question, or nowhere?**
+    - **Answer:** By asking what evidence could prove the rule was violated. If a static pattern proves it (`GlobalScope`, the no-arg `Handler()` constructor, a hardcoded user-visible string), it is a lint or detekt rule — deterministic and free forever. If only runtime behaviour proves it (a migration works, state survives process death, startup is within budget), it must be a test or a benchmark, because no static check can establish it. If the answer depends on where the team is going (is this the right module? does this abstraction earn its keep?), it stays a human review question permanently. And if no evidence could distinguish compliance from violation, the rule is a preference and belongs nowhere — that last case is the most common and the least often admitted.
 
-**Q: Play rollouts cannot be rolled back. What does that single property change about how you design a release process?**
-**A:** Everything downstream of the upload. Because halting only stops *new* users from receiving the build, the population already on the bad version is permanent until a higher version code reaches them — so the process optimises for two things: reducing exposure before detection, and shortening time-to-mitigation without a release. Reducing exposure gives you the canary and the ramp with pre-agreed numeric halt criteria, since a threshold argued about while the graph moves is decided by whoever argues hardest. Shortening mitigation gives you a server-side kill switch on every significant new path, because toggling config is minutes and shipping a build is hours or days. It also makes two gates non-negotiable: archiving `mapping.txt` per `versionCode` (without it the stack traces are undecodable exactly when you need them) and rehearsing the kill switch, because one that has never been toggled in production is not known to work.
+12. **Play rollouts cannot be rolled back. What does that single property change about how you design a release process?**
+    - **Answer:** Everything downstream of the upload. Because halting only stops *new* users from receiving the build, the population already on the bad version is permanent until a higher version code reaches them — so the process optimises for two things: reducing exposure before detection, and shortening time-to-mitigation without a release. Reducing exposure gives you the canary and the ramp with pre-agreed numeric halt criteria, since a threshold argued about while the graph moves is decided by whoever argues hardest. Shortening mitigation gives you a server-side kill switch on every significant new path, because toggling config is minutes and shipping a build is hours or days. It also makes two gates non-negotiable: archiving `mapping.txt` per `versionCode` (without it the stack traces are undecodable exactly when you need them) and rehearsing the kill switch, because one that has never been toggled in production is not known to work.
 
 ---
 
@@ -2353,4 +2362,4 @@ The direction of dependency matters: conventions and ADRs live in the repository
 
 ---
 
-**Next:** [26 · Cheatsheet & Interview Bank →](26-cheatsheet-and-interview.md)
+**Previous:** [← 24 · Library & API Design, AAR & Maven Publishing](24-library-design-and-publishing.md) · **Index:** [README](README.md) · **Next:** [26 · Cheatsheet & Interview Bank →](26-cheatsheet-and-interview.md)

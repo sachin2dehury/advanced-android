@@ -1,12 +1,13 @@
 # 00 · Introduction — What "Advanced Android" Actually Means
 
-> This guide assumes you can already build an app. It is about the layer **underneath**
-> the APIs: *why* they exist, *how* they work internally, *what* breaks at scale, and
-> *when* the "obvious" answer is wrong.
+> **Android is not "Java/Kotlin with screens"—it is a multi-process, resource-arbitrated, security-sandboxed operating system where your UI is a temporary, disposable projection of state.**
+> This guide teaches the layer **underneath** the APIs: *why* every mechanism exists, *how* it works in plain English first and internally second, *what* breaks at production scale, and *when* the "obvious" answer is a trap.
 
 **In this chapter:**
+[Beginner Quick-Start & Jargon Translator](#beginner-quick-start--plain-english-jargon-translator) ·
 [The mental model](#the-one-mental-model-that-explains-android) ·
 [Five forces](#the-five-forces-that-shaped-every-android-api) ·
+[A single tap end-to-end trace](#how-a-single-user-tap-flows-through-the-stack) ·
 [Version baseline](#version-baseline-for-this-guide) ·
 [How each topic is structured](#how-each-topic-is-structured) ·
 [Honesty tags](#honesty-tags) ·
@@ -15,7 +16,26 @@
 
 ---
 
+## Beginner Quick-Start & Plain-English Jargon Translator
+
+If you are new to Android internals, do not let unfamiliar system terms slow you down. Every complex Android concept is built out of a handful of everyday OS primitives. Pin these down before reading further:
+
+| Term you will see everywhere | Plain-English meaning | Everyday analogy |
+|---|---|---|
+| **Process vs. Thread** | A **process** is your app's isolated house in memory; a **thread** is a worker inside that house executing one line of code at a time. | A restaurant building (process) vs. the head chef cooking orders at the stove (main thread). |
+| **Main / UI Thread** | The single worker allowed to measure, place, and draw pixels on the screen, and process touch events. | One cashier who both takes customer orders and hands out food—if they leave to bake bread from scratch, the whole line freezes. |
+| **VSYNC & Frame Budget (`8.3 ms`)** | Hardware display pulse (`60 Hz` = every `16.6 ms`; `120 Hz` = every `8.3 ms`) when the screen reads the next finished frame. | A train departing the station every `8.3 ms` sharp—if your frame isn't on the platform, the train leaves without it (jank). |
+| **ANR (Application Not Responding)** | The OS Watchdog killing your app because the Main Thread ignored user input for `5 seconds`. | The health inspector shutting down the restaurant because the cashier stopped answering customers. |
+| **Binder IPC** | Android's high-speed kernel courier that carries messages between your app process and OS services (`system_server`). | A pneumatic tube between bank buildings with a strict `~1 MB` shared weight limit per building. |
+| **Process Death** | When your app is in the background and the OS silently wipes its RAM to free space for the foreground app—then recreates the screen when the user comes back. | Evicting a hotel guest's room while they are out sightseeing, keeping only a tiny suitcase (`Bundle` / `SavedStateHandle`) at the front desk to rebuild their room when they return. |
+| **DEX (`classes.dex`), D8 & R8** | Android's compact bytecode format for the ART runtime. **D8** compiles debug builds fast; **R8** shrinks, optimizes, and compiles release builds. | Packing clothes into vacuum-sealed travel bags (`DEX`)—D8 tosses everything in quickly; R8 throws away clothes you never wear before vacuum-sealing. |
+| **ART, JIT & Baseline Profiles** | **ART** is the runtime that runs your app. **JIT** compiles hot code while the app runs; **Baseline Profiles** tell ART what to pre-compile at install time. | Translating a recipe book while cooking (JIT) vs. pre-translating the most popular recipes before opening night (Baseline Profile). |
+
+---
+
 ## The one mental model that explains Android
+
+> 🌍 **Real-world analogy:** Think of an Android device as a crowded apartment building with a strict landlord (the Linux kernel + `system_server`). Your app does not own the building—it rents a studio apartment (`Process`), shares a single elevator with a weight limit (`Binder IPC`), must answer the front-door buzzer within 8.3 milliseconds (`Main Thread`), and can have its apartment cleared out whenever it steps outside (`Process Death`).
 
 Almost every "weird" Android API makes sense once you accept three facts:
 
@@ -28,6 +48,27 @@ Almost every "weird" Android API makes sense once you accept three facts:
 3. **Everything crossing a process boundary is Binder IPC**, and Binder has a
    *finite, small* transaction buffer (~1 MB **shared per process**) and a finite
    thread pool (typically 16).
+
+```mermaid
+flowchart TD
+    subgraph OS["Android OS & Kernel (The Landlord)"]
+        LMKD["LMKD / Process Reaper<br/>Kills background apps for RAM"]
+        VSYNC["Choreographer VSYNC<br/>8.3 ms pulse at 120 Hz"]
+        BINDER["Binder IPC Driver<br/>~1 MB shared buffer per process"]
+        DOZE["Doze & Standby Buckets<br/>Defers background battery drain"]
+    end
+    subgraph App["Your App Process (Disposable Guest)"]
+        UI["UI Layer (Compose / Activity)<br/>Short-lived projection"]
+        VM["ViewModel + SavedStateHandle<br/>Survives rotation + Bundle restore"]
+        DATA["Repository + Room / DataStore<br/>Durable single source of truth"]
+    end
+    VSYNC -->|"Drives frame"| UI
+    LMKD -->|"Reaps & restores via Bundle"| VM
+    UI <-->|"UDF State & Events"| VM
+    VM <-->|"Coroutines & Flow"| DATA
+    App <-->|"Cross-process calls"| BINDER
+    DOZE -.->|"Schedules deferred jobs"| DATA
+```
 
 | The rule | The APIs it explains |
 |---|---|
@@ -82,6 +123,21 @@ not the OS**, and gate behavior on `targetSdk`.
 > ⚠️ **The most useful interview move:** when asked "why does X work this way?", name the
 > force. *"Because the process can die, the ViewModel survives config change but not
 > process death — that's what SavedStateHandle is for."*
+
+---
+
+## How a single user tap flows through the stack
+
+To see how all 26 chapters connect in practice, trace what actually happens when a user taps **"Place Order"**, rotates their phone mid-request, and backgrounds the app:
+
+| Step | Event / Action | Thread & Component | What Happens Under the Hood | Chapters Involved |
+|---:|---|---|---|---|
+| **1** | User taps `"Place Order"` | **Main Thread** (`Choreographer` input phase) | Input arrives from `InputDispatcher` over a socket; Compose hit-tests the `LayoutNode` tree and invokes the click lambda. | [04](04-compose-internals-and-state.md), [05](05-compose-ui-performance-and-adaptive.md), [19](19-platform-internals.md) |
+| **2** | ViewModel handles intent | **Main.immediate** (`viewModelScope`) | `_uiState.update { it.copy(isSubmitting = true) }` writes a new `StateFlow` value; `SavedStateHandle["draftOrderId"] = id` records recovery state. | [03](03-coroutines-and-flow.md), [07](07-lifecycle-viewmodel-navigation.md), [09](09-architecture-and-modularization.md) |
+| **3** | Network + DB write | **Dispatchers.IO** (Repository) | Coroutine suspends at `api.submitOrder()` (`label = 0 -> 1` in the CPS state machine). OkHttp runs its interceptor chain; Room inserts the receipt in a WAL transaction. | [01](01-kotlin-language-deep-dive.md), [03](03-coroutines-and-flow.md), [11](11-data-and-persistence.md), [12](12-networking-serialization-images.md) |
+| **4** | User rotates device mid-flight | **Main Thread** (`ActivityThread`) | Old `Activity` is destroyed, but `ViewModelStore` is retained by `NonConfigurationInstances`. The in-flight coroutine in `viewModelScope` keeps running uninterrupted. | [06](06-app-components-manifest-resources.md), [07](07-lifecycle-viewmodel-navigation.md) |
+| **5** | Room emits updated row | **Main Thread** (`Recomposer`) | Room's `InvalidationTracker` fires → `StateFlow` emits → Compose Snapshot system marks the `RecomposeScope` dirty → next VSYNC (`8.3 ms` budget) recomposes only the changed `LayoutNode`. | [04](04-compose-internals-and-state.md), [11](11-data-and-persistence.md), [14](14-performance-and-memory.md) |
+| **6** | User leaves app & LMKD later kills process | **Main Thread** (`onStop`) → **Kernel / System Server** | When the user backgrounds the app (`onStop`), Android serializes `SavedStateHandle`'s `Bundle` over Binder IPC (`< 1 MB` limit) to `system_server`. If LMKD later kills the cached process while backgrounded (with no new callback), returning cold-starts the app (accelerated by Baseline Profiles) and restores from that saved `Bundle` + Room. | [07](07-lifecycle-viewmodel-navigation.md), [13](13-concurrency-and-background-work.md), [14](14-performance-and-memory.md), [19](19-platform-internals.md) |
 
 ---
 
@@ -224,4 +280,4 @@ and you will still be right after the next migration.
 
 ---
 
-**Next:** [01 · Kotlin Language Deep Dive →](01-kotlin-language-deep-dive.md)
+**Index:** [README](README.md) · **Next:** [01 · Kotlin Language Deep Dive →](01-kotlin-language-deep-dive.md)

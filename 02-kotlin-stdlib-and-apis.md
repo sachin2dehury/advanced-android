@@ -15,6 +15,19 @@
 
 ---
 
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Imagine preparing a 4-course meal in a kitchen.
+> - **Eager `Iterable` operators (`list.filter { }.map { }`)** work like a **batch catering line**: the chef washes *all* 1,000 potatoes and puts them into a giant plastic tub (`ArrayList #1`), then peels *all* 800 good potatoes and puts them into a second tub (`ArrayList #2`), then slices *all* 800 into a third tub (`ArrayList #3`). It is simple and fast for 5 potatoes, but for 10,000 potatoes inside a 16 ms frame budget, you run out of counter space (heap churn) and spend all your time washing tubs (GC pauses).
+> - **Lazy `Sequence` operators (`list.asSequence().filter { }.map { }`)** work like a **single-piece sushi conveyor**: you pick up *one* potato, check it, peel it, slice it, and hand it straight to the customer before touching potato #2. No intermediate plastic tubs are ever allocated, and if the customer only wanted the `first()` slice, the other 999 potatoes stay in the sack untouched.
+
+### Compass: How to read this chapter if you're new
+1. **Separate "can *I* mutate it?" from "can *anyone* mutate it?":** Start with [Collections: read-only vs immutable](#collections-read-only-vs-immutable) to understand why `List<T>` in Kotlin is just a "look, don't touch" sign on a potentially live `ArrayList`.
+2. **Count the hidden tubs (`ArrayList`s) in your chains:** Read [Collection operators & their allocation cost](#collection-operators--their-allocation-cost) and [Sequences](#sequences) together to know when an innocent two-line transform allocates four intermediate collections.
+3. **Bookmark the Android-specific traps:** Pay special attention to [The three Android clocks](#the-three-android-clocks) (why `System.currentTimeMillis()` breaks timers) and [Result & `runCatching`](#result--runcatching) (why catching `Throwable` breaks coroutine cancellation).
+
+---
+
 ## Precise definitions
 
 Getting these words right is not pedantry — most of the bugs in this chapter are caused by a
@@ -22,18 +35,18 @@ team using one word when they mean another.
 
 | Term | Precise definition | The trap it prevents |
 |---|---|---|
-| **Read-only** | A *reference type* that exposes no mutating members. `kotlin.collections.List` is read-only. | The object behind the reference can still be a `java.util.ArrayList` that someone else mutates. Read-only ≠ a guarantee about the object. |
-| **Immutable** | The *object* cannot change observable state after construction, through any reference. | On the JVM, multi-element `listOf(a, b, c)` is read-only but implemented as a fixed-size list backed by an array; `buildList { }` is *structurally frozen*, yet its elements can still mutate. |
-| **Persistent** | Immutable **plus** cheap "modified copy" operations that structurally share unchanged nodes. `PersistentList.add` returns a new list in ~O(log₃₂ n). | Assuming immutability implies O(n) copies, and therefore avoiding it. |
-| **Structurally frozen** | Size and element *slots* cannot change; the elements themselves may be mutable objects. | Calling `buildList` "immutable" and then mutating a `data class` inside it. |
-| **Stable (Compose)** | A type whose change behaviour the Compose compiler can reason about, so equality comparison is meaningful for skipping. | Confusing stability (a compiler contract) with immutability (a runtime property). |
-| **Thread-safe** | All invariants of the object hold under concurrent access without external synchronisation. | `ConcurrentHashMap` is thread-safe *as a map*; `map[k]!!.count++` is still a race. |
-| **Atomic** | A single operation is indivisible — no other thread can observe a half-completed state. | `@Volatile var n` gives visibility, not atomicity: `n++` is read‑modify‑write. |
-| **Reentrant** | The *same owner* (thread, for a JVM monitor) can acquire a lock it already holds without deadlocking itself. | Java `synchronized` is reentrant; `kotlinx.coroutines.sync.Mutex` is **not** — re-locking it inside a held section deadlocks the coroutine. |
-| **Visibility** | A write by thread A is guaranteed observable by thread B. Requires a happens-before edge. | "It works on my Pixel" — visibility failures are architecture- and optimiser-dependent. |
-| **Monotonic** | A clock that never moves backwards and is not affected by user/NTP time changes. | Using `System.currentTimeMillis()` for elapsed time. |
-| **Hot path** | Code whose allocation/dispatch cost lands inside a frame budget (16.6/11.1/8.3 ms), startup, or a tight parser loop. | Optimising cold code; ignoring `onBindViewHolder`. |
-| **Churn** | Rapid allocate-and-discard pressure (not a leak). | Blaming a "memory leak" for GC pauses caused by a collection chain. |
+| **Read-only** | **Plain English:** A variable whose type hides `.add()` and `.remove()`, even though the actual list in memory might still be modified by someone else. Formally, a *reference type* that exposes no mutating members (`kotlin.collections.List`). | The object behind the reference can still be a `java.util.ArrayList` that someone else mutates. Read-only ≠ a guarantee about the object. |
+| **Immutable** | **Plain English:** An object whose contents are locked forever the moment it is created—nobody can change it through any reference. Formally, the *object* cannot change observable state after construction, through any reference. | On the JVM, multi-element `listOf(a, b, c)` is read-only but implemented as a fixed-size list backed by an array; `buildList { }` is *structurally frozen*, yet its elements can still mutate. |
+| **Persistent** | **Plain English:** An immutable collection that creates "updated copies" almost for free by recycling 99% of the old structure's internal tree nodes. Formally, immutable **plus** cheap "modified copy" operations that structurally share unchanged nodes (`PersistentList.add` returns a new list in ~O(log₃₂ n)). | Assuming immutability implies O(n) copies, and therefore avoiding it. |
+| **Structurally frozen** | **Plain English:** The list's length and slots are locked, but the objects sitting inside those slots can still have their own `var` fields changed. Formally, size and element *slots* cannot change; the elements themselves may be mutable objects. | Calling `buildList` "immutable" and then mutating a `data class` inside it. |
+| **Stable (Compose)** | **Plain English:** A promise to the Compose compiler that this type's `.equals()` check is trustworthy, so Compose can safely skip redrawing unchanged UI. Formally, a type whose change behaviour the Compose compiler can reason about, so equality comparison is meaningful for skipping. | Confusing stability (a compiler contract) with immutability (a runtime property). |
+| **Thread-safe** | **Plain English:** Multiple threads can call methods on this object at the same time without corrupting its internal data. Formally, all invariants of the object hold under concurrent access without external synchronisation. | `ConcurrentHashMap` is thread-safe *as a map*; `map[k]!!.count++` is still a race. |
+| **Atomic** | **Plain English:** An operation that happens as a single uninterruptible flash—no other thread can catch it halfway through. Formally, a single operation is indivisible — no other thread can observe a half-completed state. | `@Volatile var n` gives visibility, not atomicity: `n++` is read‑modify‑write. |
+| **Reentrant** | **Plain English:** A lock that remembers which thread holds it, allowing that same thread to lock it again (e.g., in a helper function) without freezing itself. Formally, the *same owner* (thread, for a JVM monitor) can acquire a lock it already holds without deadlocking itself. | Java `synchronized` is reentrant; `kotlinx.coroutines.sync.Mutex` is **not** — re-locking it inside a held section deadlocks the coroutine. |
+| **Visibility** | **Plain English:** Ensuring that when Thread A updates a variable, Thread B actually sees the new value instead of a stale CPU-cached copy. Formally, a write by thread A is guaranteed observable by thread B (requires a happens-before edge). | "It works on my Pixel" — visibility failures are architecture- and optimiser-dependent. |
+| **Monotonic** | **Plain English:** A stopwatch that only ticks forward at a steady pace and ignores user clock changes or timezone jumps. Formally, a clock that never moves backwards and is not affected by user/NTP time changes. | Using `System.currentTimeMillis()` for elapsed time. |
+| **Hot path** | **Plain English:** Code that runs so frequently (like every scroll frame or list row bind) that even tiny memory allocations add up to visible lag. Formally, code whose allocation/dispatch cost lands inside a frame budget (16.6/11.1/8.3 ms), startup, or a tight parser loop. | Optimising cold code; ignoring `onBindViewHolder`. |
+| **Churn** | **Plain English:** Creating and throwing away thousands of temporary objects per second, forcing the Garbage Collector to pause your app to clean up. Formally, rapid allocate-and-discard pressure (not a leak). | Blaming a "memory leak" for GC pauses caused by a collection chain. |
 
 ---
 
@@ -452,6 +465,19 @@ val sortedLazy = hugeList.asSequence().map { it.name }.sorted().first()  // buff
 | Backpressure | n/a | Pull is inherently demand-driven | Suspending `emit` |
 | Threading | Caller's thread | Caller's thread | `flowOn` / dispatchers |
 | Use for | Ordinary domain lists | Large/infinite CPU pipelines | Anything async or lifecycle-scoped |
+
+> 🌍 **Real-world analogy:** `Iterable` is a **factory assembly line with storage bins between every station**—Station 1 processes all 1,000 parts into Bin A before Station 2 even wakes up. `Sequence` is a **bucket brigade**—Person 3 asks Person 2 for *one* bucket, Person 2 asks Person 1 for *one* bucket, and as soon as the fire is out (`first { }`), everyone stops immediately without pumping the rest of the pond.
+
+**Step-by-step dry run: `listOf(10, 25, 40, 50).filter { it > 20 }.map { it * 2 }.first()` — Eager `Iterable` vs Lazy `Sequence`**
+
+| Step | Eager `Iterable` (`list.filter.map.first`) | Lazy `Sequence` (`list.asSequence().filter.map.first`) | Allocation & Work Ledger |
+|---|---|---|---|
+| **1. `filter { it > 20 }`** | Walks all 4 elements (`10, 25, 40, 50`); allocates `ArrayList` `[25, 40, 50]`. | Creates `FilteringSequence` wrapper object. **0 elements tested.** | **Iterable:** 4 predicate calls + 1 `ArrayList` alloc.<br/>**Sequence:** 1 tiny wrapper object. |
+| **2. `map { it * 2 }`** | Walks all 3 filtered items (`25, 40, 50`); allocates `ArrayList` `[50, 80, 100]`. | Creates `TransformingSequence` wrapper object. **0 elements mapped.** | **Iterable:** 3 transform calls + 1 `ArrayList` alloc.<br/>**Sequence:** 1 tiny wrapper object. |
+| **3. `first()` pull #1** | Reads index `0` from the second `ArrayList` (`50`) and discards both intermediate lists. | Pulls `10` → fails `filter` (`10 > 20` is false). Immediately pulls next element `25`. | **Sequence:** 1st element rejected in place; 0 list allocations. |
+| **4. `first()` pull #2** | *(Already finished in Step 3 after doing all work upfront.)* | Pulls `25` → passes `filter` → `map` computes `50` → `first()` returns `50` and **stops**. Elements `40` and `50` are never touched! | **Total Calls:** Iterable = 7 ops + 2 lists; Sequence = 3 ops + 0 lists. |
+
+> 🔗 **Curiosity Bridge:** Sequences eliminate intermediate `ArrayList`s during transformations, but what about the collections you *keep* in memory long-term—like caches, lookup tables, and UI state? Next, let's see how Android's compact collections (`ArrayMap`, `SparseArray`, `ScatterMap`) and `PersistentList` trade CPU instructions for dramatically lower heap footprints.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **A sequence does not move work off the main thread.** If `decodeHeader` blocks, the main thread
@@ -3040,7 +3066,7 @@ inline fun <reified T> tagOf(): String = T::class.java.simpleName
 // ⚠️ Hot loop: iterator + boxing vs indexed primitive access.
 fun sumSlow(values: List<Int>): Long {           // Iterator alloc + Integer unboxing per element
     var total = 0L
-    for (v in values) total += v
+    for (element in values) total += element
     return total
 }
 fun sumFast(values: IntArray): Long {            // no iterator, no boxing
@@ -3176,144 +3202,65 @@ rather than trivia.
 
 ## 🎤 Senior-level questions
 
-**1. `List` in Kotlin is called "read-only", not "immutable". Why does that distinction matter in
-practice?**
-`List<T>` is an interface without mutators; it is not a guarantee about the object. `mutableListOf<Int>()`
-returns an `ArrayList`; assigning it to a `List` variable, or returning it from a function typed `List`,
-hands out a reference that the holder can still cast back to `MutableList` — and, more commonly, that
-*you* still hold and mutate. The consumer sees a collection changing underneath them. Real immutability
-requires either a defensive copy, `buildList` (structurally frozen), or a `PersistentList`. The Compose
-consequence is concrete: a `List` parameter is unstable to the compiler precisely because read-only
-does not mean unchanging.
+**1. `List` in Kotlin is called "read-only", not "immutable". Why does that distinction matter in practice?**
+- **The core mechanics:** `List<T>` is an interface without mutators; it is not a guarantee about the object. `mutableListOf<Int>()` returns an `ArrayList`; assigning it to a `List` variable, or returning it from a function typed `List`, hands out a reference that the holder can still cast back to `MutableList` — and, more commonly, that *you* still hold and mutate. The consumer sees a collection changing underneath them.
+- **The production & Compose impact:** Real immutability requires either a defensive copy, `buildList` (structurally frozen), or a `PersistentList`. In Compose, a `List` parameter is unstable to the compiler precisely because read-only does not mean unchanging.
 
 **2. Why is `distinct()` order-preserving when a `Set` is unordered?**
-Because `distinct()` is implemented as `toMutableSet().toList()`, and Kotlin's `toMutableSet()` returns
-a **`LinkedHashSet`**, which maintains a doubly-linked list through its entries in insertion order. So
-you get set semantics with encounter order preserved, at the cost of two link fields per entry.
-`distinctBy` takes a different route — a `HashSet` for the seen keys plus an `ArrayList` for the
-output — which also preserves order, but through the list, not the set.
+- **The implementation detail:** `distinct()` is implemented as `toMutableSet().toList()`, and Kotlin's `toMutableSet()` returns a **`LinkedHashSet`**, which maintains a doubly-linked list through its entries in insertion order. You get set semantics with encounter order preserved, at the cost of two link fields per entry.
+- **How `distinctBy` differs:** `distinctBy` takes a different route — a `HashSet` for the seen keys plus an `ArrayList` for the output — which also preserves order, but through the list, not the set.
 
 **3. Sequences are lazy, so when do they lose?**
-On small collections and short chains. Each intermediate operation wraps the previous one in another
-`Sequence` object with its own `Iterator`, so every element crosses several virtual `hasNext`/`next`
-calls. Those call sites become **megamorphic** (many receiver types), which defeats inline caching,
-and the lambdas cannot be inlined across the chain boundary the way `Iterable.map { }`'s can. For a
-20-element list with two operations, the eager version allocates two small arrays and runs two tight
-monomorphic loops — and wins. Sequences pay off when the collection is large, the source is infinite,
-the chain is long, or a short-circuiting terminal (`first`, `any`, `take`) lets you skip most of the
-work.
+- **Where they lose:** On small collections and short chains. Each intermediate operation wraps the previous one in another `Sequence` object with its own `Iterator`, so every element crosses several virtual `hasNext`/`next` calls. Those call sites become **megamorphic** (many receiver types), which defeats inline caching, and the lambdas cannot be inlined across the chain boundary the way `Iterable.map { }`'s can.
+- **The crossover rule:** For a 20-element list with two operations, the eager version allocates two small arrays and runs two tight monomorphic loops — and wins. Sequences pay off when the collection is large, the source is infinite, the chain is long, or a short-circuiting terminal (`first`, `any`, `take`) lets you skip most of the work.
 
-**4. Why was `Duration` designed as a value class over a single `Long` rather than two fields or a
-sign-magnitude encoding?**
-A `value class` over one `Long` means a `Duration` in a local variable, parameter, or return position
-is *just a long* — no allocation, no indirection, no GC pressure — which matters because durations
-appear in hot paths like frame timing and timeouts. One `Long` cannot hold both nanosecond precision
-and a multi-century range, so the encoding spends the **low bit as a unit discriminator** (0 =
-nanoseconds, 1 = milliseconds) and stores the magnitude in `rawValue shr 1`. Because that shift is
-arithmetic, the payload is ordinary two's-complement signed — **not** sign-magnitude — so negative
-durations need no special case, and comparison and negation stay cheap. Infinities are reserved
-extreme millisecond encodings, and arithmetic saturates to them instead of overflowing.
+**4. Why was `Duration` designed as a value class over a single `Long` rather than two fields or a sign-magnitude encoding?**
+- **Zero-allocation representation:** A `value class` over one `Long` means a `Duration` in a local variable, parameter, or return position is *just a long* — no allocation, no indirection, no GC pressure — which matters because durations appear in hot paths like frame timing and timeouts.
+- **Bit-level encoding:** One `Long` cannot hold both nanosecond precision and a multi-century range, so the encoding spends the **low bit as a unit discriminator** (0 = nanoseconds, 1 = milliseconds) and stores the magnitude in `rawValue shr 1`. Because that shift is arithmetic, the payload is ordinary two's-complement signed — **not** sign-magnitude — so negative durations need no special case, and comparison and negation stay cheap. Infinities are reserved extreme millisecond encodings, and arithmetic saturates to them instead of overflowing.
 
 **5. Why does Android ship three clocks instead of one good one?**
-Because the three questions are incompatible. A calendar clock must be correctable by NTP and the
-user, so it must be allowed to jump. A UI scheduling clock must *stop* during deep sleep, or the
-device would wake to run animations nobody can see — so `Handler.postDelayed` is built on
-`uptimeMillis`. An elapsed-time clock must keep counting through deep sleep, or every TTL and rate
-limit would be defeatable by letting the phone sleep — hence `elapsedRealtime`. The Android-specific
-trap is that `System.nanoTime()` (and therefore Kotlin's `TimeSource.Monotonic`) uses the **uptime**
-base, so the "obviously correct monotonic clock" also excludes deep sleep.
+- **Three incompatible requirements:** A calendar clock must be correctable by NTP and the user, so it must be allowed to jump. A UI scheduling clock must *stop* during deep sleep, or the device would wake to run animations nobody can see — so `Handler.postDelayed` is built on `uptimeMillis`. An elapsed-time clock must keep counting through deep sleep, or every TTL and rate limit would be defeatable by letting the phone sleep — hence `elapsedRealtime`.
+- **The Android-specific trap:** `System.nanoTime()` (and therefore Kotlin's `TimeSource.Monotonic`) uses the **uptime** base, so the "obviously correct monotonic clock" also excludes deep sleep.
 
-**6. 🔍 Diagnose this: a `RecyclerView` scrolls smoothly on your Pixel but stutters on a 3-year-old
-mid-range device, and the Memory Profiler shows heavy allocation during scroll.**
-Look at what runs per bind. The usual causes, in order of frequency: collection operator chains inside
-`onBindViewHolder` (each `filter`/`map` stage allocates a new `ArrayList` per bind — hoist it out or
-switch to `asSequence()`), autoboxing from `Map<Int, T>`/`List<Int>` (each miss outside the
-`Integer` cache range allocates), `String` building or `SimpleDateFormat`/`DecimalFormat` construction
-per row, `UUID.randomUUID()` per bind, and regex compilation inside the binder. All of these are
-invisible on a fast device with a big heap and obvious on a slow one. Confirm with allocation tracking
-scoped to the scroll, then verify the fix with a Macrobenchmark `FrameTimingMetric`, not by feel.
+**6. 🔍 Diagnose this: a `RecyclerView` scrolls smoothly on your Pixel but stutters on a 3-year-old mid-range device, and the Memory Profiler shows heavy allocation during scroll.**
+- **Root causes in `onBindViewHolder`:** In order of frequency: collection operator chains inside `onBindViewHolder` (each `filter`/`map` stage allocates a new `ArrayList` per bind — hoist it out or switch to `asSequence()`), autoboxing from `Map<Int, T>`/`List<Int>` (each miss outside the `Integer` cache range allocates), `String` building or `SimpleDateFormat`/`DecimalFormat` construction per row, `UUID.randomUUID()` per bind, and regex compilation inside the binder.
+- **How to verify:** All of these are invisible on a fast device with a big heap and obvious on a slow one. Confirm with allocation tracking scoped to the scroll, then verify the fix with a Macrobenchmark `FrameTimingMetric`, not by feel.
 
-**7. 🔍 Diagnose this: a value written by a background thread is never seen by the main thread — no
-crash, no exception, the UI just shows the old value forever, and only on some devices.**
-That is a visibility bug, not a logic bug. Without a happens-before edge between the write and the
-read, the JIT may hoist the read out of the loop into a register and the CPU may keep the write in a
-store buffer; the reader can legally observe the stale value indefinitely. "Only on some devices" is
-the giveaway — ARM's weaker memory ordering exposes it where x86 emulators do not, and debug builds
-optimise less. The fix is an ordering edge: `@Volatile` for a single field, `synchronized` for a
-compound update, an `Atomic*` for read-modify-write, or — preferably — hand the value across a
-`StateFlow`/`Channel` so the framework provides the edge. Note that a stress test passing 1 000 times
-proves nothing; the argument must be about the edge.
+**7. 🔍 Diagnose this: a value written by a background thread is never seen by the main thread — no crash, no exception, the UI just shows the old value forever, and only on some devices.**
+- **Why it happens:** That is a visibility bug, not a logic bug. Without a happens-before edge between the write and the read, the JIT may hoist the read out of the loop into a register and the CPU may keep the write in a store buffer; the reader can legally observe the stale value indefinitely. "Only on some devices" is the giveaway — ARM's weaker memory ordering exposes it where x86 emulators do not, and debug builds optimise less.
+- **The fix:** Add an ordering edge: `@Volatile` for a single field, `synchronized` for a compound update, an `Atomic*` for read-modify-write, or — preferably — hand the value across a `StateFlow`/`Channel` so the framework provides the edge. Note that a stress test passing 1 000 times proves nothing; the argument must be about the edge.
 
 **8. `AtomicReference.compareAndSet` returns `false` even though the objects are `equals`. Why?**
-CAS is defined on **reference identity** (`===`), not `equals()`. This is not an oversight: the whole
-point of CAS is to detect that *nothing swapped the slot* since you read it, and only identity can
-answer that cheaply and race-free. It also means you must CAS against the exact reference you read
-(`val seen = ref.get(); ref.compareAndSet(seen, seen.copy(...))`). Two failure modes follow: passing a
-freshly-constructed "equal" expected value always fails, and **ABA** — if the slot goes A → B → A your
-CAS succeeds while silently missing the intervening change. Use a version counter or
-`AtomicStampedReference` when values can recur.
+- **Identity vs equality:** CAS is defined on **reference identity** (`===`), not `equals()`. This is not an oversight: the whole point of CAS is to detect that *nothing swapped the slot* since you read it, and only identity can answer that cheaply and race-free. You must CAS against the exact reference you read (`val seen = ref.get(); ref.compareAndSet(seen, seen.copy(...))`).
+- **Two failure modes:** Passing a freshly-constructed "equal" expected value always fails, and **ABA** — if the slot goes A → B → A your CAS succeeds while silently missing the intervening change. Use a version counter or `AtomicStampedReference` when values can recur.
 
 **9. Why is `assert` worse than useless on Android?**
-Two reasons compounding. First, JVM assertions require the `-ea` flag and **ART never enables them**,
-so the assertion body never runs in debug *or* release — it is dead code. Second, `assert(condition)`
-takes the condition as an ordinary `Boolean` argument, so **the condition is always evaluated** even
-though the result is discarded; only the *message* is a lambda. You pay the cost and get no checking.
-Anything worth asserting should be `check` (this object's state, `IllegalStateException`) or `require`
-(the caller's arguments, `IllegalArgumentException`).
+- **Dead code that still costs CPU:** First, JVM assertions require the `-ea` flag and **ART never enables them**, so the assertion body never runs in debug *or* release — it is dead code. Second, `assert(condition)` takes the condition as an ordinary `Boolean` argument, so **the condition is always evaluated** even though the result is discarded; only the *message* is a lambda.
+- **What to use instead:** You pay the cost and get no checking. Anything worth asserting should be `check` (this object's state, `IllegalStateException`) or `require` (the caller's arguments, `IllegalArgumentException`).
 
-**10. Your app supports `minSdk` 23 and uses `java.time`. What actually makes that work, and what
-should you test?**
-Core library desugaring. During dexing, D8/R8 **retargets** your `java.time.*` references to bundled
-**`j$.time.*`** implementations shipped inside the APK, and inserts conversions where values cross into
-platform APIs that expect the real types on API 26+. What to test on a pre-26 device: locale-sensitive
-formatting for non-Latin locales (some locale categories differ from the platform's CLDR data),
-non-ISO chronologies (Hijri/Japanese/Buddhist formatting is incomplete), historical `ZoneRules`
-(pre-1970 transitions may be missing), and future DST projection (`nextTransition` / transition-rule
-lists can come back empty). Also check the release APK size — the backport is real dex.
+**10. Your app supports `minSdk` 23 and uses `java.time`. What actually makes that work, and what should you test?**
+- **How desugaring works:** During dexing, D8/R8 **retargets** your `java.time.*` references to bundled **`j$.time.*`** implementations shipped inside the APK, and inserts conversions where values cross into platform APIs that expect the real types on API 26+.
+- **What to test on a pre-26 device:** Locale-sensitive formatting for non-Latin locales (some locale categories differ from the platform's CLDR data), non-ISO chronologies (Hijri/Japanese/Buddhist formatting is incomplete), historical `ZoneRules` (pre-1970 transitions may be missing), and future DST projection (`nextTransition` / transition-rule lists can come back empty). Also check the release APK size — the backport is real dex.
 
 **11. Why does Compose care about `PersistentList`, and what exactly does strong skipping change?**
-Since Kotlin 2.0.20 strong skipping is on by default, so all restartable composables become skippable
-and the question is no longer *whether* a composable can skip but *how its parameters are compared*.
-Unstable parameters are compared by **instance equality (`===`)**, stable ones by
-**`Object.equals()`**. A `List` is unstable, so a freshly-built-but-equal list is a different instance
-and forces recomposition. `PersistentList` is annotated stable, so it is compared by value — and its
-structural sharing makes "unchanged" versions genuinely identical anyway. So the accurate statement is
-that persistent collections **restore value comparison and stability**, not that they "enable
-skipping".
+- **Instance vs value comparison:** Since Kotlin 2.0.20 strong skipping is on by default, so all restartable composables become skippable and the question is no longer *whether* a composable can skip but *how its parameters are compared*. Unstable parameters are compared by **instance equality (`===`)**, stable ones by **`Object.equals()`**.
+- **Why `PersistentList` wins:** A `List` is unstable, so a freshly-built-but-equal list is a different instance and forces recomposition. `PersistentList` is annotated stable, so it is compared by value — and its structural sharing makes "unchanged" versions genuinely identical anyway. Thus persistent collections **restore value comparison and stability**, not just "enable skipping".
 
 **12. When are `ArrayMap`/`SparseArray` actually the right choice, and when are they a cargo cult?**
-They win at small sizes because they avoid `HashMap`'s per-entry `Node` allocation and, for
-`SparseArray`, the autoboxing of `Integer` keys — two parallel arrays plus binary search instead. The
-trade is O(log n) lookup and O(n) insertion in the middle, so as `n` grows the constant-factor saving
-is overtaken by the algorithmic one; the conventional guidance is "hundreds of entries at most", and
-the real answer is to measure. Two modern caveats: current AndroidX `SimpleArrayMap`/`ArrayMap` no
-longer keep the old small-array caches those articles describe, and AndroidX now recommends
-`MutableScatterMap` for general-purpose performance work. Using `ArrayMap` for a 10 000-entry cache
-because "it's the Android one" is the cargo cult.
+- **The trade-off:** They win at small sizes because they avoid `HashMap`'s per-entry `Node` allocation and, for `SparseArray`, the autoboxing of `Integer` keys — two parallel arrays plus binary search instead. The trade is O(log n) lookup and O(n) insertion in the middle, so as `n` grows the constant-factor saving is overtaken by the algorithmic one ("hundreds of entries at most", measured on device).
+- **Modern caveats:** Current AndroidX `SimpleArrayMap`/`ArrayMap` no longer keep the old small-array caches older articles describe, and AndroidX now recommends `MutableScatterMap` for general-purpose performance work. Using `ArrayMap` for a 10 000-entry cache because "it's the Android one" is the cargo cult.
 
 **13. Why must you never persist a `hashCode()`?**
-`Object.hashCode()`'s default is identity-based and varies per process. Even for value types the
-contract only requires consistency *within* a single execution — `String.hashCode` happens to be
-specified, but nothing else is, and library implementations change between versions. Persisting a hash
-as a cache key, a dedup key, or a database ID produces a store that silently misses or collides after
-an app update or a process restart. If you need a stable digest, choose one explicitly (SHA-256 over a
-defined serialisation) and version it.
+- **Process-scoped contract:** `Object.hashCode()`'s default is identity-based and varies per process. Even for value types the contract only requires consistency *within* a single execution — `String.hashCode` happens to be specified, but nothing else is, and library implementations change between versions.
+- **The production failure:** Persisting a hash as a cache key, a dedup key, or a database ID produces a store that silently misses or collides after an app update or a process restart. If you need a stable digest, choose one explicitly (SHA-256 over a defined serialisation) and version it.
 
 **14. `runCatching` swallowed a coroutine cancellation and your ViewModel hung. What happened?**
-`runCatching` catches `Throwable`, and coroutine cancellation is delivered as a
-`CancellationException` — a `Throwable`. Catching it breaks structured concurrency: the coroutine's
-cancellation is never propagated, `join`/`await` may never complete, and the parent scope waits
-forever. The fix is to rethrow it explicitly (`catch (e: CancellationException) { throw e }`, or a
-`runCatching` wrapper that does so), and generally to prefer a sealed result type at architectural
-boundaries where the failure modes are known. See
-[03 · Coroutines & Flow](03-coroutines-and-flow.md).
+- **The mechanism:** `runCatching` catches `Throwable`, and coroutine cancellation is delivered as a `CancellationException` — a `Throwable`. Catching it breaks structured concurrency: the coroutine's cancellation is never propagated, `join`/`await` may never complete, and the parent scope waits forever.
+- **The fix:** Rethrow it explicitly (`catch (e: CancellationException) { throw e }`, or a `runCatching` wrapper that does so), and generally prefer a sealed result type at architectural boundaries where the failure modes are known. See [03 · Coroutines & Flow](03-coroutines-and-flow.md).
 
 **15. When does `System.currentTimeMillis()` beat `elapsedRealtime()`?**
-Whenever the value must mean something outside this boot of this device: a server-issued expiry, a
-"created at" you persist, a timestamp correlated with backend logs, a calendar alarm. Elapsed realtime
-is meaningless across reboots and across devices. The rule of thumb: **wall clock for points in civil
-time you store or share; monotonic clocks for durations you measure.** And when a wall-clock comparison
-is security-relevant (token expiry), trust the server's clock rather than the device's.
+- **Civil time vs elapsed duration:** Whenever the value must mean something outside this boot of this device: a server-issued expiry, a "created at" you persist, a timestamp correlated with backend logs, a calendar alarm. Elapsed realtime is meaningless across reboots and across devices.
+- **Rule of thumb:** Use **wall clock for points in civil time you store or share; monotonic clocks for durations you measure.** When a wall-clock comparison is security-relevant (token expiry), trust the server's clock rather than the device's.
 
 ---
 
@@ -3368,4 +3315,4 @@ is security-relevant (token expiry), trust the server's clock rather than the de
 
 ---
 
-**Next:** [03 · Coroutines & Flow →](03-coroutines-and-flow.md)
+**Previous:** [01 · Kotlin Language Deep Dive ←](01-kotlin-language-deep-dive.md) · **Index:** [README](README.md) · **Next:** [03 · Coroutines & Flow →](03-coroutines-and-flow.md)

@@ -4,6 +4,7 @@
 > **rehearse**. Each row links to the chapter that explains the *why*.
 
 **In this chapter:**
+[Beginner Mental Model](#-beginner-mental-model--60-second-intuition) ·
 [The 60-second model](#the-60-second-model) ·
 [Decision tables](#decision-tables) ·
 [Commonly confused](#commonly-confused-pairs) ·
@@ -13,6 +14,18 @@
 [Interview bank](#-senior-level-questions--interview-bank) ·
 [System design](#android-system-design-questions) ·
 [How to answer](#how-to-answer-well)
+
+---
+
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Think of this chapter as an airline pilot's **laminated cockpit quick-reference card**. You do not read the 1,000-page aircraft engineering manual (`Chapters 01–25`) while lining up for takeoff—you use the quick-reference card to verify your decision (`Decision tables`), double-check lookalike switches (`Commonly confused pairs`), and rehearse emergency procedures (`Interview bank` & `Trap list`).
+
+| Your Goal | How to Read This Page |
+|---|---|
+| 🌱 **Beginner building intuition** | Read [The 60-second model](#the-60-second-model) and [Decision tables](#decision-tables) first. Whenever a pair of terms looks similar in code, check [Commonly confused pairs](#commonly-confused-pairs) and click the linked chapter's **🌱 Beginner Mental Model**. |
+| 🛠️ **Engineer making an architecture choice** | Jump straight to [Decision tables](#decision-tables) and [The trap list](#the-trap-list-production-gotchas) before writing your ADR or PR. |
+| 🎤 **Candidate rehearsing for interviews** | Practice answering every prompt in the [Interview bank](#-senior-level-questions--interview-bank) and [Android system design](#android-system-design-questions) using the **Force → Mechanism → Failure Mode → Verification Tool** structure in [How to answer well](#how-to-answer-well). |
 
 ---
 
@@ -451,5 +464,4 @@ Pattern explanations live in the sibling guide:
 
 ---
 
-**Previous:** [← 25 · Best Practices & Design Process](25-best-practices-and-design-process.md) ·
-**Back to:** [README](README.md)
+**Previous:** [← 25 · Best Practices & Design Process](25-best-practices-and-design-process.md) · **Index:** [README](README.md) · **Start Over:** [00 · Introduction →](00-introduction.md)

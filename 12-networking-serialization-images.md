@@ -3,7 +3,26 @@
 > A network call is not `api.getUser()`. It is DNS, a TCP handshake, a TLS handshake, a pooled socket, a dispatcher queue, five interceptors, a parser that decides whether your Kotlin nullability survives contact with the wire, and — for images — a decoder that can allocate 48 MB before you notice. This chapter is about the machinery underneath the one-liner.
 
 **In this chapter:**
-[OkHttp architecture](#okhttp-architecture) · [Interceptor chain](#the-interceptor-chain) · [Connections](#connection-pooling--transport) · [Dispatcher](#dispatcher--concurrency) · [Timeouts & retries](#timeouts--retries) · [HTTP caching](#http-caching) · [Auth & refresh](#authentication--token-refresh) · [TLS & pinning](#tls--certificate-pinning-) · [Retrofit](#retrofit-internals) · [Ktor](#ktor-client-) · [kotlinx.serialization](#kotlinxserialization-) · [Moshi](#moshi-) · [Gson](#gson-) · [Binary formats](#binary-formats-protobuf-grpc-cbor-flatbuffers) · [Bitmap memory](#bitmap-memory-fundamentals) · [Coil 3](#coil-3-) · [Glide/Picasso/Fresco](#glide-picasso--fresco) · [Debugging](#network-debugging) · [Connectivity](#connectivity--resilience) · [Definitions](#precise-definitions) · [Patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+[Beginner mental model](#-beginner-mental-model--60-second-intuition) · [OkHttp architecture](#okhttp-architecture) · [Interceptor chain](#the-interceptor-chain) · [Connections](#connection-pooling--transport) · [Dispatcher](#dispatcher--concurrency) · [Timeouts & retries](#timeouts--retries) · [HTTP caching](#http-caching) · [Auth & refresh](#authentication--token-refresh) · [TLS & pinning](#tls--certificate-pinning-) · [Retrofit](#retrofit-internals) · [Ktor](#ktor-client-) · [kotlinx.serialization](#kotlinxserialization-) · [Moshi](#moshi-) · [Gson](#gson-) · [Binary formats](#binary-formats-protobuf-grpc-cbor-flatbuffers) · [Bitmap memory](#bitmap-memory-fundamentals) · [Coil 3](#coil-3-) · [Glide/Picasso/Fresco](#glide-picasso--fresco) · [Debugging](#network-debugging) · [Connectivity](#connectivity--resilience) · [Definitions](#precise-definitions) · [Patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+
+---
+
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Imagine ordering a framed poster from an international print shop:
+> - **Retrofit / Ktor API interface** is the **order form** you fill out in plain Kotlin (`api.getUser("42")`). It moves zero bytes over the internet; it simply translates your function call into a shipping slip (`Request`).
+> - **OkHttp** is the **global courier network**: it manages the dispatch queue (`Dispatcher`), checks the local warehouse first (`CacheInterceptor`), keeps open cargo flights warm between cities so planes don't have to taxi from scratch on every package (`ConnectionPool` + HTTP/2 multiplexing), and handles customs/redirection (`RetryAndFollowUpInterceptor`).
+> - **Serialization (`kotlinx.serialization` / Moshi)** is the **customs inspector** who opens the cardboard box of raw UTF-8 bytes (`BufferedSource`) and verifies that every required part is present and non-null before assembling your Kotlin `data class`. (Using **Gson** is like hiring an inspector who skips the instruction manual via `Unsafe.allocateInstance` and hands you a chair missing a leg that collapses only when someone sits on it.)
+> - **Image Loading (Coil / Glide)** is the **framing studio**: if a 4000 × 3000 poster arrives for a 200 × 150 wall frame, it **downsamples** the print before unrolling it onto the table, saving 48 MB of RAM from ever being allocated.
+
+Use this 4-layer map to keep the networking stack straight:
+
+| Layer | Responsibility | Canonical Android Choice | #1 Rule to Remember |
+|---|---|---|---|
+| **1. Transport & Socket Pool** | DNS, TCP/TLS handshakes, HTTP/2 multiplexing, interceptors, disk cache | **OkHttp** (or **Cronet** for HTTP/3 QUIC) | Construct **one** `OkHttpClient` singleton per process; derive variants with `.newBuilder()`. |
+| **2. HTTP API Declaration** | Turn Kotlin methods + annotations into `Request`s and parse `Response`s | **Retrofit** (Android/JVM) or **Ktor Client** (KMP) | Never call `.string()` or `.bytes()` on large responses; stream with Okio `BufferedSource`. |
+| **3. Wire Serialization** | Convert JSON / Protobuf bytes ↔ typed Kotlin objects | **`kotlinx.serialization`** or **Moshi (KSP codegen)** | Avoid reflection-only **Gson** in Kotlin; it bypasses constructors, defaults, and null-safety. |
+| **4. Image Pipeline** | Fetch, downsample, decode, memory-cache, and render bitmaps | **Coil 3** (Compose-first / KMP) or **Glide** (View-heavy) | Always decode at the target UI display size (`AsyncImage`), never at `Size.ORIGINAL`. |
 
 ---
 
@@ -145,20 +164,43 @@ A chain gives every participant the same power as the core: read, rewrite, short
 ```mermaid
 flowchart TB
     subgraph app["addInterceptor — once per logical call"]
-        A[Your application interceptors]
+        A["Your application interceptors"]
     end
-    A --> R[RetryAndFollowUpInterceptor<br/>redirects · 401/407 · 408 · 503 · REFUSED_STREAM<br/>MAX_FOLLOW_UPS = 20]
-    R --> B[BridgeInterceptor<br/>Host · Connection · Content-Length<br/>Accept-Encoding: gzip · cookies · User-Agent<br/>transparent gunzip on the way back]
-    B --> C[CacheInterceptor<br/>CacheStrategy: serve · revalidate · go to network]
+    A --> R["RetryAndFollowUpInterceptor<br/>redirects · 401/407 · 408 · 503 · REFUSED_STREAM<br/>MAX_FOLLOW_UPS = 20"]
+    R --> B["BridgeInterceptor<br/>Host · Connection · Content-Length<br/>Accept-Encoding: gzip · cookies · User-Agent<br/>transparent gunzip on the way back"]
+    B --> C["CacheInterceptor<br/>CacheStrategy: serve · revalidate · go to network"]
     C -->|cache hit| OUT[Response]
-    C -->|needs network| CN[ConnectInterceptor<br/>acquires an Exchange from the pool]
+    C -->|needs network| CN["ConnectInterceptor<br/>acquires an Exchange from the pool"]
     subgraph net["addNetworkInterceptor — once per network exchange"]
-        N[Your network interceptors]
+        N["Your network interceptors"]
     end
     CN --> N
-    N --> S[CallServerInterceptor<br/>writes request · reads response via Okio]
+    N --> S["CallServerInterceptor<br/>writes request · reads response via Okio"]
     S --> OUT
 ```
+
+> 🌍 **Real-world analogy:** Think of `RealInterceptorChain` as a **5-desk airport security and boarding corridor**. You walk in holding a simple boarding pass (`Request("GET https://api.example.com/v1/feed")`).
+> 1. **Desk 1 (`RetryAndFollowUpInterceptor`)** is the **rebooking agent**: if your flight is redirected to another gate (`302`) or needs passport re-verification (`401`), they loop you back through the corridor up to 20 times without you leaving the terminal.
+> 2. **Desk 2 (`BridgeInterceptor`)** is the **luggage wrapper**: they stamp your ticket with `Host`, `User-Agent`, `Cookie`, and `Accept-Encoding: gzip`, and when you return from your trip, they automatically unzip your vacuum-sealed luggage (`GzipSource`) before handing it back.
+> 3. **Desk 3 (`CacheInterceptor`)** is the **duty-free locker**: if what you asked for is already sitting fresh in a locker at the departure gate, they hand it to you immediately and you never board the plane (`Connect` and `CallServer` never run!). If the locker item is stale with an `ETag`, they staple `If-None-Match` to your ticket.
+> 4. **Desk 4 (`ConnectInterceptor`)** is the **jetbridge dispatcher**: they check `ConnectionPool` for an already-parked Boeing 787 (`RealConnection` with an active HTTP/2 session) or taxi a new one via DNS + TCP + TLS.
+> 5. **Desk 5 (`CallServerInterceptor`)** is the **cargo loader** who actually writes the HTTP frames onto the socket and reads the response headers and body stream back.
+
+#### Step-by-Step Dry Run: Tracing `GET https://api.example.com/v1/feed` Through the 5 Built-In Interceptors
+
+Suppose the app calls `client.newCall(Request("GET https://api.example.com/v1/feed")).execute()`, the disk cache holds a **stale** entry (`ETag: "v11"`, expired 10s ago), the `ConnectionPool` holds 1 warm HTTP/2 connection to `api.example.com:443`, and the server returns `200 OK` with a gzipped JSON body:
+
+| Stage & Direction | Interceptor (`index`) | Request Headers Entering / Mutated | Connection Pool & Cache State | Response Leaving Stage |
+|---|---|---|---|---|
+| **0 → Outbound** | `AuthAppInterceptor` (`index = 0`, `addInterceptor`) | Adds `Authorization: Bearer eyJ...` | Pool untouched; `chain.connection() == null` | Awaits `chain.proceed(authedReq)` |
+| **1 → Outbound** | `RetryAndFollowUpInterceptor` (`index = 1`) | `Authorization: Bearer eyJ...` | Initializes `ExchangeFinder`; `followUpCount = 0` | Awaits `chain.proceed(req)` (ready to loop on `3xx`/`401`/socket drop) |
+| **2 → Outbound** | `BridgeInterceptor` (`index = 2`) | Adds `Host: api.example.com`, `Connection: Keep-Alive`, `Accept-Encoding: gzip`, `User-Agent: okhttp/5.x` (`transparentGzip = true`) | Pool untouched | Awaits `chain.proceed(networkReq)` |
+| **3 → Outbound** | `CacheInterceptor` (`index = 3`) | Looks up URL in `DiskLruCache` → finds stale entry (`ETag: "v11"`). Adds `If-None-Match: "v11"` | Disk cache read hit (stale); `CacheStrategy` requires network revalidation | Awaits `chain.proceed(conditionalReq)` |
+| **4 → Outbound** | `ConnectInterceptor` (`index = 4`) | Unchanged (`Authorization`, `Host`, `Accept-Encoding: gzip`, `If-None-Match: "v11"`) | **Pool hit!** Acquires existing `RealConnection(h2, TLSv1.3)` and opens a new `Http2ExchangeCodec` stream (`0 RTT` handshake) | Awaits `chain.proceed(req)` with `chain.connection() != null` |
+| **5 → Outbound** | `WireAuditNetworkInterceptor` (`index = 5`, `addNetworkInterceptor`) | Sees all OkHttp-injected headers (`Accept-Encoding: gzip`, `If-None-Match: "v11"`) and `connection().protocol() == HTTP_2` | Stream active on pooled socket | Awaits `chain.proceed(req)` |
+| **6 ⇄ Wire** | `CallServerInterceptor` (`index = 6`) | Writes HTTP/2 `HEADERS` frame to socket; reads response `HEADERS` (`200 OK`, `Content-Encoding: gzip`, `ETag: "v12"`) | Socket stream open; wraps raw socket source in `ResponseBody` | Returns raw `200 OK` (body stream is still gzip-compressed) |
+| **3 ← Inbound** | `CacheInterceptor` (`index = 3`) | — | Writes new `200 OK` headers + wraps body stream in a tee-sink so bytes write to `DiskLruCache` as caller reads them | Passes `200 OK` (`Content-Encoding: gzip`) upward |
+| **2 ← Inbound** | `BridgeInterceptor` (`index = 2`) | — | Because `transparentGzip == true` and response has `Content-Encoding: gzip`, wraps source in `GzipSource` | Strips `Content-Encoding` & `Content-Length` headers; caller receives decompressed JSON stream |
 
 `proceed()` is deliberately small: it constructs a copy of itself with `index + 1` and invokes `interceptors[index].intercept(next)`. The recursion *is* the chain. It also asserts that each interceptor called `proceed` at most once per exchange and that the returned response has a non-null body.
 
@@ -294,11 +336,9 @@ The pool trades **memory and open file descriptors** for **round trips and radio
 
 A `Route` is `Address + Proxy + InetSocketAddress`. `RouteSelector` enumerates the cross product (each proxy × each resolved IP); `RouteDatabase` remembers routes that recently failed and deprioritises them for subsequent attempts.
 
-**Pooling.** `ConnectionPool(maxIdleConnections = 5, keepAliveDuration = 5, TimeUnit.MINUTES)` is the default. A cleanup task on OkHttp's `TaskRunner` evicts the connection that has been idle longest once either bound is exceeded. HTTP/2 connections are exempt from the *idle count* in the useful sense — one connection serves many concurrent streams, so a busy HTTP/2 host uses one descriptor, not five.
-
-**Fast fallback (Happy Eyeballs).** Modern OkHttp starts a connection attempt to the first candidate address and, after a short delay, starts a second attempt to an address from the other IP family in parallel, taking whichever completes first. This is what stops a broken IPv6 path from costing a full connect timeout. It is enabled by default in OkHttp 5.
-
-**HTTP/2 multiplexing.** Negotiated via ALPN during the TLS handshake. Many logical requests become interleaved `DATA`/`HEADERS` frames on one TCP connection, with HPACK header compression and per-stream flow control. The server advertises `SETTINGS_MAX_CONCURRENT_STREAMS`; exceeding it queues streams client-side. **Connection coalescing**: if a second hostname resolves to an IP already served by an open HTTP/2 connection *and* that connection's certificate is valid for the new hostname, OkHttp reuses it — one socket for `api.example.com` and `cdn.example.com`.
+- **Pooling.** `ConnectionPool(maxIdleConnections = 5, keepAliveDuration = 5, TimeUnit.MINUTES)` is the default. A cleanup task on OkHttp's `TaskRunner` evicts the connection that has been idle longest once either bound is exceeded. HTTP/2 connections are exempt from the *idle count* in the useful sense — one connection serves many concurrent streams, so a busy HTTP/2 host uses one descriptor, not five.
+- **Fast fallback (Happy Eyeballs).** Modern OkHttp starts a connection attempt to the first candidate address and, after a short delay, starts a second attempt to an address from the other IP family in parallel, taking whichever completes first. This is what stops a broken IPv6 path from costing a full connect timeout. It is enabled by default in OkHttp 5.
+- **HTTP/2 multiplexing.** Negotiated via ALPN during the TLS handshake. Many logical requests become interleaved `DATA`/`HEADERS` frames on one TCP connection, with HPACK header compression and per-stream flow control. The server advertises `SETTINGS_MAX_CONCURRENT_STREAMS`; exceeding it queues streams client-side. **Connection coalescing**: if a second hostname resolves to an IP already served by an open HTTP/2 connection *and* that connection's certificate is valid for the new hostname, OkHttp reuses it — one socket for `api.example.com` and `cdn.example.com`.
 
 **TLS.** `ConnectionSpec` bundles a TLS version list and a cipher suite list:
 
@@ -1634,17 +1674,13 @@ Building on Okio means the reader pulls tokens directly from the `BufferedSource
 | Reflective Kotlin | `KotlinJsonAdapterFactory` from `moshi-kotlin`, using `kotlin-reflect` | Enforced | `kotlin-reflect` is a multi-MB dependency; slow first use; needs keep rules |
 | Reflective Java (`ClassJsonAdapter`) | Field reflection, last-resort fallback | **Not enforced** — this is Gson-like behaviour | Silent Kotlin unsoundness |
 
-The last row is the trap: if you forget `@JsonClass(generateAdapter = true)` **and** do not register `KotlinJsonAdapterFactory`, Moshi falls back to Java field reflection on your Kotlin class and you lose the null-safety guarantee you chose Moshi for. Codegen makes this a compile-time concern instead.
+> ⚠️ **The last row is the trap:** If you forget `@JsonClass(generateAdapter = true)` **and** do not register `KotlinJsonAdapterFactory`, Moshi falls back to Java field reflection (`ClassJsonAdapter`) on your Kotlin class and you silently lose the null-safety guarantee you chose Moshi for. KSP codegen makes this a compile-time concern instead.
 
-**Null safety.** A generated adapter throws `JsonDataException` when a non-null property receives `null` or is absent with no default — with a message naming the property and the JSON path (`$.user.name`). That message is the single most useful thing Moshi does.
-
-**Custom adapters.** `@ToJson`/`@FromJson` methods on a plain object registered with `Moshi.Builder().add(MyAdapters)`. Moshi matches them by signature, and they can delegate: a `@FromJson fun fromJson(delegate: UserJson): User` performs a two-stage conversion.
-
-**Polymorphism.** `PolymorphicJsonAdapterFactory.of(Shape::class.java, "type").withSubtype(Circle::class.java, "circle").withDefaultValue(Unknown)` — the `withDefaultValue`/`withFallbackJsonAdapter` part is what stops a new server-side subtype from crashing old clients.
-
-**Generics and erasure.** `moshi.adapter<List<User>>(Types.newParameterizedType(List::class.java, User::class.java))`, or the reified `moshi.adapter<List<User>>()` extension from `moshi-kotlin`.
-
-**Qualifiers.** A `@JsonQualifier annotation class Iso8601` lets two `Date` fields use different adapters — the mechanism Moshi uses instead of per-field adapter configuration.
+- **Null safety.** A generated adapter throws `JsonDataException` when a non-null property receives `null` or is absent with no default — with a message naming the property and the JSON path (`$.user.name`). That message is the single most useful thing Moshi does.
+- **Custom adapters.** `@ToJson`/`@FromJson` methods on a plain object registered with `Moshi.Builder().add(MyAdapters)`. Moshi matches them by signature, and they can delegate: a `@FromJson fun fromJson(delegate: UserJson): User` performs a two-stage conversion.
+- **Polymorphism.** `PolymorphicJsonAdapterFactory.of(Shape::class.java, "type").withSubtype(Circle::class.java, "circle").withDefaultValue(Unknown)` — the `withDefaultValue`/`withFallbackJsonAdapter` part is what stops a new server-side subtype from crashing old clients.
+- **Generics and erasure.** `moshi.adapter<List<User>>(Types.newParameterizedType(List::class.java, User::class.java))`, or the reified `moshi.adapter<List<User>>()` extension from `moshi-kotlin`.
+- **Qualifiers.** A `@JsonQualifier annotation class Iso8601` lets two `Date` fields use different adapters — the mechanism Moshi uses instead of per-field adapter configuration.
 
 ### 5 · Example
 
@@ -2725,13 +2761,10 @@ WorkManager owns guaranteed delivery because it persists work to a database and 
 
 `registerDefaultNetworkCallback(cb)` (API 24+) tracks the network the system would use for your app; `registerNetworkCallback(request, cb)` tracks any network matching a `NetworkRequest`. Callbacks (`onAvailable`, `onCapabilitiesChanged`, `onLinkPropertiesChanged`, `onLosing`, `onLost`, `onBlockedStatusChanged`) are delivered on a binder thread unless you supply a `Handler`/`Executor` — **do no work in them**. `ACCESS_NETWORK_STATE` is required.
 
-**Backoff with full jitter.** The naive `base * 2^attempt` synchronises every client that failed at the same moment, so they all retry at the same instant and re-create the outage. Full jitter — `delay = random(0, min(cap, base * 2^attempt))` — spreads them. This is not a refinement; it is the difference between backoff working and not.
-
-**Request deduplication.** Two screens asking for the same resource at the same moment should produce one network call. A `Mutex`-guarded map of in-flight `Deferred`s (or a `Flow` shared with `SharingStarted.WhileSubscribed(5_000)`) collapses them.
-
-**WorkManager** for guaranteed delivery: `Constraints` (`setRequiredNetworkType(NetworkType.CONNECTED | UNMETERED | NOT_ROAMING)`, `setRequiresBatteryNotLow`), `setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, SECONDS)` (minimum backoff 10 s, maximum 5 h), `Result.retry()`, and unique work with an `ExistingWorkPolicy` so a double-tap does not enqueue two uploads. `Data` payloads are capped at ~10 KB — pass a row id, not a payload. Details in [13 · Concurrency & Background Work](13-concurrency-and-background-work.md).
-
-**Cleartext.** Blocked by default since `targetSdk` 28. A redirect from `https://` to `http://` fails with `CleartextNotPermittedException`, which reads like a bug in your app and is usually a bug in the server's redirect.
+- **Backoff with full jitter.** The naive `base * 2^attempt` synchronises every client that failed at the same moment, so they all retry at the same instant and re-create the outage. Full jitter — `delay = random(0, min(cap, base * 2^attempt))` — spreads them. This is not a refinement; it is the difference between backoff working and not.
+- **Request deduplication.** Two screens asking for the same resource at the same moment should produce one network call. A `Mutex`-guarded map of in-flight `Deferred`s (or a `Flow` shared with `SharingStarted.WhileSubscribed(5_000)`) collapses them.
+- **WorkManager** for guaranteed delivery: `Constraints` (`setRequiredNetworkType(NetworkType.CONNECTED | UNMETERED | NOT_ROAMING)`, `setRequiresBatteryNotLow`), `setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, SECONDS)` (minimum backoff 10 s, maximum 5 h), `Result.retry()`, and unique work with an `ExistingWorkPolicy` so a double-tap does not enqueue two uploads. `Data` payloads are capped at ~10 KB — pass a row id, not a payload. Details in [13 · Concurrency & Background Work](13-concurrency-and-background-work.md).
+- **Cleartext.** Blocked by default since `targetSdk` 28. A redirect from `https://` to `http://` fails with `CleartextNotPermittedException`, which reads like a bug in your app and is usually a bug in the server's redirect.
 
 ### 5 · Example
 
@@ -3024,4 +3057,4 @@ classDiagram
 
 ---
 
-**Next:** [13 · Concurrency, Background Work & Platform Limits →](13-concurrency-and-background-work.md)
+**Previous:** [← 11 · Data & Persistence](11-data-and-persistence.md) · **Index:** [README](README.md) · **Next:** [13 · Concurrency, Background Work & Platform Limits →](13-concurrency-and-background-work.md)

@@ -3,7 +3,28 @@
 > Testing on Android is not "write unit tests for your logic". It is buying confidence against risks the platform itself creates: a process that can be killed mid-flow, a UI that recomposes on another thread's schedule, a device matrix you do not own, a renderer whose output shifts between API levels, and a release build that R8 has rewritten. Every layer below buys one of those risks back — at a very different price.
 
 **In this chapter:**
-[Precise definitions](#precise-definitions) · [Strategy](#testing-strategy-on-android) · [Test doubles](#test-doubles) · [JVM unit tests](#jvm-unit-testing) · [Coroutines & Flow](#testing-coroutines--flow) · [Robolectric](#robolectric) · [Instrumented tests](#instrumented-tests) · [Espresso](#espresso) · [Compose testing](#compose-testing) · [Hilt in tests](#hilt-in-tests) · [Subsystems](#testing-subsystems) · [One feature, five tests](#one-feature-five-tests) · [Screenshots](#screenshot--snapshot-testing) · [E2E & device farms](#e2e--device-farms) · [Benchmarks & leaks](#benchmarks--leak-detection-as-tests) · [Coverage & gates](#coverage--quality-gates) · [Flaky triage](#flaky-test-triage) · [CI strategy](#ci-test-strategy) · [Anti-patterns](#anti-patterns)
+[Beginner mental model](#-beginner-mental-model--60-second-intuition) · [Precise definitions](#precise-definitions) · [Strategy](#testing-strategy-on-android) · [Test doubles](#test-doubles) · [JVM unit tests](#jvm-unit-testing) · [Coroutines & Flow](#testing-coroutines--flow) · [Robolectric](#robolectric) · [Instrumented tests](#instrumented-tests) · [Espresso](#espresso) · [Compose testing](#compose-testing) · [Hilt in tests](#hilt-in-tests) · [Subsystems](#testing-subsystems) · [One feature, five tests](#one-feature-five-tests) · [Screenshots](#screenshot--snapshot-testing) · [E2E & device farms](#e2e--device-farms) · [Benchmarks & leaks](#benchmarks--leak-detection-as-tests) · [Coverage & gates](#coverage--quality-gates) · [Flaky test triage](#flaky-test-triage) · [CI strategy](#ci-test-strategy) · [Anti-patterns](#anti-patterns)
+
+---
+
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Think of testing an Android app like **testing an aircraft before passengers board**:
+> - **JVM Unit Tests + `runTest`** are **bench tests of the avionics computer in a lab** — you unplug the real sensors, attach a time-machine dial (`TestCoroutineScheduler`) that jumps 30 seconds of flight delay in 10 microseconds, and verify the math in pure Kotlin without ever starting an engine.
+> - **Fakes vs Mocks** are the difference between a **working flight-simulator cockpit** (`FakeUserRepository` — maintains real state in memory so flipping a switch changes the altitude gauge) versus a **cardboard cutout with a checklist** (`mockk<UserRepository>()` — only checks whether the pilot touched button #3, even if the wings fall off).
+> - **Robolectric** is a **wind-tunnel scale model** — it runs on your laptop's JVM in milliseconds using simulated Android framework parts (Shadows) and real XML/Compose resources, catching 85% of UI/resource bugs without booting a real cockpit.
+> - **Compose Semantics & Espresso Tests** are **automated robotic arms operating the controls via the blindfold accessibility labels** — Compose tests don't look at pixels; they query the **Semantics Tree** (the exact same tree TalkBack reads aloud to blind users) to find `"Submit order"` and click it.
+> - **Instrumented & Macrobenchmark Tests on Real Devices** are **actual test flights on the runway** — expensive and slow, reserved for verifying things no simulator can fake: hardware GPU rendering, SQLite migrations on real flash storage, OS permission dialogs, and R8-minified release builds.
+
+Use this 5-row compass to pick the right tool for whatever you are testing right now:
+
+| What you want to verify | Right test environment & tool | Why this layer (and not a heavier one)? |
+|---|---|---|
+| **Pure domain logic, state reducers, `ViewModel` + `Flow` debounce/retry** | **Host JVM (`src/test`)** + `runTest` + `StandardTestDispatcher` + **Turbine** + **Fakes** | Runs in `< 10 ms` per test with deterministic virtual time; zero emulator flakiness. |
+| **Retrofit serialization, HTTP error codes, auth refresh interceptors** | **Host JVM (`src/test`)** + **`MockWebServer`** | Exercises your real OkHttp interceptors and JSON converters over a localhost socket without network flake. |
+| **Compose UI behaviour, click flows, accessibility semantics** | **Compose Test Rule (`createComposeRule`)** on Robolectric (fast) or Emulator (fidelity) | Queries the semantics tree (`onNodeWithText`, `onNodeWithContentDescription`) and pumps frames deterministically. |
+| **Visual appearance, dark mode, RTL layout, font scaling (`2.0x`)** | **Screenshot testing (Roborazzi / Paparazzi / Compose Preview Screenshot)** on JVM | Semantics assertions cannot see overlapping text or clipped buttons; pixel diffs catch visual regressions in seconds. |
+| **Room migrations, OS permissions, process death, R8 release rules** | **Instrumented (`src/androidTest`)** on Gradle Managed Devices (GMD) | Requires real Android `system_server`, real SQLite engine, or a minified `.apk` to prove production truth. |
 
 ---
 
@@ -474,6 +495,20 @@ The `UnconfinedTestDispatcher` trap deserves a name. Consider `init { viewModelS
 - **`advanceTimeBy(n)` runs tasks scheduled strictly *before* `currentTime + n`.** A task scheduled at exactly `currentTime + n` is not executed until `runCurrent()` (or a further advance). This is the single most common "my debounce test is off by one millisecond" cause.
 - `backgroundScope` is a child scope that `runTest` **cancels** at the end of the body instead of waiting for it — the correct home for infinite collectors (`stateIn`, `launchIn`) that would otherwise hang the test.
 - **Turbine** turns a `Flow` into a channel-backed queue: `test { }` launches the collection, and `awaitItem()` suspends until the next emission or fails after a timeout. At the end of the block it asserts that no unconsumed events remain — which is how it catches "I emitted twice but only asserted once".
+
+> 🌍 **Real-world analogy:** Think of `TestCoroutineScheduler` as a **chess clock where you control both players' hands**. With `StandardTestDispatcher`, saying `viewModel.search("r8")` only writes the move on a slip of paper and drops it into the inbox at `t = 0 ms`; nothing moves on the board until you explicitly press the clock button (`runCurrent()` or `advanceTimeBy(300)`). With `UnconfinedTestDispatcher`, the piece teleports across the board the instant your finger touches it — convenient when setting up the board, but fatal if you wanted to check what the board looked like *before* the move finished.
+
+**Step-by-step dry run — tracing virtual time & queue execution (`StandardTestDispatcher` vs `UnconfinedTestDispatcher`):**
+
+Suppose `SearchViewModel` has `init { viewModelScope.launch { state.value = Loading; delay(300); state.value = Ready } }` (starting from `state.value = Idle`):
+
+| Step in test body | Virtual clock (`currentTime`) | Scheduler queue state (`StandardTestDispatcher`) | `state.value` under `StandardTestDispatcher` | `state.value` under `UnconfinedTestDispatcher` | Why the difference matters |
+|---|---|---|---|---|---|
+| **1 · `val vm = SearchViewModel()`** | `0 ms` | `[t=0: launch block]` queued, not yet started | **`Idle`** (initial state preserved!) | **`Loading`** (ran eagerly inline up to `delay(300)`) | Only `StandardTestDispatcher` lets you assert that the initial `Idle` frame existed before `init` work ran. |
+| **2 · `runCurrent()`** | `0 ms` | `t=0` task popped & run until `delay(300)`; schedules `[t=300: resume Ready]` | **`Loading`** | **`Loading`** (no-op; already at `delay(300)`) | `runCurrent()` drains tasks scheduled at the *exact* current virtual millisecond (`0 ms`). |
+| **3 · `advanceTimeBy(299)`** | `299 ms` | `[t=300: resume Ready]` still waiting in queue | **`Loading`** | **`Loading`** | Proves the work does not fire prematurely at `299 ms`. |
+| **4 · `advanceTimeBy(1)`** | `300 ms` | `[t=300: resume Ready]` is still in queue (`advanceTimeBy` runs strictly `< targetTime`) | **`Loading`** | **`Loading`** | Classic off-by-one trap: advancing *to* `300 ms` moves the clock hand to `300`, but has not yet executed `t=300` tasks! |
+| **5 · `runCurrent()`** (or `advanceUntilIdle()`) | `300 ms` | Queue empty (`[]`) | **`Ready`** | **`Ready`** | `runCurrent()` executes the `t=300` continuation, transitioning `state.value` to `Ready`. |
 
 ### 5 · Example
 ```kotlin
@@ -1088,6 +1123,19 @@ Two design decisions carry most of the value:
 - Every finder (`onNodeWithText`, `onNodeWithTag`, …) returns a `SemanticsNodeInteraction`, which is *lazy*: it re-fetches from the current semantics tree on each assertion or action, so a node captured before a recomposition still resolves correctly (or fails loudly if it no longer exists).
 - Merging: by default a parent with `mergeDescendants = true` (as `Button` and `ListItem` do) presents one node carrying its children's text. `useUnmergedTree = true` queries the raw tree — necessary when asserting on one specific `Text` inside a merged component.
 - `waitUntil(timeoutMillis) { … }` polls the condition between frames; `waitForIdle()` waits for the Compose idleness definition above and **nothing else** — no network, no database, no non-Compose coroutines.
+
+> 🌍 **Real-world analogy:** Think of the **Merged vs Unmerged Semantics Tree** like a **packaged shipping box vs its X-ray**:
+> - A `Button` containing an `Icon` and two `Text` composables puts a shipping label on the outside of the box (`mergeDescendants = true`) so a screen reader — and your test — sees **one clickable button** labeled `"Refresh bookmarks"`.
+> - Passing `useUnmergedTree = true` turns on the **X-ray scanner**, letting you inspect the individual `Text` and `Icon` nodes inside the box when you need to assert fine-grained internal structure.
+
+**Step-by-step dry run — tracing a Compose test interaction from `setContent` to assertion:**
+
+| Test step | Compose runtime & `mainClock` action | Merged semantics tree (`useUnmergedTree = false`) | Unmerged semantics tree (`useUnmergedTree = true`) | What is verified / why it works |
+|---|---|---|---|---|
+| **1 · `composeRule.setContent { BookmarksScreen(...) }`** | Hosts composition inside Activity; runs initial composition, layout, and draw pass on `TestMonotonicFrameClock`. | Root → `Node#4 [Text="R8 analyzer"]`, `Node#7 [Role=Button, ContentDescription="Refresh bookmarks", OnClick]` | Root → `Node#4 [Text="R8 analyzer"]`, `Node#7 [Role=Button, OnClick]` → child `Node#8 [ContentDescription="Refresh bookmarks"]` | `Button` merges its child icon's `contentDescription` into `Node#7` so TalkBack and tests see one actionable unit. |
+| **2 · `onNodeWithContentDescription("Refresh bookmarks")`** | Creates a lazy `SemanticsNodeInteraction` holding the `SemanticsMatcher`; **does not touch the tree yet**. | Unchanged | Unchanged | Because the matcher is lazy, storing it in a `val` survives later recompositions without holding a stale node reference. |
+| **3 · `.performClick()`** | Waits for Compose idleness → resolves `Node#7` → dispatches click action (`OnClick`) → triggers `onRefresh()` callback → increments `state`. | Snapshot state `bookmarks` marked dirty; recomposition scheduled. | Snapshot state `bookmarks` marked dirty; recomposition scheduled. | Exercises the real `OnClick` semantics action registered by `Button`. |
+| **4 · `onNodeWithText("Updated").assertIsDisplayed()`** | Before evaluating `assertIsDisplayed()`, `composeRule` automatically pumps `mainClock` until pending recomposition + layout complete (`autoAdvance = true`). | `Node#4` updated to `[Text="Updated"]` with non-zero layout bounds inside viewport. | `Node#4` updated to `[Text="Updated"]`. | Synchronises automatically with the Recomposer and verifies both tree presence and on-screen visibility bounds. |
 
 ### 5 · Example
 ```kotlin
@@ -2848,24 +2896,25 @@ Testing libraries are unusually pattern-dense, because a test framework's job is
 | `TestListenableWorkerBuilder`, `TestPager`, `TestNavHostController` | Test-specific subclass / Humble Object | ✅ | Framework object with the environment factored out | Each isolates the untestable part (scheduler, paging source driver, navigator) so the logic becomes plain. |
 
 ```mermaid
-classDiagram
-    class Statement { +evaluate() }
-    class TestRule { +apply(Statement, Description) Statement }
-    class HiltAndroidRule
-    class MainDispatcherRule
-    class ComposeTestRule
-    class ViewInteraction { +perform(ViewAction) +check(ViewAssertion) }
-    class ViewAction { +perform(UiController, View) }
-    class IdlingResource { +isIdleNow() +registerIdleTransitionCallback() }
-    class Dispatcher { +dispatch(RecordedRequest) MockResponse }
-    class QueueDispatcher
-    TestRule <|.. HiltAndroidRule
-    TestRule <|.. MainDispatcherRule
-    TestRule <|.. ComposeTestRule
-    TestRule --> Statement : wraps
-    ViewInteraction --> ViewAction : invokes
-    ViewInteraction --> IdlingResource : waits on
-    Dispatcher <|-- QueueDispatcher
+flowchart TD
+    TestRule["TestRule<br/>+apply(Statement, Description): Statement"]
+    Statement["Statement<br/>+evaluate()"]
+    HiltAndroidRule["HiltAndroidRule"]
+    MainDispatcherRule["MainDispatcherRule"]
+    ComposeTestRule["ComposeTestRule"]
+    ViewInteraction["ViewInteraction<br/>+perform(ViewAction)<br/>+check(ViewAssertion)"]
+    ViewAction["ViewAction<br/>+perform(UiController, View)"]
+    IdlingResource["IdlingResource<br/>+isIdleNow()<br/>+registerIdleTransitionCallback()"]
+    Dispatcher["Dispatcher<br/>+dispatch(RecordedRequest): MockResponse"]
+    QueueDispatcher["QueueDispatcher"]
+
+    HiltAndroidRule -. "implements" .-> TestRule
+    MainDispatcherRule -. "implements" .-> TestRule
+    ComposeTestRule -. "implements" .-> TestRule
+    TestRule -->|"wraps (Decorator)"| Statement
+    ViewInteraction -->|"invokes (Command)"| ViewAction
+    ViewInteraction -->|"waits on (Observer)"| IdlingResource
+    QueueDispatcher -->|"extends (Strategy)"| Dispatcher
 ```
 
 🧠 **Structural insight:** a test run is a decorator chain (`@get:Rule(order = …)`) wrapping a template-method runner, driving command objects at the UI, while every seam — dispatcher, clock, HTTP server, DI module, renderer — is a strategy you can swap. Testability is not a property you add to code; it is what you get when those seams already exist.
@@ -2923,4 +2972,4 @@ classDiagram
 
 ---
 
-**Next:** [18 · Security & Privacy →](18-security-and-privacy.md)
+**Previous:** [← 16 · Gradle, Build, R8 & App Delivery](16-gradle-build-r8-delivery.md) · **Index:** [README](README.md) · **Next:** [18 · Security & Privacy →](18-security-and-privacy.md)

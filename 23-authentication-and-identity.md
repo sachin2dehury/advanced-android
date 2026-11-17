@@ -18,6 +18,22 @@
 
 ---
 
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Think of mobile authentication like checking into an international hotel:
+> - **Sign-in (`ID Token` / Passkey assertion)** is showing your passport at the front desk once so the hotel verifies who you are.
+> - **Access Token** is the plastic room keycard that expires after 15 minutes—you tap it on every elevator and door (`API call`), and keeping it in your pocket (`in-memory`) is fast and disposable.
+> - **Refresh Token** is your signed hotel registration voucher locked inside the in-room wall safe (`Android Keystore` + encrypted `DataStore`). When your plastic keycard expires, you bring the voucher to the front desk (`Token Endpoint`) to print a fresh keycard without asking the guest to show their passport again.
+
+| If you are new to mobile auth, start with this question | Jump to | Core rule to remember |
+|---|---|---|
+| *"How should a modern Android app sign users in?"* | [Credential Manager](#credential-manager) & [Passkeys](#passkeys-webauthn-and-fido2) | One bottom sheet handles passkeys, passwords, and Google Sign-In. |
+| *"Why can't I just use a normal OAuth client secret?"* | [PKCE mechanics](#pkce-mechanics) | Every APK can be decompiled; PKCE replaces a static secret with a per-login cryptographic proof. |
+| *"Where do I store tokens safely across process death?"* | [Token storage](#token-storage) | Access token in memory (`StateFlow`); refresh token AEAD-encrypted on disk, excluded from cloud backup. |
+| *"Why do users get randomly logged out on flaky networks?"* | [Token refresh](#token-refresh) | Never confuse a network `IOException` with `400 invalid_grant`, and guard concurrent 401 refreshes with a `Mutex`. |
+
+---
+
 ## Precise definitions
 
 | Term | Precise definition | Informal gloss | Why it matters to a senior engineer |
@@ -71,15 +87,15 @@ Walk one concrete path — a background sync at 03:00 on a device that has been 
 
 ```mermaid
 flowchart TD
-  W[WorkManager worker wakes] --> R[Repository builds request]
-  R --> I[OkHttp Interceptor attaches in-memory access token]
-  I -->|token is null: process was killed| L[Load session from durable store]
-  L --> D{Refresh token present<br/>and decryptable?}
-  D -->|No| F[Emit SignedOut; worker returns success, no user-visible error]
-  D -->|Yes| X[Token endpoint: refresh]
-  X -->|200| S[Store rotated pair atomically, retry request]
-  X -->|400 invalid_grant| W2[Wipe session, emit SignedOut, cancel account work]
-  X -->|IOException| RT[Result.retry with backoff — do NOT log out]
+  W["WorkManager worker wakes"] --> R["Repository builds request"]
+  R --> I["OkHttp Interceptor attaches in-memory access token"]
+  I -->|token is null - process was killed| L["Load session from durable store"]
+  L --> D{"Refresh token present<br/>and decryptable?"}
+  D -->|No| F["Emit SignedOut - worker returns success, no user-visible error"]
+  D -->|Yes| X["Token endpoint: refresh"]
+  X -->|200| S["Store rotated pair atomically, retry request"]
+  X -->|400 invalid_grant| W2["Wipe session, emit SignedOut, cancel account work"]
+  X -->|IOException| RT["Result.retry with backoff — do NOT log out"]
 ```
 
 The three branches at the bottom are the whole design. Collapsing `invalid_grant` and `IOException` into one "refresh failed" path is how apps ship the classic "logs me out whenever I'm on the tube" bug. And the `L` step only works if the refresh token was written somewhere that survives process death but is *not* restored onto a different device — which is why backup exclusion is an auth concern, not a storage concern.
@@ -194,17 +210,17 @@ sequenceDiagram
     participant IdP
     participant Backend
     App->>App: verifier = 64 random bytes; state, nonce = random
-    App->>App: challenge = BASE64URL(SHA-256(verifier))
+    App->>App: challenge = BASE64URL of SHA-256 over verifier
     App->>Tab: /authorize?response_type=code&code_challenge&state&nonce
-    Tab->>IdP: user authenticates (may already have SSO cookie)
+    Tab->>IdP: user authenticates in browser session
     IdP-->>Tab: 302 redirect?code=…&state=…
     Tab-->>App: App Link callback
-    App->>App: state == stored state? else abort (CSRF)
-    App->>Backend: {code, verifier, redirect_uri}
-    Backend->>IdP: POST /token (+ client secret, since backend is confidential)
-    IdP->>IdP: SHA-256(verifier) == stored challenge?
+    App->>App: state == stored state? else abort CSRF
+    App->>Backend: POST code, verifier, redirect_uri
+    Backend->>IdP: POST /token with confidential client secret
+    IdP->>IdP: SHA-256 over verifier == stored challenge?
     IdP-->>Backend: id_token + access_token + refresh_token
-    Backend->>IdP: GET /.well-known/jwks.json (cached, keyed by kid)
+    Backend->>IdP: GET /.well-known/jwks.json keyed by kid
     Backend->>Backend: verify sig, iss, aud, exp, iat, nonce
     Backend-->>App: app session tokens
 ```
@@ -552,11 +568,11 @@ sequenceDiagram
     participant App
     participant Server
     participant Provider as Credential provider
-    App->>Server: begin authentication (no username needed — passkeys are discoverable)
-    Server-->>App: PublicKeyCredentialRequestOptions JSON (fresh challenge, rpId)
-    App->>Provider: getCredential(GetPublicKeyCredentialOption(requestJson))
-    Provider->>Provider: user verification; private key signs authenticatorData ‖ SHA-256(clientDataJSON)
-    Provider-->>App: authenticationResponseJson (clientDataJSON, authenticatorData, signature, userHandle)
+    App->>Server: begin authentication - passkeys are discoverable
+    Server-->>App: PublicKeyCredentialRequestOptions JSON with challenge and rpId
+    App->>Provider: getCredential with GetPublicKeyCredentialOption
+    Provider->>Provider: user verification; private key signs authenticatorData + clientDataHash
+    Provider-->>App: authenticationResponseJson with clientDataJSON, authenticatorData, signature
     App->>Server: POST assertion
     Server->>Server: verify type=webauthn.get, challenge, origin, rpIdHash, UV flag, signature, signCount
     Server-->>App: session established
@@ -896,11 +912,11 @@ The second subtlety is **process death mid-flow**. The user leaves your app for 
 
 ```mermaid
 flowchart LR
-  A[Repository] -->|persist verifier+state+nonce| S[(Durable store)]
-  A -->|CustomTabsIntent| B[System browser]
-  B -->|user authenticates| I[IdP]
+  A["Repository"] -->|persist verifier+state+nonce| S["Durable store (Encrypted)"]
+  A -->|CustomTabsIntent| B["System browser"]
+  B -->|user authenticates| I["IdP"]
   I -->|302 redirect| B
-  B -->|App Link intent| R[Redirect Activity singleTask]
+  B -->|App Link intent| R["Redirect Activity singleTask"]
   R -->|read verifier+state| S
   R -->|delegate| A
   A -->|POST /token| I
@@ -1081,19 +1097,28 @@ sequenceDiagram
     participant IdP
 
     App->>App: verifier = 43–128 chars of high entropy
-    App->>App: challenge = BASE64URL(SHA-256(ASCII(verifier)))
-    App->>Tab: /authorize?code_challenge=<challenge>&code_challenge_method=S256
+    App->>App: challenge = BASE64URL of SHA-256 over ASCII verifier
+    App->>Tab: /authorize?code_challenge=challenge&code_challenge_method=S256
     Tab->>IdP: user authenticates
-    IdP->>IdP: store (code → challenge, S256)
+    IdP->>IdP: store code to challenge mapping with S256
     IdP-->>Tab: redirect ?code=ABC
-    Tab-->>Evil: redirect intercepted (custom-scheme collision)
-    Evil->>IdP: POST /token { code=ABC }  — no verifier
+    Tab-->>Evil: redirect intercepted via custom-scheme collision
+    Evil->>IdP: POST /token with code=ABC and no verifier
     IdP-->>Evil: 400 invalid_grant
     Tab-->>App: redirect also/instead delivered
-    App->>IdP: POST /token { code=ABC, code_verifier=<verifier> }
-    IdP->>IdP: BASE64URL(SHA-256(verifier)) == stored challenge?
+    App->>IdP: POST /token with code=ABC and code_verifier=verifier
+    IdP->>IdP: BASE64URL of SHA-256 over verifier == stored challenge?
     IdP-->>App: tokens
 ```
+
+#### 🔍 Step-by-Step Dry Run: PKCE vs. Custom-Scheme Interception
+
+| Step | Actor | State / Payload | Why the Invariant Holds |
+|---:|---|---|---|
+| **1** | **Legitimate App** | Generates `verifier = "dBjftJeZ4CVP..."` (`32 random bytes`); persists to encrypted store before launching browser. | Survives process death while user is in the Custom Tab. |
+| **2** | **Legitimate App** | Computes `challenge = BASE64URL(SHA256(verifier))` = `"E9Melhoa2Owv..."` and sends only `challenge` in `/authorize`. | Even if an attacker snoops the URL, SHA-256 is one-way; `verifier` cannot be reversed. |
+| **3 (Attack path)** | **Malicious App** | Intercepts `myapp://callback?code=AUTH_99` via custom-scheme collision and calls `POST /token` with `code=AUTH_99`. | Fails with `400 invalid_grant` because attacker does not possess `verifier`. |
+| **4 (Happy path)** | **Legitimate App** | Receives `code=AUTH_99` (ideally via verified App Link so step 3 cannot even intercept), loads `verifier` from store, and calls `POST /token` over TLS with `code=AUTH_99` + `code_verifier`. | IdP hashes `code_verifier`, matches `"E9Melhoa2Owv..."`, and issues tokens. |
 
 **Exactly which attack it closes:** *authorization code interception* — an attacker who observes or captures the redirect (a colliding custom scheme, a logged URL, a shoulder-surfed deep link) cannot redeem the code, because redemption additionally requires a value that only ever travelled over the direct client→token-endpoint TLS connection.
 
@@ -1454,11 +1479,11 @@ The encryption itself is envelope encryption, which is what `EncryptedSharedPref
 
 ```mermaid
 flowchart LR
-  KS[Android Keystore<br/>hardware-backed key] -->|wraps| DEK[Data encryption key]
-  DEK -->|AEAD encrypt| Blob[(session_tokens.pb ciphertext)]
-  Blob --> DS[Proto DataStore Serializer]
-  DS --> Repo[SessionStore]
-  Excl[data_extraction_rules.xml] -.excludes.-> Blob
+  KS["Android Keystore<br/>hardware-backed key"] -->|wraps| DEK["Data encryption key"]
+  DEK -->|AEAD encrypt| Blob["session_tokens.pb ciphertext"]
+  Blob --> DS["Proto DataStore Serializer"]
+  DS --> Repo["SessionStore"]
+  Excl["data_extraction_rules.xml"] -.excludes.-> Blob
 ```
 
 The Keystore key never leaves secure hardware; only the wrapped DEK and the ciphertext hit the filesystem. Add `setUserAuthenticationRequired(true)` to that Keystore key and you have combined this with [BiometricPrompt](#biometricprompt) — the refresh token becomes undecryptable without a fresh biometric.
@@ -1837,9 +1862,9 @@ sequenceDiagram
     participant Web as CookieManager / WebStorage
 
     UI->>Repo: logout(accountId)
-    Repo->>Server: POST /oauth2/revoke {token: refresh, token_type_hint: refresh_token}
+    Repo->>Server: POST /oauth2/revoke with refresh_token
     Server-->>Repo: 200 — or timeout; either way, continue
-    Repo->>Store: clearAccount(accountId)   [atomic]
+    Repo->>Store: clearAccount(accountId) atomic wipe
     Repo->>WM: cancelAllWorkByTag("account:accountId")
     Repo->>CM: clearCredentialState(ClearCredentialStateRequest)
     Repo->>Web: removeAllCookies + flush; WebStorage.deleteAllData
@@ -2373,15 +2398,15 @@ Managed configuration is a *push* channel rather than a login screen because the
 
 ```mermaid
 flowchart TD
-  A[User taps 'Transfer £5,000'] --> B{Sensitive?}
-  B -- no --> Z[Proceed with current token]
-  B -- yes --> C{Auth age < 5 min?}
+  A["User taps 'Transfer £5,000'"] --> B{"Sensitive?"}
+  B -- no --> Z["Proceed with current token"]
+  B -- yes --> C{"Auth age < 5 min?"}
   C -- yes --> Z
-  C -- no --> D[BiometricPrompt with CryptoObject]
-  D -- success --> E[Sign a server-issued challenge with the Keystore key]
-  E --> F[Server verifies signature + freshness → high-assurance token]
+  C -- no --> D["BiometricPrompt with CryptoObject"]
+  D -- success --> E["Sign a server-issued challenge with the Keystore key"]
+  E --> F["Server verifies signature + freshness → high-assurance token"]
   F --> Z
-  D -- failed/cancelled --> G[Abort; no partial state]
+  D -- failed/cancelled --> G["Abort — no partial state"]
 ```
 
 Signing a **server-issued challenge** rather than a local nonce is what turns a UI gate into evidence: the server chose the bytes, so a replayed signature is detectable.
@@ -2908,50 +2933,50 @@ flowchart LR
 
 ## 🎤 Senior-level questions
 
-**Q:** Why is Authorization Code with PKCE the only correct OAuth flow for a mobile app?
-**A:** An Android app is a **public client** — anything shipped in the APK is extractable, so it cannot hold a client secret and therefore cannot authenticate itself to the token endpoint. PKCE substitutes proof of possession for proof of identity: the app generates a random `code_verifier`, sends `S256(verifier)` up front, and presents the verifier at redemption. A stolen authorization code is then useless to anyone who did not generate the verifier. Implicit is dead because it returns tokens in a URL fragment — logged, cached and interceptable, with no way to bind them to the requester; ROPC is dead because it requires the app to handle the raw password, which defeats federation and MFA. RFC 8252 and the OAuth 2.0 Security BCP both say this explicitly.
+1. **Why is Authorization Code with PKCE the only correct OAuth flow for a mobile app?**
+   - **Answer:** An Android app is a **public client** — anything shipped in the APK is extractable, so it cannot hold a client secret and therefore cannot authenticate itself to the token endpoint. PKCE substitutes proof of possession for proof of identity: the app generates a random `code_verifier`, sends `S256(verifier)` up front, and presents the verifier at redemption. A stolen authorization code is then useless to anyone who did not generate the verifier. Implicit is dead because it returns tokens in a URL fragment — logged, cached and interceptable, with no way to bind them to the requester; ROPC is dead because it requires the app to handle the raw password, which defeats federation and MFA. RFC 8252 and the OAuth 2.0 Security BCP both say this explicitly.
 
-**Q:** Why did Google build Credential Manager rather than continue Smart Lock, One Tap, Google Sign-In and FIDO2 separately?
-**A:** Those four APIs had four call shapes, four result types and four failure modes, and an app that wanted "password or passkey or Google" had to orchestrate all of them and invent its own precedence rules. Worse, passwords, passkeys and federated identity were competing for the same moment in the UI. Credential Manager collapses them into one request carrying several *options*, one bottom sheet, and one typed result — which also lets third-party password managers participate on equal footing with Google, something the old surface could not do. The costs are a broader exception matrix, a hard dependency on an Activity context, and provider capability that varies by device.
+2. **Why did Google build Credential Manager rather than continue Smart Lock, One Tap, Google Sign-In and FIDO2 separately?**
+   - **Answer:** Those four APIs had four call shapes, four result types and four failure modes, and an app that wanted "password or passkey or Google" had to orchestrate all of them and invent its own precedence rules. Worse, passwords, passkeys and federated identity were competing for the same moment in the UI. Credential Manager collapses them into one request carrying several *options*, one bottom sheet, and one typed result — which also lets third-party password managers participate on equal footing with Google, something the old surface could not do. The costs are a broader exception matrix, a hard dependency on an Activity context, and provider capability that varies by device.
 
-**Q:** A user says sign-in works when your QA team tests it, but fails for everyone on the Play Store. Diagnose it.
-**A:** Almost certainly a signing-certificate mismatch. Google identity flows bind the OAuth client to `package name + signing certificate fingerprint`. QA sideloads a build signed with the debug or upload key, which is registered; Play App Signing re-signs the uploaded artifact with a *different* key whose SHA-256 was never added. The fix is to take the app-signing certificate fingerprint from Play Console → Setup → App integrity and register it alongside the debug and upload fingerprints — and, if you use passkeys, add it to `assetlinks.json` too, and for SMS Retriever recompute the app hash. Confirm with an internal-testing-track release, never a debug build.
+3. **A user says sign-in works when your QA team tests it, but fails for everyone on the Play Store. Diagnose it.**
+   - **Answer:** Almost certainly a signing-certificate mismatch. Google identity flows bind the OAuth client to `package name + signing certificate fingerprint`. QA sideloads a build signed with the debug or upload key, which is registered; Play App Signing re-signs the uploaded artifact with a *different* key whose SHA-256 was never added. The fix is to take the app-signing certificate fingerprint from Play Console → Setup → App integrity and register it alongside the debug and upload fingerprints — and, if you use passkeys, add it to `assetlinks.json` too, and for SMS Retriever recompute the app hash. Confirm with an internal-testing-track release, never a debug build.
 
-**Q:** Twenty concurrent API calls after token expiry cause a logout. Walk through exactly what happens and how you fix it.
-**A:** All twenty requests carry `T1` and all twenty get a 401. Each enters `authenticate()` and captures `staleToken = T1`. Without a lock, twenty refresh calls go out with `R1`. The first succeeds and — under rotation — the server invalidates `R1` and issues `R2`. The remaining nineteen present the now-dead `R1`; a server with reuse detection concludes the token family is compromised and revokes everything, so even `R2` dies and the app force-logs-out. The fix has two parts, and only having the first is the common half-fix: a `Mutex` so refreshes serialise, **and** a re-read inside the lock comparing the store's current token to `staleToken`, so the nineteen waiters recognise that a refresh already happened and reuse `T2` instead of refreshing again.
+4. **Twenty concurrent API calls after token expiry cause a logout. Walk through exactly what happens and how you fix it.**
+   - **Answer:** All twenty requests carry `T1` and all twenty get a 401. Each enters `authenticate()` and captures `staleToken = T1`. Without a lock, twenty refresh calls go out with `R1`. The first succeeds and — under rotation — the server invalidates `R1` and issues `R2`. The remaining nineteen present the now-dead `R1`; a server with reuse detection concludes the token family is compromised and revokes everything, so even `R2` dies and the app force-logs-out. The fix has two parts, and only having the first is the common half-fix: a `Mutex` so refreshes serialise, **and** a re-read inside the lock comparing the store's current token to `staleToken`, so the nineteen waiters recognise that a refresh already happened and reuse `T2` instead of refreshing again.
 
-**Q:** Why is a biometric success callback not real security, and what makes it real?
-**A:** `onAuthenticationSucceeded` is a message from system UI into your process. Anything that already controls your process — a repackaged APK, a Frida hook, a debugger — can invoke the same continuation without a finger ever touching the sensor. It is a UI gate. It becomes security when the authentication *unlocks a key*: generate a Keystore key with `setUserAuthenticationRequired(true)`, pass a `Cipher`/`Signature` initialised with it inside a `CryptoObject`, and perform the sensitive operation with the object returned in the result. Now KeyMint — in the TEE or StrongBox, outside your process — refuses to operate without a fresh hardware auth token, and there is no branch to hook. The price is recovery complexity: `KeyPermanentlyInvalidatedException` at `Cipher.init()` after re-enrolment, which you must handle.
+5. **Why is a biometric success callback not real security, and what makes it real?**
+   - **Answer:** `onAuthenticationSucceeded` is a message from system UI into your process. Anything that already controls your process — a repackaged APK, a Frida hook, a debugger — can invoke the same continuation without a finger ever touching the sensor. It is a UI gate. It becomes security when the authentication *unlocks a key*: generate a Keystore key with `setUserAuthenticationRequired(true)`, pass a `Cipher`/`Signature` initialised with it inside a `CryptoObject`, and perform the sensitive operation with the object returned in the result. Now KeyMint — in the TEE or StrongBox, outside your process — refuses to operate without a fresh hardware auth token, and there is no branch to hook. The price is recovery complexity: `KeyPermanentlyInvalidatedException` at `Cipher.init()` after re-enrolment, which you must handle.
 
-**Q:** How do passkeys actually prevent phishing, as opposed to merely making it harder?
-**A:** Because the origin is checked by the *authenticator*, not the human. The private key is bound to a relying party ID, and the platform will only sign a challenge when the calling origin matches the RP ID — on Android, established through Digital Asset Links. A phishing site at a lookalike domain cannot get a signature for your RP ID no matter how convincing it is, and there is no reusable secret to type into it anyway. Compare a password, where the only origin check is a human reading a URL bar. The residual attack surface moves to account recovery and to the fallback path, which is why a passkey rollout with a weak "email me a reset link" escape hatch keeps the phishing risk it thought it removed.
+6. **How do passkeys actually prevent phishing, as opposed to merely making it harder?**
+   - **Answer:** Because the origin is checked by the *authenticator*, not the human. The private key is bound to a relying party ID, and the platform will only sign a challenge when the calling origin matches the RP ID — on Android, established through Digital Asset Links. A phishing site at a lookalike domain cannot get a signature for your RP ID no matter how convincing it is, and there is no reusable secret to type into it anyway. Compare a password, where the only origin check is a human reading a URL bar. The residual attack surface moves to account recovery and to the fallback path, which is why a passkey rollout with a weak "email me a reset link" escape hatch keeps the phishing risk it thought it removed.
 
-**Q:** Why must the OAuth flow use Custom Tabs rather than a `WebView`, given a `WebView` is easier to style?
-**A:** Three structural reasons. First, a `WebView` gives the host app `evaluateJavascript` and full navigation control over the IdP's page — so the app *could* read the password, meaning the user is being trained to type credentials into an app-controlled surface. Second, a `WebView` has its own cookie jar, so there is no SSO: the user re-authenticates in every app. Third, major IdPs detect and refuse embedded user agents outright, so the flow simply stops working. Custom Tabs run the real browser in its own process with the origin visible, the browser's cookies and the user's password manager. The styling loss is the intended trade.
+7. **Why must the OAuth flow use Custom Tabs rather than a `WebView`, given a `WebView` is easier to style?**
+   - **Answer:** Three structural reasons. First, a `WebView` gives the host app `evaluateJavascript` and full navigation control over the IdP's page — so the app *could* read the password, meaning the user is being trained to type credentials into an app-controlled surface. Second, a `WebView` has its own cookie jar, so there is no SSO: the user re-authenticates in every app. Third, major IdPs detect and refuse embedded user agents outright, so the flow simply stops working. Custom Tabs run the real browser in its own process with the origin visible, the browser's cookies and the user's password manager. The styling loss is the intended trade.
 
-**Q:** `EncryptedSharedPreferences` is deprecated. What replaces it and why is the replacement better?
-**A:** The `androidx.security:security-crypto` release notes deprecated all APIs in favour of platform APIs and direct Android Keystore use. The replacement is a composition rather than a drop-in: Proto DataStore for typed transactional storage, an explicit AEAD primitive for encryption, and Android Keystore for the key. It is better because the original bundled key management, serialisation and storage into one type, so you could not fix any of them independently — and it inherited `SharedPreferences`' synchronous whole-file semantics. Splitting them means the Keystore part tracks StrongBox and KeyMint improvements without a library release. It costs roughly forty lines that used to be one factory call, and it forces you to decide explicitly what happens when decryption fails — which was always a real case, just an invisible one.
+8. **`EncryptedSharedPreferences` is deprecated. What replaces it and why is the replacement better?**
+   - **Answer:** The `androidx.security:security-crypto` release notes deprecated all APIs in favour of platform APIs and direct Android Keystore use. The replacement is a composition rather than a drop-in: Proto DataStore for typed transactional storage, an explicit AEAD primitive for encryption, and Android Keystore for the key. It is better because the original bundled key management, serialisation and storage into one type, so you could not fix any of them independently — and it inherited `SharedPreferences`' synchronous whole-file semantics. Splitting them means the Keystore part tracks StrongBox and KeyMint improvements without a library release. It costs roughly forty lines that used to be one factory call, and it forces you to decide explicitly what happens when decryption fails — which was always a real case, just an invisible one.
 
-**Q:** Where exactly does `KeyPermanentlyInvalidatedException` surface, and what is the correct recovery?
-**A:** Not in the biometric callback — at `Cipher.init()` (or `Signature.initSign()`), *before* you ever show the prompt, because that is where KeyMint is asked to use the key. It means the key's authorisations are no longer satisfiable: a new biometric was enrolled and the key was created with `setInvalidatedByBiometricEnrollment(true)` (the default from API 24), or the screen lock was removed. Recovery is to delete the alias, generate a fresh key, and re-derive whatever the key protected — which is only possible if the protected data is recoverable another way. That is the design constraint people miss: never let a biometric-bound key be the sole custodian of something irreplaceable. Gate the *refresh token* with it, not the user's only copy of their data.
+9. **Where exactly does `KeyPermanentlyInvalidatedException` surface, and what is the correct recovery?**
+   - **Answer:** Not in the biometric callback — at `Cipher.init()` (or `Signature.initSign()`), *before* you ever show the prompt, because that is where KeyMint is asked to use the key. It means the key's authorisations are no longer satisfiable: a new biometric was enrolled and the key was created with `setInvalidatedByBiometricEnrollment(true)` (the default from API 24), or the screen lock was removed. Recovery is to delete the alias, generate a fresh key, and re-derive whatever the key protected — which is only possible if the protected data is recoverable another way. That is the design constraint people miss: never let a biometric-bound key be the sole custodian of something irreplaceable. Gate the *refresh token* with it, not the user's only copy of their data.
 
-**Q:** How should logout work in a multi-account app, and what usually gets missed?
-**A:** As one idempotent, account-parameterised use case that runs in order: read the refresh token, best-effort server revoke, atomically wipe the durable and in-memory tokens, cancel `WorkManager` work by an `account:$id` tag, clear credential-provider state, clear WebView cookies and storage if you host web content, evict account-scoped caches, then publish `SignedOut`. What gets missed is everything that is not the token file: a running worker holding an in-memory client, notifications from the previous account, a home-screen widget still rendering cached data, and the credential provider instantly re-offering the account the user just left. The multi-account failure specifically is any global `clearAll()` — every store, cache, job tag and notification ID must be keyed by account from day one, because retrofitting that later means auditing every call site.
+10. **How should logout work in a multi-account app, and what usually gets missed?**
+    - **Answer:** As one idempotent, account-parameterised use case that runs in order: read the refresh token, best-effort server revoke, atomically wipe the durable and in-memory tokens, cancel `WorkManager` work by an `account:$id` tag, clear credential-provider state, clear WebView cookies and storage if you host web content, evict account-scoped caches, then publish `SignedOut`. What gets missed is everything that is not the token file: a running worker holding an in-memory client, notifications from the previous account, a home-screen widget still rendering cached data, and the credential provider instantly re-offering the account the user just left. The multi-account failure specifically is any global `clearAll()` — every store, cache, job tag and notification ID must be keyed by account from day one, because retrofitting that later means auditing every call site.
 
-**Q:** What does `NoCredentialException` mean, and how should the UI treat it?
-**A:** It means no credential satisfied the request's constraints — no saved password of the right type, no passkey for this RP, no authorised Google account. It is not a system failure and usually is not an error at all: it is the normal state of a first-time user. Treat it as control flow that routes to explicit sign-up or a visible sign-in button, never as a red toast. The idiomatic pattern is to try the fast path first (authorised accounts only), catch this exception, and fall back to the broad path on an explicit user action. Log the exception *type* and the flow state, never the request contents.
+11. **What does `NoCredentialException` mean, and how should the UI treat it?**
+    - **Answer:** It means no credential satisfied the request's constraints — no saved password of the right type, no passkey for this RP, no authorised Google account. It is not a system failure and usually is not an error at all: it is the normal state of a first-time user. Treat it as control flow that routes to explicit sign-up or a visible sign-in button, never as a red toast. The idiomatic pattern is to try the fast path first (authorised accounts only), catch this exception, and fall back to the broad path on an explicit user action. Log the exception *type* and the flow state, never the request contents.
 
-**Q:** How does token refresh interact with `WorkManager`, and what must a worker do differently?
-**A:** Workers use the same `OkHttpClient` and therefore the same `Authenticator` and the same `Mutex` — which is exactly why the client must be a singleton. A per-worker client silently reintroduces the stampede with more parallelism than the foreground ever had. The behavioural difference is failure handling: no user is watching, so a transient refresh failure must return `Result.retry()` and let backoff handle it, not `Result.failure()`, which surfaces an error state to nobody. Only `invalid_grant` should escalate to forced sign-out, and after a sign-out the logout path must cancel the account's work by tag — otherwise a worker enqueued before logout wakes up, refreshes, and re-persists a session the user just ended.
+12. **How does token refresh interact with `WorkManager`, and what must a worker do differently?**
+    - **Answer:** Workers use the same `OkHttpClient` and therefore the same `Authenticator` and the same `Mutex` — which is exactly why the client must be a singleton. A per-worker client silently reintroduces the stampede with more parallelism than the foreground ever had. The behavioural difference is failure handling: no user is watching, so a transient refresh failure must return `Result.retry()` and let backoff handle it, not `Result.failure()`, which surfaces an error state to nobody. Only `invalid_grant` should escalate to forced sign-out, and after a sign-out the logout path must cancel the account's work by tag — otherwise a worker enqueued before logout wakes up, refreshes, and re-persists a session the user just ended.
 
-**Q:** Why is an `Unknown` auth state necessary, and what breaks without it?
-**A:** Because reading the encrypted store and validating with the server are both asynchronous, so at the instant the process starts you genuinely do not know whether the user is signed in. With only two states, "not yet loaded" collapses into "signed out" and every cold start flashes a login screen at an authenticated user — the most-reported symptom of a two-state model. It also breaks deep links: a notification tap navigates to an account screen, which fires a request with no token, 401s, and races the restoration path. Four states fix both — `Unknown` renders a splash and gates navigation, `SignedOut` shows auth, `Authenticated` proceeds, and `Offline` (distinct from signed out) renders cached content when the refresh fails for network reasons.
+13. **Why is an `Unknown` auth state necessary, and what breaks without it?**
+    - **Answer:** Because reading the encrypted store and validating with the server are both asynchronous, so at the instant the process starts you genuinely do not know whether the user is signed in. With only two states, "not yet loaded" collapses into "signed out" and every cold start flashes a login screen at an authenticated user — the most-reported symptom of a two-state model. It also breaks deep links: a notification tap navigates to an account screen, which fires a request with no token, 401s, and races the restoration path. Four states fix both — `Unknown` renders a splash and gates navigation, `SignedOut` shows auth, `Authenticated` proceeds, and `Offline` (distinct from signed out) renders cached content when the refresh fails for network reasons.
 
-**Q:** Your app has a `CryptoObject`-bound biometric flow. A user enrols a new fingerprint and now cannot open the app at all. Is that correct behaviour?
-**A:** The invalidation is correct and deliberate — it is what stops an attacker who compels a device unlock from adding their own fingerprint and inheriting access to keys the owner authorised. What is incorrect is the dead end. The app must catch the exception at `Cipher.init()`, explain that security settings changed, and route to a full re-authentication that re-derives the key material: sign in with the password or passkey, obtain a fresh refresh token, generate a new Keystore key, and re-wrap. If that path does not exist, the biometric key was made the sole custodian of something it should never have solely owned.
+14. **Your app has a `CryptoObject`-bound biometric flow. A user enrols a new fingerprint and now cannot open the app at all. Is that correct behaviour?**
+    - **Answer:** The invalidation is correct and deliberate — it is what stops an attacker who compels a device unlock from adding their own fingerprint and inheriting access to keys the owner authorised. What is incorrect is the dead end. The app must catch the exception at `Cipher.init()`, explain that security settings changed, and route to a full re-authentication that re-derives the key material: sign in with the password or passkey, obtain a fresh refresh token, generate a new Keystore key, and re-wrap. If that path does not exist, the biometric key was made the sole custodian of something it should never have solely owned.
 
-**Q:** When is `runBlocking` acceptable in an OkHttp `Authenticator`, and why is that not a contradiction?
-**A:** `Authenticator` is a plain `fun interface` whose method is `authenticate(route: Route?, response: Response): Request?` — synchronous by contract, and invoked by OkHttp on its own I/O thread as part of a call that is already blocked waiting for a retry decision. There is no main thread to starve and no coroutine to suspend into, so bridging to suspending refresh code with `runBlocking` is the correct implementation rather than a workaround. The contradiction people expect comes from the usual rule, which is about the *main* thread. What would genuinely be wrong is the same bridge inside an `Interceptor` invoked from a main-thread call, or writing `override suspend fun authenticate(...)`, which does not compile against the interface.
+15. **When is `runBlocking` acceptable in an OkHttp `Authenticator`, and why is that not a contradiction?**
+    - **Answer:** `Authenticator` is a plain `fun interface` whose method is `authenticate(route: Route?, response: Response): Request?` — synchronous by contract, and invoked by OkHttp on its own I/O thread as part of a call that is already blocked waiting for a retry decision. There is no main thread to starve and no coroutine to suspend into, so bridging to suspending refresh code with `runBlocking` is the correct implementation rather than a workaround. The contradiction people expect comes from the usual rule, which is about the *main* thread. What would genuinely be wrong is the same bridge inside an `Interceptor` invoked from a main-thread call, or writing `override suspend fun authenticate(...)`, which does not compile against the interface.
 
 ---
 
@@ -2983,4 +3008,4 @@ flowchart LR
 - 🟠 Test 401 → refresh → retry with MockWebServer, including a genuinely **concurrent** test asserting exactly one refresh.
 - 🟠 Redact `Authorization`, `Cookie` and token bodies from logs, analytics and crash reports; keep test accounts out of production analytics.
 
-**Next:** [24 · Library & API Design, AAR & Maven Publishing →](24-library-design-and-publishing.md)
+**Previous:** [← 22 · KMP, Form Factors & On-Device AI](22-kmp-and-beyond.md) · **Index:** [README](README.md) · **Next:** [24 · Library & API Design, AAR & Maven Publishing →](24-library-design-and-publishing.md)

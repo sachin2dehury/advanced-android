@@ -3,9 +3,29 @@
 > Persistence is where five Android forces collide: the process can die at any moment, the UI thread cannot block, the sandbox decides who owns the bytes, storage can be reclaimed under you, and every byte you write becomes a schema you must migrate for years. Every API in this chapter is a different answer to "which of those five do I optimise for?"
 
 **In this chapter:**
-[Precise definitions](#precise-definitions) · [Choosing storage](#choosing-storage) · [`SharedPreferences`](#sharedpreferences-) · [DataStore](#datastore-) · [Room architecture](#room-architecture) · [`InvalidationTracker`](#rooms-invalidationtracker) · [Entities & relations](#entities--relations) · [DAO patterns](#dao-patterns) · [Room migrations](#room-migrations) · [Room threading & performance](#room-threading--performance) · [Encrypted storage](#encrypted-storage-) · [Paging 3](#paging-3) · [Files & storage](#files--storage) · [Firestore & cloud data](#firestore--cloud-data) · [Offline-first & sync](#offline-first--sync) · [SQLDelight](#sqldelight) · [Design patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+[Beginner mental model](#-beginner-mental-model--60-second-intuition) · [Precise definitions](#precise-definitions) · [Choosing storage](#choosing-storage) · [`SharedPreferences`](#sharedpreferences-) · [DataStore](#datastore-) · [Room architecture](#room-architecture) · [`InvalidationTracker`](#rooms-invalidationtracker) · [Entities & relations](#entities--relations) · [DAO patterns](#dao-patterns) · [Room migrations](#room-migrations) · [Room threading & performance](#room-threading--performance) · [Encrypted storage](#encrypted-storage-) · [Paging 3](#paging-3) · [Files & storage](#files--storage) · [Firestore & cloud data](#firestore--cloud-data) · [Offline-first & sync](#offline-first--sync) · [SQLDelight](#sqldelight) · [Design patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
 
 > **Version baseline for this chapter (August 2026).** Room **3.0.1** (`androidx.room3`) is the current stable line: KMP, KSP-only, Kotlin-only code generation, coroutine-first DAOs, and the `androidx.sqlite` `SQLiteDriver` API instead of `SupportSQLite`. Room **2.8.x** is the last 2.x line and is what the overwhelming majority of shipping apps still run, so both generation models are described below. DataStore is **1.2.1**, Paging is **3.4.2**, and `androidx.security:security-crypto` reached **1.1.0 stable on 30 July 2025 with every API already deprecated**.
+
+---
+
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Think of your app's storage options like ways to keep records in a busy restaurant:
+> - **In-Memory (`ViewModel` state)** is a **waiter's scratchpad** — instant to read, wiped the moment the waiter goes home (process death).
+> - **`SharedPreferences` (Legacy)** is a **single paper ledger pinned to the kitchen door** — anyone reading the first line has to wait while the whole sheet is unrolled, and when the restaurant closes for the night (`onStop`), the manager forces everyone to stand still at the door until every queued pencil mark is erased and rewritten (`QueuedWork.waitToFinish()` → ANR).
+> - **DataStore** is a **locked drop-box with atomic ledger swap** — updates happen in the back office on a fresh sheet of paper that is atomically swapped into the frame (`write-to-temp-then-rename`), and observers receive a live feed (`Flow<T>`) whenever the sheet changes.
+> - **Room / SQLite (WAL mode)** is a **library card catalogue with an append-only transaction log** — dozens of patrons (`SELECT` readers) can browse the shelves simultaneously while one librarian appends new entries to the Write-Ahead Log (`-wal`), and a bell (`InvalidationTracker`) rings whenever a shelf's table changes.
+> - **`MediaStore` / SAF** is the **public city archive** — files placed here belong to the citizen (user), survive even if your restaurant goes out of business (app uninstall), and require explicit counter slips (`content://` URIs) to access.
+
+If you are choosing where a piece of data belongs today, start with this 4-row compass:
+
+| Data shape & need | Right default today | Why not the alternatives? |
+|---|---|---|
+| **Small settings / feature flags (< 50 keys, no partial query)** | **DataStore** (Preferences or Typed Proto/JSON) | `SharedPreferences` blocks on cold reads and lifecycle transitions; Room is overkill for a single object. |
+| **Structured collection you filter, sort, join, or paginate** | **Room** (or **SQLDelight** on SQL-first / KMP teams) | DataStore rewrites the entire file on every update and has no indexes. |
+| **Large binary payloads (> 1 MB images, PDFs, ML models, cache)** | **`filesDir` / `cacheDir`**, with only the path + metadata in Room | SQLite `BLOB` rows bloat page cache and hit Android's 2 MB `CursorWindow` ceiling in Room 2.x. |
+| **User-owned photos, videos, exports that must survive uninstall** | **`MediaStore` / Storage Access Framework (SAF)** | App-private `filesDir` and `getExternalFilesDir()` are deleted when the user uninstalls your app. |
 
 ---
 
@@ -160,7 +180,7 @@ The whole API follows from one decision: **make reads look like map lookups**. T
 
 **Write path.**
 
-```
+```text
 edit()            → EditorImpl (an in-memory diff: mModified + mClear)
   ↓
 commitToMemory()  → applies the diff to mMap, bumps memoryStateGeneration,
@@ -459,7 +479,7 @@ Three trade-offs define Room, and each one is a deliberate refusal:
 
 **Room 2.x runtime — what most shipping apps run today.**
 
-```
+```text
 RoomDatabase
   └── SupportSQLiteOpenHelper (FrameworkSQLiteOpenHelperFactory by default)
         └── android.database.sqlite.SQLiteDatabase
@@ -613,6 +633,21 @@ SELECT * FROM room_table_modification_log WHERE invalidated = 1;
 
 > ✅ The table name `room_table_modification_log`, its `table_id`/`invalidated` columns, and the trigger name pattern `room_table_modification_trigger_<table>_<INSERT|UPDATE|DELETE>` are read from the current `androidx.room3` `InvalidationTracker` source. They are **implementation details** — do not write code that depends on them; they are useful for reading `SQLiteStatements` logs and for understanding cost.
 
+> 🌍 **Real-world analogy:** `InvalidationTracker` works like a hotel's **aisle-level mailbox flag** rather than a per-envelope tracking system. Every time a mail carrier drops *any* letter into Aisle 0 (`notes` table), a mechanical tripwire (`AFTER INSERT TRIGGER`) flips Aisle 0's red flag up (`SET invalidated = 1 WHERE table_id = 0 AND invalidated = 0`). If the carrier drops 499 more letters into Aisle 0 during the same delivery bag (transaction), the flag is already up so the tripwire is a no-op. Once the carrier closes the bag (`END TRANSACTION`), the front desk checks which aisle flags are raised, lowers them back to `0`, and tells every guest waiting on Aisle 0 ("Room 101", "Room 102") to walk over and check their box. Even if the new letter was for Room 102, Room 101 still walks over and checks — which is why table-granular invalidation needs `distinctUntilChanged()` to avoid waking the UI when Room 101's mail hasn't actually changed.
+
+#### Step-by-Step Dry Run: `InvalidationTracker` Shadow Table & `Flow` Re-Emission
+
+Suppose `notes` has `table_id = 0`. Screen A collects `observeSummaries(folderId = 3)` (`Flow<List<NoteSummary>>`), and a background sync inserts a note into **folder 99** (`INSERT INTO notes (id, folder_id, title, updated_at) VALUES (42, 99, 'Shopping', 1754000000)`):
+
+| Step | Actor / Thread | SQL / Runtime Operation | `room_table_modification_log` `(table_id=0, invalidated)` | Screen A `Flow` State | Why this happens |
+|---|---|---|---|---|---|
+| **1 (Subscribe)** | `Flow` collector (`Dispatchers.IO`) | `invalidationTracker.addObserver("notes")` → runs `CREATE TEMP TRIGGER ... AFTER INSERT ON notes` + initial `SELECT ... WHERE folder_id = 3` | `(0, 0)` | Emits initial list `[Note#1, Note#2]` | First collection installs triggers for `table_id = 0` and immediately queries current state. |
+| **2 (Begin Write)** | Sync coroutine (`Dispatchers.IO`) | `db.notes().insert(noteInFolder99)` begins implicit transaction; executes `INSERT INTO notes ...` | `(0, 0)` → **`(0, 1)`** | `[Note#1, Note#2]` | SQLite fires `room_table_modification_trigger_notes_INSERT` inside the same transaction, flipping `invalidated` from `0` to `1`. |
+| **3 (End Write)** | Sync coroutine (`Dispatchers.IO`) | Transaction commits; Room's post-commit hook schedules `refreshRunnable` | `(0, 1)` | `[Note#1, Note#2]` | The write is durable on disk; invalidation check runs asynchronously after commit. |
+| **4 (Refresh)** | Tracker executor | Runs `SELECT * FROM room_table_modification_log WHERE invalidated = 1` and `UPDATE ... SET invalidated = 0` | **`(0, 0)`** (reset) | `[Note#1, Note#2]` | Tracker discovers `table_id = 0` was dirtied, clears the flag, and invokes all observers registered on `"notes"`. |
+| **5 (Re-Query)** | `Flow` observer (`Dispatchers.IO`) | Re-executes `SELECT id, title, updated_at FROM notes WHERE folder_id = 3` | `(0, 0)` | Computes `[Note#1, Note#2]` | Tracker only knows *table 0* changed, not *which `folder_id`*, so it must re-run the `SELECT`. |
+| **6 (Dedupe)** | Downstream `.distinctUntilChanged()` | Compares new `[Note#1, Note#2]` with previous `[Note#1, Note#2]` via `data class` `.equals()` | `(0, 0)` | **Suppressed** (zero UI recomposition) | Because `NoteSummary` uses primitive fields and `distinctUntilChanged()` is applied, the false-positive table wake-up stops before reaching the main thread. |
+
 **Consequences that follow directly from the mechanism:**
 - **Cost is per write, not per observer.** The trigger is a single `UPDATE` of one row, and the `AND invalidated = 0` guard means repeated writes within one batch do not repeatedly dirty the row.
 - **Granularity is the table.** `UPDATE notes SET read = 1 WHERE id = 9` invalidates the `notes` table, so a `Flow` selecting only folder 3's notes re-runs and re-emits an identical list.
@@ -723,13 +758,13 @@ Hand-written SQLite schemas drift. The `CREATE TABLE` lives in `onCreate`, the c
 Room refuses to be a lazy-loading ORM (§[Room architecture](#room-architecture)), which creates a specific problem: how do you load an object graph without lazy proxies? The answer is `@Relation` — a **declaration** that Room satisfies with additional, eagerly-issued, visible queries. That is a conscious trade: you get an N+1 risk, but it is a *bounded, inspectable* N+1 rather than an unbounded one that fires whenever some UI code touches a getter. The requirement that `@Relation` methods carry `@Transaction` follows immediately: two separate queries without a transaction can observe two different database states.
 
 ### 4 · 🏗️ How it works internally
-**`@Entity`** → `CREATE TABLE`. Kotlin types map to SQLite's storage classes: `Int`/`Long`/`Boolean` → `INTEGER`, `Float`/`Double` → `REAL`, `String` → `TEXT`, `ByteArray` → `BLOB`. Nullability maps to `NOT NULL`.
 
-**`@PrimaryKey(autoGenerate = true)`** on a `Long` makes the column `INTEGER PRIMARY KEY AUTOINCREMENT`. In SQLite an `INTEGER PRIMARY KEY` is already an alias for the internal `rowid`, so `AUTOINCREMENT` adds only one guarantee: never reuse a deleted ID. It costs an extra `sqlite_sequence` row and an extra write per insert. Insert methods return the generated rowid.
-
-**`@ForeignKey`** emits a real SQLite `FOREIGN KEY … ON DELETE CASCADE` clause. Two things follow: SQLite requires `PRAGMA foreign_keys = ON` for enforcement (Room enables it), and **SQLite does not index the child column for you**. Without an index, deleting one parent scans the entire child table to find referencing rows. Room's `RoomWarnings.MISSING_INDEX_ON_FOREIGN_KEY_CHILD_COLUMN` warning exists for exactly this and should be treated as an error.
-
-**`@Embedded`** flattens a nested class into the parent's columns, with an optional `prefix`. There is no join and no extra table — it is purely a source-level convenience for value objects like `Address` or `AuditStamp`.
+| Annotation | SQLite artifact / generated code | Crucial runtime detail |
+|---|---|---|
+| **`@Entity`** | `CREATE TABLE` DDL + row↔object mappers | `Int`/`Long`/`Boolean` → `INTEGER`, `Float`/`Double` → `REAL`, `String` → `TEXT`, `ByteArray` → `BLOB`. Kotlin nullability maps directly to `NOT NULL`. |
+| **`@PrimaryKey(autoGenerate = true)`** | `INTEGER PRIMARY KEY AUTOINCREMENT` | In SQLite, `INTEGER PRIMARY KEY` is already an alias for `rowid`. `AUTOINCREMENT` adds only one guarantee — never reuse a deleted ID — at the cost of an extra `sqlite_sequence` table write per insert. |
+| **`@ForeignKey`** | `FOREIGN KEY … ON DELETE CASCADE` (`PRAGMA foreign_keys = ON`) | **SQLite does not auto-index the child column.** Without an index on the child column, deleting one parent scans the entire child table. Treat `RoomWarnings.MISSING_INDEX_ON_FOREIGN_KEY_CHILD_COLUMN` as a build error. |
+| **`@Embedded`** | Flattens nested fields into the parent table's columns (with optional `prefix`) | Zero join and zero extra table — purely a source-level grouping convenience for value objects like `Address` or `AuditStamp`. |
 
 **`@Relation`** is the interesting one. For `@Relation(parentColumn = "id", entityColumn = "folder_id")`, Room generates a `__fetchRelationship…` method that:
 1. runs the parent query,
@@ -737,15 +772,12 @@ Room refuses to be a lazy-loading ORM (§[Room architecture](#room-architecture)
 3. issues **one** child query with `WHERE folder_id IN (?, ?, …)`,
 4. groups the children back onto their parents.
 
-So the common case is 2 queries, not N+1. The N+1 appears when the parent set exceeds SQLite's host-parameter limit (`SQLITE_MAX_VARIABLE_NUMBER` — historically 999 on older Android builds, 32766 on newer SQLite): Room chunks the `IN` clause and issues one child query per chunk. Nested relations multiply: a `@Relation` whose entity itself contains a `@Relation` adds another level of fetches.
+> ⚠️ **Where the hidden N+1 appears:** The common `@Relation` case is 2 queries, not N+1. The N+1 appears when the parent set exceeds SQLite's host-parameter limit (`SQLITE_MAX_VARIABLE_NUMBER` — historically 999 on older Android builds, 32766 on newer SQLite): Room chunks the `IN` clause and issues one child query per chunk. Nested relations multiply: a `@Relation` whose entity itself contains a `@Relation` adds another level of fetches.
 
-**`@Junction`** handles many-to-many by naming the cross-reference entity, generating a three-way `IN` fetch.
-
-**`@TypeConverter`** registers a static-shaped function pair for an unsupported type. It runs **per row, per column**, inside the cursor/statement read loop. A converter that parses JSON or decrypts a value is therefore doing that work once per row of every query that touches the column — which is how "the list screen got slow after we added encrypted notes" happens.
-
-**`@DatabaseView`** creates a real SQLite `VIEW`. It participates in invalidation (Room tracks the underlying tables) and can be used as the `entity` of a `@Query`, but it is read-only and it is part of the schema, so it is versioned and migrated like a table.
-
-**FTS.** `@Fts4`/`@Fts5` create a virtual table. `contentEntity` makes it an *external content* table, which stores no copy of the text but requires you to keep it in sync — Room generates triggers for the content-table case. FTS4 has been available since Room 1.x; FTS5 support and its tokenizers depend on the SQLite build, which is another argument for `BundledSQLiteDriver`.
+- **`@Junction`** handles many-to-many by naming the cross-reference entity, generating a three-way `IN` fetch.
+- **`@TypeConverter`** registers a static-shaped function pair for an unsupported type. It runs **per row, per column**, inside the cursor/statement read loop. A converter that parses JSON or decrypts a value is therefore doing that work once per row of every query that touches the column — which is how "the list screen got slow after we added encrypted notes" happens.
+- **`@DatabaseView`** creates a real SQLite `VIEW`. It participates in invalidation (Room tracks the underlying tables) and can be used as the `entity` of a `@Query`, but it is read-only and it is part of the schema, so it is versioned and migrated like a table.
+- **FTS (`@Fts4` / `@Fts5`)** creates a virtual table. `contentEntity` makes it an *external content* table, which stores no copy of the text but requires you to keep it in sync — Room generates triggers for the content-table case. FTS4 has been available since Room 1.x; FTS5 support and its tokenizers depend on the SQLite build, which is another argument for `BundledSQLiteDriver`.
 
 ### 5 · Example
 ```kotlin
@@ -1567,13 +1599,12 @@ Two decisions explain the whole API shape:
 
 Hence the ordering rule: put expensive, deterministic mapping *before* `cachedIn`; put presentation-only work (separators that depend on UI state) *after*.
 
-**`RemoteMediator.load(loadType, state)`** returns `MediatorResult.Success(endOfPaginationReached)` or `MediatorResult.Error`. `initialize()` returns `LAUNCH_INITIAL_REFRESH` or `SKIP_INITIAL_REFRESH` — the hook where you decide whether the local cache is fresh enough to skip a network round trip on launch. Remote keys (the server cursor for each page) must be written in the **same transaction** as the rows, or a crash between the two leaves the keys and the data disagreeing, which manifests as pages that repeat or vanish.
+> 💡 **Mental model for `RemoteMediator` vs `PagingSource`:** `RemoteMediator` never hands items to the UI. It is a background stock clerk that fetches boxes from the delivery truck (network) and stacks them onto the warehouse shelves (Room) inside a single transaction. `PagingSource` is the front-of-house conveyor belt reading exclusively from those shelves; when the stock clerk finishes stacking a pallet, `InvalidationTracker` rings the bell and a new `PagingSource` generation streams the updated shelf contents to the screen.
 
-**`LoadState`.** `CombinedLoadStates` exposes `refresh`, `prepend`, `append`, each `Loading`, `NotFound`-style `NotLoading(endOfPaginationReached)`, or `Error(throwable)`, and separately for `source` (the `PagingSource`) and `mediator` (the `RemoteMediator`). "Show the empty state" is correctly expressed as *refresh is `NotLoading`, not an error, and `itemCount == 0`* — not as "the list is empty".
-
-**Placeholders.** `enablePlaceholders = true` requires the `PagingSource` to report `itemsBefore`/`itemsAfter` (Room's generated source can, because it knows `COUNT(*)`); items not yet loaded arrive as `null`. It gives a correctly sized scrollbar and no layout jump, at the cost of nullable item types throughout the UI. Network sources usually cannot supply counts, so placeholders are usually off.
-
-**UI.** In Compose, `collectAsLazyPagingItems()` returns `LazyPagingItems<T>`; you index it inside a `LazyColumn` and supply a stable key via `itemKey`. Accessing an index is what triggers loading.
+- **`RemoteMediator.load(loadType, state)`** returns `MediatorResult.Success(endOfPaginationReached)` or `MediatorResult.Error`. `initialize()` returns `LAUNCH_INITIAL_REFRESH` or `SKIP_INITIAL_REFRESH` — the hook where you decide whether the local cache is fresh enough to skip a network round trip on launch. Remote keys (the server cursor for each page) must be written in the **same transaction** as the rows, or a crash between the two leaves the keys and the data disagreeing, which manifests as pages that repeat or vanish.
+- **`LoadState`.** `CombinedLoadStates` exposes `refresh`, `prepend`, `append`, each `Loading`, `NotFound`-style `NotLoading(endOfPaginationReached)`, or `Error(throwable)`, and separately for `source` (the `PagingSource`) and `mediator` (the `RemoteMediator`). "Show the empty state" is correctly expressed as *refresh is `NotLoading`, not an error, and `itemCount == 0`* — not as "the list is empty".
+- **Placeholders.** `enablePlaceholders = true` requires the `PagingSource` to report `itemsBefore`/`itemsAfter` (Room's generated source can, because it knows `COUNT(*)`); items not yet loaded arrive as `null`. It gives a correctly sized scrollbar and no layout jump, at the cost of nullable item types throughout the UI. Network sources usually cannot supply counts, so placeholders are usually off.
+- **UI integration.** In Compose, `collectAsLazyPagingItems()` returns `LazyPagingItems<T>`; you index it inside a `LazyColumn` and supply a stable key via `itemKey`. Accessing an index is what triggers loading.
 
 ### 5 · Example
 ```kotlin
@@ -1934,14 +1965,13 @@ Denormalization is not a workaround here; it is the intended design. You store t
 
 The cache is size-bounded: the default threshold is **100 MB**, configurable down to a 1 MB minimum or set to `CACHE_SIZE_UNLIMITED` to disable cleanup. Beyond the threshold, Firestore periodically evicts older unused documents. Conflict resolution for the offline queue is **last-write-wins per document**.
 
-**Listeners vs one-shot gets.** `addSnapshotListener` opens a persistent stream and bills you for the initial result set plus every subsequent changed document. `get()` bills the result set once. `get(Source.CACHE)` reads only locally and bills nothing. A listener left attached to a large collection across a long-lived screen is the most common Firestore cost incident.
+- **Listeners vs one-shot gets.** `addSnapshotListener` opens a persistent stream and bills you for the initial result set plus every subsequent changed document. `get()` bills the result set once. `get(Source.CACHE)` reads only locally and bills nothing. A listener left attached to a large collection across a long-lived screen is the most common Firestore cost incident.
+- **Transactions and batches.** `runTransaction` reads then writes atomically, retrying on contention — and the transaction block **can execute more than once**, so it must be free of side effects. `WriteBatch` is atomic but does not read. The current documented limits are a **10 MiB maximum API request size**, a **270-second transaction time limit** with 60-second idle expiry, and a maximum of **500 field transformations on a single document** in one commit or transaction.
 
-**Transactions and batches.** `runTransaction` reads then writes atomically, retrying on contention — and the transaction block **can execute more than once**, so it must be free of side effects. `WriteBatch` is atomic but does not read. The current documented limits are a **10 MiB maximum API request size**, a **270-second transaction time limit** with 60-second idle expiry, and a maximum of **500 field transformations on a single document** in one commit or transaction.
 > 🟡 *Many older articles state a hard "500 writes per batch/transaction" rule. The published limits table now expresses this as a request-size limit plus a 500-**field-transformation**-per-document limit. Check the quotas page for your SDK version before designing around a specific number, and batch conservatively regardless.*
 
-**Security rules** run on the server, on every request, and are the only authorization boundary that exists. The client SDK is fully controllable by an attacker: it is an HTTPS API with a well-known shape. Rules can read other documents with `get()`/`exists()`, but those reads are themselves billed and count toward the rules' own evaluation limits.
-
-**Aggregation.** `count()`, `sum()`, and `average()` aggregation queries exist and are billed by index entries scanned rather than by documents returned — much cheaper than fetching a collection to count it, but not free, and not a substitute for a maintained counter at high cardinality.
+- **Security rules** run on the server, on every request, and are the only authorization boundary that exists. The client SDK is fully controllable by an attacker: it is an HTTPS API with a well-known shape. Rules can read other documents with `get()`/`exists()`, but those reads are themselves billed and count toward the rules' own evaluation limits.
+- **Aggregation.** `count()`, `sum()`, and `average()` aggregation queries exist and are billed by index entries scanned rather than by documents returned — much cheaper than fetching a collection to count it, but not free, and not a substitute for a maintained counter at high cardinality.
 
 ### 5 · Example
 ```kotlin
@@ -2471,16 +2501,16 @@ flowchart LR
     Repo -->|PagingData| Pager
     WM --> Worker[Sync Worker]
     Worker -->|writes in one txn| DAO
-    Worker -->|delta pull| Api[Cloud API / Firestore]
+    Worker -->|delta pull| Api["Cloud API / Firestore"]
     Pager --> PS[PagingSource]
     PS --> DAO
     Pager -.->|boundary loads| RM[RemoteMediator]
     RM --> Api
     RM -->|rows + remote keys| DAO
-    DAO --> Driver[SQLiteDriver / OpenHelper]
-    Driver --> DB[(SQLite file + WAL)]
+    DAO --> Driver["SQLiteDriver / OpenHelper"]
+    Driver --> DB["SQLite file + WAL"]
     Store --> Ser[Serializer]
-    Ser --> AtomicFile[(Atomic write-then-rename)]
+    Ser --> AtomicFile["Atomic write-then-rename"]
     DB -.->|triggers| Tracker[InvalidationTracker]
     Tracker -.->|invalidated table ids| DAO
 ```
@@ -2552,4 +2582,4 @@ flowchart LR
 
 ---
 
-**Previous:** [10 · Dependency Injection ←](10-dependency-injection.md) · **Next:** [12 · Networking, Serialization & Images →](12-networking-serialization-images.md)
+**Previous:** [← 10 · Dependency Injection at Scale](10-dependency-injection.md) · **Index:** [README](README.md) · **Next:** [12 · Networking, Serialization & Images →](12-networking-serialization-images.md)

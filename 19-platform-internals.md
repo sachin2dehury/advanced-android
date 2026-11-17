@@ -4,6 +4,22 @@
 
 **In this chapter:** [The Android stack](#the-android-stack) · [Boot & process creation](#boot--process-creation) · [system_server](#system_server--the-framework-services) · [Binder](#binder) · [ART: dex & compilation](#art-dex--compilation) · [ART memory & GC](#art-memory--garbage-collection) · [OS-side memory](#os-side-memory-management) · [Rendering](#the-rendering-pipeline) · [Input](#input-dispatch) · [Looper at OS level](#handler-looper--messagequeue-at-the-os-level) · [Storage](#storage--filesystem) · [Power](#power-management) · [Security](#security-enforcement) · [Packages & install](#package-management--install) · [Explore it yourself](#how-to-explore-this-yourself) · [Precise definitions](#precise-definitions) · [Design patterns](#-design-patterns-in-play) · [Senior questions](#-senior-level-questions) · [Best practices](#-best-practices-checklist)
 
+---
+
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Imagine an Android device as a **high-security airport**. Every app runs inside its own sealed terminal gate (a Linux process with a dedicated UID and SELinux label) and cannot walk into another gate's back office. **`Zygote`** is the pre-stocked master kitchen that clones new gates in milliseconds by sharing read-only blueprints (`copy-on-write` memory). **`system_server`** is Air Traffic Control — the central tower that decides which plane gets the runway (`ActivityTaskManagerService`), who has security clearance (`PackageManagerService`), and which gate receives passenger luggage (`InputManagerService`). **`Binder`** is the pneumatic tube network connecting every gate to the control tower: every capsule is stamped with an unforgeable badge ID by the kernel, copied exactly once into a fixed 1 MiB receiving bin, and handled by a worker pool on the other side.
+
+If you are reading this chapter for the first time, anchor on these five questions before diving into the subsystem sections:
+
+| Everyday symptom you have seen | Which OS subsystem actually caused it | Where to jump in this chapter |
+|---|---|---|
+| `TransactionTooLargeException` on rotation or navigation | Your `Bundle` + in-flight IPC exceeded the process's shared **1 MiB minus 2 pages** `/dev/binder` `mmap` arena | [Binder](#binder) |
+| 5-second ANR even though your Kotlin code only called a one-line SDK getter | That SDK getter was a synchronous `BinderProxy.transact()` waiting on a contended lock inside `system_server` | [system_server](#system_server--the-framework-services) |
+| App restarted from scratch in the background with zero Crashlytics report | `ActivityManagerService` raised your `oom_score_adj` to `900+` (cached), and `lmkd` sent `SIGKILL` under PSI memory stall | [OS-side memory](#os-side-memory-management) |
+| Dropped frames (`jank`) while scrolling even though the main thread took 2 ms | `RenderThread`, GPU shader work, or `SurfaceFlinger` BufferQueue back-pressure missed the VSYNC deadline | [Rendering](#the-rendering-pipeline) |
+| First launch after install feels sluggish, then speeds up over a few days | ART started in interpreter/JIT mode and `artd` later compiled hot methods using profile-guided AOT or Baseline Profiles | [ART: dex & compilation](#art-dex--compilation) |
+
 | Honesty tag | Meaning in this chapter |
 |---|---|
 | ✅ Canonical | Documented in AOSP or developer.android.com. |
@@ -273,7 +289,7 @@ The trade-off is **consistency versus contention**. One process provides shared 
 
 **The key insight.** `context.getSystemService(...)` returns a manager object created by `SystemServiceRegistry` in *your* process. That manager is mostly a thin wrapper holding a `BinderProxy` to the real service. So this:
 
-```
+```kotlin
 packageManager.getPackageInfo(...)   // looks like a local call
 ```
 
@@ -428,6 +444,18 @@ APP PROCESS
 ```
 
 **Where the mapping applies:** a request occupies the target's transaction arena; a reply occupies the caller's. Each arena is shared by that process's live Binder allocations, so either direction can fail under aggregate pressure. `TransactionTooLargeException` does not reliably tell the caller whether the request or reply was the oversized side.
+
+> 🌍 **Real-world analogy:** Think of a process's `/dev/binder` `mmap` region as a **1 MiB locker wall at a hotel front desk**. Every incoming courier package (transaction) must fit into an empty locker on that wall while a bellhop (Binder thread) carries the slip to the guest room. Because the courier places the package directly into the hotel's locker (`copy_from_user()` once into the mapped kernel/user pages), no second copy is needed — but if one giant suitcase (`onSaveInstanceState` with a 600 KB `Bitmap`) and twenty smaller envelopes arrive at the same moment, the locker wall runs out of contiguous slots and the front desk rejects the delivery (`TransactionTooLargeException`).
+
+#### Step-by-Step Dry Run: Binder IPC Transaction & Arena Accounting
+
+| Step | Actor & Thread | Operation | Caller State | Target `/dev/binder` `mmap` Arena (`1,040,384 B` total) | Kernel / Security Invariant |
+|---:|---|---|---|---|---|
+| **1** | App (`main`, UI prio / nice `-10`) | Marshals `orderId = "A-4471"` into user-space `Parcel` (`128 B`) | Running in user mode | `48 KiB` currently in flight from unrelated calls (`968 KiB` free of `1,016 KiB` arena) | `Parcel` is still mutable user memory; no identity attached yet |
+| **2** | App (`main`) → `/dev/binder` | `ioctl(binderFd, BINDER_WRITE_READ)` with `BC_TRANSACTION` (`flags = 0`) | Enters kernel; blocks in `binder_thread_read()` waiting for `BR_REPLY` | Kernel reserves `128 B` slice inside target's `mmap` arena (`967.875 KiB` free) | Driver stamps `sender_euid = 10247` and `sender_pid = 18422` from kernel `current` task struct |
+| **3** | `/dev/binder` kernel driver | `copy_from_user()` copies `128 B` directly from App `Parcel` into Target's mapped page | Sleeping on wait queue | `128 B` payload is now readable in Target virtual address space without a second copy | Single-copy invariant holds because target pages are mapped read-only in user space and writable by kernel |
+| **4** | Target (`Binder:4110_3` pool thread) | Wakes on `BR_TRANSACTION`; inherits App's UI scheduling priority; runs `Stub.onTransact()` | Still blocked waiting on reply | `128 B` request slice remains pinned until `BC_FREE_BUFFER` | Priority inheritance prevents a background priority server thread from starving the caller's UI frame |
+| **5** | Target (`Binder:4110_3`) | Verifies `Binder.getCallingUid() == 10247`; writes `OrderSummary` (`512 B`) to reply `Parcel` | Woken when kernel posts `BR_REPLY` | Target frees `128 B` request slice; App's own `mmap` arena receives `512 B` reply copy | Caller unmarshals `OrderSummary`, frees its `512 B` reply buffer, and Target thread drops priority boost |
 
 **Why `onSaveInstanceState` is a common crime scene.** When an Activity is stopped, rotated or backgrounded, `ActivityThread` marshals its state to `system_server` for later restoration. A large bitmap/list can consume the shared transaction arena and be rejected, often far from the earlier `put...` call that built the Bundle.
 
@@ -846,6 +874,18 @@ Because app processes share Zygote/ART pages, summing their RSS double-counts sh
 A frozen process cannot run timers or GC. Oneway Binder calls can queue (subject to async limits); synchronous calls can fail and may cause the frozen server to be killed, so designs that poll a cached peer are unsafe.
 
 > Android 17 additionally applies a **Memory Limiter** to background tiers — see [14 · Performance & Memory](14-performance-and-memory.md#android-17-memory-limiter) for the app-facing consequences and exit reasons.
+
+> 🌍 **Real-world analogy:** Think of `ActivityManagerService` (`oom_score_adj`) and `lmkd` as an **emergency triage ward during a power shortage**. Every process wears a color-coded wristband numbered `-1000` (life-support equipment: kernel/native daemons) up to `999` (discharged patients waiting in the lobby: cached apps). Ten seconds after a patient sits in the lobby, the hospital puts them in suspended animation (**cgroup freezer**: zero CPU pulse, TCP phone lines hung up, cold luggage compressed into **zram** lockers). When the generator actually stalls (**PSI memory stall threshold breached**), `lmkd` does not poll the patients for permission — it checks the highest-numbered wristbands first (`900–999`) and immediately evicts one (`SIGKILL`) to keep the operating room (`oom_score_adj = 0`, foreground app) running at 120 Hz.
+
+#### Step-by-Step State Trace: Process Lifecycle → `oom_score_adj` → Freezer → `lmkd` Reclaim
+
+| Step | User / System Trigger | AMS Component State | `/proc/<pid>/oom_score_adj` | cgroup Freezer & Network State | Memory & Survival Consequence |
+|---:|---|---|---:|---|---|
+| **1** | User taps app icon and scrolls feed | Top resumed `Activity` (`TOP`) | **`0`** (Foreground) | Unfrozen; full CPU scheduling & active sockets | Protected from normal `lmkd` sweeps; UI + RenderThread get foreground cpuset |
+| **2** | User switches to a Picture-in-Picture / split window or starts music playback FGS | Perceptible (`FOREGROUND_SERVICE` / `VISIBLE`) | **`100 – 200`** (Visible / Perceptible) | Unfrozen; background or foreground-service cpuset | Strongly protected; killed only under severe system-wide thrashing |
+| **3** | User presses Home (`onStop()` completes, `onSaveInstanceState` parcelled to AMS) | Previous app in recents (`LAST_ACTIVITY`) | **`700`** (Previous) | Unfrozen initially; receives `TRIM_MEMORY_UI_HIDDEN` | App should release UI/bitmap caches immediately; still warm for fast task switch |
+| **4** | User opens 4 other apps; our app has zero active components | Cached (`CACHED_ACTIVITY`) for **≥ 10 s** | **`900 – 999`** (Cached) | **Frozen** (`cgroup.freeze = 1`); all threads halted; active TCP sockets terminated | Zero CPU usage; timers/coroutines pause mid-flight; cold anonymous pages compress into `zram` |
+| **5** | Camera app launches; kernel reports PSI `some`/`full` memory stall > threshold | Cached victim selected by `lmkd` | **`950`** (Eligible ≥ min score) | Kernel delivers uncatchable **`SIGKILL`** (`REASON_LOW_MEMORY`) | Process vanishes without `onDestroy()`; next launch must restore from `SavedStateHandle` + Room and can inspect `ApplicationExitInfo` |
 
 ```mermaid
 flowchart LR
@@ -1969,47 +2009,47 @@ classDiagram
 
 ## 🎤 Senior-level questions
 
-**Q1 · Why did Android invent Binder instead of using pipes, sockets or System V IPC?**
-**A.** Local sockets can expose peer credentials, but Binder integrates identity into every transaction and adds transferable object handles, kernel-tracked reference/death semantics, fd translation, standard thread dispatch and synchronous priority inheritance. Its payload path uses one copy into a driver-managed target mapping rather than the conventional socket double copy. The trade-off is a fixed AOSP transaction mapping of **1 MiB minus two pages per process**, shared by live request/reply allocations, so large or concurrent traffic can surface as `TransactionTooLargeException`.
+- **Q1 · Why did Android invent Binder instead of using pipes, sockets or System V IPC?**
+  **A.** Local sockets can expose peer credentials, but Binder integrates identity into every transaction and adds transferable object handles, kernel-tracked reference/death semantics, fd translation, standard thread dispatch and synchronous priority inheritance. Its payload path uses one copy into a driver-managed target mapping rather than the conventional socket double copy. The trade-off is a fixed AOSP transaction mapping of **1 MiB minus two pages per process**, shared by live request/reply allocations, so large or concurrent traffic can surface as `TransactionTooLargeException`.
 
-**Q2 · Why fork from a Zygote instead of starting a runtime per app?**
-**A.** Because loading the runtime, verifying/initializing framework classes, decoding resources and linking common libraries is expensive to repeat and would not share initialized memory. Forking gives both: clean pages remain physically shared copy-on-write until a process writes them. The cost is fork-safety discipline, and a write creates a private page for that process while the copy remains mapped.
+- **Q2 · Why fork from a Zygote instead of starting a runtime per app?**
+  **A.** Because loading the runtime, verifying/initializing framework classes, decoding resources and linking common libraries is expensive to repeat and would not share initialized memory. Forking gives both: clean pages remain physically shared copy-on-write until a process writes them. The cost is fork-safety discipline, and a write creates a private page for that process while the copy remains mapped.
 
-**Q3 · Why is ART a hybrid of interpreter, JIT and AOT rather than one of them?**
-**A.** Dalvik's interpreter/trace-JIT paid warm-up repeatedly; Android 5/6 ART emphasized install-time AOT, increasing install/OTA time and code storage. Android 7 introduced interpreter + JIT + profile-guided AOT so compilation follows observed hot paths. Baseline Profiles supply selections before organic usage exists, but the installer/platform must still compile them; exact first-launch timing depends on the delivery path.
+- **Q3 · Why is ART a hybrid of interpreter, JIT and AOT rather than one of them?**
+  **A.** Dalvik's interpreter/trace-JIT paid warm-up repeatedly; Android 5/6 ART emphasized install-time AOT, increasing install/OTA time and code storage. Android 7 introduced interpreter + JIT + profile-guided AOT so compilation follows observed hot paths. Baseline Profiles supply selections before organic usage exists, but the installer/platform must still compile them; exact first-launch timing depends on the delivery path.
 
-**Q4 · A user reports "the app restarted itself" but there is no crash in Crashlytics. What happened and how do you prove it?**
-**A.** Do not infer a cause from the missing Java crash. The process may have been low-memory killed, signaled, updated, force-stopped, terminated natively, or lost with a reboot. Query `ActivityManager.getHistoricalProcessExitReasons(...)` on the next launch and inspect reason/description/trace and recorded PSS/RSS where available. Regardless, restore UI state from saved state and user-authored data from durable storage.
+- **Q4 · A user reports "the app restarted itself" but there is no crash in Crashlytics. What happened and how do you prove it?**
+  **A.** Do not infer a cause from the missing Java crash. The process may have been low-memory killed, signaled, updated, force-stopped, terminated natively, or lost with a reboot. Query `ActivityManager.getHistoricalProcessExitReasons(...)` on the next launch and inspect reason/description/trace and recorded PSS/RSS where available. Regardless, restore UI state from saved state and user-authored data from durable storage.
 
-**Q5 · Production shows `TransactionTooLargeException` only during rotation and backgrounding. Diagnose it.**
-**A.** `onSaveInstanceState`'s `Bundle` is marshalled through Binder to `system_server` for restoration state. The AOSP transaction mapping is **1 MiB minus two pages per process and shared by live allocations**, so failure can be intermittent; lifecycle transitions are a common point where oversized state is finally marshalled. Look for failed-Binder-transaction logs, then save identifiers/positions and rehydrate durable data.
+- **Q5 · Production shows `TransactionTooLargeException` only during rotation and backgrounding. Diagnose it.**
+  **A.** `onSaveInstanceState`'s `Bundle` is marshalled through Binder to `system_server` for restoration state. The AOSP transaction mapping is **1 MiB minus two pages per process and shared by live allocations**, so failure can be intermittent; lifecycle transitions are a common point where oversized state is finally marshalled. Look for failed-Binder-transaction logs, then save identifiers/positions and rehydrate durable data.
 
-**Q6 · Perfetto shows dropped frames but the main thread looks idle. Where do you look?**
-**A.** At the other three stages. RenderThread may be blocked in `dequeueBuffer` (back-pressure from SurfaceFlinger), the GPU may be the bottleneck (long fence wait, expensive shaders, big texture uploads), or HWC may have fallen back to **client composition** because the layer stack got too complex — which shows up as a long SurfaceFlinger slice, not as app work. Check the Frame Timeline track for whether the app or SurfaceFlinger missed its deadline, then the `freq`/thermal tracks before concluding anything about app code.
+- **Q6 · Perfetto shows dropped frames but the main thread looks idle. Where do you look?**
+  **A.** At the other three stages. RenderThread may be blocked in `dequeueBuffer` (back-pressure from SurfaceFlinger), the GPU may be the bottleneck (long fence wait, expensive shaders, big texture uploads), or HWC may have fallen back to **client composition** because the layer stack got too complex — which shows up as a long SurfaceFlinger slice, not as app work. Check the Frame Timeline track for whether the app or SurfaceFlinger missed its deadline, then the `freq`/thermal tracks before concluding anything about app code.
 
-**Q7 · An app's background timer stops firing but the app resumes instantly when opened. What is happening?**
-**A.** It may be the cached-app freezer. Android 11 introduced support, but enablement/exemptions are device-configurable; Android 14 documents freezing eligible cached apps after about 10 seconds. Frozen threads run no callbacks/coroutines/GC, while lifecycle/job work unfreezes the app. When all processes are frozen, TCP sockets are terminated. Durable work belongs in `WorkManager`/`JobScheduler`.
+- **Q7 · An app's background timer stops firing but the app resumes instantly when opened. What is happening?**
+  **A.** It may be the cached-app freezer. Android 11 introduced support, but enablement/exemptions are device-configurable; Android 14 documents freezing eligible cached apps after about 10 seconds. Frozen threads run no callbacks/coroutines/GC, while lifecycle/job work unfreezes the app. When all processes are frozen, TCP sockets are terminated. Durable work belongs in `WorkManager`/`JobScheduler`.
 
-**Q8 · Why can an app get `OutOfMemoryError` on a device with 3 GB free?**
-**A.** The managed heap has an app-class ceiling (`getMemoryClass()`), and a large allocation may require a contiguous region. Since Android 8.0/API 26, software Bitmap pixels are native allocations; hardware bitmaps use hardware/graphics buffers. Free system RAM therefore does not guarantee a particular managed/native allocation succeeds. `largeHeap` raises the managed ceiling and can enlarge GC/working-set cost; it is not a leak fix.
+- **Q8 · Why can an app get `OutOfMemoryError` on a device with 3 GB free?**
+  **A.** The managed heap has an app-class ceiling (`getMemoryClass()`), and a large allocation may require a contiguous region. Since Android 8.0/API 26, software Bitmap pixels are native allocations; hardware bitmaps use hardware/graphics buffers. Free system RAM therefore does not guarantee a particular managed/native allocation succeeds. `largeHeap` raises the managed ceiling and can enlarge GC/working-set cost; it is not a leak fix.
 
-**Q9 · Your app ANRs on input dispatch, and the ANR trace's main thread is sitting in `BinderProxy.transactNative`. Whose bug is it?**
-**A.** The blocked service may be the root bottleneck: correlate the server Binder thread, locks, concurrent ANRs and Watchdog/system-server evidence. But the app still owns avoidable blocking on its main thread; move or cache the operation where the API permits rather than assuming every framework call can safely be relocated.
+- **Q9 · Your app ANRs on input dispatch, and the ANR trace's main thread is sitting in `BinderProxy.transactNative`. Whose bug is it?**
+  **A.** The blocked service may be the root bottleneck: correlate the server Binder thread, locks, concurrent ANRs and Watchdog/system-server evidence. But the app still owns avoidable blocking on its main thread; move or cache the operation where the API permits rather than assuming every framework call can safely be relocated.
 
-**Q10 · A microbenchmark says a function takes 4 ms; in the app it takes 1 ms. Why?**
-**A.** Scheduling state and thermals differ. Background niceness lowers scheduling priority but does not itself select a cpuset; system task profiles may separately restrict CPUs. Frequency/boost policy, actual core placement and heat can all change across runs. Record them in Perfetto, run the app foreground, stabilize the device, and report the benchmark's compilation/process conditions rather than assuming a “little-core” cause.
+- **Q10 · A microbenchmark says a function takes 4 ms; in the app it takes 1 ms. Why?**
+  **A.** Scheduling state and thermals differ. Background niceness lowers scheduling priority but does not itself select a cpuset; system task profiles may separately restrict CPUs. Frequency/boost policy, actual core placement and heat can all change across runs. Record them in Perfetto, run the app foreground, stabilize the device, and report the benchmark's compilation/process conditions rather than assuming a “little-core” cause.
 
-**Q11 · Why does an app update kill the running process, and what breaks because of it?**
-**A.** The process has old code/resources and in-memory package state. Even if old mapped files remain readable, continuing would mix two installed versions, so PackageManager kills the package and the next component starts against the new set. In-memory state, services and pending work disappear without `onDestroy`; durable state and idempotent restart behavior are required.
+- **Q11 · Why does an app update kill the running process, and what breaks because of it?**
+  **A.** The process has old code/resources and in-memory package state. Even if old mapped files remain readable, continuing would mix two installed versions, so PackageManager kills the package and the next component starts against the new set. In-memory state, services and pending work disappear without `onDestroy`; durable state and idempotent restart behavior are required.
 
-**Q12 · An exported bound service in your app is being used by another app you did not authorise. What went wrong and how do you fix it?**
-**A.** The service was exported without a caller check. Binder *offers* the caller's UID, but nothing enforces that you look at it. Fix by declaring a `signature`-level permission and calling `checkCallingPermission()` in every method, verifying the calling package set with `getPackagesForUid()`, and only then using `clearCallingIdentity()`/`restoreCallingIdentity()` around your own privileged work — in that order. Clearing the identity before authorising is how you build a confused deputy that lends your permissions to every app on the device.
+- **Q12 · An exported bound service in your app is being used by another app you did not authorise. What went wrong and how do you fix it?**
+  **A.** The service was exported without a caller check. Binder *offers* the caller's UID, but nothing enforces that you look at it. Fix by declaring a `signature`-level permission and calling `checkCallingPermission()` in every method, verifying the calling package set with `getPackagesForUid()`, and only then using `clearCallingIdentity()`/`restoreCallingIdentity()` around your own privileged work — in that order. Clearing the identity before authorising is how you build a confused deputy that lends your permissions to every app on the device.
 
-**Q13 · Why did Android move from file paths to `content://` URIs for shared data?**
-**A.** A path cannot itself express “this document, for this app, revocably.” A content URI identifies provider-owned content and can be paired with a scoped grant, works across profiles/cloud providers and can be revoked. Scoped storage routes shared media through MediaStore permissions/policy and arbitrary documents through SAF/grants; direct-path exceptions do not restore the old ambient `/sdcard` authority model.
+- **Q13 · Why did Android move from file paths to `content://` URIs for shared data?**
+  **A.** A path cannot itself express “this document, for this app, revocably.” A content URI identifies provider-owned content and can be paired with a scoped grant, works across profiles/cloud providers and can be revoked. Scoped storage routes shared media through MediaStore permissions/policy and arbitrary documents through SAF/grants; direct-path exceptions do not restore the old ambient `/sdcard` authority model.
 
-**Q14 · How would you determine which garbage collector is actually running on a user's device — and why is the question not silly?**
-**A.** Read `logcat -s art`: the GC lines name the collector and the cause. It is not silly because ART ships as a **Mainline module**, so the collector follows the ART module version rather than the platform release — Concurrent Copying has been the default since Android 8, generational since Android 10, and a **Generational Concurrent Mark-Compact** collector arrived in Android 16 QPR2. Any statement of the form "Android *N* uses collector *X*" is now only approximately true.
+- **Q14 · How would you determine which garbage collector is actually running on a user's device — and why is the question not silly?**
+  **A.** Read `logcat -s art`: the GC lines name the collector and the cause. It is not silly because ART ships as a **Mainline module**, so the collector follows the ART module version rather than the platform release — Concurrent Copying has been the default since Android 8, generational since Android 10, and a **Generational Concurrent Mark-Compact** collector arrived in Android 16 QPR2. Any statement of the form "Android *N* uses collector *X*" is now only approximately true.
 
 ---
 
@@ -2037,4 +2077,6 @@ classDiagram
 - 🟠 Sample thermal headroom around long compute/camera/video work and degrade deliberately instead of being throttled mid-frame.
 - 🟠 Verify platform claims on a device (`dumpsys`, Perfetto, `logcat -b events`, cs.android.com) before building a decision on them — including the claims in this chapter.
 
-**Next:** [20 · Firebase & Google Play Services →](20-firebase-and-play-services.md)
+---
+
+**Previous:** [← 18 · Security & Privacy](18-security-and-privacy.md) · **Index:** [README](README.md) · **Next:** [20 · Firebase & Google Play Services →](20-firebase-and-play-services.md)

@@ -6,6 +6,20 @@
 
 ---
 
+## 🌱 Beginner Mental Model & 60-Second Intuition
+
+> 🌍 **Real-world analogy:** Imagine an Android app as a **pop-up retail store inside a busy mall (the device)**. **Cold startup** is opening the store from a locked empty shell: the mall clones a pre-stocked template shop (`Zygote.fork()`), sets up back-office registers (`ContentProviders` and `Application.onCreate()`), unlocks the front doors (`Activity.onCreate()`), flips on the neon open sign (**TTID** — first visible frame), and finally finishes stocking the shelves with today's merchandise (**TTFD** — `reportFullyDrawn()`). **Frame rendering** is serving customers on an assembly line that advances every **8.3 ms to 16.6 ms**: if the cashier (`Main Thread`) or kitchen (`RenderThread` / GPU) stalls on one order, the whole line stutters (**Jank**). **Memory leaks** happen when old seasonal displays (destroyed `Activity` or `Fragment` views) are still chained to a permanent structural pillar (a `GC Root` like a static singleton or `Looper` queue), so the cleanup crew (**ART GC**) cannot haul them away—until the mall security guard (**`lmkd` / Android 17 Memory Limiter**) forcibly evicts the entire store to free space.
+
+| Performance Dimension | Key Metric & Budget | Primary Diagnostic Tool | High-Leverage Fix |
+|---|---|---|---|
+| **App Startup** | Cold `< 1.5s` ideal (Vitals threshold `≥ 5s`); measure **TTID** & **TTFD** | Perfetto (`bindApplication` + `activityStart`), Macrobenchmark | Defer SDK init via `androidx.startup` / `IdleHandler`; ship Baseline + Startup Profiles |
+| **UI Smoothness (Jank)** | `< 16.6 ms` (60 Hz), `< 11.1 ms` (90 Hz), `< 8.3 ms` (120 Hz); Frozen `> 700 ms` | Perfetto Frame Timeline, `JankStats` | Eliminate main-thread I/O & per-frame allocations; pre-warm shaders/views |
+| **Memory Footprint & OOM** | Track **PSS** & **Private Dirty** (`dumpsys meminfo`); respect `oom_score_adj` | `dumpsys meminfo`, Android Studio Memory Profiler, `ApplicationExitInfo` | Size `LruCache` from `getMemoryClass()`, evict on `TRIM_MEMORY_UI_HIDDEN` / `BACKGROUND` |
+| **Memory Leaks** | **0 retained** destroyed `Activity` / `Fragment` / `View` instances | **LeakCanary** (`WeakReference` + `ReferenceQueue` + **Shark**) | Cut strong-reference chains from GC roots (`viewLifecycleOwner`, clear `_binding`, cancel callbacks) |
+| **Battery & App Size** | Partial wake locks `< 2h / 24h`; minimize AAB download size | Battery Historian / Vitals, `bundletool get-size total`, APK Analyzer | Batch network work in WorkManager; enable R8 full mode (`optimization { enable = true }`) |
+
+---
+
 ```mermaid
 sequenceDiagram
 participant Z as Zygote
@@ -41,7 +55,7 @@ Users perceive a small set of outcomes — how long the app takes to appear, whe
 Before field metrics existed, "is the app fast?" was answered by a developer with a flagship phone, a debug build, and a warm cache. That answer is wrong in three independent ways: debug builds disable several important ART optimisations, flagships hide CPU-bound work, and a warm process skips the entire cold-start path. Teams shipped regressions that only appeared as one-star reviews mentioning "laggy" — with no way to reproduce or quantify them. Vitals replaced argument with a denominator.
 
 ### 3 · Why it was designed this way
-Google needed a quality signal that (a) could not be gamed by lab conditions, (b) worked across a fragmented device population, and (c) could be attached to Play ranking. That forced a two-tier threshold model: a **global bad-behaviour threshold per daily active user**, which catches app-wide defects, plus a **per-phone-model threshold**, which catches defects that only appear on one OEM's device — a bug affecting 100% of users on a 0.5% market-share device would never move a global rate.
+Google needed a quality signal that (a) could not be gamed by lab conditions, (b) worked across a fragmented device population, and (c) could be attached to Play ranking. That forced a two-tier threshold model: a **global bad-behaviour threshold per daily active user**, which catches app-wide defects, plus a **per-phone-model threshold**, which catches defects that only appear on one OEM's device — a hardware-specific failure mode that breaks every session on a niche phone model would never move a global aggregate rate.
 
 ### 4 · 🏗️ How it works internally
 Vitals aggregates opt-in telemetry from Play-certified devices, buckets it by app version and phone model, and applies metric-specific denominators and evaluation windows.
@@ -180,6 +194,20 @@ The cold-start timeline, in order:
 
 Android vitals flags cold starts ≥ 5 s, warm ≥ 2 s, hot ≥ 1.5 s, using TTID.
 
+> 🌍 **Real-world analogy:** Cold start is like **cloning a pre-warmed food truck (`Zygote.fork()`)** that already has the stove lit and basic ingredients loaded into shared cabinets (copy-on-write framework classes and resources). Before you can serve the first customer, however, every franchisor inspector listed in your permit (`ContentProvider.onCreate()`) insists on inspecting the truck **before** the store manager (`Application.onCreate()`) is even allowed through the door.
+
+**Step-by-Step Dry Run: Cold Start Pipeline (`Zygote fork` → `TTID` → `TTFD`)**
+
+| Stage | Process / Thread | System / Framework Action | Perfetto Slice Name | Common Bottleneck & Trap |
+|---|---|---|---|---|
+| **1 · Launch Intent** | `system_server` (`ActivityTaskManagerService`) | Validates intent, creates `ActivityRecord`, displays system starting/splash window via WindowManager | `MetricsLogger:launchObserverNotifyIntentStarted` | Custom theme drawables that decode huge bitmaps inside the system window |
+| **2 · Process Creation** | `Zygote` → new app PID | `fork()` clones `Zygote` address space (preloaded framework classes + resources shared copy-on-write); starts `ActivityThread.main()` + `Looper.prepareMainLooper()` | `Start proc: com.example.app` | Heavy native `.so` constructors triggered early or SELinux/zygote contention on low-end CPUs |
+| **3 · Bind Application & Providers** | App Main Thread (`handleBindApplication`) | Loads APK DEX metadata, instantiates `Application`, then calls `installContentProviders()` → runs **every** manifest `ContentProvider.onCreate()` sequentially | `bindApplication` → `providerInstall` | Third-party SDKs (Firebase, Crashlytics, WorkManager, Ads) secretly running disk I/O inside auto-init `ContentProvider`s *before* `Application.onCreate()` |
+| **4 · `Application.onCreate()`** | App Main Thread | Executes app-level initialization logic | `Application.onCreate` | Building the entire DI graph eagerly, synchronous `SharedPreferences` reads, or warming disk caches on main |
+| **5 · Activity Lifecycle** | App Main Thread (`performLaunchActivity`) | Instantiates `Activity`, runs `onCreate()` → `setContentView()` / Compose initial composition → `onStart()` → `onResume()` | `activityStart` / `activityResume` | Deep nested View hierarchies, synchronous database queries, or uncompiled JIT execution (missing Baseline Profile) |
+| **6 · First Frame (**TTID**)** | App Main Thread → `RenderThread` → `SurfaceFlinger` | `ViewRootImpl.performTraversals()` (measure/layout/draw) → `RenderThread.DrawFrame` → GPU swap; system removes starting window and logs `Displayed` | `Choreographer#doFrame` → `DrawFrame` | Calling `SplashScreen.setKeepOnScreenCondition { true }` for too long directly inflates TTID; skeleton UI completes TTID even if data is still empty |
+| **7 · Usable Content (**TTFD**)** | Background Dispatcher → Main Thread | Async cache/network load finishes → list renders real items → app invokes `activity.reportFullyDrawn()` | `reportFullyDrawn() for ...` | Calling `reportFullyDrawn()` inside `onCreate()` before the async feed has actually composed and drawn |
+
 #### 🔬 An illustrative cold-start fix, end to end
 
 **Symptom:** Vitals p50 cold start 2.4 s; target < 1.5 s.
@@ -189,7 +217,7 @@ Android vitals flags cold starts ≥ 5 s, warm ≥ 2 s, hot ≥ 1.5 s, using TTI
 ```bash
 adb shell am start -S -W com.example.delivery/.LauncherActivity
 ```
-```
+```text
 Status: ok
 LaunchState: COLD
 Activity: com.example.delivery/.LauncherActivity
@@ -341,7 +369,7 @@ Android 5 and 6 leaned heavily on ahead-of-time compilation, increasing install 
 
 **Authoring → binary form.** You write (or, preferably, generate) human-readable source rules such as `baseline-prof.txt`:
 
-```
+```text
 HSPLcom/example/delivery/feed/FeedViewModel;->loadPage(I)V
 Lcom/example/delivery/feed/FeedItem;
 ```
@@ -932,7 +960,7 @@ Since API 34, apps are **not sent** `RUNNING_MODERATE`, `RUNNING_LOW`, `RUNNING_
 
 **Reading `dumpsys meminfo`.** The header rows that matter:
 
-```
+```text
 ** MEMINFO in pid 12874 [com.example.delivery] **
                    Pss  Private  Private  SwapPss     Rss    Heap    Heap    Heap
                  Total    Dirty    Clean            Total    Size   Alloc    Free
@@ -1304,13 +1332,10 @@ Per-process enforcement has to happen below the runtime, because the problem is 
 
 Note that `FOREGROUND_SERVICE` maps to the **not visible** tier: a media or upload service gets the restrictive budget, not the generous one.
 
-**Configuration.** Limits come from a vendor file, `/vendor/etc/memory-limiter-config.xml`, which declares limit sets selected by the device's total RAM (values in MiB: `memVisible`, `memNotVisible`, `swapVisible`, `swapNotVisible`). If the file is missing or invalid, the limiter is disabled. AOSP guidance to OEMs is roughly ½–⅔ of physical RAM for visible processes and ¼–⅓ for not-visible ones.
-
-**There is no runtime query API.** As of Android 17 (SDK 37), an app cannot ask what its limit is. You cannot adapt at runtime; you can only stay well under, and detect after the fact.
-
-**Detecting the exit — two documented shapes, handle both.** Android's release guidance shows `REASON_OTHER` with a description containing **`MemoryLimiter:AnonSwap`**. The API reference also exposes **`REASON_MEMORY_LIMITER`** (value 17). Match both when compiling against API 37.
-
-**Catching it live.** `ProfilingManager` trigger-based capture with `TRIGGER_TYPE_ANOMALY` can automatically capture a heap dump when the memory limit is reached, which turns an untraceable kill into a heap you can analyse.
+- **Configuration.** Limits come from a vendor file, `/vendor/etc/memory-limiter-config.xml`, which declares limit sets selected by the device's total RAM (values in MiB: `memVisible`, `memNotVisible`, `swapVisible`, `swapNotVisible`). If the file is missing or invalid, the limiter is disabled. AOSP guidance to OEMs is roughly ½–⅔ of physical RAM for visible processes and ¼–⅓ for not-visible ones.
+- **There is no runtime query API.** As of Android 17 (SDK 37), an app cannot ask what its limit is. You cannot adapt at runtime; you can only stay well under, and detect after the fact.
+- **Detecting the exit — two documented shapes, handle both.** Android's release guidance shows `REASON_OTHER` with a description containing **`MemoryLimiter:AnonSwap`**. The API reference also exposes **`REASON_MEMORY_LIMITER`** (value 17). Match both when compiling against API 37.
+- **Catching it live.** `ProfilingManager` trigger-based capture with `TRIGGER_TYPE_ANOMALY` can automatically capture a heap dump when the memory limit is reached, which turns an untraceable kill into a heap you can analyse.
 
 ### 5 · Example
 ```kotlin
@@ -1573,15 +1598,13 @@ The four-stage pipeline exists because each stage is more expensive than the pre
 
 ### 4 · 🏗️ How it works internally
 
-**Stage 1 — detecting retained objects.** `AppWatcher` installs lifecycle callbacks and hands objects to `ObjectWatcher` when they should become collectable: destroyed `Activity` instances, destroyed `Fragment` instances, destroyed fragment `View` instances, and cleared `ViewModel` instances. `ObjectWatcher` stores a **`KeyedWeakReference`** (a `WeakReference` with a UUID key and a description) registered against a shared `ReferenceQueue`.
+> 🌍 **Real-world analogy:** LeakCanary works like a **hotel coat-check tag with an automatic alarm**. When a guest checks out (`Activity.onDestroy()`), the front desk attaches a fragile paper stub (`KeyedWeakReference`) to their luggage and drops a claim ticket into the return chute (`ReferenceQueue`) *only after* the luggage is actually removed from the building by housekeeping (garbage collection). If 5 seconds pass, housekeeping does a sweep, and the return chute still does not have the ticket, the hotel locks the doors for a moment (`Debug.dumpHprofData`) and uses floor blueprints (**Shark** BFS shortest-path search) to trace the exact rope tying that suitcase to the hotel lobby pillar (`GC Root`).
 
-After the default **5-second** watch delay, `ObjectWatcher` checks the queue and marks a referent that has not cleared as **retained**. Before applying the dump threshold, `HeapDumpTrigger` requests a GC and reads the retained count again, dropping objects that cleared on that retry. Retention is evidence that an object may be leaking, not proof by itself.
-
-**Stage 2 — dumping the heap.** LeakCanary waits for the retained count to cross a threshold — **5 objects while the app is visible, 1 while it is not** — then calls `Debug.dumpHprofData(path)`. This freezes the app briefly; that is why the threshold exists. Backgrounding the app drops the threshold to 1 and triggers a dump within seconds.
-
-**Stage 3 — analysing.** **Shark** parses the `.hprof`, locates watched referents, and computes a prioritised shortest strong-reference path from a GC root to each retained object. Known library and framework leaks are matched against reference patterns and reported separately from application leaks.
-
-**Stage 4 — categorising.** Each trace gets a **signature** so that four retained objects caused by one bug are reported as one leak. Every node is labelled:
+- **Stage 1 — detecting retained objects.** `AppWatcher` installs lifecycle callbacks and hands objects to `ObjectWatcher` when they should become collectable: destroyed `Activity` instances, destroyed `Fragment` instances, destroyed fragment `View` instances, and cleared `ViewModel` instances. `ObjectWatcher` stores a **`KeyedWeakReference`** (a `WeakReference` with a UUID key and a description) registered against a shared `ReferenceQueue`.
+- **Retention check & GC confirmation.** After the default **5-second** watch delay, `ObjectWatcher` checks the queue and marks a referent that has not cleared as **retained**. Before applying the dump threshold, `HeapDumpTrigger` requests a GC and reads the retained count again, dropping objects that cleared on that retry. Retention is evidence that an object may be leaking, not proof by itself.
+- **Stage 2 — dumping the heap.** LeakCanary waits for the retained count to cross a threshold — **5 objects while the app is visible, 1 while it is not** — then calls `Debug.dumpHprofData(path)`. This freezes the app briefly; that is why the threshold exists. Backgrounding the app drops the threshold to 1 and triggers a dump within seconds.
+- **Stage 3 — analysing.** **Shark** parses the `.hprof`, locates watched referents, and computes a prioritised shortest strong-reference path from a GC root to each retained object. Known library and framework leaks are matched against reference patterns and reported separately from application leaks.
+- **Stage 4 — categorising.** Each trace gets a **signature** so that four retained objects caused by one bug are reported as one leak. Every node is labelled:
 
 | Label | Meaning |
 |---|---|
@@ -1591,11 +1614,22 @@ After the default **5-second** watch delay, `ObjectWatcher` checks the queue and
 | `~~~` under a reference | a reference LeakCanary marks as suspect; the set of suspect references contributes to the leak signature |
 | `Retaining X MB` | heap reachable **only** through this object |
 
+**Step-by-Step Dry Run: LeakCanary `WeakReference` + `ReferenceQueue` → Shark Shortest-Path Trace**
+
+| Step | Component | `watchedObjects: Map<String, KeyedWeakReference>` | `ReferenceQueue` State | Action & Verdict |
+|---|---|---|---|---|
+| **1 · `FeedActivity.onDestroy()` finishes** | `ActivityWatcher` → `ObjectWatcher` |Inserts `uuid-1 -> KeyedWeakReference(referent=FeedActivity@4a2, key="uuid-1", queue=refQueue)` | Empty `[]` | Schedules a check on background executor in **5 000 ms**. |
+| **2 · Healthy case: GC collects `FeedActivity@4a2`** | ART Garbage Collector | `referent` cleared to `null` by ART; `uuid-1` still in map briefly | `[ KeyedWeakReference(key="uuid-1") ]` | `removeWeaklyReachableObjects()` polls `refQueue`, removes `"uuid-1"` from `watchedObjects`. **No leak.** |
+| **3 · Leaky case: `t + 5 000 ms` check runs** | `ObjectWatcher` | `uuid-1` still present (`referent != null` because `MessageQueue` holds a lambda referencing it) | Empty `[]` (ART could not enqueue `KeyedWeakReference`) | Marks `uuid-1` as **retained** (`retainedObjectCount = 1`). |
+| **4 · GC confirmation & threshold check** | `HeapDumpTrigger` | `retainedObjectCount` reaches **5** (visible) or **1** (backgrounded) | Still empty `[]` after explicit `GcTrigger.runGc()` + 100 ms wait | Invokes `Debug.dumpHprofData(heapDumpFile)` to snapshot the heap without OOM-crashing the app. |
+| **5 · HPROF Graph Search** | **Shark** (`HeapAnalyzer`) | Locates all `KeyedWeakReference` instances in `.hprof` whose `referent != null` | N/A (offline file parse) | Runs prioritised Breadth-First Search (BFS) from `GcRoot`s (`StaticField`, `ThreadObject`, `JavaFrame`) to `FeedActivity@4a2`. |
+| **6 · Inspector Annotation & Signature** | `AndroidObjectInspectors` | Inspects each node along the shortest path: `Application` (`Leaking: NO`), `FeedFragment` (`Leaking: YES`), `FeedActivity` (`Leaking: YES`) | N/A | Underlines suspect transitions (`~~~`) between the last `Leaking: NO/UNKNOWN` node and the first `Leaking: YES` node; hashes suspect edges into the leak signature. |
+
 #### 🔬 Reading a leak trace
 
 Condensed illustrative trace (compiler-generated names vary):
 
-```
+```text
 ====================================
 HEAP ANALYSIS RESULT
 ====================================
@@ -2262,44 +2296,44 @@ OW -- retained? --> Shark[Shark heap analysis]
 
 ## 🎤 Senior-level questions
 
-**Q: Why does Android need both TTID and TTFD, rather than one launch metric?**
-**A:** Because the system and the app know different things. The system can observe the first app frame and measure TTID, but it cannot know whether that frame contains a skeleton or usable content. TTFD must therefore be app-declared through the Activity's `reportFullyDrawn()`. `setKeepOnScreenCondition` blocks the first app draw while it remains true, so it **increases TTID**; use it only for a deliberately brief splash transition, not to disguise arbitrary loading.
+- **Q: Why does Android need both TTID and TTFD, rather than one launch metric?**
+  **A:** Because the system and the app know different things. The system can observe the first app frame and measure TTID, but it cannot know whether that frame contains a skeleton or usable content. TTFD must therefore be app-declared through the Activity's `reportFullyDrawn()`. `setKeepOnScreenCondition` blocks the first app draw while it remains true, so it **increases TTID**; use it only for a deliberately brief splash transition, not to disguise arbitrary loading.
 
-**Q: Why was the low-memory killer moved out of the kernel into userspace?**
-**A:** The in-kernel LMK driver hooked the slab shrinker and used hard-coded free-memory thresholds, so it could not scale with pressure, tuned badly on low-RAM devices, slowed `vmscan`, and was patched differently by every OEM; it was removed upstream at kernel 4.12. More fundamentally, the *policy* — which app matters — is Android knowledge that lives in `ActivityManagerService`, not kernel knowledge. Userspace `lmkd` reads pressure signals (PSI since Android 10, replacing noisy `vmpressure` events) and applies AMS's `oom_score_adj` ordering.
+- **Q: Why was the low-memory killer moved out of the kernel into userspace?**
+  **A:** The in-kernel LMK driver hooked the slab shrinker and used hard-coded free-memory thresholds, so it could not scale with pressure, tuned badly on low-RAM devices, slowed `vmscan`, and was patched differently by every OEM; it was removed upstream at kernel 4.12. More fundamentally, the *policy* — which app matters — is Android knowledge that lives in `ActivityManagerService`, not kernel knowledge. Userspace `lmkd` reads pressure signals (PSI since Android 10, replacing noisy `vmpressure` events) and applies AMS's `oom_score_adj` ordering.
 
-**Q: A teammate says Baseline Profiles give a 20–40 % startup improvement. What is wrong with that claim?**
-**A:** Two things. First, the official figure is roughly **30 % faster code execution on the code paths the profile covers** — not a blanket startup number. Second, how much of your startup that represents depends entirely on the ratio of your bytecode execution to everything else. If 900 ms of a 2.4 s launch is three `ContentProvider`s doing disk and network I/O, no amount of AOT compilation touches it. Baseline Profiles remove interpretation and JIT warmup; they cannot remove a blocking read.
+- **Q: A teammate says Baseline Profiles give a 20–40 % startup improvement. What is wrong with that claim?**
+  **A:** Two things. First, the official figure is roughly **30 % faster code execution on the code paths the profile covers** — not a blanket startup number. Second, how much of your startup that represents depends entirely on the ratio of your bytecode execution to everything else. If 900 ms of a 2.4 s launch is three `ContentProvider`s doing disk and network I/O, no amount of AOT compilation touches it. Baseline Profiles remove interpretation and JIT warmup; they cannot remove a blocking read.
 
-**Q: Production: users report the app "restarts itself" when they switch back to it, but crash-free sessions are 99.9 %. Diagnose it.**
-**A:** Query `ApplicationExitInfo`. `REASON_LOW_MEMORY` is explicit attribution; only on devices without that reporting should `REASON_SIGNALED` plus `status == SIGKILL` be treated as a possible fallback, because SIGKILL has other causes. When the user leaves, the process can drop through *previous* (700) to *cached* (900–999), where pressure makes it eligible for `lmkd`. Shrink the working set and make restart invisible with saved and durable state.
+- **Q: Production: users report the app "restarts itself" when they switch back to it, but crash-free sessions are 99.9 %. Diagnose it.**
+  **A:** Query `ApplicationExitInfo`. `REASON_LOW_MEMORY` is explicit attribution; only on devices without that reporting should `REASON_SIGNALED` plus `status == SIGKILL` be treated as a possible fallback, because SIGKILL has other causes. When the user leaves, the process can drop through *previous* (700) to *cached* (900–999), where pressure makes it eligible for `lmkd`. Shrink the working set and make restart invisible with saved and durable state.
 
-**Q: Production, Android 17: a subset of users see the app vanish with no crash, no ANR, and no LMK reason. What now?**
-**A:** Check `ApplicationExitInfo.getDescription()` for `MemoryLimiter:AnonSwap`. Android 17 uses RAM-tiered cgroup v2 controls (`memory.high`, `memory.swap.max`): excess usage triggers throttling and reclaim, and continued allocation can fail or terminate the process. Match both documented exit shapes — `REASON_OTHER` plus that description and `REASON_MEMORY_LIMITER`. Reproduce with `am memory-limiter manual <pid> <limit>` and inspect ART, native, WebView, and graphics memory.
+- **Q: Production, Android 17: a subset of users see the app vanish with no crash, no ANR, and no LMK reason. What now?**
+  **A:** Check `ApplicationExitInfo.getDescription()` for `MemoryLimiter:AnonSwap`. Android 17 uses RAM-tiered cgroup v2 controls (`memory.high`, `memory.swap.max`): excess usage triggers throttling and reclaim, and continued allocation can fail or terminate the process. Match both documented exit shapes — `REASON_OTHER` plus that description and `REASON_MEMORY_LIMITER`. Reproduce with `am memory-limiter manual <pid> <limit>` and inspect ART, native, WebView, and graphics memory.
 
-**Q: Why is `SoftReference` the wrong primitive for a bitmap cache, when it looks purpose-built for one?**
-**A:** Because the collector has no application value model. A soft reference carries no access-recency, recreation-cost, or importance information, and its clearing policy is not an application cache budget. A bounded `LruCache` makes the policy explicit: choose a measured budget, define `sizeOf`, and get deterministic LRU eviction.
+- **Q: Why is `SoftReference` the wrong primitive for a bitmap cache, when it looks purpose-built for one?**
+  **A:** Because the collector has no application value model. A soft reference carries no access-recency, recreation-cost, or importance information, and its clearing policy is not an application cache budget. A bounded `LruCache` makes the policy explicit: choose a measured budget, define `sizeOf`, and get deterministic LRU eviction.
 
-**Q: Why can `System.gc()` never fix a leak?**
-**A:** A leak, by definition, is an object that is still *strongly reachable* from a GC root. No collector, however aggressive, may collect a reachable object — doing so would break the language. `System.gc()` is additionally only a *request*: ART may schedule, defer or ignore it. Calling it on a hot path can trigger collection work and a pause near the frame you were trying to save. The only fix is to break the reference chain, which is why the actionable output of a leak tool is a *path*, not a size.
+- **Q: Why can `System.gc()` never fix a leak?**
+  **A:** A leak, by definition, is an object that is still *strongly reachable* from a GC root. No collector, however aggressive, may collect a reachable object — doing so would break the language. `System.gc()` is additionally only a *request*: ART may schedule, defer or ignore it. Calling it on a hot path can trigger collection work and a pause near the frame you were trying to save. The only fix is to break the reference chain, which is why the actionable output of a leak tool is a *path*, not a size.
 
-**Q: Where can jank come from that is not the main thread?**
-**A:** The RenderThread (large texture uploads, first-draw shader compilation), the GPU (overdraw, expensive blends, oversized surfaces), and SurfaceFlinger (too many layers, buffer stuffing). Perfetto's Frame Timeline distinguishes them: it classifies each missed frame as `AppDeadlineMissed`, `SurfaceFlingerCpuDeadlineMissed` or `BufferStuffing`. If you only profile the main thread you will conclude "nothing is wrong" while the user watches a stutter.
+- **Q: Where can jank come from that is not the main thread?**
+  **A:** The RenderThread (large texture uploads, first-draw shader compilation), the GPU (overdraw, expensive blends, oversized surfaces), and SurfaceFlinger (too many layers, buffer stuffing). Perfetto's Frame Timeline distinguishes them: it classifies each missed frame as `AppDeadlineMissed`, `SurfaceFlingerCpuDeadlineMissed` or `BufferStuffing`. If you only profile the main thread you will conclude "nothing is wrong" while the user watches a stutter.
 
-**Q: When do Microbenchmark numbers actively mislead you?**
-**A:** Whenever the user-visible cost is system-level: startup, frame pacing, Binder, disk, GPU, or thermal behaviour. Microbenchmark runs in-process and repeatedly exercises a small code path; clock locking is an optional controlled-device technique, not a universal property. It can also measure nothing useful if optimisation removes an unconsumed result. Use it for CPU-local algorithms; use Macrobenchmark for journeys and Perfetto for causality.
+- **Q: When do Microbenchmark numbers actively mislead you?**
+  **A:** Whenever the user-visible cost is system-level: startup, frame pacing, Binder, disk, GPU, or thermal behaviour. Microbenchmark runs in-process and repeatedly exercises a small code path; clock locking is an optional controlled-device technique, not a universal property. It can also measure nothing useful if optimisation removes an unconsumed result. Use it for CPU-local algorithms; use Macrobenchmark for journeys and Perfetto for causality.
 
-**Q: How do you tell a leak from an unbounded cache, given both show as growing memory?**
-**A:** Take comparable heap dumps around controlled lifecycle and data-volume experiments. A **leak** often grows with component churn; a **cache** usually grows with distinct data and should plateau at its bound. Those patterns identify suspects, but the reference path and intended lifetime decide whether an object is leaked. The fixes differ: break erroneous ownership versus add or reduce a retention policy.
+- **Q: How do you tell a leak from an unbounded cache, given both show as growing memory?**
+  **A:** Take comparable heap dumps around controlled lifecycle and data-volume experiments. A **leak** often grows with component churn; a **cache** usually grows with distinct data and should plateau at its bound. Those patterns identify suspects, but the reference path and intended lifetime decide whether an object is leaked. The fixes differ: break erroneous ownership versus add or reduce a retention policy.
 
-**Q: Why does one 500 KB request cost less battery than fifty 10 KB requests?**
-**A:** Cellular radios transition through resource states and can remain active after a transfer. Scattered requests can repeatedly extend or re-enter higher-power states, while a batch amortises connection and wakeup overhead. Payload size still matters, and exact state timing is network-dependent; the robust rule is to avoid chatty background traffic and let system schedulers coalesce deferrable work.
+- **Q: Why does one 500 KB request cost less battery than fifty 10 KB requests?**
+  **A:** Cellular radios transition through resource states and can remain active after a transfer. Scattered requests can repeatedly extend or re-enter higher-power states, while a batch amortises connection and wakeup overhead. Payload size still matters, and exact state timing is network-dependent; the robust rule is to avoid chatty background traffic and let system schedulers coalesce deferrable work.
 
-**Q: Play flagged the app for excessive wake locks. What exactly did it measure?**
-**A:** Not one long lock. Vitals sums **all non-exempt partial wake locks** attributed to your package and flags a session when the total reaches **2 hours within a 24-hour period**; it affects Play visibility when that happens in **more than 5 % of sessions across a 28-day window**. Only locks held while in the background or running a foreground service count, and locks created by audio, location and user-initiated `JobScheduler` APIs are exempt. Two practical consequences: SDK-acquired locks are attributed to you, and the fix is usually to hand wakefulness to WorkManager rather than to shorten a lock.
+- **Q: Play flagged the app for excessive wake locks. What exactly did it measure?**
+  **A:** Not one long lock. Vitals sums **all non-exempt partial wake locks** attributed to your package and flags a session when the total reaches **2 hours within a 24-hour period**; it affects Play visibility when that happens in **more than 5 % of sessions across a 28-day window**. Only locks held while in the background or running a foreground service count, and locks created by audio, location and user-initiated `JobScheduler` APIs are exempt. Two practical consequences: SDK-acquired locks are attributed to you, and the fix is usually to hand wakefulness to WorkManager rather than to shorten a lock.
 
-**Q: Why does `largeHeap="true"` make things worse on Android 17?**
-**A:** It raises the *ART heap* ceiling, not physical RAM or the Android 17 cgroup budget. If the app consumes that headroom, its live set and GC cost grow and it can reach limiter reclaim or termination before the enlarged ART maximum. `largeHeap` is therefore not a limiter mitigation; use it only for a measured, legitimate working set.
+- **Q: Why does `largeHeap="true"` make things worse on Android 17?**
+  **A:** It raises the *ART heap* ceiling, not physical RAM or the Android 17 cgroup budget. If the app consumes that headroom, its live set and GC cost grow and it can reach limiter reclaim or termination before the enlarged ART maximum. `largeHeap` is therefore not a limiter mitigation; use it only for a measured, legitimate working set.
 
 ---
 
@@ -2336,4 +2370,4 @@ OW -- retained? --> Shark[Shark heap analysis]
 
 ---
 
-**Next:** [15 · Crashes, ANRs & Observability →](15-crash-anr-and-observability.md)
+**Previous:** [← 13 · Concurrency, Background Work & Platform Limits](13-concurrency-and-background-work.md) · **Index:** [README](README.md) · **Next:** [15 · Crashes, ANRs & Observability →](15-crash-anr-and-observability.md)
