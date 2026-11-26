@@ -1683,6 +1683,19 @@ sequenceDiagram
 
 The **double-check inside the lock** is the entire mechanism, and omitting it is the classic bug: a `Mutex` alone serialises the two refreshes but still performs both, so B still presents the rotated-away `R1`.
 
+#### Step-by-Step Dry-Run Trace: 3 Concurrent `401 Unauthorized` Calls Through Single-Flight `TokenAuthenticator`
+
+Suppose `SessionStore` holds expired `access_v1` and rotating `refresh_v1`. The user opens the app after an hour and three parallel screen calls (`Call A: GET /v1/feed`, `Call B: GET /v1/profile`, `Call C: POST /v1/cart`) fire at the exact same millisecond:
+
+| Step | Thread / Actor | `refreshMutex` & `SessionStore` State | Check Inside `TokenAuthenticator` | Outbound Network Action & Verdict |
+|---:|---|---|---|---|
+| **0 · Dispatch** | OkHttp I/O threads `T-A`, `T-B`, `T-C` | Unlocked; store = `(access_v1, refresh_v1)` | `AuthHeaderInterceptor` attaches `Bearer access_v1` to all 3 requests | All 3 calls hit the API simultaneously; backend rejects all 3 with **`401 Unauthorized`** |
+| **1 · Challenge entry** | `T-A`, `T-B`, `T-C` enter `authenticate()` | `T-A` acquires `refreshMutex`; `T-B` and `T-C` block their OkHttp threads inside `runBlocking` while their inner coroutines suspend on `refreshMutex` | All 3 verify `responseCount == 1 < 2` and capture `staleToken = "access_v1"` from their failed `response.request` | Zero duplicate refresh requests sent while `T-B` and `T-C` wait |
+| **2 · Single refresh** | `T-A` (inside `withLock`) | Locked by `T-A`; store reads `current = "access_v1"` | `current == staleToken` (`"access_v1" == "access_v1"`) → **refresh required** | `T-A` calls `POST /oauth/token` with `refresh_v1` on the bare client → IdP rotates token family, invalidates `refresh_v1`, returns `(access_v2, refresh_v2)` → `T-A` atomically saves pair, unlocks `refreshMutex`, and replays `GET /v1/feed` with `Bearer access_v2` → **`200 OK`** |
+| **3 · First waiter wakes** | `T-B` (acquires `refreshMutex`) | Locked by `T-B`; store now reads `current = "access_v2"` | `current != staleToken` (`"access_v2" != "access_v1"`) → **already refreshed by `T-A`!** | **0 `/oauth/token` calls** (avoids sending dead `refresh_v1` and triggering RFC 9700 reuse-detection family wipe); unlocks `refreshMutex` and replays `GET /v1/profile` with `Bearer access_v2` → **`200 OK`** |
+| **4 · Second waiter wakes** | `T-C` (acquires `refreshMutex`) | Locked by `T-C`; store reads `current = "access_v2"` | `current != staleToken` (`"access_v2" != "access_v1"`) → **already refreshed!** | **0 `/oauth/token` calls**; unlocks `refreshMutex` and replays `POST /v1/cart` with `Bearer access_v2` → **`200 OK`** (`refresh_attempts_per_expiry == 1`) |
+| **5 · Loop guard (edge case)** | Any thread if `Bearer access_v2` *also* returns `401` (account suspended) | Unlocked | `responseCount(response)` walks `priorResponse` chain → **`2 >= MAX_ATTEMPTS`** | Returns `null` immediately instead of looping `401 -> refresh -> 401` forever |
+
 **Loop breaking.** ✅ OkHttp's documented `responseCount` idiom walks `response.priorResponse` to count how many times this call has already been retried. Returning `null` past a threshold is what stops an infinite 401→refresh→401 loop when the server rejects even a freshly-minted token (revoked account, changed password, clock disagreement).
 
 **`invalid_grant` vs `IOException`.** These must not share a branch. `invalid_grant` from the token endpoint is the server saying the refresh token is dead — wipe and sign out. An `IOException` is the network saying nothing at all — return `null`, let the call fail, keep the session. Conflating them is the "logged out on the train" bug from [Why mobile auth is hard](#why-mobile-auth-is-hard).

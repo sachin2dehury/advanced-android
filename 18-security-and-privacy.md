@@ -307,6 +307,19 @@ The three-state table is the part to internalise:
 
 Note the collision on row 2 and row 4: the platform returns the same `false`. Only your own flag separates them, and the flag must survive process death — `SharedPreferences`/DataStore, not a `ViewModel` field. On Android 11+ the "permanently denied" state is also reached *implicitly*: two denials in a row are treated as "don't ask again" without the user ever ticking a box.
 
+```mermaid
+flowchart TD
+    Start["User taps protected action"] --> CheckGrant{"checkSelfPermission == GRANTED?"}
+    CheckGrant -- "yes" --> Proceed["Run feature (re-check on ON_RESUME)"]
+    CheckGrant -- "no" --> CheckRat{"shouldShowRequestPermissionRationale?"}
+    CheckRat -- "true (denied once)" --> ShowRat["Show rationale sheet -> launch()"]
+    CheckRat -- "false (ambiguous!)" --> CheckHist{"Persisted wasEverRequested?"}
+    CheckHist -- "false (never asked)" --> FirstAsk["launch() 1st dialog -> mark requested in callback"]
+    CheckHist -- "true (locked out)" --> Locked["Permanently denied: open App Settings"]
+    Locked --> ReturnResume["User returns -> ON_RESUME re-evaluates"]
+    ReturnResume --> CheckGrant
+```
+
 > 🌍 **Real-world analogy:** Think of `shouldShowRequestPermissionRationale()` like asking a receptionist **"Should I explain why I'm here before knocking on the director's door?"**
 > - Before you have ever knocked, the receptionist says **"No (`false`) — just knock!"**
 > - After the director turns you away once, the receptionist says **"Yes (`true`) — explain why it's urgent before knocking again."**
@@ -2140,6 +2153,29 @@ The only trustworthy statement about a client must be produced by something the 
 **Standard vs classic requests.** Standard requests warm up once, then return in a few hundred milliseconds using on-device caching, with Google handling replay protection; they are the right choice for routine checks and can be made per user action. Classic requests initiate a fresh assessment, take a few seconds, use more battery and data, and leave replay mitigation to you — they are for infrequent, high-value one-off checks. The default quota is **10,000 requests per day across all installs**, raisable on request. A classic request per API call will exhaust that immediately and add seconds of latency; if you were planning to cache a classic token, make a standard request instead.
 
 **Server-side verification** is the whole product. Your backend must: decode the token through Google's verification endpoint (or the supported server-side flow), then check the package name, the certificate SHA-256 digest, the nonce/request hash binding, the timestamp freshness, and only then the verdicts. Skipping any of those turns the token into a bearer string that can be lifted from one device and replayed from a script.
+
+```mermaid
+flowchart TD
+    Warm["1. Warm up StandardIntegrityTokenProvider"] --> Action["2. User triggers high-value action"]
+    Action --> Hash["3. Hash canonical payload (SHA-256 requestHash)"]
+    Hash --> Mint["4. Play Services mints encrypted integrity token"]
+    Mint --> Send["5. App sends payload + token to your backend"]
+    Send --> Decrypt["6. Backend decrypts token via Google Play API"]
+    Decrypt --> Verify{"7. Pkg + Play Cert + Hash + Freshness OK?"}
+    Verify -- "mismatch / stale" --> Reject["Reject or Step-Up (replay / repackage)"]
+    Verify -- "valid binding" --> Risk["8. Score app + device verdicts with velocity"]
+```
+
+#### Step-by-Step Dry-Run State Trace: Play Integrity Standard Request, Request-Hash Binding & Backend Verification
+
+| Step | Actor & Location | Input / State | Output / Verification Check | Attack Blocked / Failure Mode Handled |
+|---:|---|---|---|---|
+| **1 · Warmup** | App (`onStart` or screen entry) → Play Services | Calls `prepareIntegrityToken(cloudProjectNumber)` once per session | Returns warm `StandardIntegrityTokenProvider` handle cached in memory | Eliminates multi-second cold attestation latency on the user's tap |
+| **2 · Action & Digest** | App (`submitPayment`) | Canonical string `"transfer\|acct=A91\|amt=250.00\|ccy=USD\|ts=1795675000"` | Computes `requestHash = sha256Hex(canonicalPayload)` (`"8f4c...2a"`) | Binds the upcoming verdict to *exact* business parameters, not just "some request" |
+| **3 · Token Mint** | App → Play Services (on-device cache + Google attestation key) | `provider.request(StandardIntegrityTokenRequest.builder().setRequestHash(requestHash).build())` | Opaque encrypted + Google-signed JWE/JWS `integrityToken` (app **cannot** read it) | Prevents client-side smali patching — there is no boolean `isGenuine` inside the APK to flip |
+| **4 · Courier Transit** | App → Your Backend (`POST /v1/payments`) | Sends JSON body `{acct, amt, ccy, ts}` + `X-Integrity-Token` header (`null` if GMS unavailable/offline) | Backend recomputes `expectedHash = sha256Hex(canonicalBody)` from the HTTP body it actually received | If `integrityToken == null`, backend routes to **step-up auth** (3DS / passkey) instead of crashing GMS-free users |
+| **5 · Envelope Checks** | Your Backend → Google `decodeIntegrityToken` API | Unpacks `tokenPayloadExternal` on server | Verifies: `requestPackageName == "com.example.pay"`, `certificateSha256Digest` matches **Play App Signing** cert, `requestHash == expectedHash`, `timestampMillis` within `≤ 120 s` | **Blocks token harvesting & replay**: a token stolen from a clean Pixel for a `$1` transfer fails `requestHash` when replayed on `$10,000`, and repackaged APKs fail the cert SHA-256 check |
+| **6 · Risk Verdict** | Your Backend Risk Engine | Reads `appIntegrity.appRecognitionVerdict = PLAY_RECOGNIZED`, `deviceIntegrity.deviceRecognitionVerdict = [MEETS_DEVICE_INTEGRITY]`, `accountDetails.appLicensingVerdict = LICENSED` | Combines verdicts with account age & velocity → `ALLOW`, `STEP_UP`, or `DENY` | Treats root/unrecognized builds as weighted risk signals rather than brittle single-boolean lockouts |
 
 **Realism about the rest.** Root and emulator detection raise the attacker's cost from "download and patch" to "download, patch, and defeat the detector" — hours, not weeks, and public bypass tooling exists for every well-known library. R8 obfuscation raises reverse-engineering cost meaningfully but is not a boundary. **APK Signature Scheme v3** adds a signing-lineage so you can rotate keys without losing signature-based trust; **v4** produces a separate signature file enabling incremental installs. Neither prevents anyone from reading your code — they establish *identity*, which is exactly what `appIntegrity` then attests.
 

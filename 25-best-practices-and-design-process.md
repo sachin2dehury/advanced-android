@@ -326,6 +326,30 @@ The list below is deduplicated from every chapter's own checklist. Each item is 
 | 🔴 | Never republish the same version with different bytes. |
 | 🟠 | Ship `consumerProguardFiles` for every reflection/JNI/serialisation pattern in the library rather than asking consumers to paste README rules. |
 
+#### CI/CD & release automation — [27 · CI/CD, GitHub Actions, Jenkins & Release Automation](27-cicd-github-actions-jenkins-release.md)
+
+| Rule | Item |
+|---|---|
+| 🔴 | Keep PR runners `cache-read-only: true`; only trusted post-merge `main` builds may push to the shared Gradle remote build cache. |
+| 🔴 | Isolate signing keystores and Play service-account credentials inside protected release environments — never expose them to PR workflows. |
+| 🟠 | Automate staged rollout circuit-breakers (crash rate, ANR rate, and version-filtered Vitals checks) alongside Fastlane / Gradle Play Publisher track promotion. |
+
+#### Media playback & streaming — [28 · Media Playback, ExoPlayer (Media3) & MediaPlayer](28-media-exoplayer-mediaplayer-pipeline.md)
+
+| Rule | Item |
+|---|---|
+| 🔴 | Release every `ExoPlayer` **before** its `MediaSession` when playback ends; leaked hardware `MediaCodec` instances are a finite device-wide pool. |
+| 🔴 | Host background audio/video in a `MediaSessionService` (`foregroundServiceType="mediaPlayback"`), and handle `AudioFocus` loss and ducking explicitly. |
+| 🟠 | Use a single process-wide `SimpleCache` instance and a bounded player pool for vertical short-form video feeds — never instantiate one `ExoPlayer` per `LazyColumn` / `VerticalPager` item. |
+
+#### Native C++, custom graphics & device hardware — [29 · NDK, JNI, Native C++ & 16 KB Memory Pages](29-ndk-jni-native-and-16kb-pages.md) · [30 · Custom Graphics, AGSL Shaders, CameraX & Device Hardware (BLE · NFC)](30-graphics-shaders-camera-and-connectivity.md)
+
+| Rule | Item |
+|---|---|
+| 🔴 | Compile and package every `.so` (including third-party prebuilts) with **16 KB ELF `LOAD` alignment** (`-Wl,-z,max-page-size=16384`), and verify with `llvm-objdump` / `zipalign` in CI. |
+| 🔴 | Never cache a raw `JNIEnv*` across threads or hold a local `jobject` past the native call return; promote cross-call references with `NewGlobalRef` and pair with `DeleteGlobalRef`. |
+| 🔴 | Always call `imageProxy.close()` in a `finally` / completion callback in CameraX `ImageAnalysis`, and serialise every BLE `BluetoothGatt` read/write/MTU operation through a command queue. |
+
 ### 6 · ⚠️ Caveats & gotchas
 
 - **A checklist that only grows is being ignored.** Track the count. If nothing has ever been removed because it was promoted to a compiler error or a CI gate, the list is a museum.
@@ -792,6 +816,20 @@ Repository unit tests with a fake DAO and fake remote covering pagination, dedup
 | Encryption at rest for bodies on API 26–27 | Platform | Week 3 | Written decision: Tink-wrapped field encryption, or reduce stored fields to title only |
 | Cursor contract stability | Backend lead | Week 1 | Contract test green against staging, including an item inserted mid-pagination |
 | Body length variance breaks the row layout | Design | Week 2 | Approved truncation rule verified in the `en-XA` pseudolocale |
+
+#### Worked End-to-End Feature Design Walkthrough: How a Staff Engineer Derives This Step by Step
+
+If you have never written a feature design doc from scratch, trace how each stage above forces concrete code decisions before a single composable is written:
+
+| Stage | Question You Ask | Concrete Decision Made for Notifications Inbox | Platform Bug Prevented Before Coding |
+|---:|---|---|---|
+| **1 · Problem & Metric** | *What measured user pain are we fixing, and what telemetry proves we fixed it?* | Fix `18%` inbox error sessions → target `< 200 ms` p50 render from cache (`inbox_render_ms` trace) and `0` lost read-marks across kills (`notification_read` event). | Prevents shipping a "redesign" with no baseline or way to tell if offline mode actually helped. |
+| **2 · Five-Forces Check** | *How do process death, 8.3 ms frames, memory, sandbox/PII, and fragmentation attack this screen?* | **Process death:** Room outbox bit (`readPendingSync`). **Frames:** stable `id` keys in `LazyColumn`. **Memory:** cap table at `50` rows (`< 2 MB`). **Privacy:** strip PII bodies from logs/crash keys & Auto Backup. **A11y/RTL:** overflow menu alternative to swipe + `en-XA`/`ar-XB` check. | Catches the 5 classic QA-week surprises (lost swipe state on kill, TalkBack-inaccessible swipe-only action, leaked PII in Crashlytics). |
+| **3 · Data & Wire Contract** | *What is the single source of truth, and how do retries stay idempotent?* | Room `NotificationEntity` is sole source of truth; backend switches from offset to **cursor pagination** + `PATCH /v2/notifications/read` carrying a persistent UUID `Idempotency-Key`. | Eliminates duplicate/skipped rows when new notifications arrive mid-scroll and makes background worker retries idempotent. |
+| **4 · UDF State & Events** | *Who owns screen state, and how do modules stay decoupled?* | `:feature:inbox:api` exports `@Serializable data object InboxRoute : NavKey`; `:feature:inbox:impl` `InboxViewModel` exposes one `StateFlow<InboxUiState>` (`WhileSubscribed(5_000)`); `NotificationSyncWorker` runs via `enqueueUniqueWork(..., KEEP)` on `CONNECTED` network. | Prevents split-brain UI booleans (`isLoading` + `isError` both true), survives rotation without re-querying, and keeps `:app` decoupled from implementation classes. |
+| **5 · Failure & Kill Matrix** | *What happens when the network drops or `lmkd` sends `SIGKILL` mid-action?* | User swipes "Mark read" offline → DAO sets `isRead = true, readPendingSync = true` in `< 5 ms` (UI updates immediately via Room `Flow`) → `am kill` kills process → on reconnect/relaunch, `NotificationSyncWorker` reads `WHERE readPendingSync = 1`, sends `PATCH`, and clears the bit. | Guarantees optimistic UI never snaps back to "unread" and never loses user intent across process death. |
+| **6 · Risk-Proportional Tests** | *What minimal test set falsifies our riskiest seams?* | Fake-DAO + Fake-Remote unit test for optimistic sync failure recovery; `MigrationTestHelper` (`v7 → v8`); `TestListenableWorkerBuilder`; Compose test asserting custom accessibility action; R8 minified smoke test on DTO serialisers. | Exercises SQL migration, coroutine scheduling, accessibility semantics, and R8 keep rules in minutes rather than manual QA. |
+| **7 · Rollout & Kill Switch** | *How do we ship safely when Google Play has no rollback?* | Gate UI behind remote flag `notifications_inbox_v2`; rehearse toggling the flag off in staging; ramp `Internal → Closed → 1% (24 h) → 5% → 25% → 100%` watching version-filtered crash/ANR SLOs and `inbox_render_ms`. | Lets on-call revert to the v1 inbox in 60 seconds without a Play hotfix if a device-specific regression appears at 1%. |
 
 ---
 
@@ -1775,7 +1813,7 @@ Two details carry the weight. `BaselineProfileMode.Require` turns "we forgot to 
 - [Android quality guidelines](https://developer.android.com/quality) — the four pillars.
 - [Core app quality checklist](https://developer.android.com/docs/quality-guidelines/core-app-quality) — the per-test IDs behind the pillar table above.
 - [In-app updates](https://developer.android.com/guide/playcore/in-app-updates) — flexible vs immediate flows, when the release itself needs a client-side push.
-- [15 · Crash, ANR, Observability](15-crash-anr-and-observability.md) · [16 · Gradle, Build, R8, Delivery](16-gradle-build-r8-delivery.md) · [20 · Firebase and Play Services](20-firebase-and-play-services.md)
+- [15 · Crash, ANR, Observability](15-crash-anr-and-observability.md) · [16 · Gradle, Build, R8, Delivery](16-gradle-build-r8-delivery.md) · [20 · Firebase and Play Services](20-firebase-and-play-services.md) · [27 · CI/CD, GitHub Actions, Jenkins & Release Automation](27-cicd-github-actions-jenkins-release.md) · [29 · NDK, JNI, Native C++ & 16 KB Memory Pages](29-ndk-jni-native-and-16kb-pages.md) (16 KB `.so` pre-release gate)
 
 ---
 

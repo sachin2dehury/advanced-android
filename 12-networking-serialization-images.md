@@ -425,6 +425,7 @@ fun poolSnapshot(client: OkHttpClient) =
 | One host, heavy concurrency, HTTP/2 server | Pool size barely matters; tune the `Dispatcher` instead |
 | Need HTTP/3, 0-RTT and connection migration | Cronet — accept a second network stack and cache |
 | Long-lived push/streaming channel | A WebSocket (`OkHttpClient.newWebSocket`) or gRPC stream, not polling |
+| Adaptive video/audio playback (HLS/DASH, byte-range preloading, DRM) | Media3 ExoPlayer backed by `OkHttpDataSource.Factory` — see [28 · Media Playback, ExoPlayer (Media3) & MediaPlayer](28-media-exoplayer-mediaplayer-pipeline.md) for `LoadControl` buffering, Reels/TikTok `SimpleCache` preloading, `SurfaceView` vs `TextureView`, `MediaSessionService`, `AudioFocus`, and Widevine DRM |
 | Corporate networks with TLS inspection | Do **not** ship `RESTRICTED_TLS` without field testing |
 
 ### 10 · 🔍 How to observe it
@@ -825,6 +826,7 @@ fun Response.cacheOutcome(): String = when {
 | App must work with no network, showing real data | **Room as source of truth**; see [11 · Data & Persistence](11-data-and-persistence.md) |
 | UI must update reactively when data changes | Room + `Flow`, not HTTP caching |
 | Images | The image loader's own `DiskCache` (Coil/Glide), which is size-and-key aware |
+| Video / audio streaming (HLS, DASH, MP4 byte-range, Reels/TikTok prefetch) | Media3 `SimpleCache` + `CacheDataSource.Factory` over `OkHttpDataSource.Factory` (OkHttp `Cache` cannot serve partial `206` byte ranges); see [28 · Media Playback, ExoPlayer (Media3) & MediaPlayer](28-media-exoplayer-mediaplayer-pipeline.md) |
 | Auth-scoped personal data | Neither — store it deliberately, encrypted, with a logout wipe |
 | A single small config blob | HTTP cache, or DataStore if you need it to survive `cacheDir` clearing |
 

@@ -191,6 +191,18 @@ Z -. "COW: preloaded pages stay physically shared" .-> AT
 
 **What a process start actually costs** is device- and build-dependent. Fork/USAP specialisation is only one part; app dex loading, `ContentProvider` initialization, resource setup, dependency construction, and first inflation or composition commonly dominate. Measure the phases in Perfetto rather than assigning portable millisecond values.
 
+#### Step-by-Step Cold App Launch OS Trace: From Launcher Tap to First Frame
+
+| Step | Process & Thread | System / Runtime Operation | IPC & Memory Boundary | Perfetto Slice / `logcat` Signal to Inspect |
+|---:|---|---|---|---|
+| **1 · Icon tap** | **Launcher** (`UI thread`) | Touch up resolves shortcut `Intent` and calls `startActivity(intent)` | Synchronous **Binder** call into `system_server` (`IActivityTaskManager.startActivity`) | `Launcher` UI slice → `BinderProxy.transactNative` |
+| **2 · Task & process check** | **`system_server`** (`Binder thread` → `ATMS` / `AMS` / `WMS`) | `ActivityTaskManagerService` validates `<activity>` / permissions, creates `ActivityRecord`, tells `WMS` to show the **Starting Window** (splash screen), and sees target UID has no running process | `AMS` writes start command over UNIX domain socket `/dev/socket/zygote64` (or claims a pre-forked **USAP**) | `wm_create_activity`, `am_proc_start` (`events` log); `startProcess` slice in `system_server` |
+| **3 · Fork & specialise** | **Zygote64** → **New App Process** (`main` thread) | `fork()` clones Zygote's address space **copy-on-write** (boot image + preloaded framework classes/resources already mapped); child sets UID/GID, SELinux domain, `seccomp` filter, and cgroups | Kernel page tables marked COW; zero `exec()`, zero re-parsing of `boot.art` | `Start proc` slice; `ZygoteConnection` / `usap` specialization |
+| **4 · Main looper & attach** | **App Process** (`main` thread) | Invokes `ActivityThread.main()` → `Looper.prepareMainLooper()` → calls `IActivityManager.attachApplication(appThread)` and enters `Looper.loop()` | **Binder** callback registration from app into `AMS`; `AMS` responds asynchronously via `IApplicationThread.bindApplication` | `ActivityThreadMain` → `am_proc_bound` (`events` log) |
+| **5 · `bindApplication` & providers** | **App Process** (`main` thread, `H.BIND_APPLICATION`) | Loads app DEX/OAT + Baseline Profile code, constructs `LoadedApk` & `Application`, runs **every declared `ContentProvider.onCreate()`** (including Jetpack Startup / Firebase / WorkManager initialisers), then runs **`Application.onCreate()`** | First app-specific disk I/O + class verification; dirtying Zygote statics splits COW pages into private PSS | `bindApplication` → `providerInit` → `Application.onCreate` slices (the #1 app-caused cold-start bottleneck) |
+| **6 · Activity launch** | **App Process** (`main` thread, `ClientTransaction` `LaunchActivityItem`) | `AMS` schedules `LaunchActivityItem` + `ResumeActivityItem`: instantiates `Activity`, attaches `PhoneWindow`, runs `Activity.onCreate()` (`setContent {}` / `setContentView`) → `onStart()` → `onResume()` | Registers window & `InputChannel` with `WindowManagerService` over Binder | `activityStart` / `activityResume` slices |
+| **7 · First frame & swap** | **App Process** (`main` → `RenderThread`) → **`surfaceflinger`** | `Choreographer.doFrame()` runs initial composition/measure/layout/draw into `RenderNode` display lists → `syncAndDrawFrame` → `RenderThread` submits GPU work and `queueBuffer()` → `SurfaceFlinger` swaps out splash Starting Window for app buffer | `BufferQueue` acquire fence signalled by GPU; `ActivityTaskManager` logs `Displayed` (`Time To Initial Display` / TTID) | `Choreographer#doFrame` + `DrawFrame` + `wm_on_resume_called` + `ActivityTaskManager: Displayed <pkg>/<activity>: +XXXms` |
+
 ### 5 · Example
 ```kotlin
 // Application.onCreate runs once PER APP PROCESS, not once per package. A `:work`,
@@ -739,6 +751,8 @@ Two goals pull against each other. **Compaction** removes fragmentation by movin
 
 **Objects move — so JNI cannot retain raw heap pointers.** A `jobject` is an indirect reference the runtime can keep valid across relocation. Use `NewGlobalRef` for lifetime beyond the current native call/frame. `GetPrimitiveArrayCritical` may pin or copy; the JNI contract forbids blocking/long critical sections because they can impede collector progress.
 
+> 🔗 **Deep dive — NDK, JNI & 16 KB memory pages:** For the complete native-layer guide — local vs global JNI reference tables, `JavaVM::AttachCurrentThread` daemon thread rules, native `malloc`/`mmap` profiling with `heapprofd`, ELF `LOAD` segment alignment, and why Android 15+ **16 KB virtual memory pages** break 4 KB-aligned `.so` binaries — see [29 · NDK, JNI, Native C++ & 16 KB Memory Pages](29-ndk-jni-native-and-16kb-pages.md).
+
 **Triggers and pauses.** Collection can start when allocation crosses the current target footprint, during background compaction policy, or after an explicit request (`System.gc()` is advisory, never a fix). Concurrent collectors still have stop-the-world phases such as thread transitions/root work; their duration and mechanism depend on the active collector 🟡. Allocation bursts also consume GC CPU concurrently with rendering.
 
 **Why `OutOfMemoryError` happens on a device with free RAM.** Three independent reasons:
@@ -844,7 +858,7 @@ The design separates **mechanism** (kernel: cgroups, PSI, zram, the cgroup freez
 | **PSS** | private pages + each shared page divided by the number of sharers | proportional attribution and diagnostics such as `dumpsys meminfo` |
 | **USS** | private resident pages only | an estimate of uniquely resident footprint, not an exact “bytes reclaimed on kill” value |
 
-Because app processes share Zygote/ART pages, summing their RSS double-counts shared residency. PSS divides shared pages for proportional attribution.
+Because app processes share Zygote/ART pages, summing their RSS double-counts shared residency. PSS divides shared pages for proportional attribution. Every kernel mapping, COW fault, and `.so` segment operates at **hardware virtual-memory page granularity** — historically `4 KB`, and **`16 KB`** on modern arm64 devices running a 16 KB kernel (required for Play submissions targeting API 35+; see [29 · NDK, JNI, Native C++ & 16 KB Memory Pages](29-ndk-jni-native-and-16kb-pages.md) for how page size changes `mmap` alignment, ELF `LOAD` padding, and native library compatibility).
 
 **zram is swap.** Cold anonymous pages can be compressed into a RAM-backed block device; compression ratio depends on the data and selected algorithm, so there is no portable “2–3×” figure. Faulting a zram page normally costs decompression; devices may additionally enable recompression or zram writeback, in which case I/O is possible. Clean file-backed pages can instead be dropped and later reread.
 

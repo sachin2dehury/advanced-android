@@ -1149,38 +1149,72 @@ Nav2 replaced that with a declarative graph, a single controller, generated type
 - `popUpTo` / `inclusive` / `launchSingleTop` are options on the *navigate* call, evaluated before the push: pop first, then push, then deduplicate.
 
 ### 5 · Example
-The same two screens, in Nav2 and in Nav3 — this is the migration in miniature.
+The same two-screen product flow across all three eras — legacy string routes, **Nav 2.8+ type-safe `@Serializable` routes**, and **Navigation 3** — shows why each step evolved and how migration works in miniature.
 
 ```kotlin
-// Shared route types for the side-by-side comparison. Implementing NavKey is
-// harmless to Nav2 and lets the same types be used by rememberNavBackStack.
-@Serializable data class Profile(val userId: String) : NavKey
-@Serializable data class EditProfile(val userId: String) : NavKey
+// fragment
+// 🔴 Legacy Nav2 string routes: untyped Bundle keys, manual URI encoding, and a "/"
+//    inside productId ("sku/2026") silently breaks the route pattern at runtime.
+composable(
+    route = "product/{productId}?promo={promoCode}",
+    arguments = listOf(
+        navArgument("productId") { type = NavType.StringType },
+        navArgument("promoCode") { type = NavType.StringType; nullable = true },
+    ),
+) { backStackEntry ->
+    val productId = backStackEntry.arguments?.getString("productId").orEmpty()
+    val promoCode = backStackEntry.arguments?.getString("promoCode")
+    ProductScreen(productId = productId, promoCode = promoCode)
+}
+```
 
-// ===================== Nav2 (2.8+ typed routes) =====================
+```kotlin
+// fragment
+// Shared @Serializable route types. Implementing NavKey is harmless in Nav 2.8+
+// and lets the exact same route classes drive Nav3's rememberNavBackStack later!
+@Serializable data object CatalogRoute : NavKey
+@Serializable data class ProductRoute(
+    val productId: String,
+    val promoCode: String? = null,
+) : NavKey
+
+// ===================== Nav 2.8+ (Type-Safe @Serializable Routes) =====================
+@HiltViewModel
+class ProductViewModel @Inject constructor(
+    savedStateHandle: SavedStateHandle,
+) : ViewModel() {
+    // Nav 2.8+ decodes the NavBackStackEntry Bundle directly inside the ViewModel too:
+    private val route: ProductRoute = savedStateHandle.toRoute<ProductRoute>()
+    val productId: String = route.productId
+}
+
 @Composable
-fun AppNavNav2() {
+fun ShopNav2TypeSafe() {
     val navController = rememberNavController()
 
-    NavHost(navController = navController, startDestination = Profile("me")) {
-        composable<Profile> { entry ->
-            val args = entry.toRoute<Profile>()
-            ProfileScreen(
-                userId = args.userId,
-                onEdit = { navController.navigate(EditProfile(args.userId)) },
+    NavHost(navController = navController, startDestination = CatalogRoute) {
+        composable<CatalogRoute> {
+            CatalogScreen(
+                onOpenProduct = { id ->
+                    navController.navigate(ProductRoute(productId = id, promoCode = "WELCOME10"))
+                },
             )
         }
-        composable<EditProfile> { entry ->
-            val args = entry.toRoute<EditProfile>()
-            EditProfileScreen(userId = args.userId, onDone = { navController.popBackStack() })
+        composable<ProductRoute> { backStackEntry ->
+            val route: ProductRoute = backStackEntry.toRoute<ProductRoute>()
+            ProductScreen(
+                productId = route.productId,
+                promoCode = route.promoCode,
+                onBack = { navController.popBackStack() },
+            )
         }
     }
 }
 
-// ===================== Nav3 =====================
+// ===================== Nav 3 (App-Owned SnapshotStateList + NavDisplay) =====================
 @Composable
-fun AppNavNav3() {
-    val backStack = rememberNavBackStack(Profile("me"))
+fun ShopNav3() {
+    val backStack = rememberNavBackStack(CatalogRoute)
 
     NavDisplay(
         backStack = backStack,
@@ -1190,32 +1224,52 @@ fun AppNavNav3() {
             rememberViewModelStoreNavEntryDecorator(),
         ),
         entryProvider = entryProvider {
-            entry<Profile> { key ->
-                ProfileScreen(
-                    userId = key.userId,
-                    onEdit = { backStack.add(EditProfile(key.userId)) },   // list mutation
+            entry<CatalogRoute> {
+                CatalogScreen(
+                    onOpenProduct = { id ->
+                        backStack.add(ProductRoute(productId = id, promoCode = "WELCOME10"))
+                    },
                 )
             }
-            entry<EditProfile> { key ->
-                EditProfileScreen(userId = key.userId, onDone = { backStack.removeLastOrNull() })
+            entry<ProductRoute> { route ->
+                // No Bundle decode step needed: `route` IS the key instance from backStack.
+                ProductScreen(
+                    productId = route.productId,
+                    promoCode = route.promoCode,
+                    onBack = { if (backStack.size > 1) backStack.removeLastOrNull() },
+                )
             }
         },
     )
 }
 ```
 
-| | Nav2 | Nav3 |
-|---|---|---|
-| Stack owner | `NavController` (opaque `ArrayDeque`) | `SnapshotStateList<NavKey>` you own |
-| Destination identity | typed route / route string / destination id | `NavKey` |
-| Navigate | `navController.navigate(route)` | `backStack.add(key)` |
-| Back | `navController.popBackStack()` | `backStack.removeLastOrNull()` |
-| Arguments | `Bundle` decoded via `entry.toRoute<T>()` | fields of the key itself — no decode step |
-| Renderer | `NavHost` + `composable<T>` builder | `NavDisplay` + `entryProvider` |
-| Per-entry ViewModel | automatic (`NavBackStackEntry` is the owner) | opt-in `rememberViewModelStoreNavEntryDecorator()` |
-| Multi-pane | standard `NavHost` is single-pane; custom `SupportingPane`/`Navigator` plumbing is possible | first-class `SceneStrategy` reading several entries |
-| Process-death persistence | controller-managed | `rememberNavBackStack` + `@Serializable` keys |
-| Who owns invariants | controller/graph validate destinations; callers still guard root pops and duplicates | your app's state model directly |
+#### Nav 2 String Routes vs. Nav 2.8+ Type-Safe Routes vs. Nav 3 Decision & Migration Table
+
+| Dimension | Nav 2 String Routes 🔴 (Legacy) | Nav 2.8+ Type-Safe Routes 🔵 (Bridge / Fragment+Compose) | Navigation 3 🟢 (New Compose Standard) |
+|---|---|---|---|
+| **Artifact & status** | `androidx.navigation:navigation-compose` (< 2.8) — avoid in new code | `androidx.navigation:navigation-compose` (2.8+) + `kotlinx-serialization` | `androidx.navigation3:navigation3-runtime` & `-ui` + `androidx.lifecycle:lifecycle-viewmodel-navigation3` (1.0+ stable) |
+| **Who owns the back stack?** | `NavController` (opaque internal `ArrayDeque<NavBackStackEntry>`) | `NavController` (same opaque `ArrayDeque` engine underneath) | **Your app** (`SnapshotStateList<NavKey>` / `NavBackStack`) |
+| **Route & argument contract** | Interpolated template strings (`"product/$id"`); breaks on `/` or `?` unless manually URI-encoded | `@Serializable` `data object` / `data class` compiled to serializer descriptors | `@Serializable` types implementing `NavKey` (plain Kotlin objects in memory) |
+| **Reading arguments in UI & `ViewModel`** | `entry.arguments?.getString("id")` / `savedStateHandle["id"]` (untyped string keys) | `backStackEntry.toRoute<ProductRoute>()` and `savedStateHandle.toRoute<ProductRoute>()` | Direct property access on `key` (`route.productId`); pass key or `AssistedInject` to `ViewModel` |
+| **Renderer & adaptive multi-pane** | Single-pane `NavHost` | Single-pane `NavHost` (multi-pane requires separate `SupportingPaneScaffold` state) | **`NavDisplay` + `SceneStrategy`** natively renders 1 or N back-stack entries side by side |
+| **Per-entry `ViewModel` scoping** | Automatic (`NavBackStackEntry` is `ViewModelStoreOwner`) | Automatic (`NavBackStackEntry` is `ViewModelStoreOwner`) | Explicit opt-in via `rememberViewModelStoreNavEntryDecorator()` |
+| **Process-death restoration** | Controller saves route strings + argument `Bundle`s automatically | Controller encodes `@Serializable` args into entry `Bundle`s automatically | `rememberNavBackStack` serializes `@Serializable NavKey` list via `rememberSerializable` |
+| **Unit-testing navigation** | Requires Android runtime / `TestNavHostController` + Robolectric or device | Requires `TestNavHostController` + Robolectric or device | Pure JVM `kotlin.test` assertions on `List<NavKey>` — zero Android dependencies |
+| **Recommended migration step** | Convert string templates to `@Serializable` classes first (1-to-1 mechanical refactor) | Keep for Fragment/mixed hosts; add `: NavKey` to route classes to prep for Nav 3 | Adopt directly for greenfield Compose apps and adaptive list-detail flows |
+
+#### Step-by-Step Dry Run: Process Death & Back-Stack Restoration (Nav 2.8+ vs. Nav 3)
+
+Trace what happens when a user opens `CatalogRoute` → taps a product (`ProductRoute("SKU-42", "WELCOME10")`) → types `"blue"` into a size filter backed by `SavedStateHandle` → backgrounds the app → the OS kills the process (`SIGKILL`) → the user returns from Recents:
+
+| Step | User / OS Event | Nav 2.8+ (`NavHost` + `NavController`) | Nav 3 (`NavDisplay` + `rememberNavBackStack`) | Failure Mode if Misconfigured |
+|---:|---|---|---|---|
+| **1** | Cold launch to start destination | `NavController` pushes `NavBackStackEntry(uuid = e1, route = CatalogRoute)` (`RESUMED`). | `rememberNavBackStack(CatalogRoute)` creates `[CatalogRoute]`; decorators attach saveable + VM scopes for `contentKey = "CatalogRoute"`. | Passing an empty list to `NavDisplay` throws `IllegalArgumentException`. |
+| **2** | User taps product `SKU-42` | `navigate(ProductRoute("SKU-42", "WELCOME10"))` serializes fields into `e2.arguments` `Bundle`; `e1` drops to `CREATED`, `e2` reaches `RESUMED`. | `backStack.add(ProductRoute("SKU-42", "WELCOME10"))` mutates snapshot list; `NavDisplay` recomposes and scopes `ProductViewModel` to `e2`'s `contentKey`. | Omitting `rememberViewModelStoreNavEntryDecorator()` in Nav 3 silently scopes `ProductViewModel` to the **Activity**. |
+| **3** | User enters `"blue"` in filter & presses Home | `onSaveInstanceState()` asks `NavController.saveState()` to write `[e1, e2]` UUIDs + argument `Bundle`s + per-entry `SavedStateHandle` (`"filter" = "blue"`) into Activity state parcel. | `rememberNavBackStack` serializes `[CatalogRoute, ProductRoute("SKU-42", "WELCOME10")]` via `kotlinx.serialization`; `SaveableStateHolder` + VM `SavedStateHandle` flush `"filter" = "blue"` into the `SavedStateRegistry` parcel. | Storing a 1 MB product JSON instead of `"SKU-42"` exceeds the ~1 MB Binder buffer → `TransactionTooLargeException`. |
+| **4** | OS reclaims cached process (`adb shell am kill`) | Entire process, `NavControllerViewModel`, and in-memory `ProductViewModel` are wiped (`SIGKILL`, no `onCleared()`). `ActivityTaskManagerService` retains the serialized `Bundle` in `system_server`. | Entire process, snapshot list, and `ViewModelStore` are wiped (`SIGKILL`). `system_server` retains the serialized `SavedStateRegistry` `Bundle`. | Using `remember { mutableStateListOf(CatalogRoute) }` instead of `rememberNavBackStack` loses the entire stack here. |
+| **5** | User taps app card in Recents | New process forks; `rememberNavController()` restores `[e1, e2]` with original UUIDs; `savedStateHandle.toRoute<ProductRoute>()` reconstructs `ProductRoute("SKU-42", "WELCOME10")` and `"filter" == "blue"`. | New process forks; `rememberNavBackStack` deserializes both `NavKey`s; `NavDisplay` renders `ProductRoute("SKU-42", "WELCOME10")` on top and restores `"filter" == "blue"` from `SavedStateHandle`. | A `NavKey` missing `@Serializable` crashes at save/restore time when `kotlinx.serialization` looks up its serializer. |
+| **6** | User swipes Back (`onBack`) | `navController.popBackStack()` destroys `e2`, clears `e2`'s `ViewModelStore`, and promotes `CatalogRoute` (`e1`) back to `RESUMED`. | `backStack.removeLastOrNull()` pops `ProductRoute`; once exit transition finishes, `NavDisplay` disposes `ProductRoute`'s composition and clears its `ViewModelStore`. | Popping without `if (backStack.size > 1)` in Nav 3 empties the list and crashes `NavDisplay`. |
 
 **Bottom navigation with per-tab back stacks** — the option block that makes Nav2 behave:
 

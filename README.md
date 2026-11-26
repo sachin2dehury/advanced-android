@@ -13,7 +13,7 @@ why every API is shaped the way it is, and what breaks at scale**—starting eve
 > 🔍 how to observe it with a tool · 📚 official references.
 
 > **New here? Start with [00 · Introduction](00-introduction.md)** — it gives you the Plain-English Jargon Translator and the one
-> mental model ("the five forces") that makes the other 26 chapters derivable rather than
+> mental model ("the five forces") that makes the other 30 chapters derivable rather than
 > memorisable.
 
 ---
@@ -23,21 +23,24 @@ why every API is shaped the way it is, and what breaks at scale**—starting eve
 | Who you are / What you want right now | Start here | Recommended follow-up track |
 |---|---|---|
 | 🌱 **New to Android internals** (*"Explain how Android works without drowning me in jargon"*) | [00 · Introduction & Jargon Translator](00-introduction.md#beginner-quick-start--plain-english-jargon-translator) | `00 → 01 → 03 → 04 → 06 → 07 → 09 → 11 → 12` (read each chapter's **🌱 Beginner Mental Model** first) |
-| 🛠️ **Building a new production app from scratch** (*"Give me the right defaults & architecture"*) | [25 · Best Practices & Design Process](25-best-practices-and-design-process.md) | `25 → 09 → 10 → 11 → 12 → 05 → 17` |
+| 🛠️ **Building a new production app from scratch** (*"Give me the right defaults & architecture"*) | [25 · Best Practices & Design Process](25-best-practices-and-design-process.md) | `25 → 09 → 10 → 11 → 12 → 05 → 17 → 27` |
+| 🚀 **Automating CI/CD, GitHub Actions, Jenkins & releases** (*"Set up fast PR gates & safe Play rollouts"*) | [27 · CI/CD, GitHub Actions, Jenkins & Release Automation](27-cicd-github-actions-jenkins-release.md) | `27 → 16 → 17 → 15 → 24` |
+| 🎬 **Building video/audio, CameraX, shaders, BLE or NDK apps** (*"Master ExoPlayer, MediaPlayer, GPU & native 16 KB pages"*) | [28 · Media Playback, ExoPlayer (Media3) & MediaPlayer](28-media-exoplayer-mediaplayer-pipeline.md) | `28 → 30 → 29 → 14 → 13` |
 | ⚡ **Debugging jank, slow startup, or ANRs** (*"My app stutters or crashes in Play Vitals"*) | [14 · Performance, Memory & Leaks](14-performance-and-memory.md) | `14 → 15 → 04 → 05 → 13 → 16` |
-| 🎤 **Preparing for Senior / Staff interviews** (*"I need crisp mental models, trade-offs & dry runs"*) | [26 · Cheatsheet & Interview Bank](26-cheatsheet-and-interview.md) | `00 → 01 → 03 → 04 → 07 → 09 → 14 → 19 → 26` |
+| 🎤 **Preparing for Senior / Staff interviews** (*"I need crisp mental models, trade-offs & dry runs"*) | [26 · Cheatsheet & Interview Bank](26-cheatsheet-and-interview.md) | `00 → 01 → 03 → 04 → 07 → 09 → 14 → 19 → 27 → 28 → 26` |
 
 ---
 
-## 🗺️ How the 27 Chapters Fit Together
+## 🗺️ How the 31 Chapters Fit Together
 
 ```mermaid
 flowchart TD
     F["1. Foundations & Kotlin<br/>00 Intro · 01 Kotlin · 02 Stdlib · 03 Coroutines & Flow"] --> UI["2. UI & Lifecycle<br/>04 Compose Runtime · 05 Compose UI · 06 Components · 07 Lifecycle/Nav · 08 Views"]
     UI --> ARCH["3. Architecture & Data<br/>09 Modularization · 10 DI/Hilt · 11 Room/DataStore · 12 Network/Images"]
-    ARCH --> RT["4. Runtime Quality & OS Internals<br/>13 Background/Looper · 14 Perf/Memory · 15 ANR/Crashes · 19 OS/Binder/ART"]
-    RT --> ENG["5. Build, Testing, Security & Ecosystem<br/>16 Gradle/R8 · 17 Testing · 18 Security · 20 Firebase · 21 Libraries · 22 KMP · 23 Auth · 24 Publishing"]
-    ENG --> MASTERY["6. Synthesis & Interview Mastery<br/>25 Design Process & Checklists · 26 Cheatsheet & Interview Bank"]
+    ARCH --> RT["4. Runtime, OS & Native<br/>13 Background/Looper · 14 Perf/Memory · 15 ANR/Crashes · 19 OS/Binder/ART · 29 NDK/JNI/16KB"]
+    RT --> MEDIA["5. Media, Graphics & Hardware<br/>28 Media3/ExoPlayer/MediaPlayer · 30 AGSL Shaders/CameraX/BLE/NFC · 22 KMP/Glance/AI"]
+    MEDIA --> ENG["6. Build, CI/CD, Testing & Security<br/>16 Gradle/R8 · 27 CI/CD/Actions/Jenkins · 17 Testing · 18 Security · 20 Firebase · 21 Libraries · 23 Auth · 24 Publishing"]
+    ENG --> MASTERY["7. Synthesis & Interview Mastery<br/>25 Design Process & Checklists · 26 Cheatsheet & Interview Bank"]
 ```
 
 ---
@@ -56,7 +59,7 @@ Verified **August 2026**. See [00 · Introduction](00-introduction.md#version-ba
 
 ---
 
-## 📚 The 27 chapters
+## 📚 The 31 chapters
 
 ### Foundations
 | # | Chapter | What's inside |
@@ -99,6 +102,7 @@ Verified **August 2026**. See [00 · Introduction](00-introduction.md#version-ba
 | # | Chapter | What's inside |
 |---|---------|---------------|
 | 16 | [Gradle, Build, R8 & App Delivery](16-gradle-build-r8-delivery.md) | The 3 phases · task inputs/outputs · **build cache, configuration cache & every other cache** · **writing Gradle plugins & convention plugins** · version catalogs · **KAPT vs KSP** · variants · **R8 & keep rules** · AAB & splits · lint/ktlint/detekt · CI |
+| 27 | [CI/CD, GitHub Actions, Jenkins & Release Automation](27-cicd-github-actions-jenkins-release.md) | Ephemeral vs stateful runners & OOM math · read-only PR vs read-write `main` remote cache · **GitHub Actions (`setup-gradle`, Merge Queues, keyless OIDC, sharded GMD)** · **Enterprise Jenkins (`Jenkinsfile`, secret hygiene, Shared Libraries)** · **Fastlane vs Gradle Play Publisher** · Play App Signing · **Play Vitals auto-halt** |
 | 17 | [Testing Strategy](17-testing.md) | Fakes over mocks · coroutine/Flow testing & Turbine · **Robolectric shadows** · Espresso's idling model · Compose semantics testing · Hilt tests · MockWebServer · Room migration tests · **screenshot testing** · Maestro · managed devices |
 | 24 | [Library & API Design, AAR & Maven Publishing](24-library-design-and-publishing.md) | Binary vs source compatibility · `explicitApi` · **`binary-compatibility-validator`** · **AAR anatomy & consumer ProGuard rules** · **`maven-publish`, POM, signing, Sonatype Central Portal** · KMP publishing · shipping lint rules |
 | 25 | [Best Practices & Design Process](25-best-practices-and-design-process.md) | The master checklist · **designing an app / a feature / a library** · design-doc & ADR templates · Android-specific code-review checklist · quality gates · staged rollout · team conventions |
@@ -110,9 +114,12 @@ Verified **August 2026**. See [00 · Introduction](00-introduction.md#version-ba
 | 23 | [Authentication & Identity](23-authentication-and-identity.md) | OAuth2 + **PKCE** · **Credential Manager** · **passkeys/WebAuthn** · Sign in with Google · **BiometricPrompt + `CryptoObject`** · token storage · **the concurrent-401 refresh stampede** · logout & revocation |
 | 20 | [Firebase & Google Play Services](20-firebase-and-play-services.md) | GMS as the fragmentation answer · BOM & init cost · Analytics/GA4 · Crashlytics · Performance · **Remote Config** · **FCM notification vs data messages** · Firestore rules · **Play Billing & server verification** · In-App Review/Updates |
 
-### Breadth
+### Media, native, graphics & breadth
 | # | Chapter | What's inside |
 |---|---------|---------------|
+| 28 | [Media Playback, ExoPlayer (Media3) & MediaPlayer](28-media-exoplayer-mediaplayer-pipeline.md) | **`MediaPlayer` state-machine hazards vs `SoundPool` vs Jetpack `Media3` (`ExoPlayer`)** · Main-Looper invariant & `PlaybackThread` · **`LoadControl` watermarks & Reels/TikTok `SimpleCache` preloading** · **`SurfaceView` vs `TextureView` & Compose `PlayerSurface`** · **`MediaSessionService` & `AudioFocus`** · HLS/DASH ABR · **Widevine `L1`/`L3` DRM** · Media3 `Transformer` |
+| 29 | [NDK, JNI, Native C++ & 16 KB Memory Pages](29-ndk-jni-native-and-16kb-pages.md) | JNI cost model & zero-copy `DirectByteBuffer` · **`JavaVM*` vs thread-local `JNIEnv*`** · the 5 JNI traps (512-ref overflow, `FindClass`, pending exceptions, R8 `@Keep`) · **mandatory 16 KB ELF & zipalign migration (`targetSdk 36+`)** · CMake, Prefab, ABI splits & Rust (`jni-rs`/`UniFFI`) · **symbolizing `SIGSEGV` tombstones, HWASan & GWP-ASan** |
+| 30 | [Custom Graphics, AGSL Shaders, CameraX & Device Hardware (BLE · NFC)](30-graphics-shaders-camera-and-connectivity.md) | **`RenderNode` display lists, `graphicsLayer` & `drawWithCache`** · **AGSL `RuntimeShader` at 120 Hz** · **CameraX `ImageProxy` ring-buffer starvation & `YUV_420_888` strides** · **BLE GATT single-in-flight queue, `CompanionDeviceManager` & `status = 133`** · **NFC `NDEF` & `HostApduService` (HCE)** · sensor FIFO batching |
 | 21 | [The Library Ecosystem](21-library-ecosystem.md) | **How to evaluate a library** · category decision tables · **CameraX** · **Media3/ExoPlayer** · Apollo GraphQL · Accompanist's graduation · RxJava migration · Arrow · supply-chain hygiene · starter stacks |
 | 22 | [KMP, Form Factors & On-Device AI](22-kmp-and-beyond.md) | **Kotlin Multiplatform** & `expect`/`actual` · Compose Multiplatform · large screens & foldables · Wear/TV/Auto/XR · **Glance widgets & the RemoteViews process boundary** · Gemini Nano · ML Kit · LiteRT |
 | 26 | [Cheatsheet & Interview Bank](26-cheatsheet-and-interview.md) | One-line summaries · decision tables · commonly-confused pairs · a graded question bank with model answers |
@@ -123,17 +130,19 @@ Verified **August 2026**. See [00 · Introduction](00-introduction.md#version-ba
 
 | Your goal | Path |
 |---|---|
-| **Interview prep (senior/staff)** | 00 → 01 → 03 → 04 → 07 → 09 → 14 → 19 → 26 |
-| **Make an existing app faster** | 14 → 05 → 04 → 16 → 13 |
+| **Interview prep (senior/staff)** | 00 → 01 → 03 → 04 → 07 → 09 → 14 → 19 → 27 → 28 → 26 |
+| **Make an existing app faster** | 14 → 05 → 04 → 16 → 13 → 29 |
 | **Modernise a legacy View/RxJava app** | 08 → 03 → 04 → 09 → 07 → 16 |
-| **Build a new app correctly** | 25 → 09 → 10 → 11 → 12 → 05 → 17 |
-| **Understand the OS itself** | 19 → 06 → 13 → 14 → 18 |
+| **Build a new app correctly** | 25 → 09 → 10 → 11 → 12 → 05 → 17 → 27 |
+| **Understand the OS & native layer** | 19 → 29 → 06 → 13 → 14 → 18 |
+| **Automate CI/CD, GitHub Actions, Jenkins & Play releases** | 27 → 16 → 17 → 15 → 20 → 24 |
+| **Build video/audio streaming & media pipelines** | 28 → 13 → 14 → 12 → 30 |
+| **Build CameraX, custom shaders, BLE or NFC features** | 30 → 29 → 14 → 18 |
 | **Choose libraries** | 21 → then the matching deep-dive chapter |
 | **Pure Kotlin mastery** | 01 → 02 → 03 |
-| **Ship & operate (release engineering)** | 16 → 15 → 20 → 18 → 23 |
-| **Publish a library / SDK** | 24 → 09 → 16 → 17 |
+| **Publish a library / SDK** | 24 → 09 → 16 → 17 → 27 |
 | **Design a feature or app from scratch** | 25 → 09 → 06 → 07 → 17 |
-| **Harden security & auth** | 18 → 23 → 16 → 19 |
+| **Harden security & auth** | 18 → 23 → 16 → 19 → 27 |
 
 ---
 
@@ -219,13 +228,19 @@ Jump straight to what you're looking for.
 [SharedPreferences](11-data-and-persistence.md) ·
 [kotlinx.serialization](12-networking-serialization-images.md)
 
-### Quality & tooling
+### Quality, CI/CD & tooling
 [ANRs](15-crash-anr-and-observability.md) ·
 [Baseline Profiles](14-performance-and-memory.md) ·
 [Benchmarking](14-performance-and-memory.md) ·
 [Build cache & configuration cache](16-gradle-build-r8-delivery.md) ·
+[CI/CD pipelines](27-cicd-github-actions-jenkins-release.md) ·
 [Crashlytics](15-crash-anr-and-observability.md) ·
+[Fastlane & Gradle Play Publisher](27-cicd-github-actions-jenkins-release.md) ·
+[GitHub Actions & Merge Queues](27-cicd-github-actions-jenkins-release.md) ·
+[Gradle Managed Devices (GMD)](27-cicd-github-actions-jenkins-release.md) ·
 [Gradle plugins](16-gradle-build-r8-delivery.md) ·
+[HWASan & GWP-ASan](29-ndk-jni-native-and-16kb-pages.md) ·
+[Jenkins (`Jenkinsfile` & Shared Libraries)](27-cicd-github-actions-jenkins-release.md) ·
 [KAPT vs KSP](16-gradle-build-r8-delivery.md) ·
 [LeakCanary](14-performance-and-memory.md) ·
 [Lint / ktlint / detekt](16-gradle-build-r8-delivery.md) ·
@@ -233,14 +248,32 @@ Jump straight to what you're looking for.
 [Perfetto & tracing](14-performance-and-memory.md) ·
 [ProGuard / R8](16-gradle-build-r8-delivery.md) ·
 [Screenshot testing](17-testing.md) ·
+[Staged rollouts & Vitals halt](27-cicd-github-actions-jenkins-release.md) ·
 [StrictMode](15-crash-anr-and-observability.md) ·
 [Timber](15-crash-anr-and-observability.md) ·
 [Version catalogs](16-gradle-build-r8-delivery.md)
 
+### Media, native, graphics & hardware
+[16 KB memory pages](29-ndk-jni-native-and-16kb-pages.md) ·
+[AGSL & `RuntimeShader`](30-graphics-shaders-camera-and-connectivity.md) ·
+[AudioFocus](28-media-exoplayer-mediaplayer-pipeline.md) ·
+[BLE & GATT queue](30-graphics-shaders-camera-and-connectivity.md) ·
+[CameraX & `ImageProxy`](30-graphics-shaders-camera-and-connectivity.md) ·
+[ExoPlayer / Jetpack Media3](28-media-exoplayer-mediaplayer-pipeline.md) ·
+[HLS / DASH adaptive streaming](28-media-exoplayer-mediaplayer-pipeline.md) ·
+[Media3 `Transformer`](28-media-exoplayer-mediaplayer-pipeline.md) ·
+[`MediaPlayer` & `SoundPool`](28-media-exoplayer-mediaplayer-pipeline.md) ·
+[`MediaSessionService` & `MediaController`](28-media-exoplayer-mediaplayer-pipeline.md) ·
+[NDK, JNI & CMake](29-ndk-jni-native-and-16kb-pages.md) ·
+[NFC (`NDEF` & Host Card Emulation)](30-graphics-shaders-camera-and-connectivity.md) ·
+[`RenderNode` & `graphicsLayer`](30-graphics-shaders-camera-and-connectivity.md) ·
+[`SurfaceView` vs `TextureView`](28-media-exoplayer-mediaplayer-pipeline.md) ·
+[Tombstones & `SIGSEGV`](29-ndk-jni-native-and-16kb-pages.md) ·
+[Widevine DRM (`L1` / `L3`)](28-media-exoplayer-mediaplayer-pipeline.md)
+
 ### Security, identity & delivery
 [App Bundles & splits](16-gradle-build-r8-delivery.md) ·
 [Biometrics](23-authentication-and-identity.md) ·
-[CameraX](21-library-ecosystem.md) ·
 [Credential Manager](23-authentication-and-identity.md) ·
 [FCM](20-firebase-and-play-services.md) ·
 [Keystore](18-security-and-privacy.md) ·
@@ -249,6 +282,7 @@ Jump straight to what you're looking for.
 [OAuth2 & PKCE](23-authentication-and-identity.md) ·
 [Passkeys](23-authentication-and-identity.md) ·
 [Permissions](18-security-and-privacy.md) ·
+[Play App Signing & upload keys](27-cicd-github-actions-jenkins-release.md) ·
 [Play Billing](20-firebase-and-play-services.md) ·
 [Play Integrity](18-security-and-privacy.md) ·
 [Remote Config](20-firebase-and-play-services.md)

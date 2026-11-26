@@ -128,7 +128,7 @@ not the OS**, and gate behavior on `targetSdk`.
 
 ## How a single user tap flows through the stack
 
-To see how all 26 chapters connect in practice, trace what actually happens when a user taps **"Place Order"**, rotates their phone mid-request, and backgrounds the app:
+To see how all 31 chapters connect in practice, trace what actually happens when a user taps **"Place Order"**, rotates their phone mid-request, and backgrounds the app:
 
 | Step | Event / Action | Thread & Component | What Happens Under the Hood | Chapters Involved |
 |---:|---|---|---|---|
@@ -166,7 +166,7 @@ Verified as of **August 2026**. Anything version-sensitive is tagged inline.
 |---|---|---|---|
 | **Edge-to-edge is mandatory** | targetSdk 36 | Opt-out flag ignored; content draws under system bars | Consume `WindowInsets` properly everywhere |
 | **Predictive back** | targetSdk 36 | `onBackPressed()` / `KEYCODE_BACK` no longer called | `OnBackInvokedCallback` / `BackHandler` |
-| **16 KB memory pages** | Play uploads targeting 36+ | Native `.so` built for 4 KB pages fails to load | Rebuild NDK code & audit transitive native deps |
+| **16 KB memory pages** | Play uploads targeting 36+ | Native `.so` built for 4 KB pages fails to load | Rebuild NDK code & audit transitive native deps ([Ch 29](29-ndk-jni-native-and-16kb-pages.md)) |
 | **Orientation/resize locks ignored** | API 36, `sw >= 600dp` | `screenOrientation="portrait"` no longer honored on tablets/foldables | Adaptive layouts + window size classes |
 | **`static final` immutable via reflection/JNI** | API 37 | Libraries that hack finals crash | Update/remove those libraries |
 
@@ -230,24 +230,25 @@ You do not have to read this linearly. Pick your goal:
 
 | Goal | Path |
 |---|---|
-| **Interview prep (senior/staff)** | 00 → 01 → 03 → 04 → 07 → 09 → 14 → 19 → 26 |
-| **Make an existing app faster** | 14 → 05 → 04 → 16 → 13 |
+| **Interview prep (senior/staff)** | 00 → 01 → 03 → 04 → 07 → 09 → 14 → 19 → 27 → 28 → 26 |
+| **Make an existing app faster** | 14 → 05 → 04 → 16 → 13 → 29 |
 | **Modernise a legacy View/RxJava app** | 08 → 03 → 04 → 09 → 07 → 16 |
-| **Build a new app correctly** | 25 → 09 → 10 → 11 → 12 → 05 → 17 |
-| **Understand the OS itself** | 19 → 06 → 13 → 14 → 18 |
+| **Build a new app correctly** | 25 → 09 → 10 → 11 → 12 → 05 → 17 → 27 |
+| **Understand the OS & native layer** | 19 → 29 → 06 → 13 → 14 → 18 |
+| **Automate CI/CD, GitHub Actions, Jenkins & releases** | 27 → 16 → 17 → 15 → 20 → 24 |
+| **Build video/audio, CameraX, shaders & BLE features** | 28 → 30 → 29 → 13 → 14 |
 | **Choose libraries** | 21 → then the matching deep-dive chapter |
 | **Pure Kotlin mastery** | 01 → 02 → 03 |
-| **Ship & operate (release engineering)** | 16 → 15 → 20 → 18 → 23 |
-| **Publish a library / SDK** | 24 → 09 → 16 → 17 |
+| **Publish a library / SDK** | 24 → 09 → 16 → 17 → 27 |
 | **Design a feature or app from scratch** | 25 → 09 → 06 → 07 → 17 |
-| **Harden security & auth** | 18 → 23 → 16 → 19 |
+| **Harden security & auth** | 18 → 23 → 16 → 19 → 27 |
 
 ---
 
 ## How to verify anything in this guide
 
 Advanced knowledge is knowledge you can **check**. Every claim here is observable with a
-tool — learn these seven and you can audit any Android statement, including mine.
+tool — learn these eight and you can audit any Android statement, including mine.
 
 | Question | Tool |
 |---|---|
@@ -256,6 +257,7 @@ tool — learn these seven and you can audit any Android statement, including mi
 | "What's holding this object?" | **Android Studio Memory Profiler** heap dump → *Leaks* tab; **LeakCanary** |
 | "What does Kotlin compile to?" | Android Studio → *Tools ▸ Kotlin ▸ Show Kotlin Bytecode ▸ Decompile* |
 | "What's in my APK/AAB?" | **APK Analyzer**; `./gradlew :app:analyzeReleaseR8Config` (AGP 9.3+) |
+| "Are my `.so` libraries 16 KB page-aligned?" | `llvm-objdump -p libfoo.so` (`LOAD ... align 2**14`); **APK Analyzer** alignment column |
 | "Which dependency dragged that in?" | `./gradlew :app:dependencies --configuration releaseRuntimeClasspath` |
 | "Is my startup actually fast?" | **Macrobenchmark** `StartupTimingMetric` + Baseline Profiles |
 

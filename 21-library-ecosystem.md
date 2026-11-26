@@ -439,6 +439,8 @@ class AndroidFeatureConventionPlugin : Plugin<Project> {
 
 ✅ **CameraX** is the AndroidX camera layer that replaces Camera2's device-specific state machine with lifecycle-bound **use cases** — `Preview`, `ImageCapture`, `ImageAnalysis`, `VideoCapture` — on top of a compatibility layer Google validates against a physical device lab.
 
+> 🎨 **Full hardware & graphics pipeline deep dive:** This section evaluates CameraX from an ecosystem and API-selection lens. For the complete end-to-end engineering deep dive — covering CameraX `PreviewView` (`PERFORMANCE` vs `COMPATIBLE`) and Compose `CameraXViewfinder`, live GPU **AGSL `RuntimeShader` / `RenderEffect`** overlays, custom `Canvas` graphics, plus **Bluetooth Low Energy (BLE GATT)** and **NFC** hardware state machines — see [30 · Custom Graphics, AGSL Shaders, CameraX & Device Hardware (BLE · NFC)](30-graphics-shaders-camera-and-connectivity.md).
+
 ### 2 · The problem it solves
 
 Camera1 (`android.hardware.Camera`) was deprecated in API 21 and replaced by Camera2, which is a genuinely powerful but genuinely brutal API: you open a `CameraDevice`, negotiate a `CameraCaptureSession` over a set of output `Surface`s, submit `CaptureRequest`s, and read results from `CaptureResult`. Nothing about that is wrong — it maps closely to the HAL — but it puts the entire burden of device variation on the app.
@@ -667,6 +669,7 @@ class ScannerScreenController(
 - CameraX configuration — <https://developer.android.com/media/camera/camerax/configuration>
 - Camera extensions — <https://developer.android.com/media/camera/camera-extensions> · <https://developer.android.com/media/camera/camerax/extensions-api>
 - `ImageProxy` · `ImageAnalysis` reference — <https://developer.android.com/reference/androidx/camera/core/ImageProxy> · <https://developer.android.com/reference/androidx/camera/core/ImageAnalysis>
+- Cross-chapter: [30 · Custom Graphics, AGSL Shaders, CameraX & Device Hardware (BLE · NFC)](30-graphics-shaders-camera-and-connectivity.md) for CameraX viewfinder internals, AGSL shaders, custom `Canvas`, BLE, and NFC.
 
 ---
 
@@ -675,6 +678,8 @@ class ScannerScreenController(
 ### 1 · In one line
 
 ✅ **Media3** is the Jetpack home of **ExoPlayer**, `MediaSession`, the player UI and Transformer — an app-shipped media stack that gives you adaptive streaming, DRM, offline downloads, background playback and per-event analytics that the platform `MediaPlayer` never could.
+
+> 🎬 **Full media playback & streaming architecture deep dive:** This section frames Media3 within the library ecosystem. For the complete end-to-end playback chapter — covering `MediaPlayer` vs `ExoPlayer` internals, `LoadControl` buffer watermarks, **Reels/TikTok vertical-feed `SimpleCache` preloading & player pooling**, `SurfaceView` vs `TextureView` compositor planes, `MediaSessionService`, `AudioFocus` state transitions, and **Widevine L1/L3 DRM** — go to [28 · Media Playback, ExoPlayer (Media3) & MediaPlayer](28-media-exoplayer-mediaplayer-pipeline.md).
 
 ### 2 · The problem it solves
 
@@ -911,6 +916,7 @@ class PlayerConnection(private val context: Context) {
 - Customization (`LoadControl`, `TrackSelector`, `DataSource`) — <https://developer.android.com/media/media3/exoplayer/customization> · <https://developer.android.com/media/media3/exoplayer/track-selection>
 - `DefaultLoadControl` · `MediaSessionService` reference — <https://developer.android.com/reference/androidx/media3/exoplayer/DefaultLoadControl> · <https://developer.android.com/reference/androidx/media3/session/MediaSessionService>
 - `PlayerView` — <https://developer.android.com/media/media3/ui/playerview>
+- Cross-chapter: [28 · Media Playback, ExoPlayer (Media3) & MediaPlayer](28-media-exoplayer-mediaplayer-pipeline.md) for `MediaPlayer` vs `ExoPlayer`, `LoadControl` tuning, Reels/TikTok `SimpleCache` preloading, `SurfaceView` vs `TextureView`, `MediaSessionService`, `AudioFocus`, and Widevine DRM.
 
 ---
 

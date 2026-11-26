@@ -984,6 +984,8 @@ Key rendering mechanics that dominate frame time after composition and layout fi
   `rememberTextMeasurer()` returns a `TextMeasurer` with an internal LRU cache — without it you re-shape
   every frame.
 
+> 🎨 **Going beyond standard modifiers — Custom `Canvas`, AGSL Shaders & Hardware Surfaces:** When UI effects require custom geometry, `BlendMode` offscreen compositing, per-pixel GPU math (**AGSL `RuntimeShader` & `RenderEffect`**), or live hardware surfaces (**CameraX** viewfinders, **BLE**, **NFC**), jump to [30 · Custom Graphics, AGSL Shaders, CameraX & Device Hardware (BLE · NFC)](30-graphics-shaders-camera-and-connectivity.md).
+
 > 💡 **Why release + R8 + Baseline Profiles is mandatory before judging any of this:** Compose is a
 > library of many small methods on the hot path. In a debug build, none of it is AOT-compiled for your
 > call graph; ART interprets, then JITs after enough invocations. R8 additionally inlines, removes dead
@@ -1128,7 +1130,8 @@ Macrobenchmark, `FrameTimingMetric` reports `frameDurationCpuMs` percentiles aga
 - Cross-chapter: [14 · Performance & Memory](14-performance-and-memory.md) for Perfetto and HWUI in
   depth; [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md) for why R8 changes the
   numbers; [12 · Networking, Serialization & Images](12-networking-serialization-images.md) for
-  image decode cost in lists.
+  image decode cost in lists; [30 · Custom Graphics, AGSL Shaders, CameraX & Device Hardware (BLE · NFC)](30-graphics-shaders-camera-and-connectivity.md)
+  for custom `Canvas` pipelines, AGSL `RuntimeShader`s, and hardware viewfinders.
 
 ---
 ## Baseline & Startup Profiles for Compose

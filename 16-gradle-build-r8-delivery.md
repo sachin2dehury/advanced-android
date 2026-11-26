@@ -2592,6 +2592,8 @@ app.aab
 
 The device installs base + selected splits as one package; `PackageManager` treats them as a single app with one `applicationId`.
 
+> 🔗 **Deep dive — Native `.so` packaging & 16 KB page alignment:** ABI splits deliver only the device's `lib/<abi>/*.so` slice (`arm64-v8a`, `armeabi-v7a`, `x86_64`), and AGP leaves uncompressed `.so` files page-aligned inside the split APK so the dynamic linker can `mmap()` them directly from disk without extracting a duplicate copy. On 64-bit devices booted with a 16 KB kernel (Android 15+ capable, and required by Google Play for submissions targeting API 35+), every 64-bit native ELF `LOAD` segment and uncompressed ZIP entry must be **16 KB aligned** (`-Wl,-z,max-page-size=16384`). See [29 · NDK, JNI, Native C++ & 16 KB Memory Pages](29-ndk-jni-native-and-16kb-pages.md) for CMake/AGP configuration, `llvm-objdump` verification, and prebuilt third-party `.so` audits.
+
 **Play Feature Delivery** modes: `install-time` (delivered with the app, but separable), `conditional` (by country, SDK level or device feature), and `on-demand` (requested at runtime). On-demand requests go through `SplitInstallManager`, whose state machine is `PENDING → REQUIRES_USER_CONFIRMATION → DOWNLOADING → DOWNLOADED → INSTALLING → INSTALLED` (or `FAILED`/`CANCELED`). Before Android 10, newly installed splits are not visible to the running process without `SplitCompat.install(context)`; `SplitCompatApplication` does that for you.
 
 **Play Asset Delivery** is the same idea for large assets, with three modes — `install-time`, `fast-follow` (downloaded right after install, in the background) and `on-demand` — replacing OBB expansion files and side-loaded asset downloads.
@@ -2822,6 +2824,7 @@ bundletool build-apks --bundle=app-release.aab --output=universal.apks --mode=un
 - <https://developer.android.com/reference/com/google/android/play/core/splitinstall/SplitInstallManager>
 - <https://developer.android.com/reference/com/google/android/play/core/splitcompat/SplitCompat>
 - <https://developer.android.com/guide/topics/resources/app-languages>
+- Cross-chapter: [29 · NDK, JNI, Native C++ & 16 KB Memory Pages](29-ndk-jni-native-and-16kb-pages.md) for ABI splits, `.so` alignment, and Google Play's 16 KB page-size mandate.
 
 ---
 
@@ -3112,6 +3115,8 @@ class ArchitectureTest {
 
 **In one line for the interview:** CI for Android is a tiered pipeline — cheap, fast checks on every PR; expensive, exhaustive checks on `main`; signing and distribution only on release — and its single biggest performance lever is a correctly configured **remote build cache** plus a read-only Gradle cache on PR runners.
 
+> 🚀 **Full end-to-end pipeline guide:** This section covers how Gradle caches, task tiering, and sharding behave inside CI. For complete production **GitHub Actions YAML workflows**, **Declarative `Jenkinsfile` pipelines**, **KVM / Gradle Managed Device matrix sharding**, **Fastlane & Gradle Play Publisher** track automation, and **staged rollout circuit-breakers**, go to [27 · CI/CD, GitHub Actions, Jenkins & Release Automation](27-cicd-github-actions-jenkins-release.md).
+
 ### 1 · In one line
 Match the cost of each check to the frequency of the trigger, and make the remote cache do the work the runner would otherwise repeat.
 
@@ -3326,6 +3331,7 @@ android {
 - <https://developer.android.com/studio/test/gradle-managed-devices>
 - <https://firebase.google.com/docs/test-lab>
 - <https://github.com/android/nowinandroid>
+- Cross-chapter: [27 · CI/CD, GitHub Actions, Jenkins & Release Automation](27-cicd-github-actions-jenkins-release.md) for end-to-end GitHub Actions, Jenkins, Fastlane/GPP, and rollout automation.
 
 ---
 

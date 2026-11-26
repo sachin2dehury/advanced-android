@@ -19,7 +19,7 @@
 
 ## 🌱 Beginner Mental Model & 60-Second Intuition
 
-> 🌍 **Real-world analogy:** Think of this chapter as an airline pilot's **laminated cockpit quick-reference card**. You do not read the 1,000-page aircraft engineering manual (`Chapters 01–25`) while lining up for takeoff—you use the quick-reference card to verify your decision (`Decision tables`), double-check lookalike switches (`Commonly confused pairs`), and rehearse emergency procedures (`Interview bank` & `Trap list`).
+> 🌍 **Real-world analogy:** Think of this chapter as an airline pilot's **laminated cockpit quick-reference card**. You do not read the 1,000-page aircraft engineering manual (`Chapters 01–25` & `27–30`) while lining up for takeoff—you use the quick-reference card to verify your decision (`Decision tables`), double-check lookalike switches (`Commonly confused pairs`), and rehearse emergency procedures (`Interview bank` & `Trap list`).
 
 | Your Goal | How to Read This Page |
 |---|---|
@@ -119,8 +119,31 @@ Say this in an interview and you've framed every follow-up question in your favo
 | Lists | Compose lazy layouts | RecyclerView + ListAdapter | Epoxy 🔵, ListView 🔴 |
 | Logging | Timber | — | raw `Log` in libraries |
 | Leaks | LeakCanary (debug only) | — | — |
+| Video / streaming | Jetpack Media3 (`ExoPlayer`) | — | `VideoView` 🔴, raw `MediaPlayer` for streams 🔴 |
+| Short UI/game SFX (`< 20 ms`) | `SoundPool` | `Oboe` / `AAudio` (real-time DSP) | `ExoPlayer` per button tap 🔴 |
+| Camera | CameraX | Camera2 (custom ISP control) | `android.hardware.Camera` 🔴 |
 
-📚 [21 · Library Ecosystem](21-library-ecosystem.md)
+📚 [21 · Library Ecosystem](21-library-ecosystem.md) · [28 · Media Playback](28-media-exoplayer-mediaplayer-pipeline.md) · [30 · Graphics, CameraX & BLE](30-graphics-shaders-camera-and-connectivity.md)
+
+### Which media / video surface & API?
+| Need | Use | Why |
+|---|---|---|
+| Standard video, HDR10/Dolby Vision, or Widevine L1 DRM | **`SurfaceView`** (`PlayerSurface` default) 🟢 | Hardware Composer (`HWC`) overlay bypasses GPU copy, saves power, required for secure DRM path |
+| Legacy View transformations where `SurfaceView` Z-order clips | **`TextureView`** 🟠 | Copies every frame through GPU texture; higher battery cost and **breaks Widevine L1 DRM** |
+| Background audio/podcast + lock screen / Bluetooth / Auto | **`MediaSessionService` + `MediaController`** 🟢 | Decouples `ExoPlayer` in a `mediaPlayback` foreground service from disposable UI |
+| Video trim, resize, or HDR-to-SDR tone-map for upload | **Media3 `Transformer`** 🟢 | Uses hardware `MediaCodec` without bundling a 20+ MB GPL FFmpeg `.so` |
+
+📚 [28 · Media Playback, ExoPlayer & MediaPlayer](28-media-exoplayer-mediaplayer-pipeline.md)
+
+### Which CI/CD & release tool?
+| Need | Use | Why |
+|---|---|---|
+| Cloud-hosted repos wanting zero controller maintenance + Linux KVM | **GitHub Actions** (`gradle/actions/setup-gradle@v4`) 🟢 | Ephemeral VMs, native `/dev/kvm` for GMD emulators, OIDC keyless cloud auth, Merge Queues |
+| Air-gapped enterprise VPC, custom hardware racks, or dedicated bare-metal fleet | **Jenkins** (Declarative `Jenkinsfile` + Shared Libraries) 🟢 | Full infra control and zero per-minute SaaS billing at scale; requires strict agent/daemon hygiene |
+| Pure Gradle-native Play Store AAB + `mapping.txt` upload | **Gradle Play Publisher (GPP)** 🟢 | Variant-aware Gradle tasks, zero Ruby toolchain |
+| Cross-platform (Android + iOS) release lanes, changelogs & Slack/Jira orchestration | **Fastlane (`supply`)** 🟢 | Shared mobile release scripting across Android and iOS teams |
+
+📚 [27 · CI/CD, GitHub Actions, Jenkins & Release Automation](27-cicd-github-actions-jenkins-release.md)
 
 ---
 
@@ -158,6 +181,14 @@ Say this in an interview and you've framed every follow-up question in your favo
 | Fake vs Mock | A working lightweight implementation vs a recorded/verified stub — **prefer fakes** |
 | Cold vs hot flow | Producer starts per collector vs producer runs independently of collectors |
 | `Mutex` vs `synchronized` | `Mutex.withLock` **suspends**; `synchronized` **blocks a thread** (never use it around suspension) |
+| `MediaPlayer` vs `ExoPlayer` (Media3) | Rigid OS C++ state machine (fragmented, no ABR/custom caching) vs app-bundled modular player with HLS/DASH, `LoadControl`, `SimpleCache`, and unified `Player` interface |
+| `SurfaceView` vs `TextureView` | Direct Hardware Composer overlay (power-efficient, HDR & Widevine L1 DRM safe) vs GPU texture copy (higher battery, breaks L1 secure path) |
+| Upload key vs App Signing key | Key your CI signs the `.aab` with (resettable if lost) vs permanent key Google Play uses to sign device splits (register *this* SHA-256 for OAuth/Maps/Passkeys) |
+| GitHub Actions runner vs stateful Jenkins agent | Fresh disposable VM wiped per job vs long-lived workspace/daemon where zombie JVMs, stale locks, and dirty checkouts persist unless cleaned |
+| `JavaVM*` vs `JNIEnv*` | Process-global (safe to cache in `JNI_OnLoad`) vs strictly **thread-local** (never share across threads; call `AttachCurrentThread`) |
+| JNI Local Ref vs Global Ref | Freed automatically when the native method returns (caps around 512 in loops!) vs survives across calls and threads until `DeleteGlobalRef` |
+| BLE `disconnect()` vs `close()` | Ends the radio link vs releases the OS `BluetoothGatt` client slot (~32 system-wide limit; skipping `close()` causes `GATT_ERROR = 133`) |
+| Nav 2.8+ `@Serializable` routes vs Nav 3 | Type-safe Kotlin serialization wrappers over legacy `NavController` vs Compose-first `NavDisplay` where *you* own the `SnapshotStateList` back stack |
 
 ---
 
@@ -183,7 +214,11 @@ Say this in an interview and you've framed every follow-up question in your favo
 | **5 000 ms** | The canonical `SharingStarted.WhileSubscribed` timeout |
 | **48 dp** | Minimum touch target |
 | **-128..127** | `Integer` autobox cache range |
-| **16 KB** | Required native page size for Play uploads targeting API 36+ |
+| **16 KB** | Required native ELF & zipalign page size for Play uploads targeting API 36+ (`align 2**14`) |
+| **4–16** | Typical system-wide concurrent hardware `MediaCodec` decoder limit (why 1 `ExoPlayer` per feed row crashes) |
+| **16 / 512 / ∞** | JNI local refs: `16` guaranteed per frame by spec; `512` cap on API < 26; unlimited on API 26+ (pins/leaks until return or `DetachCurrentThread`) |
+| **23 B / 517 B** | Default vs maximum negotiated BLE ATT MTU (`20 B` payload default without `requestMtu`) |
+| **~32** | Approximate system-wide `BluetoothGatt` client registration cap before `status = 133` |
 
 ---
 
@@ -280,6 +315,14 @@ Each of these has bitten real apps. Know the fix.
 38. Sign-in works in debug, fails in release → the Play **app-signing** SHA-256 was never registered.
 39. `mutableStateOf(listOf())` + `.add()` on the inner list → no recomposition.
 40. Missing `key` in `LazyColumn` items → wrong scroll/animation state on reorder.
+41. Calling `ExoPlayer` methods off its configured `Looper` thread → `IllegalStateException: Player is accessed on the wrong thread`.
+42. Creating an `ExoPlayer` per item in a `VerticalPager`/`LazyColumn` → hardware `MediaCodec` exhaustion crash; pool 1 player + `SimpleCache`.
+43. Giving untrusted PR fork builds write access to the remote Gradle build cache → cache poisoning across `main`.
+44. Using double-quoted `sh """..."""` with Jenkins credentials → Groovy interpolates secrets before Jenkins can mask them.
+45. Caching `JNIEnv*` across native pthreads or creating local refs in a 10,000-step C++ loop without `DeleteLocalRef` → `SIGABRT` / `SIGSEGV`.
+46. Shipping `4 KB`-aligned native `.so` binaries (`align 2**12`) on `targetSdk 36+` → `dlopen` crash on 16 KB devices.
+47. Firing back-to-back `BluetoothGatt` reads/writes without waiting for the previous callback → second call silently returns `false`.
+48. Calling `gatt.disconnect()` without `gatt.close()` → leaks OS GATT client slots until Bluetooth fails with `status = 133`.
 
 ---
 
@@ -351,6 +394,29 @@ Answers should always follow: **what it is → why it exists → how it works �
 | Staff | How would you cut a 4-minute build to 1 minute? | Configuration cache, remote build cache, `implementation` over `api`, KSP over KAPT, convention plugins over `buildSrc`, fewer variants, module split — then prove it with build scans. |
 | Staff | Is client-side root detection worth it? | Only as friction; the client is attacker-controlled. Real assurance comes from **Play Integrity verified server-side** plus server-side authorization. |
 
+### CI/CD, Jenkins & GitHub Actions
+| Level | Question | The answer they want |
+|---|---|---|
+| Mid | Why do PR builds read from the remote Gradle cache but never write to it? | Untrusted fork/PR code could poison cache entries consumed by `main` release builds; enforce read-only on PRs and read-write only on trusted post-merge `main` builds. |
+| Senior | Why can two green PRs still break `main` after merging, and what fixes it? | Semantic merge skew (PR A changes a signature while PR B adds a caller against an older `main` base). Fix with a **Merge Queue (`merge_group`)** that tests speculative merged commits sequentially. |
+| Senior | Ephemeral GitHub Actions runner vs stateful Jenkins agent — what breaks on Jenkins? | Long-lived Jenkins workspaces accumulate zombie Gradle/Kotlin daemons (`exit 137` OOM), stale lock files, ADB port clashes, and dirty build artifacts unless isolated and cleaned in `post { always { cleanWs() } }`. |
+| Staff | How do you roll back a bad 10% Play Store release? | Android forbids `versionCode` downgrades (`INSTALL_FAILED_VERSION_DOWNGRADE`). Immediately **halt** the staged rollout (automated via Play Developer Reporting API Vitals thresholds), flip your server kill-switch, and ship a forward hotfix with `versionCode + 1`. |
+
+### Media3, ExoPlayer & MediaPlayer
+| Level | Question | The answer they want |
+|---|---|---|
+| Mid | Why prefer Jetpack Media3 `ExoPlayer` over `android.media.MediaPlayer`? | `MediaPlayer` is a rigid OS C++ black box with fragmented OEM behavior and no adaptive streaming or custom cache hooks; `ExoPlayer` ships in your APK with HLS/DASH, `LoadControl`, `SimpleCache`, and `MediaSessionService` integration. |
+| Senior | `SurfaceView` vs `TextureView` for video in Compose? | `SurfaceView` (`PlayerSurface` default) renders via a dedicated Hardware Composer plane — lower battery, HDR capable, and **mandatory for Widevine L1 DRM**. `TextureView` copies through GPU textures and breaks L1 DRM. |
+| Staff | Why does creating an `ExoPlayer` per item in a Reels/TikTok pager crash? | SoCs expose only ~4–16 hardware `MediaCodec` instances across the whole OS. Use **one shared `ExoPlayer`** re-bound to the active page plus `CacheDataSource` / `SimpleCache` byte-range preloading for upcoming items. |
+
+### NDK, JNI, 16 KB Pages & Hardware (CameraX / BLE)
+| Level | Question | The answer they want |
+|---|---|---|
+| Senior | Why can't you cache `JNIEnv*` in a C++ global variable? | `JNIEnv*` is strictly thread-local. Cache `JavaVM*` in `JNI_OnLoad`, and attach native worker threads with `AttachCurrentThread` (and `DetachCurrentThread` via RAII before thread exit). |
+| Senior | Why do old `.so` libraries fail on 16 KB page devices (`targetSdk 36+`)? | Kernel `mmap()` requires ELF `PT_LOAD` segments and uncompressed APK zip entries to align to `16,384` bytes (`2**14`); `4 KB`-aligned binaries fail `dlopen`. Upgrade to NDK r28+ / `-Wl,-z,max-page-size=16384` and AGP 8.5.1+. |
+| Senior | Why did my CameraX `ImageAnalysis` callback fire once and freeze forever? | `ImageReader` uses a small fixed `HardwareBuffer` ring pool; any branch that skips `imageProxy.close()` (always use `imageProxy.use { }`) starves the pool permanently. |
+| Staff | Why do rapid Android BLE GATT reads/writes silently return `false`? | `BluetoothGatt` allows only **one in-flight GATT operation per connection**; serialize every `readCharacteristic`/`writeCharacteristic`/`writeDescriptor`/`requestMtu` through a coroutine `Mutex`/`Channel` queue waiting on the matching callback. |
+
 ---
 
 ## Android system design questions
@@ -366,6 +432,7 @@ Structure every answer as: **requirements → data model → architecture → fa
 | **Design a downloads/sync engine** | WorkManager unique chains; foreground service for user-visible progress; resumable HTTP ranges; storage quota checks; Doze/standby behaviour; notification progress; failure taxonomy + retry policy. |
 | **Design a feature-flag system** | Remote Config or your own; defaults bundled; never block startup on fetch; typed accessors; kill switches; targeting/rollout %; flag cleanup policy; testability of combinations. |
 | **Make cold start 40% faster** | Measure first (Macrobenchmark + Perfetto); Baseline + startup profiles; remove library `ContentProvider`s via App Startup; lazy DI; defer non-critical init to `IdleHandler`; trim `Application.onCreate`; R8; verify on a low-end device. |
+| **Design a short-form vertical video feed (Reels/TikTok)** | Single pooled `ExoPlayer` attached to active page's `SurfaceView` (`PlayerSurface`); background byte-range prefetch (`SimpleCache` + `CacheDataSource`) of first 500 KB–1 MB of next 2–3 items; tuned `DefaultLoadControl` watermarks; pause in `ON_STOP`; `AudioFocus` + `MediaSession`; metered-network ABR bitrate cap. |
 
 ---
 
@@ -382,7 +449,7 @@ Pattern explanations live in the sibling guide:
 | Pattern | Where it shows up in the platform | Chapter |
 |---|---|---|
 | **Singleton** | Kotlin `object`, Room DB instance, Dagger `@Singleton` scope (⚠️ per-component, not global) | [10](10-dependency-injection.md) |
-| **Object Pool** | `Message.obtain()` (`sPool`, max 50), RecyclerView `RecycledViewPool`, Glide `BitmapPool`, Okio `SegmentPool`, OkHttp `ConnectionPool` | [13](13-concurrency-and-background-work.md) · [08](08-view-system-and-recyclerview.md) |
+| **Object Pool** | `Message.obtain()` (`sPool`, max 50), RecyclerView `RecycledViewPool`, Glide `BitmapPool`, Okio `SegmentPool`, OkHttp `ConnectionPool`, ExoPlayer `DefaultAllocator`, CameraX `ImageReader` | [13](13-concurrency-and-background-work.md) · [08](08-view-system-and-recyclerview.md) · [28](28-media-exoplayer-mediaplayer-pipeline.md) · [30](30-graphics-shaders-camera-and-connectivity.md) |
 | **Factory Method** | `ViewModelProvider.Factory`, `RecyclerView.Adapter.onCreateViewHolder`, `WorkerFactory`, `Fragment Factory` | [07](07-lifecycle-viewmodel-navigation.md) |
 | **Static/Simple Factory** | `BitmapFactory`, `Calendar.getInstance()`, `Intent.createChooser` (⚠️ *not* GoF Factory Method) | [06](06-app-components-manifest-resources.md) |
 | **Abstract Factory** | `XmlPullParserFactory`, `SSLSocketFactory`, `AppComponentFactory` | [12](12-networking-serialization-images.md) |
@@ -390,18 +457,18 @@ Pattern explanations live in the sibling guide:
 | **Prototype** | `data class copy()`, `Intent(Intent)`, `Bundle.deepCopy` | [01](01-kotlin-language-deep-dive.md) |
 | **Dependency Injection** | Hilt/Dagger generated graph, constructor injection | [10](10-dependency-injection.md) |
 | **Adapter** | `InputStreamReader`, Retrofit `CallAdapter`, coroutine ↔ Rx bridges (⚠️ `RecyclerView.Adapter` is closer to Factory + data source) | [12](12-networking-serialization-images.md) |
-| **Decorator** | `ContextWrapper`, `java.io` streams, **every Flow operator wrapping its upstream**, `DispatchedContinuation`, Kotlin `by` delegation | [03](03-coroutines-and-flow.md) |
+| **Decorator** | `ContextWrapper`, `java.io` streams, **every Flow operator wrapping its upstream**, `DispatchedContinuation`, Kotlin `by` delegation, Media3 `CacheDataSource` & `ForwardingPlayer` | [03](03-coroutines-and-flow.md) · [28](28-media-exoplayer-mediaplayer-pipeline.md) |
 | **Composite** | `View`/`ViewGroup`, `CoroutineContext`'s `CombinedContext`, the `Job` parent/child tree, `ConcatAdapter` | [08](08-view-system-and-recyclerview.md) · [03](03-coroutines-and-flow.md) |
 | **Facade** | Retrofit, Glide/Coil, `*Compat` classes, `WorkManager`, `CameraX` over Camera2 | [21](21-library-ecosystem.md) |
-| **Proxy** | **Retrofit's `java.lang.reflect.Proxy`**, AIDL `Stub`/`Proxy` over Binder, `by lazy`, `BinderProxy` | [12](12-networking-serialization-images.md) · [19](19-platform-internals.md) |
+| **Proxy** | **Retrofit's `java.lang.reflect.Proxy`**, AIDL `Stub`/`Proxy` over Binder, `by lazy`, `BinderProxy`, Media3 `MediaController` | [12](12-networking-serialization-images.md) · [19](19-platform-internals.md) · [28](28-media-exoplayer-mediaplayer-pipeline.md) |
 | **Flyweight** | `Integer.valueOf` cache (−128..127), `Drawable.ConstantState`, resource sharing, string interning | [02](02-kotlin-stdlib-and-apis.md) |
 | **Bridge** | `SupportSQLiteOpenHelper` (Room API ↔ SQLite/SQLCipher driver), Ktor client engines | [11](11-data-and-persistence.md) |
 | **Chain of Responsibility** | **OkHttp `Interceptor` chain**, touch dispatch (`dispatchTouchEvent`), `NestedScrollConnection`, `CoroutineContext` lookup 🟡 | [12](12-networking-serialization-images.md) · [08](08-view-system-and-recyclerview.md) |
 | **Observer** | `LiveData`, `Flow`/`StateFlow` 🟡, `LifecycleObserver`, `ContentObserver`, Room `InvalidationTracker`, Compose snapshot observation | [03](03-coroutines-and-flow.md) · [04](04-compose-internals-and-state.md) |
 | **Strategy** | `CoroutineDispatcher`, `SharingStarted`, `RecyclerView.LayoutManager`, `Interpolator`, `DiskCacheStrategy`, `BackoffPolicy` | [03](03-coroutines-and-flow.md) · [08](08-view-system-and-recyclerview.md) |
 | **State** | Sealed UI state, `Job`'s state machine, `WorkInfo.State`, `Lifecycle.State` | [09](09-architecture-and-modularization.md) |
-| **Command** | `Runnable`/`Message`, `WorkRequest`, `PendingIntent`, a coroutine `Continuation` 🟡 | [13](13-concurrency-and-background-work.md) |
-| **Template Method** | `Activity`/`Fragment` lifecycle callbacks, `RecyclerView.Adapter`, `CoroutineWorker.doWork` | [06](06-app-components-manifest-resources.md) |
+| **Command** | `Runnable`/`Message`, `WorkRequest`, `PendingIntent`, a coroutine `Continuation` 🟡, serialized BLE GATT command queue | [13](13-concurrency-and-background-work.md) · [30](30-graphics-shaders-camera-and-connectivity.md) |
+| **Template Method** | `Activity`/`Fragment` lifecycle callbacks, `RecyclerView.Adapter`, `CoroutineWorker.doWork`, Jenkins Shared Library `androidPipeline` | [06](06-app-components-manifest-resources.md) · [27](27-cicd-github-actions-jenkins-release.md) |
 | **Iterator** | `Cursor`, `Sequence`, `Iterator`, `PagingSource` 🟡 | [02](02-kotlin-stdlib-and-apis.md) |
 | **Mediator** | `TabLayoutMediator`, `CoordinatorLayout.Behavior`, `MotionLayout` | [08](08-view-system-and-recyclerview.md) |
 | **Memento** | `onSaveInstanceState`/`Bundle`, `rememberSaveable` + `Saver`, `SavedStateHandle` | [07](07-lifecycle-viewmodel-navigation.md) |
@@ -464,4 +531,4 @@ Pattern explanations live in the sibling guide:
 
 ---
 
-**Previous:** [← 25 · Best Practices & Design Process](25-best-practices-and-design-process.md) · **Index:** [README](README.md) · **Start Over:** [00 · Introduction →](00-introduction.md)
+**Previous:** [← 25 · Best Practices & Design Process](25-best-practices-and-design-process.md) · **Index:** [README](README.md) · **Next:** [27 · CI/CD, GitHub Actions, Jenkins & Release Automation →](27-cicd-github-actions-jenkins-release.md)

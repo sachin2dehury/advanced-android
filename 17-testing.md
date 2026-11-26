@@ -2623,6 +2623,8 @@ for i in $(seq 1 20); do ./gradlew :domain:testDebugUnitTest --rerun-tasks --qui
 
 🟠 **Judgement call:** the correct pre-merge budget is the longest wait your team will tolerate without inventing bypasses. Everything slower moves to a later tier.
 
+> 🚀 **Full CI/CD & release automation deep dive:** For complete production **GitHub Actions YAML workflows**, **Declarative `Jenkinsfile` pipelines**, **KVM / Gradle Managed Device matrix sharding**, **Fastlane / Gradle Play Publisher** track promotion, and **staged rollout circuit-breakers**, see [27 · CI/CD, GitHub Actions, Jenkins & Release Automation](27-cicd-github-actions-jenkins-release.md).
+
 ### 1 · In one line
 Split the suite into tiers by *feedback value per minute* — fast hermetic tests on every push, instrumented tests on merge, expensive device and benchmark suites nightly — and shard the slow tiers to keep wall-clock time flat as the suite grows.
 
@@ -2740,6 +2742,7 @@ annotation class NightlyTest
 - <https://developer.android.com/studio/test/gradle-managed-devices>
 - <https://developer.android.com/training/testing/instrumented-tests/androidx-test-libraries/runner>
 - <https://firebase.google.com/docs/test-lab>
+- Cross-chapter: [27 · CI/CD, GitHub Actions, Jenkins & Release Automation](27-cicd-github-actions-jenkins-release.md) for complete GitHub Actions YAML workflows, Declarative `Jenkinsfile`s, KVM/GMD sharding, and Play release gates.
 
 ---
 

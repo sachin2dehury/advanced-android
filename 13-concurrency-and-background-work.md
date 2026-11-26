@@ -1985,6 +1985,8 @@ class ExportService : Service() {
 | "Services run on a background thread." | Every `Service` callback runs on the main thread. A `Service` is a lifetime, not a thread. |
 | "Music playback and file sync are the same kind of FGS." | They are different declared types with different permissions, different Play justifications, and — since API 35 — different quota rules. |
 
+> 🎬 **Building a media playback foreground service?** Do not hand-roll a raw `Service` for audio or background video. Media3's `MediaSessionService` (`foregroundServiceType="mediaPlayback"`) automatically manages foreground promotion, lock-screen/Bluetooth/Android Auto `MediaSession` routing, and notification lifecycle. See [28 · Media Playback, ExoPlayer (Media3) & MediaPlayer](28-media-exoplayer-mediaplayer-pipeline.md) for the complete deep dive into `MediaPlayer` vs `ExoPlayer`, `LoadControl` buffering, Reels/TikTok `SimpleCache` preloading, `SurfaceView` vs `TextureView`, `MediaSessionService`, `AudioFocus`, and Widevine DRM.
+
 ### 8 · ✅❌ Pros & cons
 | Aspect | Foreground service | Cost |
 |---|---|---|
@@ -2020,6 +2022,7 @@ class ExportService : Service() {
 - FGS types required in Android 14: <https://developer.android.com/about/versions/14/changes/fgs-types-required>
 - Android 8.0 background execution limits: <https://developer.android.com/about/versions/oreo/background>
 - Bound services: <https://developer.android.com/develop/background-work/services/bound-services>
+- Cross-chapter: [28 · Media Playback, ExoPlayer (Media3) & MediaPlayer](28-media-exoplayer-mediaplayer-pipeline.md) for `MediaSessionService`, `mediaPlayback` foreground services, `AudioFocus`, and background streaming.
 
 ---
 ## Power management & background limits
