@@ -1,106 +1,187 @@
 # 15 · Crashes, ANRs & Observability
 
-> Shipping an Android app is easy. *Operating* one is the hard part: you cannot attach a debugger to a user's phone, so every production failure has to be reconstructed from a stack trace someone else's device wrote to disk, a thread dump the system captured while your app was already hung, and a Play dashboard whose denominators are not the ones your SDK uses. This chapter is about the machinery that produces those artefacts, and how to read them.
+> An app that works on your desk will fail in somebody's pocket, and you will not be there. All you get is what the phone wrote down before the app stopped. This chapter follows one crash and one freeze from an angry review to the repair, and then shows how to hear about the next one before the reviews do.
 
-**In this chapter:**
-[Precise definitions](#precise-definitions) · [Crashes](#crashes-on-android) · [ANRs](#anrs) · [Reading an ANR trace](#reading-an-anr-trace) · [`ApplicationExitInfo`](#applicationexitinfo) · [`StrictMode`](#strictmode) · [Logging & Timber](#logging--timber) · [Crash reporting](#crash-reporting--crashlytics) · [Play Vitals](#play-vitals--android-vitals) · [Build your own reporter](#building-your-own-crash-reporter-a-mini-crashlytics) · [Analytics](#analytics--product-observability) · [Firebase Performance](#firebase-performance-monitoring) · [Debugging toolbox](#debugging-toolbox) · [Triage playbook](#on-call-triage-playbook) · [Patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+You need the main thread and locks from chapter 13, `suspend` functions from chapter 03, and WorkManager from chapter 13 for the later parts. Chapter 14 explains memory kills and start-up, which appear here again.
+
+1. **Start here:** [two failures](#-beginner-mental-model--60-second-intuition), from the user's report to the alarm for next time.
+2. **When the app stops:** [Crashes](#crashes-on-android) · [Logging](#logging--timber) · [Crash reporting](#crash-reporting--crashlytics)
+3. **When the app freezes:** [ANRs](#anrs) · [Reading an ANR trace](#reading-an-anr-trace) · [`StrictMode`](#strictmode)
+4. **Finding out from the field:** [`ApplicationExitInfo`](#applicationexitinfo) · [Play Vitals](#play-vitals--android-vitals) · [Triage playbook](#on-call-triage-playbook)
+5. **Seeing more:** [Analytics](#analytics--product-observability) · [Firebase Performance](#firebase-performance-monitoring) · [Debugging toolbox](#debugging-toolbox)
+6. **Advanced:** [Build your own crash reporter](#building-your-own-crash-reporter-a-mini-crashlytics)
+7. **Test yourself:** [Exercises](#exercises)
+
+For looking things up later: [Definitions](#precise-definitions) · [Patterns](#-design-patterns-in-play) · [Senior questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+
+**On a first reading**, do the opening, then subsections 1 to 3 of each section in parts 2 to 4, except that *Reading an ANR trace* and the *Triage playbook* are worth reading in full, and then the exercises. Leave part 6 until you want to know how a crash reporter works inside.
+
+Checked in December 2026 against Android 17 (API 37). Commands containing `| grep` or `| head` run as written on macOS and Linux; on Windows, put everything after `adb shell` in double quotes so that they run on the phone.
 
 ---
 
 ## 🌱 Beginner Mental Model & 60-Second Intuition
 
-> 🌍 **Real-world analogy:** Operating an Android app in production is like **investigating aircraft incidents using a flight-data black box (`ApplicationExitInfo`, Crashlytics disk reports, and `debuggerd` tombstones)**. You cannot sit in the cockpit with a live debugger attached to millions of user phones. When an unhandled JVM exception (**Crash**) or native memory violation (`SIGSEGV`) strikes, the cabin loses pressure immediately: your emergency recorder (`UncaughtExceptionHandler` or out-of-process `crash_dump`) has only milliseconds to scribble the last few cockpit actions (**breadcrumbs**) and stack frames onto fireproof flash storage before the process terminates—and that recording is only radioed back to headquarters **the next time the user boards and starts the plane**. An **ANR**, by contrast, is air-traffic control (`system_server`) calling the pilot over the radio ("user tapped the screen—acknowledge within **5 seconds**") and getting dead silence because the pilot (`Main Thread`) is locked in the lavatory waiting for a flight attendant (`Background Thread`) holding the only key (`synchronized` monitor or SQLite connection lock).
+### The first report: "it closes when I open my profile"
 
-| Production Signal | Who Detects It | Where Evidence Lives | Play Vitals Bad-Behavior Threshold |
+A shop app was updated yesterday. This morning there is a one-star review: *"Closes every time I open my profile."* You open your profile on your phone. It works.
+
+When an app stops because of an error that no code handled, that is a **crash**. Android writes down what happened, and if the user agreed to share diagnostics, Google Play collects it. In the Play Console, under *Android vitals ▸ Crashes and ANRs*, you find this, with the note "version 3.4.0, 312 users":
+
+```text
+Exception java.lang.NullPointerException:
+  at com.example.shop.profile.ProfileMapper.toUi (ProfileMapper.kt:18)
+  at com.example.shop.profile.ProfileViewModel$load$1.invokeSuspend (ProfileViewModel.kt:27)
+  at kotlin.coroutines.jvm.internal.BaseContinuationImpl.resumeWith (ContinuationImpl.kt:34)
+  at android.os.Handler.handleCallback (Handler.java:995)
+  at android.os.Looper.loop (Looper.java:317)
+  at android.app.ActivityThread.main (ActivityThread.java:8705)
+```
+
+This is a **stack trace**: the list of functions that were in progress at the moment of the error. Read it like this.
+
+1. **The first line says what went wrong.** `NullPointerException` means that something was `null` where a value was needed.
+2. **The line below it is where.** Each line is called from the one under it. So `toUi` was running, `load` had called it, and at the very bottom is the main thread's loop from chapter 13.
+3. **Find the topmost line that is your own code.** Lines starting with `android.` or `kotlin.` are the machinery. Here it is `ProfileMapper.kt`, line 18.
+
+```kotlin
+data class ProfileDto(val name: String, val photoUrl: String?)
+data class ProfileUi(val name: String, val photoUrl: String)
+
+class ProfileMapper {
+    fun toUi(dto: ProfileDto) = ProfileUi(
+        name = dto.name,
+        photoUrl = dto.photoUrl!!,          // line 18
+    )
+}
+```
+
+`!!` tells the compiler "trust me, this is never null". It is null for everybody who has not uploaded a photo. Your own account has one, and that is why you could not reproduce it.
+
+The tempting repair is `?: ""`. It stops the crash and passes a false value to the image loader. The honest one lets the type say what is true, and lets the screen decide:
+
+```kotlin
+data class ProfileUi(val name: String, val photoUrl: String?)   // null: draw the initials
+
+class ProfileMapper {
+    fun toUi(dto: ProfileDto) = ProfileUi(name = dto.name, photoUrl = dto.photoUrl)
+}
+```
+
+Before you publish it, write the test that would have caught it. It fails on the old code and passes on the new:
+
+```kotlin
+@Test fun `a user without a photo can open the profile`() {
+    val ui = ProfileMapper().toUi(ProfileDto(name = "Asha", photoUrl = null))
+    assertNull(ui.photoUrl)
+}
+```
+
+### The second report: "it freezes when I pay"
+
+Another review: *"I tap Pay, nothing happens, then my phone asks if I want to close the app."*
+
+The app did not crash. The user tapped, and the app gave no answer. They tapped again. When a touch had waited 5 seconds without an answer, Android decided that none was coming, and offered to close the app. That is an **ANR**, Application Not Responding.
+
+There is no exception, because no code failed. Instead, Android writes down what *every* thread was doing at that moment, like a photograph. Two of them matter here:
+
+```text
+"main" prio=5 tid=1 Blocked
+  at com.example.shop.auth.SessionStore.token(SessionStore.kt:5)
+  - waiting to lock <0x08c5a7f8> (a com.example.shop.auth.SessionStore) held by thread 23
+  at com.example.shop.pay.PayActivity.onPayClicked(PayActivity.kt:41)
+
+"DefaultDispatcher-worker-3" prio=5 tid=23 Native
+  at java.net.SocketInputStream.socketRead0(Native method)
+  at com.example.shop.auth.AuthApi.fetchNewToken(AuthApi.kt:20)
+  at com.example.shop.auth.SessionStore.refresh(SessionStore.kt:8)
+  - locked <0x08c5a7f8> (a com.example.shop.auth.SessionStore)
+```
+
+1. **Start with `"main"`,** because that is the thread that did not answer. Its state is `Blocked`: it is waiting for a lock.
+2. **Which lock?** `<0x08c5a7f8>`. The number has no meaning of its own. It is only a name for one object.
+3. **Who has it?** Look for the same number elsewhere. Thread 23 says `locked <0x08c5a7f8>`.
+4. **What is that thread doing?** Its top line is `socketRead0`. It is waiting for the network, *while holding the lock*.
+
+Now the code makes sense:
+
+```kotlin
+class SessionStore(private val api: AuthApi) {
+    private var token: String = ""
+
+    @Synchronized
+    fun token(): String = token
+
+    @Synchronized
+    fun refresh() { token = api.fetchNewToken() }   // the network, inside the lock
+}
+```
+
+`@Synchronized` lets one thread at a time into the object. A background thread was renewing the login on a slow connection, and `Pay` had to wait at the door for one harmless line. Note that the main thread's own code is innocent. If you had looked only at `main`, you would have tried to make `token()` faster.
+
+The repair is to do the slow part outside and to hold the lock only for the change:
+
+```kotlin
+fun refresh() {
+    val fresh = api.fetchNewToken()          // slow, and nobody is waiting for it
+    synchronized(this) { token = fresh }     // a few nanoseconds
+}
+```
+
+(If two threads can refresh at once, let only one do it, for example with a coroutine `Mutex` around `refresh`, which `token()` does not use.)
+
+### Not hearing it from a review next time
+
+Both users were lost before you knew. What would have told you sooner?
+
+- **Release to a few people first.** A **staged rollout** gives version 3.4.0 to, say, 5 % of users. Those 312 users would have been about 16, and you could have stopped there.
+- **Have the app report by itself.** A **crash reporter** such as Crashlytics saves the stack trace on the phone and sends it at the next start, with details that Play does not have: which screen, which shop, which experiment. It can alert you within minutes, while Play takes a day or two.
+- **Ask Android how the last run ended.** Freezes and memory kills leave no exception for a crash reporter to catch. `ApplicationExitInfo` gives the app, at its next start, the reason for its previous end, including the photograph above.
+- **Watch a rate, not a count.** 312 crashes is a disaster among 5,000 users and almost nothing among 5 million. Google Play judges the share of daily users who had a crash (limit 1.09 %) or an ANR (0.47 %).
+- **Decide in advance when to stop.** "If the crash rate is 20 % above the last version, halt the rollout" is easy to write on Tuesday afternoon and hard to agree on during the trouble.
+
+### The whole map
+
+A failure is noticed by different parts of the system, and that decides where its evidence is:
+
+| What the user sees | Name | Who notices | Where the evidence is |
 |---|---|---|---|
-| **JVM Crash** (`Throwable`) | ART → `Thread.UncaughtExceptionHandler` chain | Crash SDK file in `filesDir` + `ApplicationExitInfo(REASON_CRASH)` | **1.09 %** of DAU globally / **8 %** per device model |
-| **Native Crash** (`SIGSEGV`, `SIGABRT`) | Kernel signal → `debuggerd` / `crash_dump` via `ptrace` | `/data/tombstones/` protobuf + `ApplicationExitInfo(REASON_CRASH_NATIVE)` | Counted inside the **1.09 %** user-perceived crash rate |
-| **User-Perceived ANR** | `InputDispatcher` (`system_server`) after **5 s** input timeout | `/data/anr/` dump via `SIGQUIT` (`SignalCatcher`) + `ApplicationExitInfo(REASON_ANR)` | **0.47 %** of DAU globally / **8 %** per device model |
-| **Silent Process Kill** (`LMK` / Android 17 Limiter) | `lmkd` or cgroup v2 `MemoryLimiter` | `ApplicationExitInfo` (`REASON_LOW_MEMORY`, `REASON_MEMORY_LIMITER`) | Invisible to crash SDKs; surfaces as "app restarted itself" |
+| The app disappears | Crash in Kotlin or Java | The runtime in your process | Play Console, your crash reporter, `ApplicationExitInfo` |
+| The app disappears | Crash in native code (C or C++) | The kernel, which sends a signal | A report called a **tombstone**, the same three places |
+| "Isn't responding" | ANR | The system, by a timer | Play Console, `ApplicationExitInfo` |
+| The app starts again from its first screen | Memory kill (chapter 14) | The system | Only `ApplicationExitInfo` |
 
 ```mermaid
 flowchart LR
-  A[Device failure] --> B{Who observed it?}
-  B -->|Runtime| C[UncaughtExceptionHandler]
-  B -->|libc| D[debuggerd tombstone]
-  B -->|system_server| E[ANR trace + DropBox]
-  C --> F[Crash SDK file on disk]
-  D --> F
-  E --> G[ApplicationExitInfo on next start]
-  F --> H[Upload on next cold start]
-  G --> H
-  H --> I[Symbolicate, group, alert]
-  I --> J["Staged rollout: continue or halt"]
+  A["Something fails<br/>on a user's phone"] --> B["The phone writes it down"]
+  B --> C["Next start: the app<br/>sends its reports"]
+  B --> D["Google Play collects<br/>from users who agreed"]
+  C --> E["Your dashboard:<br/>names restored, similar reports grouped"]
+  D --> E
+  E --> F{"Worse than the<br/>limit you set?"}
+  F -->|yes| G["Halt the rollout, repair"]
+  F -->|no| H["Continue"]
 ```
 
----
+"Names restored" needs a word. The published app has its classes renamed to things like `a.b.c` to make it smaller. A file named `mapping.txt`, made in the same build, translates them back. Lose it, and the reports of that version can never be read. The crash above was readable because the file had been uploaded.
 
-## Precise definitions
-
-Most production arguments are really definition arguments. Pin these down first.
-
-| Term | Precise definition | Why the sloppy version misleads |
-|---|---|---|
-| **Crash** | Process termination through Android's fatal uncaught-exception path or a fatal native signal. | "The app closed" also covers LMK kills, `finish()`, and user swipe-away — none of which are crashes. |
-| **Non-fatal** | An exception you caught and *chose* to report (`recordException`). The process keeps running. | Non-fatals do not affect Play Vitals and do not prove the user was affected. Thousands of them drown the crash list. |
-| **Exit** | The process ceased to exist, for any reason enumerated by `ApplicationExitInfo`. | A crash is one kind of exit. Most exits are perfectly normal cached-process reclamation. |
-| **ANR** | The system observed that your app failed to complete a *specific system-dispatched operation* (input, broadcast, service start, provider publish, job callback) within that operation's timeout, and recorded it. | An ANR is not "the app was slow". It is a missed deadline on a system contract; a busy app that never receives input can be slow forever without an ANR. |
-| **User-perceived ANR** | Currently, only `Input dispatching timed out` ANRs. This is the core vital Play ranks on. | Broadcast/service ANRs still hurt users but are counted separately and do not gate discoverability the same way. |
-| **Jank** | A single frame that missed its presentation deadline (16.6 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz). | Jank is per-frame and recoverable. Tens of thousands of janky frames can occur with zero ANRs. |
-| **Frozen frame** | A frame that took longer than 700 ms to render, in Play Vitals terminology. | Feels like a hang, is *not* an ANR, and will never appear in an ANR dashboard. |
-| **User-perceived crash rate (Vitals)** | Percentage of **daily active users** who experienced at least one crash while actively using the app. | Crashlytics' "crash-free users" uses a different window, a different denominator, and only counts crashes its SDK saw. The two numbers will never match. |
-| **Tombstone** | The native crash report `debuggerd`/`crash_dump` writes to `/data/tombstones/`. Android 12+ also writes a protobuf form, which is the form exposed through `ApplicationExitInfo`. | It is not produced by your process; it is produced by a separate process that ptrace-attaches to yours. |
-| **Breadcrumb** | A small, bounded, redacted event recorded during normal execution and attached to a later failure report. | It is not a log. Logcat is not uploaded; breadcrumbs are. Anything you put in one leaves the device. |
+The next section looks at what happens in the moment of a crash.
 
 ---
 
 ## Crashes on Android
 
 ### 1 · In one line
-A crash is the runtime deciding your process cannot safely continue — and Android exposes one app-accessible global default hook that you must decorate rather than replace.
+A crash is what happens when an error reaches the top of a thread and nobody has handled it. Android then ends the whole process, after giving your code one short chance to write something down.
 
 ### 2 · The problem it solves
-Plain Java lets a thread die from an uncaught exception while the JVM keeps running. On Android, a dead main thread leaves the window frozen; a dead background thread can leave shared state corrupt. In either case the still-live process keeps its system and kernel resources, so Android terminates the process instead of attempting partial recovery.
+An exception looks for a `catch` in the function where it was thrown, then in its caller, and so on down the stack trace. If there is none, the thread cannot go on.
 
-Android's answer, installed before any app code runs, is to make "uncaught exception" mean "this process dies, deterministically, and the system is told why". `RuntimeInit` sets that up in every forked process, which is why even a `Hello World` with no error handling produces a `FATAL EXCEPTION` block in logcat, a DropBox entry, and an `ApplicationExitInfo` record with `REASON_CRASH`.
+In ordinary Java that thread dies and the program continues with the others. On a phone this would be worse than stopping. Without the main thread the window stays on the screen and never reacts. Without a background thread, some work was left half done, and the rest of the app carries on with wrong data. So Android's rule is that an unhandled exception in *any* thread ends the process. The user can start again from a clean state.
 
-### 3 · Why it was designed this way
-Two constraints forced the design.
+Before the end, the runtime calls a function, the **uncaught exception handler**. Android installs one that reports the crash to the system and ends the process. You can install your own, and that is how every crash reporter works. There is a trap: the whole process has *one* place for this handler. If you put yours there and forget the one that was there before, you have switched off Android's and your crash reporter's. The example shows this mistake, and then the right way, which is to do your small piece of work and pass the call on.
 
-**Process isolation with shared system state.** Your process holds handles that live in `system_server`, `SurfaceFlinger`, and the kernel. A half-dead app leaks all of them. Fail-fast termination is the only way the system can reclaim them without inventing a per-resource liveness protocol.
-
-**A single global hook.** `Thread.setDefaultUncaughtExceptionHandler` is `static` — there is exactly one slot for the entire process, shared by the platform, your crash SDK, your analytics SDK, and any vendor SDK. The ecosystem convention that emerged is therefore **decoration**: read the current handler, install yours, and forward to the one you replaced. An SDK that does not forward silently disables everything installed before it.
-
-### 4 · 🏗️ How it works internally
-
-**The JVM-side path, end to end.**
-
-1. Zygote forks your process; `RuntimeInit.commonInit()` runs before `Application.onCreate()`. It installs *two* things: a **pre-handler** (`Thread.setUncaughtExceptionPreHandler`, a hidden platform API) whose only job is to write the `FATAL EXCEPTION` block to the crash log buffer, and the **default handler**, `KillApplicationHandler`.
-2. A thread throws. `Thread.dispatchUncaughtException` runs the pre-handler first, then `getUncaughtExceptionHandler()`, which resolves to the per-thread handler if one was set, otherwise the `ThreadGroup`, which delegates to the default handler.
-3. Because the pre-handler runs first and is not replaceable through the public app API, logcat normally shows the crash even when an app handler swallows it. That asymmetry is useful: a `FATAL EXCEPTION` with no SDK report is evidence of broken handler chaining or capture.
-4. `KillApplicationHandler` calls `ActivityManager.getService().handleApplicationCrash(...)` with an `ApplicationErrorReport.ParcelableCrashInfo`. `AppErrors` in `system_server` decides whether to show the "app keeps stopping" dialog, writes a `data_app_crash` DropBox entry, and stores an `ApplicationExitInfo` record with `REASON_CRASH`.
-5. The handler then calls `Process.killProcess(Process.myPid())` and `System.exit(10)`.
-
-**Why chaining is not optional.** If you install a handler that does not forward, steps 4–5 do not run through the platform handler. Correct AMS attribution and process termination are no longer guaranteed, every SDK installed before you is disabled, and the process may linger with a dead main thread. Delegate first; `Runtime.getRuntime().halt(10)` is only the last resort when the previous handler is absent, throws, or unexpectedly returns. Unlike `System.exit()`, it skips shutdown hooks, which is what you want when state is already unsound.
-
-**The native path.** libc's `debuggerd_init` installs process-wide handlers for `SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGSTKFLT`, `SIGTRAP`, and `SIGSYS`, with `SA_ONSTACK`. `sigaltstack` state is per-thread, so the alternate stack is used only on threads for which one has actually been installed. The handler does almost nothing in-process: it hands off to a separate `crash_dump` process which `ptrace`-attaches, unwinds the crashing thread out-of-process, and writes a **tombstone** to `/data/tombstones/`. Out-of-process unwinding is the whole point — after memory corruption, in-process unwinding is exactly the code least likely to work.
-
-**The taxonomy that actually dominates real crash dashboards.**
-
-| Exception | Typical root cause | The non-obvious part |
-|---|---|---|
-| `NullPointerException` | Platform/Java interop returning `null` through a Kotlin non-null type | Kotlin may fail at a generated boundary check or at a later dereference, depending on how the platform type was inferred — inspect the deobfuscated source line rather than assuming the producer is on top |
-| `IllegalStateException` | Fragment/lifecycle contract violations (`commit()` after `onSaveInstanceState`, `ViewBinding` accessed after `onDestroyView`) | Usually a *timing* bug that only reproduces under memory pressure or slow devices |
-| `OutOfMemoryError` | Bitmap decode, unbounded cache, leaked Activities | The failing allocation is rarely the culprit; it is the last straw. Needs a heap dump, not a stack trace |
-| `TransactionTooLargeException` | Binder's roughly 1 MB per-process transaction buffer is exhausted by in-flight data | The buffer is shared, so an innocent `Intent` can fail because another thread is mid-transaction |
-| `NetworkOnMainThreadException` | Blocking network on the UI thread | Comes from the main thread's network policy/default target-SDK behavior, not the VM policy — it is deliberate enforcement, not a bug in the network stack |
-| `WindowManager$BadTokenException` | Showing a dialog against a finished Activity's token | Common in async callbacks that outlive the Activity |
-| `WindowLeaked` | Activity destroyed while a `Dialog`/`PopupWindow` is still attached | Logged by `WindowManagerGlobal`; on some paths it is a logged error rather than a fatal |
-| `DeadObjectException` | The remote end of a Binder call died (subclass of `RemoteException`) | Catch it where an API actually exposes `RemoteException`; many framework facades translate Binder failure into a documented return value or runtime exception |
-| `CursorWindowAllocationException` | A `CursorWindow` could not be allocated or filled (commonly a 2 MB window, but device/framework configuration can vary) | Caused by huge rows/blobs or leaked cursors as well as memory pressure — do not reduce it to one cause |
-| `RemoteServiceException.ForegroundServiceDidNotStartInTimeException` | `startForegroundService()` without a prompt `startForeground()` call (the platform deadline is 5 s) | It is a **crash**, not an ANR — see the ANR section |
-
-### 5 · Example
+### 3 · Example
 ```kotlin
 // 🔴 Broken — three separate bugs in two lines.
 Thread.setDefaultUncaughtExceptionHandler { _, e ->
@@ -152,6 +233,42 @@ class ChainingCrashHandler(
 
 Install order matters: initialise Crashlytics/Sentry **before** your own handler so that yours wraps theirs and theirs still wraps `KillApplicationHandler`.
 
+### 4 · Why it was designed this way
+Two constraints forced the design.
+
+**Your process owns things elsewhere.** Its windows, its registrations and its open files are kept by the system process, by `SurfaceFlinger` (which draws the display) and by the kernel. When the process ends, they are all released at once. A half-dead app would keep them, and the system would have to ask about each one.
+
+**There is one place for the handler.** `Thread.setDefaultUncaughtExceptionHandler` is `static`: one slot for the entire process, shared by Android, your crash reporter and any other library. So everybody follows a convention: read the current handler, install yours, and forward to the one you replaced. A library that does not forward silently disables everything installed before it.
+
+### 5 · 🏗️ How it works internally
+
+**The JVM-side path, end to end.**
+
+1. Zygote forks your process; `RuntimeInit.commonInit()` runs before `Application.onCreate()`. It installs *two* things: a **pre-handler** (`Thread.setUncaughtExceptionPreHandler`, a hidden platform API) whose only job is to write the `FATAL EXCEPTION` block to the crash log buffer, and the **default handler**, `KillApplicationHandler`.
+2. A thread throws. `Thread.dispatchUncaughtException` runs the pre-handler first, then `getUncaughtExceptionHandler()`, which resolves to the per-thread handler if one was set, otherwise the `ThreadGroup`, which delegates to the default handler.
+3. Because the pre-handler runs first and is not replaceable through the public app API, logcat normally shows the crash even when an app handler swallows it. That asymmetry is useful: a `FATAL EXCEPTION` with no SDK report is evidence of broken handler chaining or capture.
+4. `KillApplicationHandler` calls `ActivityManager.getService().handleApplicationCrash(...)` with an `ApplicationErrorReport.ParcelableCrashInfo`. `AppErrors` in `system_server` decides whether to show the "app keeps stopping" dialog, writes a `data_app_crash` DropBox entry, and stores an `ApplicationExitInfo` record with `REASON_CRASH`.
+5. The handler then calls `Process.killProcess(Process.myPid())` and `System.exit(10)`.
+
+**Why chaining is not optional.** If you install a handler that does not forward, steps 4–5 do not run through the platform handler. Correct AMS attribution and process termination are no longer guaranteed, every SDK installed before you is disabled, and the process may linger with a dead main thread. Delegate first; `Runtime.getRuntime().halt(10)` is only the last resort when the previous handler is absent, throws, or unexpectedly returns. Unlike `System.exit()`, it skips shutdown hooks, which is what you want when state is already unsound.
+
+**The native path.** Code in C or C++ has no exceptions of this kind. When it touches memory it must not, the kernel sends the process a **signal**, a numbered interruption: `SIGSEGV` for a bad address, `SIGABRT` when the program gives up by itself. libc's `debuggerd_init` installs process-wide handlers for `SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGSTKFLT`, `SIGTRAP`, and `SIGSYS`, with `SA_ONSTACK`. `sigaltstack` state is per-thread, so the alternate stack is used only on threads for which one has actually been installed. The handler does almost nothing itself. It starts a separate process, `crash_dump`, which attaches to the dying one as a debugger would (`ptrace`), works out its stack trace from outside (**unwinding**), and writes a **tombstone** to `/data/tombstones/`. Doing it from outside is the point: after memory has been damaged, code inside the process can no longer be trusted.
+
+**The taxonomy that actually dominates real crash dashboards.**
+
+| Exception | Typical root cause | The non-obvious part |
+|---|---|---|
+| `NullPointerException` | Platform/Java interop returning `null` through a Kotlin non-null type | Kotlin may fail at a generated boundary check or at a later dereference, depending on how the platform type was inferred — inspect the deobfuscated source line rather than assuming the producer is on top |
+| `IllegalStateException` | Fragment/lifecycle contract violations (`commit()` after `onSaveInstanceState`, `ViewBinding` accessed after `onDestroyView`) | Usually a *timing* bug that only reproduces under memory pressure or slow devices |
+| `OutOfMemoryError` | Bitmap decode, unbounded cache, leaked Activities | The failing allocation is rarely the culprit; it is the last straw. Needs a heap dump, not a stack trace |
+| `TransactionTooLargeException` | Binder's roughly 1 MB per-process transaction buffer is exhausted by in-flight data | The buffer is shared, so an innocent `Intent` can fail because another thread is mid-transaction |
+| `NetworkOnMainThreadException` | Blocking network on the UI thread | Comes from the main thread's network policy/default target-SDK behavior, not the VM policy — it is deliberate enforcement, not a bug in the network stack |
+| `WindowManager$BadTokenException` | Showing a dialog against a finished Activity's token | Common in async callbacks that outlive the Activity |
+| `WindowLeaked` | Activity destroyed while a `Dialog`/`PopupWindow` is still attached | Logged by `WindowManagerGlobal`; on some paths it is a logged error rather than a fatal |
+| `DeadObjectException` | The remote end of a Binder call died (subclass of `RemoteException`) | Catch it where an API actually exposes `RemoteException`; many framework facades translate Binder failure into a documented return value or runtime exception |
+| `CursorWindowAllocationException` | A `CursorWindow` could not be allocated or filled (commonly a 2 MB window, but device/framework configuration can vary) | Caused by huge rows/blobs or leaked cursors as well as memory pressure — do not reduce it to one cause |
+| `RemoteServiceException.ForegroundServiceDidNotStartInTimeException` | `startForegroundService()` without a prompt `startForeground()` call (the platform deadline is 5 s) | It is a **crash**, not an ANR — see the ANR section |
+
 ### 6 · ⚠️ Caveats & gotchas
 - **`OutOfMemoryError` reaches your handler with no memory to work with.** Anything that allocates — string building, `UUID.randomUUID()`, JSON encoding, opening a file — can throw again. Pre-allocate before the crash, not during it.
 - **`StackOverflowError` reaches your handler with a nearly-full stack.** Deep call chains inside the handler will re-overflow.
@@ -194,7 +311,7 @@ adb shell ls -l /data/tombstones             # requires adb root or userdebug bu
 adb bugreport bug.zip                        # tombstones + ANR traces + dropbox, on user builds
 $ANDROID_NDK/ndk-stack -sym app/build/intermediates/merged_native_libs/release/out/lib/arm64-v8a -dump tombstone.txt
 ```
-In-app: `ActivityManager.getHistoricalProcessExitReasons()` (next section) is the only supported way to learn *after the fact* that the previous process crashed.
+In-app: `ActivityManager.getHistoricalProcessExitReasons()` ([below](#applicationexitinfo)) is the only supported way to learn *after the fact* that the previous process crashed.
 
 ### 11 · 📚 References
 - Uncaught-exception contract: <https://developer.android.com/reference/java/lang/Thread.UncaughtExceptionHandler> · <https://developer.android.com/reference/java/lang/Thread>
@@ -205,64 +322,344 @@ In-app: `ActivityManager.getHistoricalProcessExitReasons()` (next section) is th
 
 ---
 
+## Logging & Timber
+
+### 1 · In one line
+Log lines are notes your app writes while it runs. On the phone they go into a small shared memory area where old lines are soon overwritten, so they help while you watch and are gone by the time a user complains.
+
+### 2 · The problem it solves
+`Log.d("Pay", "started")` writes a line that you can read in Android Studio's *Logcat* window. The first word is the **tag**, a label to filter by. The `d` is the level: verbose, debug, info, warning, error.
+
+Three problems appear when an app grows.
+
+- **The tag is a chore.** Every file needs one, and after renaming a class the tag is wrong.
+- **The line is lost.** Logcat is a **ring buffer**: a fixed amount of memory in which new lines overwrite the oldest. When a user reports a crash from yesterday, nothing is left.
+- **The line says too much.** Anyone who connects the phone to a computer can read it. A password or token in a log line is a leak.
+
+**Timber**, a small library, takes care of the first two. It works out the tag itself, and it separates *writing* a line from *what happens to it*. At start-up you say once: in debug builds print to Logcat, in release builds keep warnings and errors for the crash reporter. The call `Timber.w("…")` is the same in both. Such kept lines are called **breadcrumbs**, because they show the way that led to the crash.
+
+The third problem no library solves. Do not write secrets or personal data in the first place.
+
+### 3 · Example
+```kotlin
+// 🔴 Broken — three production hazards in one line.
+Log.d(TAG, "login ok user=${user.email} token=${session.accessToken} body=$responseBody")
+//          ^ PII               ^ credential          ^ unbounded payload
+// Any user can read this with `adb logcat` over USB or wireless debugging. No root needed.
+
+// 🟢 Release tree: forward only warnings/errors; call-site redaction is still mandatory.
+class CrashReportingTree : Timber.Tree() {
+    override fun isLoggable(tag: String?, priority: Int) = priority >= Log.WARN
+
+    override fun log(priority: Int, tag: String?, message: String, t: Throwable?) {
+        val crashlytics = Firebase.crashlytics
+        // Bounded breadcrumb attached to the NEXT crash report; not written to logcat.
+        val breadcrumb = if (tag != null) "$tag: $message" else message
+        crashlytics.log(breadcrumb.take(1_024))
+        if (priority >= Log.ERROR && t != null) {
+            crashlytics.recordException(t)   // queued locally; normally sent on next launch/fatal
+        }
+    }
+}
+
+class ObservabilityApp : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        if (BuildConfig.DEBUG) {
+            Timber.plant(Timber.DebugTree())
+        } else {
+            Timber.plant(CrashReportingTree())
+        }
+    }
+}
+
+// Call sites stay identical across variants.
+Timber.i("checkout completed order=%s items=%d", orderId, itemCount)  // ids, not PII
+Timber.e(error, "payment authorisation failed provider=%s", providerName)
+```
+
+```proguard
+# Timber's own API can be stripped the same way. Keep w/e so release breadcrumbs survive.
+-assumenosideeffects class timber.log.Timber {
+    public static void v(...);
+    public static void d(...);
+}
+```
+
+### 4 · Why it was designed this way
+Timber's design is one call-site API plus a list of installed `Tree`s. That indirection is the point: `Timber.d("…")` has no idea whether anything is listening. In release you plant a tree that forwards warnings and errors to Crashlytics and drops everything else, so the *same source line* becomes a breadcrumb instead of a logcat write, with no `if (BuildConfig.DEBUG)` anywhere.
+
+On the platform side, `logd` was moved out of the kernel (it used to be a kernel driver) into a userspace daemon with per-buffer ring storage precisely so that buffer sizes, per-UID quotas, and access control could be enforced without kernel changes.
+
+### 5 · 🏗️ How it works internally
+
+**Logcat.** `Log.d()` → `println_native` → a write to the `logd` socket → `logd` appends into the selected ring buffer. Common buffers include `main`, `system`, `crash`, `events`, and `radio`; sizes are device-configurable with `adb logcat -G`. When full, the **oldest entries are dropped silently** — there is no error and no back-pressure to your process. A chatty app can evict its own earlier lines quickly. `logd` also applies rate limiting, so a logging loop can be throttled.
+
+**Log levels are not filters at the call site.** `Log.isLoggable(TAG, Log.DEBUG)` consults `log.tag.<TAG>` system properties, but `Log.d()` does not call it for you. Unless the caller checks first, the string argument is *fully built* before `Log.d()` is invoked. That is the real cost of debug logging: allocation and `StringBuilder` work on hot paths, in release, forever.
+
+**Timber's `DebugTree` tag derivation.** With no explicit tag, `DebugTree` obtains a stack trace to recover the calling class name. That stack capture allocates and is materially more expensive than a direct tagged log call. This is why `DebugTree` is a **debug-only** tree, and why release trees should not derive tags this way. (R8 also renames classes, so a derived tag in release would read `b.a` anyway.)
+
+**Stripping in release.** R8 can remove `android.util.Log` calls entirely, but only if it can prove the arguments have no side effects:
+```proguard
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+}
+```
+This removes the *call*; it does **not** remove the string concatenation that built the argument unless R8 can also prove that pure. Prefer lazily built messages, or Timber's format-args overload (`Timber.d("user %s", id)`) so the formatting happens only if a tree consumes it.
+
+### 6 · ⚠️ Caveats & gotchas
+- **`adb logcat` needs no root and no special permission** once developer options and USB debugging are on. Anything you log is readable by the device owner and by anything with debugging access. Since API 16 an app can only read *its own* logs, but that is not the threat model that matters here.
+- **`DebugTree` in release is a double bug**: a stack-capturing allocation on every call, producing an obfuscated tag.
+- **Tags are truncated to 23 characters** on older releases (`Log.isLoggable` throws above that limit). Auto-derived tags from long class names silently lose their tail.
+- **Crashlytics' `log()` is not logcat.** It is a bounded 64 KB session log attached to subsequent reports and it *does* leave the device — apply stricter PII rules.
+- **`Timber.tag("X")` is single-use**: it applies to the very next log call on that thread and then resets.
+- **Logging inside a tight loop can evict your own crash context** from the ring before you read it.
+
+### 7 · 🧠 Misconceptions
+| Myth | Reality |
+|---|---|
+| "Logcat keeps my logs." | It is a finite, device-configured ring buffer. Under load your earlier lines disappear without notification. |
+| "`-assumenosideeffects` removes the log line completely." | It removes the *call*. The `StringBuilder` that produced the argument survives unless R8 proves it pure — which string templates with method calls usually are not. |
+| "Debug logs are safe because they're debug." | Variant-conditional code is routinely shipped by accident, and a debug APK given to a partner is a data-leak vector. Redact at the call site. |
+| "Timber is a logging framework." | Timber is a *facade with a tree list*. It has no formatter, no appender, no file output, no async pipeline. That minimalism is the design. |
+| "`Log.d` is free in release." | The call may be stripped; the argument construction usually is not. |
+
+### 8 · ✅❌ Pros & cons
+| Option | ✅ Pros | ❌ Cons / real cost |
+|---|---|---|
+| `android.util.Log` directly | Zero dependency, platform-native | Tag boilerplate; no routing; stripping needs proguard rules per method |
+| Timber | Small dependency, one API, variant-specific routing, trivially fakeable in tests | Another dependency; `DebugTree`'s stack capture is expensive if planted in release |
+| Custom `Tree` → Crashlytics | Turns existing log calls into breadcrumbs with no call-site change | Every forwarded line now leaves the device — PII review becomes mandatory |
+| Structured logging to a file | Survives the ring buffer, greppable in a bug report | You own rotation, size caps, encryption, and deletion; it is a data-retention obligation |
+
+### 9 · 🎯 When to use / avoid
+| Use | Avoid / use instead |
+|---|---|
+| Timber with `DebugTree` in debug and a forwarding tree in release | `DebugTree()` unconditionally — it is the most common Timber misuse |
+| Format-arg overloads (`Timber.d("x=%s", x)`) | String templates in hot paths — they allocate before the tree decides |
+| `crashlytics.log()` for breadcrumbs that must survive a crash | Logcat for anything you need after the fact — it will be gone |
+| Ids, enum names, counts, durations | Emails, tokens, request/response bodies, full URLs with query params |
+| `-assumenosideeffects` for `v`/`d` | Stripping `w`/`e` — you will lose your release breadcrumbs |
+
+### 10 · 🔍 How to observe it
+```bash
+adb logcat -v threadtime                 # timestamps + pid/tid: the only format worth using
+adb logcat -b crash -b main -b events    # multiple buffers at once
+adb logcat -G 4M                         # grow the ring so bursts are not lost
+adb logcat -s OkHttp:D MyTag:V           # tag:level filters
+adb shell setprop log.tag.MyTag VERBOSE  # flip Log.isLoggable() without a rebuild
+adb logcat --pid=$(adb shell pidof -s com.example.app)
+```
+
+### 11 · 📚 References
+- Logcat command reference, buffers, and filters: <https://developer.android.com/tools/logcat>
+- Timber: <https://github.com/JakeWharton/timber>
+- Crashlytics custom logs and keys: <https://firebase.google.com/docs/crashlytics/customize-crash-reports?platform=android>
+
+---
+
+## Crash reporting & Crashlytics
+
+### 1 · In one line
+A crash reporter is a library that saves each crash on the phone, sends it when the app is started again, turns the shortened names back into yours, and groups thousands of reports into a list of distinct problems.
+
+### 2 · The problem it solves
+The Play Console showed the crash from the opening, a day later and with nothing but the stack trace. You will want to know more: was it one user forty times, or forty users? Which screen were they on? Did it begin with 3.4.0?
+
+Doing this yourself is harder than it looks. The process has only moments to live, so the report must be written to storage at once and sent later. A million copies of one crash must become one entry. And in a release build the stack trace looks like this:
+
+```text
+java.lang.NullPointerException
+  at a.b.c.a(SourceFile:3)
+```
+
+R8, the build tool that makes the app smaller, has replaced your names with short ones. The translation table for *this build* is `mapping.txt`. Every build makes a new one, and the renaming cannot be reversed without it. For native code the counterpart is the library *before* its symbol names were stripped. A crash reporter keeps these files for each version and applies them.
+
+Crashlytics, part of Firebase, is the most common choice and free. The example decodes a crash that happened only in the release build. The explanation is worth remembering: R8 had renamed a class that other code looked up by its name.
+
+### 3 · Example — a release-only crash, decoded
+
+**Symptom:** a spike in 4.2.0 release builds only; debug builds reproduce nothing.
+
+```text
+Fatal Exception: java.lang.NullPointerException
+  at com.example.app.b.a(SourceFile:12)
+  at com.example.app.c.b.a(SourceFile:3)
+  at com.example.ui.HomeFragment.onViewCreated(HomeFragment.kt:55)   ← survived: a -keep rule exists
+```
+```bash
+# Retrace with the R8 tool that shipped with the build (versions must match).
+$ANDROID_HOME/cmdline-tools/latest/bin/retrace \
+    app/build/outputs/mapping/release/mapping.txt \
+    obfuscated_crash.txt
+```
+```text
+Fatal Exception: java.lang.NullPointerException
+  at com.example.app.data.UserSerializer.serialize(UserSerializer.kt:12)
+  at com.example.app.data.cache.DiskCache.put(DiskCache.kt:31)
+  at com.example.ui.HomeFragment.onViewCreated(HomeFragment.kt:55)
+```
+
+Two findings, and only the second one is the interesting one:
+
+```kotlin
+// Finding 1 — the NPE itself. profileImageUrl became nullable in the v4.2 schema.
+// 🔴 before
+fun serialize(user: User): ByteArray = buildPayload(user.profileImageUrl.toUri())
+// 🟢 after
+fun serialize(user: User): ByteArray =
+    buildPayload(user.profileImageUrl?.toUri() ?: Uri.EMPTY)
+```
+```proguard
+# Finding 2 — why only release crashed. This app's legacy adapter registry loads
+# UserSerializer by class-name string; Gson itself does not discover adapters this way.
+# R8 renamed the class, so that registry silently fell back to Gson's default path.
+-keep class com.example.app.data.UserSerializer { <init>(...); }
+-keepclassmembers class com.example.app.data.model.** {
+    @com.google.gson.annotations.SerializedName <fields>;
+}
+```
+The debug build never crashed because nothing was renamed and nothing was inlined — the release-only shape of the bug *is* the diagnostic clue, not an inconvenience.
+
+### 4 · Why it was designed this way
+**Disk first, network later.** The crashing process has seconds at most and may have no connectivity. So the SDK writes a compact session file synchronously in the handler and uploads on the *next* cold start. This is why a crash reported by a user at 09:00 may appear in the dashboard at 14:00 — the app had to be reopened.
+
+**Separate handlers per runtime.** The JVM handler cannot see SIGSEGV; a signal handler cannot safely call into ART. So there are two independent capture paths writing into one on-disk session, joined at upload time.
+
+**Symbol upload is decoupled from crash upload** because they happen at different times, from different machines: `mapping.txt` is uploaded by CI at build time, the crash by the device days later. The join key is the build/mapping ID baked into the APK.
+
+### 5 · 🏗️ How it works internally
+
+**JVM path.** Crashlytics installs its `UncaughtExceptionHandler` decorating whatever was there. On a crash it writes a session directory containing the exception, all thread stacks, the device/app metadata, the custom keys, the log ring, and the session id — then delegates to the previous handler so the platform still terminates and reports.
+
+**Native path.** The NDK component captures fatal native signals and produces the data Crashlytics needs for an NDK report. Firebase's public Android documentation does not promise a particular Crashpad/helper-process architecture, so treat that implementation as SDK-version-specific rather than an API contract.
+
+**Upload.** On a later launch, the SDK finalises stored sessions and schedules report transmission/retry. Local lifecycle details are implementation-specific; the public contract is the send/check/delete API when automatic collection is disabled.
+
+**Symbolication — two separate mechanisms that are routinely confused.**
+
+| | Java/Kotlin deobfuscation | NDK symbolication |
+|---|---|---|
+| Artefact | `mapping.txt` from R8 | Unstripped `.so` per ABI, or generated symbol files |
+| Who uploads | The Crashlytics Gradle plugin, **automatically** for release builds (`mappingFileUploadEnabled`) | The `uploadCrashlyticsSymbolFile<Variant>` task, only when `nativeSymbolUploadEnabled = true` |
+| Join key | Mapping file ID injected into the APK | The ELF **build ID** of each `.so`, which must match the shipped binary exactly |
+| Common failure | Mapping never uploaded for a hotfix built off-CI | Symbols uploaded from a *different* build of the same version → build IDs differ → hex addresses forever |
+| Extra requirement | none | The **NDK must be installed** on the upload machine. Standard CMake/ndk-build layouts are discovered automatically; set `unstrippedNativeLibsDir` only for custom/library-provided layouts |
+
+```kotlin
+// app/build.gradle.kts
+import com.google.firebase.crashlytics.buildtools.gradle.CrashlyticsExtension
+
+plugins {
+    id("com.google.firebase.crashlytics")
+}
+
+android {
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            configure<CrashlyticsExtension> {
+                mappingFileUploadEnabled = true    // R8 mapping.txt -> automatic
+                nativeSymbolUploadEnabled = true   // NDK symbols -> a SEPARATE task
+            }
+        }
+        debug {
+            // Don't pay the mapping-upload cost on every debug build.
+            configure<CrashlyticsExtension> { mappingFileUploadEnabled = false }
+        }
+    }
+}
+```
+```bash
+# The native symbol task is NOT wired into assemble; CI must run it explicitly.
+./gradlew :app:assembleRelease :app:uploadCrashlyticsSymbolFileRelease
+```
+
+**Custom keys, logs, and non-fatals.** Crashlytics accepts at most **64** custom key/value pairs and truncates keys or values beyond **1,024 characters**. `crashlytics.log()` appends to a rolling 64 KB session log. `recordException(t)` records a **non-fatal** on-device; non-fatals are normally batched with the next fatal report or sent when the app next launches. Only the most recent **eight** recorded non-fatals are retained for one session.
+
+**Consent.** `setCrashlyticsCollectionEnabled(false)` (or the `firebase_crashlytics_collection_enabled` manifest flag) disables **automatic transmission**, but Crashlytics still stores reports on-device. `checkForUnsentReports()`, `sendUnsentReports()`, and `deleteUnsentReports()` manage that queue. If policy forbids even local pre-consent storage, this switch is insufficient: do not ship/initialise the SDK in that variant or obtain legal approval for the local capture.
+
+### 6 · ⚠️ Caveats & gotchas
+- **Losing `mapping.txt` is unrecoverable.** Archive it as a build artefact keyed to `versionCode` *and* the mapping ID, retained at least as long as the release is installable.
+- **Native symbols must come from the same build**, not the same version string. Rebuilding "the same" commit produces different build IDs unless the toolchain is byte-reproducible.
+- **The native symbol upload task is not part of `assembleRelease`.** CI must invoke it, and the NDK must be present on that machine.
+- **Non-fatals are not breadcrumbs.** They carry exception/report context and only eight are retained per session; a hot retry loop both wastes work and evicts the exceptions you wanted.
+- **Crash-free rate is not comparable to Play's crash rate.** Different denominators, different windows, and Crashlytics only sees crashes its SDK captured.
+- **A late-installed SDK that replaces the handler without chaining silently disables yours.** Initialise crash reporting first, and verify with a forced test crash on a release-configured build.
+- **User identifiers turn every report into personal data.** `setUserId` is a retention and deletion obligation.
+
+### 7 · 🧠 Misconceptions
+| Myth | Reality |
+|---|---|
+| "`mappingFileUploadEnabled = true` also uploads NDK symbols." | Two independent mechanisms. Native needs `nativeSymbolUploadEnabled`, the NDK on the build machine, unstripped libs, and an explicit Gradle task. |
+| "Crashlytics reports ANRs." | It surfaces system-attributed ANR information through `ApplicationExitInfo` on Android 11+; it has no equivalent platform record on Android 10 and below. Play Vitals is the authority. |
+| "The crash uploads immediately." | It is written to disk and uploaded on the **next** app start. If the user uninstalls instead of reopening, you never see it. |
+| "Crash-free users of 99.9 % means we're fine." | It excludes ANRs, LMK kills, frozen frames, and every failure the SDK did not capture. |
+| "App Center is a reasonable alternative." | 🔴 **App Center is being shut down.** Most services ended on **31 March 2025**. Analytics and Diagnostics were extended twice and now end in **March 2027** (Microsoft's notice of April 2026). Do not adopt it; existing users must move. |
+| "Non-fatals are cheap breadcrumbs." | They are full reports. Use `crashlytics.log()` for breadcrumbs and reserve `recordException` for genuinely actionable handled errors. |
+
+### 8 · ✅❌ Pros & cons
+| Option | ✅ Pros | ❌ Cons / real cost |
+|---|---|---|
+| Firebase Crashlytics | Free at any volume, NDK support, Gradle plugin does mapping upload, velocity alerts, Play/BigQuery integration | Ties you to Firebase; limited retention/query model; ANR coverage depends on `ApplicationExitInfo` |
+| Sentry | Crashes + performance + release health in one product, self-hostable, rich search | Paid by event volume; heavier SDK; self-hosting is real operational work |
+| Bugsnag | Strong stability-score/release-gating model | Paid; smaller ecosystem integration |
+| Play Console only | Zero SDK, zero size, all Android versions, system-collected ANRs | 1–2 day lag, no custom keys, no breadcrumbs, no non-fatals |
+| 🔴 App Center | — | Being shut down; the last parts end in March 2027. Do not adopt. |
+
+### 9 · 🎯 When to use / avoid
+| Use | Avoid / use instead |
+|---|---|
+| Crashlytics (or Sentry/Bugsnag) **plus** Play Vitals — they see different failures | Relying on one dashboard as the source of truth |
+| `recordException` for handled-but-wrong states worth acting on | `recordException` inside retry loops or hot paths |
+| Custom keys for the 10–20 dimensions you actually slice by | Dumping request bodies or user objects into keys |
+| Automatic reporting disabled until consent, plus an explicit send/delete choice for stored reports | Assuming `setCrashlyticsCollectionEnabled(false)` prevents local report creation |
+| CI-owned `mapping.txt` archival with the release artefacts | Local release builds — the mapping dies with the developer's machine |
+| 🔴 Never | App Center |
+
+### 10 · 🔍 How to observe it
+```bash
+# Verify the SDK is wired up on a release-configured build.
+adb shell setprop log.tag.FirebaseCrashlytics DEBUG
+adb logcat -s FirebaseCrashlytics
+
+# Force a test crash from a debug-only entry point:
+#   throw RuntimeException("Test Crash")
+# then RESTART the app — the report uploads on next start, not on the crash.
+
+./gradlew :app:uploadCrashlyticsSymbolFileRelease --info   # confirm build IDs are found
+```
+
+### 11 · 📚 References
+- Crashlytics overview and setup: <https://firebase.google.com/docs/crashlytics> · <https://firebase.google.com/docs/crashlytics/get-started?platform=android>
+- Custom keys, logs, non-fatals, consent: <https://firebase.google.com/docs/crashlytics/customize-crash-reports?platform=android>
+- Deobfuscated reports and `mapping.txt`: <https://firebase.google.com/docs/crashlytics/get-deobfuscated-reports?platform=android>
+- NDK crash reports and symbol upload: <https://firebase.google.com/docs/crashlytics/ndk-reports>
+- Alternatives: <https://docs.sentry.io/platforms/android/> · <https://docs.bugsnag.com/platforms/android/>
+- App Center shutdown dates: <https://learn.microsoft.com/en-us/appcenter/retirement>
+
+---
+
 ## ANRs
 
 ### 1 · In one line
-An ANR is not "the app was slow" — it is `system_server` recording that a *specific dispatched operation* blew a *specific timeout*, and each operation has its own clock.
+An ANR is Android's record that your app was asked to do something and did not finish in the time allowed for it. For a touch the limit is 5 seconds. Other requests have limits of their own.
 
 ### 2 · The problem it solves
-The platform dispatches input events, broadcasts, service starts, provider publishes, and job callbacks into your process, then tracks whether each operation completes. Without deadlines, one wedged app could leave input pending indefinitely, hold an ordered broadcast queue, or leave component startup permanently incomplete.
+"The app is slow" and "the app does not respond" are different. An app can spend a minute working in the background and be perfectly polite. An ANR is about a promise to the system: *I sent you this touch; tell me when you have dealt with it.*
 
-ANR timeouts bound how long the relevant platform subsystem waits for your process to satisfy that contract. The dialog is only one possible consequence; recording the failure and allowing the system to recover or move on is the important part.
+The system makes such requests all the time: a touch, a key, a broadcast to your receiver, a service to start, a job to begin. Each has a clock that starts when the request is sent and stops when your app reports that it is done. If one app could keep the others waiting without limit, the whole phone would feel broken, so the clock has an end.
 
-### 3 · Why it was designed this way
-The timeouts are deliberately generous and deliberately *different per operation*, because the cost of a false positive differs. Input has the tightest budget (5 s) because a user is physically waiting. Background broadcasts get 60 s because nobody is watching and killing a legitimate sync would be worse than waiting.
+For almost all of them, your code runs on the **main thread**. That is why the cause is nearly always one of these:
 
-Android 14 added a second dimension: the modern broadcast queue makes the broadcast deadline a **range** rather than a constant, extending it when the device is CPU-starved. The rationale is that a low-end device thrashing under memory pressure was generating ANRs that told developers nothing actionable — the app was fine, the device was not.
+- the main thread is **working**: a long calculation, or reading a file or database;
+- it is **waiting**: for a lock, as in the opening, or for an answer from another process;
+- it **gets no turn**: other threads are using all the cores.
 
-### 4 · 🏗️ How it works internally
+A crash report names the guilty line. An ANR report shows where the main thread *was*, and often that is not where the fault is. The next section is about finding it. This one is about which clocks there are and how to stay inside them. The example is a receiver that looks quick and is not.
 
-**Detection is per-subsystem, not centralised.**
-
-- **Input.** `InputDispatcher` (native, in `system_server`) publishes an event to your window's `InputChannel` and starts an "anr timer" for that connection. Your `Looper` drains the channel and the `InputConsumer` sends a *finished* signal back. If the dispatcher does not receive it in time, it calls up into `InputManagerService` → `ActivityManagerService.inputDispatchingTimedOut`.
-- **Broadcast / service / provider / job.** `ActivityManagerService` posts a delayed message when it dispatches, and cancels it when your process reports completion over Binder. If the message fires first, `AppErrors.appNotResponding` runs.
-- **Trace collection.** `appNotResponding` signals your process (and a set of "interesting" system processes) with `SIGQUIT`. ART's `SignalCatcher` thread — which exists in every process precisely for this — suspends all threads, walks each stack, and writes the dump. `system_server` collects it into `/data/anr/anr_<timestamp>` and a `data_app_anr` DropBox entry.
-
-**The exact timeouts.**
-
-| Operation | Through Android 13 | Android 14+ | Notes |
-|---|---|---|---|
-| Input dispatch | **5 s** | 5 s | The only kind counted as a **user-perceived ANR** by Play |
-| Broadcast with `FLAG_RECEIVER_FOREGROUND` | **10 s** | **10–20 s**, widened under CPU starvation | "Foreground" = the *intent flag*, not your app's state |
-| Broadcast without that flag | **60 s** | **60–120 s**, widened under CPU starvation | Applies to ordered and background-queue broadcasts |
-| `Service.onCreate`/`onStartCommand`/`onBind` | **20 s** foreground / **200 s** background | same | "Foreground" here means the *process* importance |
-| `ContentProvider` publish | **~10 s** | same | Blows up at cold start when a provider does I/O in `onCreate()` |
-| `JobService.onStartJob`/`onStopJob` | a few seconds | same | Android 14 reports callback overruns as ANRs for apps targeting API 34+ |
-
-These are AOSP/Pixel defaults used for diagnosis, not compatibility contracts; OEMs can tune several timeout values.
-
-> 🔴 **The one that is not an ANR.** `startForegroundService()` followed by no `startForeground()` within the platform's **5 s** deadline causes a `RemoteServiceException.ForegroundServiceDidNotStartInTimeException` crash on current Android releases. The Vitals ANR page still groups this startup failure under ANR causes; operationally it lands in crash reporting, not as an ANR.
-
-> 🔴 **Another timeout that ends as a crash.** For apps targeting Android 15/API 35+, `dataSync` and `mediaProcessing` foreground services share a budget of **6 hours per service type in a 24-hour period** while the app is in the background. The user bringing the app to the foreground resets the timer. At exhaustion the system calls `Service.onTimeout(int, int)`; failing to stop within a few seconds produces an internal `RemoteServiceException`, not an ANR.
-
-> 🟡 **A second doc discrepancy worth knowing.** The Vitals ANR page phrases the broadcast timeout as "5 seconds if the app has any activity in the foreground". The platform constants are the ones in the table above (`BROADCAST_FG_TIMEOUT` / `BROADCAST_BG_TIMEOUT` in the AOSP broadcast queue), and the distinction they encode is `FLAG_RECEIVER_FOREGROUND` on the `Intent`, not your app's visibility. Treat the constants as authoritative and the doc sentence as a simplification.
-
-**Where the traces are — and are not.** `/data/anr/` is owned by `system:system` with no world access. A normal app **cannot read its own ANR trace from disk**, on any release. The three supported routes are: `adb bugreport` (works on user builds), the Play Console ANR cluster view, and `ApplicationExitInfo.getTraceInputStream()` on API 30+.
-
-> 🌍 **Real-world analogy:** An input-dispatch ANR is like a **drive-thru window timer with a freeze-frame security camera**. The moment a car pulls up to the speaker and orders (a touch event is dispatched to your window's `InputChannel`), a 5-second countdown starts for that oldest unacknowledged event. If the cashier (`Main Thread`) hasn't pressed the "order complete" button (`finishInputEvent`) when the 5-second buzzer sounds, the store manager (`system_server`) blows a whistle (`SIGQUIT`) that makes every employee in the building freeze in place (`SignalCatcher` stop-the-world thread suspend) so the security camera can photograph who is holding which kitchen key (`locked <0x08c5a7f8>`).
-
-**Step-by-Step Dry Run: How an Input Dispatch Timeout Triggers an ANR Dump in `system_server`**
-
-| Time / Step | `system_server` (`InputDispatcher` & `AMS`) | App Process (`main` thread & `SignalCatcher`) | Lock / Channel State | Why This Matters for Triage |
-|---|---|---|---|---|
-| **1 · `t = 0.0 s`** | User touches button; `InputDispatcher` writes `MotionEvent(DOWN)` to the window's socketpair (`InputChannel`), records a `WaitQueue` entry, and arms the **5 000 ms** dispatch timeout for that event | `main` thread just entered `SQLiteConnectionPool.waitForConnection()`, waiting on monitor `<0x08c5a7f8>` held by `DefaultDispatcher-worker-3` | `InputChannel` fd has unread bytes; `main` is `Blocked` (not polling `epoll_wait`) | The 5 s countdown measures **unacknowledged input**, not how long `main` has been blocked before the touch. |
-| **2 · `t = 0.01 s – 4.99 s`** | Subsequent taps queue behind the head `WaitQueue` entry while the original 5 000 ms timer continues ticking down | `DefaultDispatcher-worker-3` is running a slow network call inside `db.withTransaction { ... }`, holding `<0x08c5a7f8>` | `main` remains `Blocked` on `<0x08c5a7f8>`; `utm` barely increases (`utm=4`) | Even though `main` is executing zero instructions (`utm=4`), the input acknowledgement cannot return over the `InputChannel`. |
-| **3 · `t = 5.00 s`** | Timer expires → `InputDispatcher` invokes `InputManagerService` → `ActivityManagerService.inputDispatchingTimedOut()` → `AnrHelper.appNotResponding()` | Still blocked | ANR record created in `system_server` | Only input-dispatch ANRs count toward Play Vitals' **0.47 % user-perceived ANR** threshold. |
-| **4 · `t = 5.02 s`** | `AppErrors` / `ProcessRecord` sends `SIGQUIT` (`kill -3`) to your app PID (and samples key system/hal processes) | Kernel delivers `SIGQUIT` to ART's dedicated `SignalCatcher` thread (`tid=3`) | `SignalCatcher` wakes up | Because `SignalCatcher` is a separate runtime thread, it can respond to `SIGQUIT` even when `main` is completely deadlocked. |
-| **5 · `t = 5.05 s`** | `system_server` reads the dump over a pipe/file descriptor | `SignalCatcher` initiates a **stop-the-world runtime suspend**, walks every thread's stack and monitor table, and emits `waiting to lock <0x08c5a7f8>` (`main`) and `locked <0x08c5a7f8>` (`worker-3`) | All app threads frozen at the exact same instant | Stop-the-world suspension guarantees that the hex address `<0x08c5a7f8>` on `main` and `worker-3` refers to the exact same object at the same millisecond. |
-| **6 · `t = 5.20 s`** | Writes `/data/anr/anr_<timestamp>`, appends `data_app_anr` to `DropBoxManager`, records `ApplicationExitInfo(REASON_ANR)` trace stream, and shows the "App isn't responding" dialog | Resumes (or dies if user taps **Close app**) | Trace persisted in `system_server` storage | On the *next* app launch, your code can read this exact trace via `ApplicationExitInfo.getTraceInputStream()` (API 30+). |
-
-### 5 · Example
+### 3 · Example
 ```kotlin
 // 🔴 Broken — a "quick" foreground broadcast that is not quick.
 class BlockingPushReceiver : BroadcastReceiver() {
@@ -278,8 +675,8 @@ class BlockingPushReceiver : BroadcastReceiver() {
 class EnqueuingPushReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val payload = intent.getStringExtra("payload") ?: return
-        // Enqueue only a small identifier/payload and return promptly.
-        WorkManager.getInstance(context).enqueue(
+        val pending = goAsync()             // keep the process until the job is written down
+        val saved = WorkManager.getInstance(context).enqueue(
             OneTimeWorkRequestBuilder<IngestMessageWorker>()
                 .setInputData(workDataOf("payload" to payload))   // Data is capped at 10,240 bytes
                 .setConstraints(
@@ -289,6 +686,8 @@ class EnqueuingPushReceiver : BroadcastReceiver() {
                 )
                 .build()
         )
+        // Runs when the row is in the database, normally a few milliseconds later.
+        saved.result.addListener({ pending.finish() }, { it.run() })
     }
 }
 
@@ -303,6 +702,51 @@ class AsyncPushReceiver : BroadcastReceiver() {
     }
 }
 ```
+
+### 4 · Why it was designed this way
+The timeouts are deliberately generous and deliberately *different per operation*, because the cost of a false positive differs. Input has the tightest budget (5 s) because a user is physically waiting. Background broadcasts get 60 s because nobody is watching and killing a legitimate sync would be worse than waiting.
+
+Android 14 added a second dimension: the modern broadcast queue makes the broadcast deadline a **range** rather than a constant, extending it when the device is CPU-starved. On a weak phone short of memory, the app may be fine and simply get no processor time. Reports about that told developers nothing they could act on.
+
+### 5 · 🏗️ How it works internally
+
+**Each part of the system keeps its own clock.**
+
+- **Input.** `InputDispatcher` (native, in `system_server`) publishes an event to your window's `InputChannel` and starts an "anr timer" for that connection. Your `Looper` drains the channel and the `InputConsumer` sends a *finished* signal back. If the dispatcher does not receive it in time, it calls up into `InputManagerService` → `ActivityManagerService.inputDispatchingTimedOut`.
+- **Broadcast / service / provider / job.** `ActivityManagerService` posts a delayed message when it dispatches, and cancels it when your process reports completion over Binder. If the message fires first, `AppErrors.appNotResponding` runs.
+- **Trace collection.** `appNotResponding` signals your process (and a set of "interesting" system processes) with `SIGQUIT`. ART's `SignalCatcher` thread — which exists in every process precisely for this — briefly suspends each thread, walks its stack, and writes the dump. `system_server` collects it into `/data/anr/anr_<timestamp>` and a `data_app_anr` DropBox entry.
+
+**The exact timeouts.**
+
+| Operation | Through Android 13 | Android 14+ | Notes |
+|---|---|---|---|
+| Input dispatch | **5 s** | 5 s | The only kind counted as a **user-perceived ANR** by Play |
+| Broadcast with `FLAG_RECEIVER_FOREGROUND` | **10 s** | **10–20 s**, widened under CPU starvation | "Foreground" = the *intent flag*, not your app's state |
+| Broadcast without that flag | **60 s** | **60–120 s**, widened under CPU starvation | Applies to ordered and background-queue broadcasts |
+| `Service.onCreate`/`onStartCommand`/`onBind` | **20 s** foreground / **200 s** background | same | "Foreground" here means the *process* importance |
+| `ContentProvider` publish | **~10 s** | same | Blows up at cold start when a provider does I/O in `onCreate()` |
+| `JobService.onStartJob`/`onStopJob` | a few seconds | same | Android 14 reports callback overruns as ANRs for apps targeting API 34+ |
+
+These are AOSP/Pixel defaults used for diagnosis, not compatibility contracts; OEMs can tune several timeout values.
+
+> 🔴 **The one that is not an ANR.** `startForegroundService()` followed by no `startForeground()` in time (documented for years as **5 s**, now as "a few seconds") causes a `RemoteServiceException.ForegroundServiceDidNotStartInTimeException` crash on current Android releases. The Vitals ANR page still groups this startup failure under ANR causes; operationally it lands in crash reporting, not as an ANR.
+
+> 🔴 **Another timeout that ends as a crash.** For apps targeting Android 15/API 35+, `dataSync` and `mediaProcessing` foreground services share a budget of **6 hours per service type in a 24-hour period** while the app is in the background. The user bringing the app to the foreground resets the timer. At exhaustion the system calls `Service.onTimeout(int, int)`; failing to stop within a few seconds produces an internal `RemoteServiceException`, not an ANR. The `shortService` type is the exception: it has about 3 minutes, and overrunning it *is* an ANR.
+
+> 🟡 **A second doc discrepancy worth knowing.** The Vitals ANR page phrases the broadcast timeout as "5 seconds if the app has any activity in the foreground". The platform constants are the ones in the table above (`BROADCAST_FG_TIMEOUT` / `BROADCAST_BG_TIMEOUT` in the AOSP broadcast queue), and the distinction they encode is `FLAG_RECEIVER_FOREGROUND` on the `Intent`, not your app's visibility. Treat the constants as authoritative and the doc sentence as a simplification.
+
+**Where the traces are — and are not.** `/data/anr/` is owned by `system:system` with no world access. A normal app **cannot read its own ANR trace from disk**, on any release. The three supported routes are: `adb bugreport` (works on user builds), the Play Console ANR cluster view, and `ApplicationExitInfo.getTraceInputStream()` on API 30+.
+
+**The freeze from the opening, on the system's side.** `InputDispatcher` is the part of the system that delivers touches.
+
+1. **0.0 s.** The first tap has been delivered and answered. Its click code was then run as a separate job, and that is what is stuck, waiting for the lock. Now the user taps **Pay** again. `InputDispatcher` writes the touch into a channel to the app's window, notes it as unanswered, and starts a 5-second clock. The clock measures *this touch without an answer*. It does not matter how long the main thread had been stuck before.
+2. **0.01 to 4.99 s.** More taps queue behind this one. The clock belongs to the *oldest* touch without an answer, so new taps do not restart it. The main thread is asleep and uses no processor time at all, but it cannot read the channel.
+3. **5.0 s.** The clock runs out. `InputDispatcher` tells `ActivityManagerService`, which records an ANR.
+4. **Right after.** The system sends the process the signal `SIGQUIT`, which means "describe yourself". ART keeps a thread for this, the `SignalCatcher`, so it works even when every thread of yours is stuck.
+5. `SignalCatcher` has each thread stop briefly and writes down its stack and which locks it holds or wants. The same address in two stacks means the same object. The threads are not guaranteed to be stopped at exactly the same instant, but in a stall of five seconds a tiny difference seldom matters.
+6. The system stores the text in `/data/anr/`, adds it to its event store (**DropBox**, unrelated to the file service) and to the app's exit record, and shows "App isn't responding". If the user chooses to close the app, the process ends, and the next start can read the record.
+
+Only this kind, an unanswered touch or key, counts for Google Play's 0.47 % limit.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **`goAsync()` does not extend the timeout.** It moves work off the main thread while keeping the process alive; the 10 s/60 s clock is unchanged. Failing to call `finish()` can run the receiver into that timeout.
@@ -358,16 +802,27 @@ Play Console → **Android vitals → ANRs**, filtered to *user-perceived*. Perf
 - Broadcast queue constants in AOSP: <https://cs.android.com/android/platform/superproject/main/+/main:frameworks/base/services/core/java/com/android/server/am/BroadcastConstants.java>
 
 ---
+
 ## Reading an ANR trace
 
 ### 1 · In one line
-Find `"main"`, read its state, find the *lock it is waiting on*, then search the same file for the thread that `locked` that address — the culprit is almost never in the main-thread stack.
+Find the main thread, read its state, and find out what it is waiting for. Then look for the thread that has it. The fault is very often there, not in the main thread's own stack.
 
 ### 2 · The problem it solves
-An ANR cluster in Play tells you "the main thread did not respond". That is useless on its own: the main thread is *always* the victim. The trace format exists to let you cross-reference monitor ownership across threads in a single frozen snapshot, which is the only way to attribute a hang to the code actually responsible.
+Every ANR report says that the main thread did not answer. That is true of all of them, so by itself it explains nothing. The question is *why*, and the state of the main thread gives the first branch:
+
+| `main` is… | It means | Next step |
+|---|---|---|
+| `Blocked` | It wants a lock that another thread holds | Search the file for the lock's address, as in the opening |
+| `Waiting`, `TimedWaiting` | It sleeps until somebody wakes it or a time is up | Read its own frames: *what* is it waiting for? Then find who should deliver it |
+| `Native` | It is inside native code, often a call to another process (**Binder**) or a file read | Read the frames just above for the name of the call |
+| `Runnable` | It was working, or was ready to work and got no core | Compare the processor time it used (below) |
+| `Native`, with `nativePollOnce` on top | It was idle: the normal state between jobs | The stall was over when the photograph was taken. Look at other reports of the group |
+
+The opening covered the first row. The example here is the second, which is harder, because the trace does not name the culprit for you.
 
 ### 3 · Why it was designed this way
-The dump is produced by ART's `SignalCatcher` under a **stop-the-world suspension**, which is what makes cross-thread lock attribution sound: every `waiting to lock <addr>` and `locked <addr>` line in the file refers to the same instant. The price is that the format is a *snapshot* with no history — you get one frame in time, no timeline, and no CPU accounting per frame. That is why Perfetto exists alongside it, and why "the trace shows main is idle" is a real and common outcome.
+Each thread is stopped for a moment while its stack is written, all within a very short time, and every lock is written with its address. That is what lets you match `waiting to lock <addr>` with `locked <addr>`. Current versions of ART do not promise one single instant for all threads, so if two stacks seem to contradict each other, check several reports or a trace. The price is that you have one photograph and not a film. It does not say how long anything had been going on. For that you need a trace (chapter 14). It is also why "main was idle" is a common result: the stall ended just before the picture was taken.
 
 ### 4 · 🏗️ How it works internally
 
@@ -388,7 +843,7 @@ Then, per thread:
 |---|---|---|
 | Thread state | `Runnable`, `Blocked`, `Waiting`, `TimedWaiting`, `Native`, `Sleeping` | `Blocked` = waiting on a monitor (someone else holds it). `Runnable` = burning or waiting for CPU. `Native` = inside JNI, often a Binder call |
 | `sCount` / `dsCount` | Suspend counts | Non-zero `dsCount` means a debugger suspended it |
-| `utm` / `stm` | User / system jiffies consumed | A `Runnable` main thread with low `utm` was **starved of CPU**, not busy |
+| `utm` / `stm` | Processor time used so far, in the thread's own code / in the kernel. The unit is a **jiffy**, here 1/100 s (`HZ=100`) | A `Runnable` main thread with low `utm` was **starved of CPU**, not busy |
 | `schedstat=(a b c)` | ns on CPU, ns waiting for CPU, context switches | Large second value is the smoking gun for CPU starvation |
 | `nice`, `core` | Priority and last core | A main thread on a little core at nice 10 is being throttled |
 
@@ -398,32 +853,36 @@ Then, per thread:
 
 ### 5 · Example
 
-**Symptom:** Play Vitals shows an input-dispatch ANR spike in 3.4.1 on API 30–33, crossing the 0.47 % user-perceived threshold.
+**Symptom:** the ANR rate of version 3.4.1 rises above 0.47 %. The breakdown by device shows that almost all cases are on cheap phones with little memory.
 
 ```text
-"main" prio=5 tid=1 Blocked
+"main" prio=5 tid=1 TimedWaiting
   | sysTid=8432 nice=0 core=3
-  | state=S schedstat=( 41283921 88213770 1290 ) utm=4 stm=1        ① barely any CPU used
-  at android.database.sqlite.SQLiteConnectionPool.waitForConnection(SQLiteConnectionPool.java:717)
-  - waiting to lock <0x08c5a7f8> (a com.example.data.db.AppDatabase_Impl)   ② the lock
-  at android.database.sqlite.SQLiteSession.executeForCursorWindow(SQLiteSession.java:832)
-  at com.example.data.UserRepository.countUsers(UserRepository.kt:44)       ③ our frame
-  at com.example.ui.HomeViewModel$init$1.invokeSuspend(HomeViewModel.kt:31)
-  at kotlinx.coroutines.internal.DispatchedContinuation.resumeWith(...)
-  at android.os.Handler.handleCallback(Handler.java:938)
+  | state=S schedstat=( 41283921 8213770 1290 ) utm=4 stm=1         ① almost no processor time
+  at jdk.internal.misc.Unsafe.park(Native method)
+  at java.util.concurrent.locks.LockSupport.parkNanos(LockSupport.java:252)
+  at android.database.sqlite.SQLiteConnectionPool.waitForConnection(SQLiteConnectionPool.java:756)   ② waiting for…
+  at android.database.sqlite.SQLiteSession.executeForCursorWindow(SQLiteSession.java:861)
+  at com.example.data.UserDao_Impl.countUsersBlocking(UserDao_Impl.java:96)
+  at com.example.ui.HomeViewModel$1.invokeSuspend(HomeViewModel.kt:31)                               ③ our code
 
-"DefaultDispatcher-worker-3" prio=5 tid=23 Runnable
-  | sysTid=8461 utm=2140 stm=310                                    ⑤ this one IS busy
-  - locked <0x08c5a7f8> (a com.example.data.db.AppDatabase_Impl)     ④ same address
-  at com.example.data.SyncWorker.doWork(SyncWorker.kt:88)
+"DefaultDispatcher-worker-3" prio=5 tid=23 Native                  ④ and who has it
+  at java.net.SocketInputStream.socketRead0(Native method)
+  at com.example.data.SyncApi.syncBlocking(SyncApi.kt:22)
+  at com.example.data.SyncWorker$doWork$2.run(SyncWorker.kt:88)
+  at androidx.room.RoomDatabase.runInTransaction(RoomDatabase.kt:601)
 ```
 
-- **① `Blocked` with `utm=4`.** The main thread consumed 4 jiffies of user time. It is not slow code — it is asleep on a monitor. Do not profile the main thread; find the owner.
-- **② + ④** The same monitor address `0x08c5a7f8` appears as `waiting to lock` on `main` and `locked` on `DefaultDispatcher-worker-3`. That is the attribution, and it is the only line in the file that matters.
-- **③** `HomeViewModel.init` launched into `viewModelScope`, whose default dispatcher is `Dispatchers.Main.immediate`. The Room DAO call ran on the main thread.
-- **⑤** The worker holds the connection-pool monitor for an unbounded bulk transaction.
+- **①** The main thread has used 4 + 1 = 5 hundredths of a second in its whole life. It is not slow code. It sleeps.
+- **②** `waitForConnection`: it wants a connection to the database and none is free. There is no `waiting to lock` line and no address, because this is a queue and not a lock. You have to reason about who could have the connection.
+- **③** The first line of the app's own code. `HomeViewModel` calls a blocking database function. `viewModelScope` runs on the main thread unless told otherwise, so the query does too. (Room normally refuses this with an exception. Somebody had switched that check off with `allowMainThreadQueries()`.)
+- **④** Look through the other threads for database frames. This one is inside `runInTransaction`, so it holds a connection, and at the top it is waiting for the *network*.
 
-Two independent bugs compound: a main-thread query would have been merely janky, and a long transaction would have been invisible — together they are a 5 s hang.
+Logcat in a bug report often confirms such a case with "The connection pool for database … has been unable to grant a connection to thread 1 (main)".
+
+Why only cheap phones? On most phones Room uses a mode called write-ahead logging, in which others can read while one thread writes. On phones that Android marks as low on memory it does not, and then there is a single connection. The same code is harmless on your phone and freezes on theirs.
+
+Two mistakes meet here. A short query on the main thread would only have cost a frame. A long transaction in the background would not have been noticed. Together they stop the app.
 
 ```kotlin
 // 🔴 Bug 1 — viewModelScope defaults to Dispatchers.Main.immediate.
@@ -439,7 +898,8 @@ class BlockingHomeViewModel(
 }
 
 // 🟢 Fix 1 — make the repository main-safe. Do NOT sprinkle Dispatchers.IO at call sites;
-//     Room's suspend DAOs already dispatch to its query executor, so prefer suspend DAOs.
+//     A suspend DAO function already runs off the main thread, so prefer those. Then remove
+//     allowMainThreadQueries(), so that the next such call fails on your desk.
 class UserRepository(private val dao: UserDao) {
     suspend fun countUsers(): Int = dao.countUsers()   // @Query + suspend -> off-main by Room
 }
@@ -481,7 +941,7 @@ class SyncWorker @AssistedInject constructor(
 }
 ```
 
-> The original code called `api.sync(row)` *inside* `withTransaction`. Holding the transaction across network latency can block foreground database work long enough to produce an ANR.
+> The original code called the network *inside* `runInTransaction`. Whatever waits for the database then also waits for the server.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **A `Runnable` main thread with a huge `schedstat` wait value is a device problem, not a code problem.** Fixing your code will not move the metric; reducing background thread count or `THREAD_PRIORITY` might.
@@ -531,49 +991,209 @@ In Perfetto, enable the `android_anr`, `sched`, `binder_driver`, and `android_fr
 
 ---
 
+## `StrictMode`
+
+### 1 · In one line
+`StrictMode` is a check for debug builds that complains when code reads a file or uses the network on the main thread, or forgets to close something. It finds the cause of a freeze while the freeze is still too short to notice.
+
+### 2 · The problem it solves
+Reading a small settings file takes 0.2 ms on your new phone. On an old one with nearly full storage it can take 400 ms. The code is the same, and so is the mistake. You will never *feel* it on your desk, and testing on slow phones finds it only by luck.
+
+`StrictMode` does not measure how long something took. It looks at *what* you did: a file was read on the main thread. That is wrong on every phone, however quick it was, so you hear about it on the first run:
+
+```text
+D StrictMode: StrictMode policy violation; ~duration=1 ms: android.os.strictmode.DiskReadViolation
+    at java.io.FileInputStream.<init>(FileInputStream.java:160)
+    at com.example.shop.settings.SettingsStore.load(SettingsStore.kt:23)
+    at com.example.shop.ShopApp.onCreate(ShopApp.kt:14)
+```
+
+You read that like a stack trace: the first line of your own says where.
+
+There are two sets of rules. The **thread policy** covers things that are wrong on one thread, normally the main one: disk, network. The **VM policy** covers things that are wrong anywhere in the process: a file or cursor never closed, an Activity that leaked. For each you choose what to look for (`detect…`) and what to do about it (`penalty…`), from a log line to a crash.
+
+It has limits. It would not have found the lock in the opening, since waiting for a lock is neither disk nor network. And it never sees a long calculation.
+
+### 3 · Example
+```kotlin
+class ObservabilityApp : Application() {
+    private val strictModeExecutor by lazy(LazyThreadSafetyMode.NONE) {
+        Executors.newSingleThreadExecutor()
+    }
+    private val reportedStrictModeViolation = AtomicBoolean(false)
+
+    override fun onCreate() {
+        super.onCreate()
+        if (BuildConfig.DEBUG) installStrictMode()
+    }
+
+    private fun installStrictMode() {
+        val threadPolicy = StrictMode.ThreadPolicy.Builder()
+            .detectDiskReads()
+            .detectDiskWrites()
+            .detectNetwork()
+            .detectCustomSlowCalls()
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) detectUnbufferedIo()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    detectExplicitGc()
+                }
+            }
+            .penaltyLog()
+            .build()
+
+        val vmPolicy = StrictMode.VmPolicy.Builder()
+            .detectLeakedClosableObjects()
+            .detectLeakedSqlLiteObjects()
+            .detectLeakedRegistrationObjects()
+            .detectActivityLeaks()
+            .detectFileUriExposure()
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    detectIncorrectContextUse()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    detectUnsafeIntentLaunch()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    // Dogfood only: one non-fatal sample per process prevents violation storms.
+                    penaltyListener(strictModeExecutor) { violation ->
+                        if (reportedStrictModeViolation.compareAndSet(false, true)) {
+                            Firebase.crashlytics.recordException(violation)
+                        }
+                    }
+                }
+            }
+            .penaltyLog()
+            .build()
+
+        StrictMode.setThreadPolicy(threadPolicy)
+        StrictMode.setVmPolicy(vmPolicy)
+    }
+}
+
+// Deliberately allow a known-unfixable third-party violation without disabling the policy.
+inline fun <T> permittingDiskReads(block: () -> T): T {
+    val original = StrictMode.allowThreadDiskReads()   // returns the previous policy
+    return try { block() } finally { StrictMode.setThreadPolicy(original) }
+}
+```
+
+Installing in `Application.onCreate()` covers subsequent work on the main thread, **not** library `ContentProvider` initialisation: providers run first. Diagnose provider startup with startup traces/Perfetto, disable unnecessary auto-initialisers, or install a deliberately early provider while acknowledging that provider ordering across libraries is not absolute.
+
+If you want violations to crash a cleaned-up debug build, add `penaltyDeath()` only after the log is quiet. It is intentionally absent from the baseline above.
+
+### 4 · Why it was designed this way
+The checks sit at the bottom, inside Android's own file and network classes (a hook named `BlockGuard`) and its closeable objects (`CloseGuard`, which notices when one is thrown away unclosed). So they also catch *library* code. A tool that reads your source, such as lint, could not see a file read hidden in somebody else's `ContentProvider`.
+
+The two-policy split exists because the two classes of problem have different lifetimes. **Thread policy** violations are instantaneous and attributable to the current stack. **VM policy** violations (leaked closeables, leaked Activities, unclosed cursors) are only detectable *later*, at finalization, so they are reported process-wide with the allocation-site stack captured earlier.
+
+### 5 · 🏗️ How it works internally
+
+**Thread policy** is stored in a thread-local bitmask. `BlockGuard.getThreadPolicy().onReadFromDisk()` / `onWriteToDisk()` / `onNetwork()` are called from `libcore` I/O primitives; `StrictMode`'s implementation checks the mask and, on a match, builds a `ViolationInfo` with the current stack.
+
+| Thread detector | Catches |
+|---|---|
+| `detectDiskReads()` / `detectDiskWrites()` | Any file I/O through `libcore`, including `SharedPreferences` first load and Room's first open |
+| `detectNetwork()` | Socket operations. `NetworkOnMainThreadException` is thread-policy/default target-SDK enforcement, not a VM-policy penalty |
+| `detectCustomSlowCalls()` | Your own `StrictMode.noteSlowCall("…")` markers |
+| `detectResourceMismatches()` | `getInt()` on a `String` resource and similar type confusions |
+| `detectUnbufferedIo()` (API 26+) | Reads/writes without buffering |
+| `detectExplicitGc()` (API 34+) | Explicit `System.gc()` calls |
+
+| VM detector | Catches |
+|---|---|
+| `detectLeakedSqlLiteObjects()` / `detectLeakedClosableObjects()` | `CloseGuard`-tracked resources finalized while still open |
+| `detectActivityLeaks()` | More `Activity` instances alive than expected |
+| `detectLeakedRegistrationObjects()` | `BroadcastReceiver`/`ServiceConnection` never unregistered |
+| `detectFileUriExposure()` | `file://` `Uri` crossing a process boundary — throws `FileUriExposedException` |
+| `detectCleartextNetwork()` | Plaintext sockets |
+| `detectContentUriWithoutPermission()` | Passing a content URI without granting permission |
+| `detectNonSdkApiUsage()` (API 28+) | Reflection on greylisted/blocklisted APIs |
+| `detectUnsafeIntentLaunch()` (API 31+) | Launching an `Intent` parsed from an untrusted source |
+| `detectImplicitUriPermissionGrant()` (API 37) | Sharing or capturing with a content URI without an explicit grant flag. Android 18 stops adding it for you |
+| `detectIncorrectContextUse()` (API 31+) | UI APIs on a non-UI `Context` |
+
+**Penalties.** `penaltyLog()` writes to logcat; `penaltyDialog()` shows a dialog; `penaltyFlashScreen()` flashes the screen edges; `penaltyDeath()` terminates on a violation; `penaltyDeathOnNetwork()` throws for network; `penaltyDropBox()` files a DropBox entry; `penaltyListener(executor, listener)` (API 28+) gives you the `Violation` object programmatically — the hook that lets you sample violations into internal telemetry.
+
+### 6 · ⚠️ Caveats & gotchas
+- **`penaltyDeath()` will crash on OEM framework code you cannot fix.** Roll it out detector-by-detector after the log is quiet, and keep `permittingDiskReads`-style escape hatches for known-bad third-party calls.
+- **Thread policy is thread-local and not inherited.** New threads, executor threads, and coroutine dispatcher threads start with the default policy; setting it in `Application.onCreate` covers the main thread only.
+- **`Application.onCreate()` is too late for manifest `ContentProvider`s.** It cannot retroactively catch I/O done by Firebase, AndroidX Startup, or another provider during process bootstrap.
+- **VM policy violations are reported at finalization**, so the reported stack is the *allocation* site captured earlier — the leak may have happened seconds or minutes before the report.
+- **`penaltyDeath()` on the VM policy kills the process from a finalizer thread**, producing a confusing stack.
+- **Never enable it in release.** The `BlockGuard` checks are on every I/O call; `penaltyDialog`/`penaltyFlashScreen` are user-visible; and `penaltyDeath` turns a slow read into a crash for real users.
+- **`detectAll()` is a trap** — it enables detectors that will be *added in future API levels*, so a platform upgrade can start crashing your debug builds.
+
+### 7 · 🧠 Misconceptions
+| Myth | Reality |
+|---|---|
+| "`StrictMode` is a profiler." | It detects *policy violations*, not slowness. A 900 ms main-thread computation with no I/O is invisible to it. |
+| "`NetworkOnMainThreadException` is thrown by OkHttp." | It is `StrictMode`'s network penalty, enabled by default for apps targeting Honeycomb and later. |
+| "It slows the app down measurably." | Enabled, the checks cost little; the expensive parts are `penaltyDialog`, stack capture on violation, and `detectActivityLeaks`. Disabled in release, the cost is a thread-local read. |
+| "If StrictMode is clean, there are no ANRs." | It says nothing about lock contention, Binder latency, CPU starvation, or long computations — all common ANR causes. |
+| "It only catches my code." | It catches everything that reaches `libcore` I/O, which is why SDK-owned violations dominate a first run. |
+
+### 8 · ✅❌ Pros & cons
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Deterministic, device-independent detection of main-thread I/O | Finds only the *policy* classes it models — no CPU-bound or lock-contention detection |
+| Sees framework and third-party violations, not just yours | A first enable produces dozens of unfixable third-party violations; needs triage discipline |
+| `penaltyListener` routes violations into your crash pipeline as non-fatals | Available only on API 28+; needs an `Executor` |
+| Zero release cost when not installed | Must be genuinely gated — an accidental release enable is a user-visible regression |
+| Catches leaked cursors/receivers that LeakCanary's heap analysis might miss | Report site is the allocation stack, not the leak moment |
+
+### 9 · 🎯 When to use / avoid
+| Use | Avoid / use instead |
+|---|---|
+| `penaltyLog()` for every debug build, from day one | `detectAll()` — enumerate detectors so an SDK bump cannot surprise you |
+| `penaltyDeath()` once the log is clean, per detector | `penaltyDeath()` on a legacy codebase — you will spend a week on OEM noise |
+| `penaltyListener` + non-fatals on internal/dogfood builds | Shipping any policy to production users |
+| `noteSlowCall` around known-heavy operations | Using it to find slow *computation* — use Perfetto/Macrobenchmark |
+| `allowThreadDiskReads()` around unfixable SDK calls | Removing the whole policy because one SDK misbehaves |
+
+### 10 · 🔍 How to observe it
+```bash
+adb logcat -s StrictMode                          # penaltyLog output
+adb shell dumpsys dropbox --print data_app_strictmode   # penaltyDropBox entries
+```
+`penaltyListener` gives you the typed `Violation` subclasses (`DiskReadViolation`, `NetworkViolation`, `LeakedClosableViolation`, …) so you can count and alert on them per build.
+
+### 11 · 📚 References
+- `StrictMode`: <https://developer.android.com/reference/android/os/StrictMode>
+- Thread policy builder: <https://developer.android.com/reference/android/os/StrictMode.ThreadPolicy.Builder>
+- VM policy builder: <https://developer.android.com/reference/android/os/StrictMode.VmPolicy.Builder>
+- ANR guidance recommending StrictMode: <https://developer.android.com/topic/performance/anrs/keep-your-app-responsive>
+
+---
+
 ## `ApplicationExitInfo`
 
 ### 1 · In one line
-API 30+ lets the *next* process ask the system why the *previous* one died — the only supported in-app source of truth for LMK kills, ANRs, native crashes, and force-stops.
+Since Android 11, your app can ask at its start why its previous process ended. It is the only way for the app itself to learn about memory kills, freezes and forced stops.
 
 ### 2 · The problem it solves
-Before API 30, Android exposed no supported post-hoc system record explaining a prior process death. A JVM handler could observe uncaught Java exceptions while the process was alive, and native SDKs could install signal machinery, but LMK kills, ANRs, force-stops, and many other exits remained indistinguishable after restart. Sentinel-file heuristics therefore confused ordinary exits with crashes.
+A crash reporter runs inside your process, so it sees only what your process can see. When the system ends the process from outside, no code of yours runs. Three users say "it closed by itself". One had a crash, one an ANR, and one ran out of memory. To an app without this API, the last two look the same as a user closing the app normally.
 
-### 3 · Why it was designed this way
-Only `system_server` knows why a process ended, and it knows *after* the process is gone. So the API is deliberately **post-hoc and pull-based**: a bounded ring of records per package, readable by the next process of that package. There is no callback and no broadcast, because there is no process left to deliver one to. The record is retained across the app's own restarts but not forever — the system keeps a small number of recent records (16 by default) per package.
-
-### 4 · 🏗️ How it works internally
-
-`ActivityManagerService` writes an `ApplicationExitInfo` whenever it observes a process leaving: from `AppErrors` (crash, ANR), from `ProcessList` (LMK, cached reclaim), from the package manager (update, data clear), and from `Process.killProcess`. The records are persisted so they survive `system_server` restarts.
+The system knows, because it was there. It keeps a short list of how your processes ended. At the next start you read it:
 
 ```kotlin
-val am = getSystemService(ActivityManager::class.java)
-// packageName = null -> our own package; pid = 0 -> any; maxNum = 0 -> all retained records.
-val exits: List<ApplicationExitInfo> = am.getHistoricalProcessExitReasons(null, 0, 0)
+val am = context.getSystemService(ActivityManager::class.java)
+val last = am.getHistoricalProcessExitReasons(null, 0, 1).firstOrNull()
+Log.i("Exit", "reason=${last?.reason} at=${last?.timestamp} text=${last?.description}")
 ```
 
-| Reason | Meaning | Triage value |
-|---|---|---|
-| `REASON_CRASH` | Unhandled JVM exception (the `KillApplicationHandler` path) | Should have a matching record in your crash SDK; a gap means an SDK broke the handler chain |
-| `REASON_CRASH_NATIVE` | Fatal signal, tombstone written | API 31+: `getTraceInputStream()` returns the **protobuf tombstone** |
-| `REASON_ANR` | The ANR you cannot otherwise see | `getTraceInputStream()` returns the **text ANR trace** |
-| `REASON_LOW_MEMORY` | Killed by LMKD under memory pressure | Correlate with `getPss()`/`getRss()` on the record |
-| `REASON_SIGNALED` | Killed by an OS signal (`getStatus()` carries the signal number) | The signal alone does not identify who sent it; do not infer force-stop or swipe-away from `SIGKILL` |
-| `REASON_EXCESSIVE_RESOURCE_USAGE` | System-enforced resource cap | Rare, and always worth a bug |
-| `REASON_USER_REQUESTED` / `REASON_USER_STOPPED` | Force-stop or Recents swipe / the Android user profile being stopped | **Normal.** Never count as a crash |
-| `REASON_FREEZER` | Process killed after an invalid interaction while frozen (for example, a synchronous Binder transaction) | System-enforced kill; do not count it as a JVM/native crash |
-| `REASON_PACKAGE_UPDATED` / `REASON_PACKAGE_STATE_CHANGE` | Update or component state change | Explains "crash spikes" at release time that are not crashes |
-| `REASON_DEPENDENCY_DIED` | A process this one depended on died | Usually a bound service or provider host |
-| `REASON_MEMORY_LIMITER` (API 37) | Process exceeded a system memory limit | Handle it, but also handle the currently documented Android 17 encoding below |
-| `REASON_OTHER` | Everything else — **read `getDescription()`** | See the Android 17 note below |
-| `REASON_EXIT_SELF` | `System.exit()`/`Runtime.halt()` from your own code | If you see this where you expected `REASON_CRASH`, someone is calling `exit()` in a handler |
+`reason` is a number with a name for each cause: crash, ANR, low memory, closed by the user and so on. For an ANR, the record even contains the photograph of all threads.
 
-> ⚠️ **Android 17 · Memory Limiter.** Current Android 17 behavior documentation says these kills use **`REASON_OTHER`** and a description containing `MemoryLimiter:AnonSwap`; the API 37 reference also exposes **`REASON_MEMORY_LIMITER`**. Handle both encodings. Do not depend on the description's complete format: `getDescription()` is explicitly human-readable and unstable.
+Most of the entries are normal. A user swiping the app away is an exit too, so do not count exits as failures without looking at the reason. And if the user never opens the app again, you never read the list.
 
-Useful accessors beyond `getReason()`: `getTimestamp()`, `getImportance()` (was the app foreground when killed?), `getPss()`/`getRss()`, `getStatus()` (exit status or signal number), `getProcessName()` (multi-process apps), `getDescription()`, and `setProcessStateSummary()`/`getProcessStateSummary()` — a ≤128-byte blob **you** write during normal execution and read back after death.
+The full example turns the list into reports. It takes care not to send one twice, and not to lose one if the app dies while it is reading them.
 
-### 5 · Example
+### 3 · Example
 ```kotlin
+// ApplicationExitInfo has this constant only from compileSdk 37.2.
+private const val REASON_MEMORY_LIMITER = 17
+
 enum class ExitTraceFormat { ANR_TEXT, NATIVE_TOMBSTONE_PROTO }
 
 data class ExitKey(
@@ -684,8 +1304,7 @@ class ExitReporter(private val context: Context, private val prefs: DataStore<Pr
         info.reason == ApplicationExitInfo.REASON_CRASH -> "crash_jvm"
         info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE -> "crash_native"
         info.reason == ApplicationExitInfo.REASON_LOW_MEMORY -> "lmk"
-        Build.VERSION.SDK_INT >= 37 &&
-            info.reason == ApplicationExitInfo.REASON_MEMORY_LIMITER -> "memory_limiter"
+        info.reason == REASON_MEMORY_LIMITER -> "memory_limiter"
         info.reason == ApplicationExitInfo.REASON_OTHER &&
             info.description?.contains("MemoryLimiter:") == true -> "memory_limiter"
         else -> "other_${info.reason}"
@@ -734,6 +1353,39 @@ fun onScreenEntered(context: Context, screen: String, sessionId: String) {
 
 Persist `ExitBatch.events` to an idempotent local queue before calling `markPersisted`; advancing the watermark first creates a loss window if the process dies between collection and enqueue. Use `ExitKey` to deduplicate retries rather than treating the timestamp alone as an event id. `traceTruncated` is also part of the contract: a truncated ANR text prefix can still help, but a truncated native protobuf must not be handed to a protobuf parser as if it were complete.
 
+### 4 · Why it was designed this way
+Only `system_server` knows why a process ended, and it knows *after* the process is gone. So the API is deliberately **post-hoc and pull-based**: a bounded ring of records per package, readable by the next process of that package. There is no callback and no broadcast, because there is no process left to deliver one to. The record is retained across the app's own restarts but not forever — the system keeps a small number of recent records (16 by default) per package.
+
+### 5 · 🏗️ How it works internally
+
+`ActivityManagerService` writes an `ApplicationExitInfo` whenever it observes a process leaving: from `AppErrors` (crash, ANR), from `ProcessList` (LMK, cached reclaim), from the package manager (update, data clear), and from `Process.killProcess`. The records are persisted so they survive `system_server` restarts.
+
+```kotlin
+val am = getSystemService(ActivityManager::class.java)
+// packageName = null -> our own package; pid = 0 -> any; maxNum = 0 -> all retained records.
+val exits: List<ApplicationExitInfo> = am.getHistoricalProcessExitReasons(null, 0, 0)
+```
+
+| Reason | Meaning | Triage value |
+|---|---|---|
+| `REASON_CRASH` | Unhandled JVM exception (the `KillApplicationHandler` path) | Should have a matching record in your crash SDK; a gap means an SDK broke the handler chain |
+| `REASON_CRASH_NATIVE` | Fatal signal, tombstone written | API 31+: `getTraceInputStream()` returns the **protobuf tombstone** |
+| `REASON_ANR` | The ANR you cannot otherwise see | `getTraceInputStream()` returns the **text ANR trace** |
+| `REASON_LOW_MEMORY` | Killed by LMKD under memory pressure | Correlate with `getPss()`/`getRss()` on the record |
+| `REASON_SIGNALED` | Killed by an OS signal (`getStatus()` carries the signal number) | The signal alone does not identify who sent it; do not infer force-stop or swipe-away from `SIGKILL` |
+| `REASON_EXCESSIVE_RESOURCE_USAGE` | System-enforced resource cap | Rare, and always worth a bug |
+| `REASON_USER_REQUESTED` / `REASON_USER_STOPPED` | Force-stop or Recents swipe / the Android user profile being stopped | **Normal.** Never count as a crash |
+| `REASON_FREEZER` | Process killed after an invalid interaction while frozen (for example, a synchronous Binder transaction) | System-enforced kill; do not count it as a JVM/native crash |
+| `REASON_PACKAGE_UPDATED` / `REASON_PACKAGE_STATE_CHANGE` | Update or component state change | Explains "crash spikes" at release time that are not crashes |
+| `REASON_DEPENDENCY_DIED` | A process this one depended on died | Usually a bound service or provider host |
+| `REASON_MEMORY_LIMITER` (17, reported from API 37.2) | Process exceeded a system memory limit | Handle it, and also the form used by the first Android 17 releases, below |
+| `REASON_OTHER` | Everything else — **read `getDescription()`** | See the Android 17 note below |
+| `REASON_EXIT_SELF` | `System.exit()`/`Runtime.halt()` from your own code | If you see this where you expected `REASON_CRASH`, someone is calling `exit()` in a handler |
+
+> ⚠️ **Android 17 · Memory Limiter** ([chapter 14](14-performance-and-memory.md#android-17-memory-limiter)). Android 17 and its first quarterly release (API 37.0 and 37.1) report these kills as **`REASON_OTHER`** with a description containing `MemoryLimiter:AnonSwap`. From QPR2 (API 37.2) the reason is **`REASON_MEMORY_LIMITER`**. Handle both. Do not depend on the description's complete format: `getDescription()` is explicitly human-readable and unstable.
+
+Useful accessors beyond `getReason()`: `getTimestamp()`, `getImportance()` (was the app foreground when killed?), `getPss()`/`getRss()`, `getStatus()` (exit status or signal number), `getProcessName()` (multi-process apps), `getDescription()`, and `setProcessStateSummary()`/`getProcessStateSummary()` — a ≤128-byte blob **you** write during normal execution and read back after death.
+
 ### 6 · ⚠️ Caveats & gotchas
 - **`setProcessStateSummary` is capped at 128 bytes** and throws `IllegalArgumentException` above it. Store an id you can join server-side, not the data itself.
 - **`getTraceInputStream()` returns different formats per reason.** Text for `REASON_ANR`; on API 31+, a **protobuf** tombstone for `REASON_CRASH_NATIVE` — parsing it needs the AOSP `tombstone.proto`, not a text reader.
@@ -749,7 +1401,7 @@ Persist `ExitBatch.events` to an idempotent local queue before calling `markPers
 | "It's a real-time process-death listener." | It is a pull API read by the *next* process. If the user never reopens the app, you never learn anything. |
 | "It replaces a crash reporter." | It gives you a *reason code* and, for ANR/native, a trace — no exception object, no message, no custom keys, no breadcrumbs. |
 | "Every record is a problem." | Most records are `REASON_USER_REQUESTED`, `REASON_FREEZER`, or cached-process reclaim. Counting them as crashes produces absurd numbers. |
-| "`REASON_OTHER` is uninteresting." | On Android 17 it carries Memory Limiter kills in `getDescription()`. Always log the description. |
+| "`REASON_OTHER` is uninteresting." | On API 37.0 and 37.1 it carries Memory Limiter kills in `getDescription()`. Always log the description. |
 | "It works everywhere." | API 30+. On API 29 and below there is no supported equivalent. |
 
 ### 8 · ✅❌ Pros & cons
@@ -786,514 +1438,24 @@ adb shell dumpsys meminfo com.example.app             # PSS to correlate with RE
 
 ---
 
-## `StrictMode`
-
-### 1 · In one line
-A per-thread and per-VM instrumentation layer that turns "works on my Pixel" latency and lifecycle bugs into loud, attributable failures during development.
-
-### 2 · The problem it solves
-Main-thread disk reads take 0.2 ms on a flagship with a warm page cache and 400 ms on a budget device with an encrypted, nearly full filesystem. The bug is identical; only the hardware differs. Before `StrictMode`, the only way to find it was to own the bad hardware.
-
-`StrictMode` moves detection from *latency measurement* (device-dependent, flaky) to *policy violation* (deterministic): any disk or network access on the main thread is a violation regardless of how fast it was.
-
-### 3 · Why it was designed this way
-The instrumentation is inserted at the lowest layers — `BlockGuard` hooks in `libcore`'s file and socket implementations, `CloseGuard` finalizer tracking for closeable resources — so it catches violations from *library and framework* code, not just yours. That is why `StrictMode` is a platform feature rather than a lint rule: lint sees your source, `BlockGuard` sees every read that reaches the filesystem, including the one inside a third-party SDK's `ContentProvider`.
-
-The two-policy split exists because the two classes of problem have different lifetimes. **Thread policy** violations are instantaneous and attributable to the current stack. **VM policy** violations (leaked closeables, leaked Activities, unclosed cursors) are only detectable *later*, at finalization, so they are reported process-wide with the allocation-site stack captured earlier.
-
-### 4 · 🏗️ How it works internally
-
-**Thread policy** is stored in a thread-local bitmask. `BlockGuard.getThreadPolicy().onReadFromDisk()` / `onWriteToDisk()` / `onNetwork()` are called from `libcore` I/O primitives; `StrictMode`'s implementation checks the mask and, on a match, builds a `ViolationInfo` with the current stack.
-
-| Thread detector | Catches |
-|---|---|
-| `detectDiskReads()` / `detectDiskWrites()` | Any file I/O through `libcore`, including `SharedPreferences` first load and Room's first open |
-| `detectNetwork()` | Socket operations. `NetworkOnMainThreadException` is thread-policy/default target-SDK enforcement, not a VM-policy penalty |
-| `detectCustomSlowCalls()` | Your own `StrictMode.noteSlowCall("…")` markers |
-| `detectResourceMismatches()` | `getInt()` on a `String` resource and similar type confusions |
-| `detectUnbufferedIo()` (API 26+) | Reads/writes without buffering |
-| `detectExplicitGc()` (API 34+) | Explicit `System.gc()` calls |
-
-| VM detector | Catches |
-|---|---|
-| `detectLeakedSqlLiteObjects()` / `detectLeakedClosableObjects()` | `CloseGuard`-tracked resources finalized while still open |
-| `detectActivityLeaks()` | More `Activity` instances alive than expected |
-| `detectLeakedRegistrationObjects()` | `BroadcastReceiver`/`ServiceConnection` never unregistered |
-| `detectFileUriExposure()` | `file://` `Uri` crossing a process boundary — throws `FileUriExposedException` |
-| `detectCleartextNetwork()` | Plaintext sockets |
-| `detectContentUriWithoutPermission()` | Passing a content URI without granting permission |
-| `detectNonSdkApiUsage()` (API 28+) | Reflection on greylisted/blocklisted APIs |
-| `detectUnsafeIntentLaunch()` (API 31+) | Launching an `Intent` parsed from an untrusted source |
-| `detectIncorrectContextUse()` (API 31+) | UI APIs on a non-UI `Context` |
-
-**Penalties.** `penaltyLog()` writes to logcat; `penaltyDialog()` shows a dialog; `penaltyFlashScreen()` flashes the screen edges; `penaltyDeath()` terminates on a violation; `penaltyDeathOnNetwork()` throws for network; `penaltyDropBox()` files a DropBox entry; `penaltyListener(executor, listener)` (API 28+) gives you the `Violation` object programmatically — the hook that lets you sample violations into internal telemetry.
-
-### 5 · Example
-```kotlin
-class ObservabilityApp : Application() {
-    private val strictModeExecutor by lazy(LazyThreadSafetyMode.NONE) {
-        Executors.newSingleThreadExecutor()
-    }
-    private val reportedStrictModeViolation = AtomicBoolean(false)
-
-    override fun onCreate() {
-        super.onCreate()
-        if (BuildConfig.DEBUG) installStrictMode()
-    }
-
-    private fun installStrictMode() {
-        val threadPolicy = StrictMode.ThreadPolicy.Builder()
-            .detectDiskReads()
-            .detectDiskWrites()
-            .detectNetwork()
-            .detectCustomSlowCalls()
-            .apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) detectUnbufferedIo()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    detectExplicitGc()
-                }
-            }
-            .penaltyLog()
-            .build()
-
-        val vmPolicy = StrictMode.VmPolicy.Builder()
-            .detectLeakedClosableObjects()
-            .detectLeakedSqlLiteObjects()
-            .detectLeakedRegistrationObjects()
-            .detectActivityLeaks()
-            .detectFileUriExposure()
-            .apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    detectIncorrectContextUse()
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    detectUnsafeIntentLaunch()
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    // Dogfood only: one non-fatal sample per process prevents violation storms.
-                    penaltyListener(strictModeExecutor) { violation ->
-                        if (reportedStrictModeViolation.compareAndSet(false, true)) {
-                            Firebase.crashlytics.recordException(violation)
-                        }
-                    }
-                }
-            }
-            .penaltyLog()
-            .build()
-
-        StrictMode.setThreadPolicy(threadPolicy)
-        StrictMode.setVmPolicy(vmPolicy)
-    }
-}
-
-// Deliberately allow a known-unfixable third-party violation without disabling the policy.
-inline fun <T> permittingDiskReads(block: () -> T): T {
-    val original = StrictMode.allowThreadDiskReads()   // returns the previous policy
-    return try { block() } finally { StrictMode.setThreadPolicy(original) }
-}
-```
-
-Installing in `Application.onCreate()` covers subsequent work on the main thread, **not** library `ContentProvider` initialisation: providers run first. Diagnose provider startup with startup traces/Perfetto, disable unnecessary auto-initialisers, or install a deliberately early provider while acknowledging that provider ordering across libraries is not absolute.
-
-If you want violations to crash a cleaned-up debug build, add `penaltyDeath()` only after the log is quiet. It is intentionally absent from the baseline above.
-
-### 6 · ⚠️ Caveats & gotchas
-- **`penaltyDeath()` will crash on OEM framework code you cannot fix.** Roll it out detector-by-detector after the log is quiet, and keep `permittingDiskReads`-style escape hatches for known-bad third-party calls.
-- **Thread policy is thread-local and not inherited.** New threads, executor threads, and coroutine dispatcher threads start with the default policy; setting it in `Application.onCreate` covers the main thread only.
-- **`Application.onCreate()` is too late for manifest `ContentProvider`s.** It cannot retroactively catch I/O done by Firebase, AndroidX Startup, or another provider during process bootstrap.
-- **VM policy violations are reported at finalization**, so the reported stack is the *allocation* site captured earlier — the leak may have happened seconds or minutes before the report.
-- **`penaltyDeath()` on the VM policy kills the process from a finalizer thread**, producing a confusing stack.
-- **Never enable it in release.** The `BlockGuard` checks are on every I/O call; `penaltyDialog`/`penaltyFlashScreen` are user-visible; and `penaltyDeath` turns a slow read into a crash for real users.
-- **`detectAll()` is a trap** — it enables detectors that will be *added in future API levels*, so a platform upgrade can start crashing your debug builds.
-
-### 7 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| "`StrictMode` is a profiler." | It detects *policy violations*, not slowness. A 900 ms main-thread computation with no I/O is invisible to it. |
-| "`NetworkOnMainThreadException` is thrown by OkHttp." | It is `StrictMode`'s network penalty, enabled by default for apps targeting Honeycomb and later. |
-| "It slows the app down measurably." | Enabled, the checks cost little; the expensive parts are `penaltyDialog`, stack capture on violation, and `detectActivityLeaks`. Disabled in release, the cost is a thread-local read. |
-| "If StrictMode is clean, there are no ANRs." | It says nothing about lock contention, Binder latency, CPU starvation, or long computations — all common ANR causes. |
-| "It only catches my code." | It catches everything that reaches `libcore` I/O, which is why SDK-owned violations dominate a first run. |
-
-### 8 · ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Deterministic, device-independent detection of main-thread I/O | Finds only the *policy* classes it models — no CPU-bound or lock-contention detection |
-| Sees framework and third-party violations, not just yours | A first enable produces dozens of unfixable third-party violations; needs triage discipline |
-| `penaltyListener` routes violations into your crash pipeline as non-fatals | Available only on API 28+; needs an `Executor` |
-| Zero release cost when not installed | Must be genuinely gated — an accidental release enable is a user-visible regression |
-| Catches leaked cursors/receivers that LeakCanary's heap analysis might miss | Report site is the allocation stack, not the leak moment |
-
-### 9 · 🎯 When to use / avoid
-| Use | Avoid / use instead |
-|---|---|
-| `penaltyLog()` for every debug build, from day one | `detectAll()` — enumerate detectors so an SDK bump cannot surprise you |
-| `penaltyDeath()` once the log is clean, per detector | `penaltyDeath()` on a legacy codebase — you will spend a week on OEM noise |
-| `penaltyListener` + non-fatals on internal/dogfood builds | Shipping any policy to production users |
-| `noteSlowCall` around known-heavy operations | Using it to find slow *computation* — use Perfetto/Macrobenchmark |
-| `allowThreadDiskReads()` around unfixable SDK calls | Removing the whole policy because one SDK misbehaves |
-
-### 10 · 🔍 How to observe it
-```bash
-adb logcat -s StrictMode                          # penaltyLog output
-adb shell dumpsys dropbox --print data_app_strictmode   # penaltyDropBox entries
-```
-`penaltyListener` gives you the typed `Violation` subclasses (`DiskReadViolation`, `NetworkViolation`, `LeakedClosableViolation`, …) so you can count and alert on them per build.
-
-### 11 · 📚 References
-- `StrictMode`: <https://developer.android.com/reference/android/os/StrictMode>
-- Thread policy builder: <https://developer.android.com/reference/android/os/StrictMode.ThreadPolicy.Builder>
-- VM policy builder: <https://developer.android.com/reference/android/os/StrictMode.VmPolicy.Builder>
-- ANR guidance recommending StrictMode: <https://developer.android.com/topic/performance/anrs/keep-your-app-responsive>
-
----
-## Logging & Timber
-
-### 1 · In one line
-Logcat is a fixed-size debugging ring buffer that silently drops messages under load and is readable by the device owner/debugging tools — never treat it as telemetry.
-
-### 2 · The problem it solves
-`android.util.Log` requires a tag at every call site. In practice that meant a `private static final String TAG = "MyClass"` in every file, tags that went stale after refactors, tags silently truncated at 23 characters on older releases, and — the real cost — `Log.d` calls with eagerly built strings shipping to production because nobody could strip them safely.
-
-Timber solves the boilerplate half by deriving tags automatically, and the routing half by letting the same call site go to logcat in debug and to a crash reporter in release, decided once at install time instead of at ten thousand call sites.
-
-### 3 · Why it was designed this way
-Timber's design is one call-site API plus a list of installed `Tree`s. That indirection is the point: `Timber.d("…")` has no idea whether anything is listening. In release you plant a tree that forwards warnings and errors to Crashlytics and drops everything else, so the *same source line* becomes a breadcrumb instead of a logcat write, with no `if (BuildConfig.DEBUG)` anywhere.
-
-On the platform side, `logd` was moved out of the kernel (it used to be a kernel driver) into a userspace daemon with per-buffer ring storage precisely so that buffer sizes, per-UID quotas, and access control could be enforced without kernel changes.
-
-### 4 · 🏗️ How it works internally
-
-**Logcat.** `Log.d()` → `println_native` → a write to the `logd` socket → `logd` appends into the selected ring buffer. Common buffers include `main`, `system`, `crash`, `events`, and `radio`; sizes are device-configurable with `adb logcat -G`. When full, the **oldest entries are dropped silently** — there is no error and no back-pressure to your process. A chatty app can evict its own earlier lines quickly. `logd` also applies rate limiting, so a logging loop can be throttled.
-
-**Log levels are not filters at the call site.** `Log.isLoggable(TAG, Log.DEBUG)` consults `log.tag.<TAG>` system properties, but `Log.d()` does not call it for you. Unless the caller checks first, the string argument is *fully built* before `Log.d()` is invoked. That is the real cost of debug logging: allocation and `StringBuilder` work on hot paths, in release, forever.
-
-**Timber's `DebugTree` tag derivation.** With no explicit tag, `DebugTree` obtains a stack trace to recover the calling class name. That stack capture allocates and is materially more expensive than a direct tagged log call. This is why `DebugTree` is a **debug-only** tree, and why release trees should not derive tags this way. (R8 also renames classes, so a derived tag in release would read `b.a` anyway.)
-
-**Stripping in release.** R8 can remove `android.util.Log` calls entirely, but only if it can prove the arguments have no side effects:
-```proguard
--assumenosideeffects class android.util.Log {
-    public static int v(...);
-    public static int d(...);
-}
-```
-This removes the *call*; it does **not** remove the string concatenation that built the argument unless R8 can also prove that pure. Prefer lazily built messages, or Timber's format-args overload (`Timber.d("user %s", id)`) so the formatting happens only if a tree consumes it.
-
-### 5 · Example
-```kotlin
-// 🔴 Broken — three production hazards in one line.
-Log.d(TAG, "login ok user=${user.email} token=${session.accessToken} body=$responseBody")
-//          ^ PII               ^ credential          ^ unbounded payload
-// Any user can read this with `adb logcat` over USB or wireless debugging. No root needed.
-
-// 🟢 Release tree: forward only warnings/errors; call-site redaction is still mandatory.
-class CrashReportingTree : Timber.Tree() {
-    override fun isLoggable(tag: String?, priority: Int) = priority >= Log.WARN
-
-    override fun log(priority: Int, tag: String?, message: String, t: Throwable?) {
-        val crashlytics = Firebase.crashlytics
-        // Bounded breadcrumb attached to the NEXT crash report; not written to logcat.
-        val breadcrumb = if (tag != null) "$tag: $message" else message
-        crashlytics.log(breadcrumb.take(1_024))
-        if (priority >= Log.ERROR && t != null) {
-            crashlytics.recordException(t)   // queued locally; normally sent on next launch/fatal
-        }
-    }
-}
-
-class ObservabilityApp : Application() {
-    override fun onCreate() {
-        super.onCreate()
-        if (BuildConfig.DEBUG) {
-            Timber.plant(Timber.DebugTree())
-        } else {
-            Timber.plant(CrashReportingTree())
-        }
-    }
-}
-
-// Call sites stay identical across variants.
-Timber.i("checkout completed order=%s items=%d", orderId, itemCount)  // ids, not PII
-Timber.e(error, "payment authorisation failed provider=%s", providerName)
-```
-
-```proguard
-# Timber's own API can be stripped the same way. Keep w/e so release breadcrumbs survive.
--assumenosideeffects class timber.log.Timber {
-    public static void v(...);
-    public static void d(...);
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-- **`adb logcat` needs no root and no special permission** once developer options and USB debugging are on. Anything you log is readable by the device owner and by anything with debugging access. Since API 16 an app can only read *its own* logs, but that is not the threat model that matters here.
-- **`DebugTree` in release is a double bug**: a stack-capturing allocation on every call, producing an obfuscated tag.
-- **Tags are truncated to 23 characters** on older releases (`Log.isLoggable` throws above that limit). Auto-derived tags from long class names silently lose their tail.
-- **Crashlytics' `log()` is not logcat.** It is a bounded 64 KB session log attached to subsequent reports and it *does* leave the device — apply stricter PII rules.
-- **`Timber.tag("X")` is single-use**: it applies to the very next log call on that thread and then resets.
-- **Logging inside a tight loop can evict your own crash context** from the ring before you read it.
-
-### 7 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| "Logcat keeps my logs." | It is a finite, device-configured ring buffer. Under load your earlier lines disappear without notification. |
-| "`-assumenosideeffects` removes the log line completely." | It removes the *call*. The `StringBuilder` that produced the argument survives unless R8 proves it pure — which string templates with method calls usually are not. |
-| "Debug logs are safe because they're debug." | Variant-conditional code is routinely shipped by accident, and a debug APK given to a partner is a data-leak vector. Redact at the call site. |
-| "Timber is a logging framework." | Timber is a *facade with a tree list*. It has no formatter, no appender, no file output, no async pipeline. That minimalism is the design. |
-| "`Log.d` is free in release." | The call may be stripped; the argument construction usually is not. |
-
-### 8 · ✅❌ Pros & cons
-| Option | ✅ Pros | ❌ Cons / real cost |
-|---|---|---|
-| `android.util.Log` directly | Zero dependency, platform-native | Tag boilerplate; no routing; stripping needs proguard rules per method |
-| Timber | Small dependency, one API, variant-specific routing, trivially fakeable in tests | Another dependency; `DebugTree`'s stack capture is expensive if planted in release |
-| Custom `Tree` → Crashlytics | Turns existing log calls into breadcrumbs with no call-site change | Every forwarded line now leaves the device — PII review becomes mandatory |
-| Structured logging to a file | Survives the ring buffer, greppable in a bug report | You own rotation, size caps, encryption, and deletion; it is a data-retention obligation |
-
-### 9 · 🎯 When to use / avoid
-| Use | Avoid / use instead |
-|---|---|
-| Timber with `DebugTree` in debug and a forwarding tree in release | `DebugTree()` unconditionally — it is the most common Timber misuse |
-| Format-arg overloads (`Timber.d("x=%s", x)`) | String templates in hot paths — they allocate before the tree decides |
-| `crashlytics.log()` for breadcrumbs that must survive a crash | Logcat for anything you need after the fact — it will be gone |
-| Ids, enum names, counts, durations | Emails, tokens, request/response bodies, full URLs with query params |
-| `-assumenosideeffects` for `v`/`d` | Stripping `w`/`e` — you will lose your release breadcrumbs |
-
-### 10 · 🔍 How to observe it
-```bash
-adb logcat -v threadtime                 # timestamps + pid/tid: the only format worth using
-adb logcat -b crash -b main -b events    # multiple buffers at once
-adb logcat -G 4M                         # grow the ring so bursts are not lost
-adb logcat -s OkHttp:D MyTag:V           # tag:level filters
-adb shell setprop log.tag.MyTag VERBOSE  # flip Log.isLoggable() without a rebuild
-adb logcat --pid=$(adb shell pidof -s com.example.app)
-```
-
-### 11 · 📚 References
-- Logcat command reference, buffers, and filters: <https://developer.android.com/tools/logcat>
-- Timber: <https://github.com/JakeWharton/timber>
-- Crashlytics custom logs and keys: <https://firebase.google.com/docs/crashlytics/customize-crash-reports?platform=android>
-
----
-
-## Crash reporting & Crashlytics
-
-### 1 · In one line
-A crash reporter is a disk-first recorder plus a next-start uploader — and its hardest problem is not capture, it is making sure the symbol files that decode the report still exist months later.
-
-### 2 · The problem it solves
-A stack trace from a release build reads `at a.b.c(SourceFile:3)`. Without `mapping.txt` for *that exact build*, it is permanently undecodable — R8's renaming is not reversible. Native frames are worse: without unstripped `.so` files matching the build ID, you get hex addresses.
-
-Crash reporting products exist to make the boring half reliable: writing a report while the process is dying, uploading it when the network eventually returns, deduplicating a million copies of one bug into one issue, and keeping the symbol files joined to the right build.
-
-### 3 · Why it was designed this way
-**Disk first, network later.** The crashing process has seconds at most and may have no connectivity. So the SDK writes a compact session file synchronously in the handler and uploads on the *next* cold start. This is why a crash reported by a user at 09:00 may appear in the dashboard at 14:00 — the app had to be reopened.
-
-**Separate handlers per runtime.** The JVM handler cannot see SIGSEGV; a signal handler cannot safely call into ART. So there are two independent capture paths writing into one on-disk session, joined at upload time.
-
-**Symbol upload is decoupled from crash upload** because they happen at different times, from different machines: `mapping.txt` is uploaded by CI at build time, the crash by the device days later. The join key is the build/mapping ID baked into the APK.
-
-### 4 · 🏗️ How it works internally
-
-**JVM path.** Crashlytics installs its `UncaughtExceptionHandler` decorating whatever was there. On a crash it writes a session directory containing the exception, all thread stacks, the device/app metadata, the custom keys, the log ring, and the session id — then delegates to the previous handler so the platform still terminates and reports.
-
-**Native path.** The NDK component captures fatal native signals and produces the data Crashlytics needs for an NDK report. Firebase's public Android documentation does not promise a particular Crashpad/helper-process architecture, so treat that implementation as SDK-version-specific rather than an API contract.
-
-**Upload.** On a later launch, the SDK finalises stored sessions and schedules report transmission/retry. Local lifecycle details are implementation-specific; the public contract is the send/check/delete API when automatic collection is disabled.
-
-**Symbolication — two separate mechanisms that are routinely confused.**
-
-| | Java/Kotlin deobfuscation | NDK symbolication |
-|---|---|---|
-| Artefact | `mapping.txt` from R8 | Unstripped `.so` per ABI, or generated symbol files |
-| Who uploads | The Crashlytics Gradle plugin, **automatically** for release builds (`mappingFileUploadEnabled`) | The `uploadCrashlyticsSymbolFile<Variant>` task, only when `nativeSymbolUploadEnabled = true` |
-| Join key | Mapping file ID injected into the APK | The ELF **build ID** of each `.so`, which must match the shipped binary exactly |
-| Common failure | Mapping never uploaded for a hotfix built off-CI | Symbols uploaded from a *different* build of the same version → build IDs differ → hex addresses forever |
-| Extra requirement | none | The **NDK must be installed** on the upload machine. Standard CMake/ndk-build layouts are discovered automatically; set `unstrippedNativeLibsDir` only for custom/library-provided layouts |
-
-```kotlin
-// app/build.gradle.kts
-import com.google.firebase.crashlytics.buildtools.gradle.CrashlyticsExtension
-
-plugins {
-    id("com.google.firebase.crashlytics")
-}
-
-android {
-    buildTypes {
-        release {
-            isMinifyEnabled = true
-            configure<CrashlyticsExtension> {
-                mappingFileUploadEnabled = true    // R8 mapping.txt -> automatic
-                nativeSymbolUploadEnabled = true   // NDK symbols -> a SEPARATE task
-            }
-        }
-        debug {
-            // Don't pay the mapping-upload cost on every debug build.
-            configure<CrashlyticsExtension> { mappingFileUploadEnabled = false }
-        }
-    }
-}
-```
-```bash
-# The native symbol task is NOT wired into assemble; CI must run it explicitly.
-./gradlew :app:assembleRelease :app:uploadCrashlyticsSymbolFileRelease
-```
-
-**Custom keys, logs, and non-fatals.** Crashlytics accepts at most **64** custom key/value pairs and truncates keys or values beyond **1,024 characters**. `crashlytics.log()` appends to a rolling 64 KB session log. `recordException(t)` records a **non-fatal** on-device; non-fatals are normally batched with the next fatal report or sent when the app next launches. Only the most recent **eight** recorded non-fatals are retained for one session.
-
-**Consent.** `setCrashlyticsCollectionEnabled(false)` (or the `firebase_crashlytics_collection_enabled` manifest flag) disables **automatic transmission**, but Crashlytics still stores reports on-device. `checkForUnsentReports()`, `sendUnsentReports()`, and `deleteUnsentReports()` manage that queue. If policy forbids even local pre-consent storage, this switch is insufficient: do not ship/initialise the SDK in that variant or obtain legal approval for the local capture.
-
-### 5 · Example — a release-only crash, decoded
-
-**Symptom:** a spike in 4.2.0 release builds only; debug builds reproduce nothing.
-
-```text
-Fatal Exception: java.lang.NullPointerException
-  at com.example.app.b.a(SourceFile:12)
-  at com.example.app.c.b.a(SourceFile:3)
-  at com.example.ui.HomeFragment.onViewCreated(HomeFragment.kt:55)   ← survived: a -keep rule exists
-```
-```bash
-# Retrace with the R8 tool that shipped with the build (versions must match).
-$ANDROID_HOME/cmdline-tools/latest/bin/retrace \
-    app/build/outputs/mapping/release/mapping.txt \
-    obfuscated_crash.txt
-```
-```text
-Fatal Exception: java.lang.NullPointerException
-  at com.example.app.data.UserSerializer.serialize(UserSerializer.kt:12)
-  at com.example.app.data.cache.DiskCache.put(DiskCache.kt:31)
-  at com.example.ui.HomeFragment.onViewCreated(HomeFragment.kt:55)
-```
-
-Two findings, and only the second one is the interesting one:
-
-```kotlin
-// Finding 1 — the NPE itself. profileImageUrl became nullable in the v4.2 schema.
-// 🔴 before
-fun serialize(user: User): ByteArray = buildPayload(user.profileImageUrl.toUri())
-// 🟢 after
-fun serialize(user: User): ByteArray =
-    buildPayload(user.profileImageUrl?.toUri() ?: Uri.EMPTY)
-```
-```proguard
-# Finding 2 — why only release crashed. This app's legacy adapter registry loads
-# UserSerializer by class-name string; Gson itself does not discover adapters this way.
-# R8 renamed the class, so that registry silently fell back to Gson's default path.
--keep class com.example.app.data.UserSerializer { <init>(...); }
--keepclassmembers class com.example.app.data.model.** {
-    @com.google.gson.annotations.SerializedName <fields>;
-}
-```
-The debug build never crashed because nothing was renamed and nothing was inlined — the release-only shape of the bug *is* the diagnostic clue, not an inconvenience.
-
-### 6 · ⚠️ Caveats & gotchas
-- **Losing `mapping.txt` is unrecoverable.** Archive it as a build artefact keyed to `versionCode` *and* the mapping ID, retained at least as long as the release is installable.
-- **Native symbols must come from the same build**, not the same version string. Rebuilding "the same" commit produces different build IDs unless the toolchain is byte-reproducible.
-- **The native symbol upload task is not part of `assembleRelease`.** CI must invoke it, and the NDK must be present on that machine.
-- **Non-fatals are not breadcrumbs.** They carry exception/report context and only eight are retained per session; a hot retry loop both wastes work and evicts the exceptions you wanted.
-- **Crash-free rate is not comparable to Play's crash rate.** Different denominators, different windows, and Crashlytics only sees crashes its SDK captured.
-- **A late-installed SDK that replaces the handler without chaining silently disables yours.** Initialise crash reporting first, and verify with a forced test crash on a release-configured build.
-- **User identifiers turn every report into personal data.** `setUserId` is a retention and deletion obligation.
-
-### 7 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| "`mappingFileUploadEnabled = true` also uploads NDK symbols." | Two independent mechanisms. Native needs `nativeSymbolUploadEnabled`, the NDK on the build machine, unstripped libs, and an explicit Gradle task. |
-| "Crashlytics reports ANRs." | It surfaces system-attributed ANR information through `ApplicationExitInfo` on Android 11+; it has no equivalent platform record on Android 10 and below. Play Vitals is the authority. |
-| "The crash uploads immediately." | It is written to disk and uploaded on the **next** app start. If the user uninstalls instead of reopening, you never see it. |
-| "Crash-free users of 99.9 % means we're fine." | It excludes ANRs, LMK kills, frozen frames, and every failure the SDK did not capture. |
-| "App Center is a reasonable alternative." | 🔴 **App Center is retired** — main services ended **31 Mar 2025** and Analytics/Diagnostics end **30 Jun 2026**. It must not be adopted for anything new; existing users must migrate. |
-| "Non-fatals are cheap breadcrumbs." | They are full reports. Use `crashlytics.log()` for breadcrumbs and reserve `recordException` for genuinely actionable handled errors. |
-
-### 8 · ✅❌ Pros & cons
-| Option | ✅ Pros | ❌ Cons / real cost |
-|---|---|---|
-| Firebase Crashlytics | Free at any volume, NDK support, Gradle plugin does mapping upload, velocity alerts, Play/BigQuery integration | Ties you to Firebase; limited retention/query model; ANR coverage depends on `ApplicationExitInfo` |
-| Sentry | Crashes + performance + release health in one product, self-hostable, rich search | Paid by event volume; heavier SDK; self-hosting is real operational work |
-| Bugsnag | Strong stability-score/release-gating model | Paid; smaller ecosystem integration |
-| Play Console only | Zero SDK, zero size, all Android versions, system-collected ANRs | 1–2 day lag, no custom keys, no breadcrumbs, no non-fatals |
-| 🔴 App Center | — | Retired. Do not adopt. |
-
-### 9 · 🎯 When to use / avoid
-| Use | Avoid / use instead |
-|---|---|
-| Crashlytics (or Sentry/Bugsnag) **plus** Play Vitals — they see different failures | Relying on one dashboard as the source of truth |
-| `recordException` for handled-but-wrong states worth acting on | `recordException` inside retry loops or hot paths |
-| Custom keys for the 10–20 dimensions you actually slice by | Dumping request bodies or user objects into keys |
-| Automatic reporting disabled until consent, plus an explicit send/delete choice for stored reports | Assuming `setCrashlyticsCollectionEnabled(false)` prevents local report creation |
-| CI-owned `mapping.txt` archival with the release artefacts | Local release builds — the mapping dies with the developer's machine |
-| 🔴 Never | App Center |
-
-### 10 · 🔍 How to observe it
-```bash
-# Verify the SDK is wired up on a release-configured build.
-adb shell setprop log.tag.FirebaseCrashlytics DEBUG
-adb logcat -s FirebaseCrashlytics
-
-# Force a test crash from a debug-only entry point:
-#   throw RuntimeException("Test Crash")
-# then RESTART the app — the report uploads on next start, not on the crash.
-
-./gradlew :app:uploadCrashlyticsSymbolFileRelease --info   # confirm build IDs are found
-```
-
-### 11 · 📚 References
-- Crashlytics overview and setup: <https://firebase.google.com/docs/crashlytics> · <https://firebase.google.com/docs/crashlytics/get-started?platform=android>
-- Custom keys, logs, non-fatals, consent: <https://firebase.google.com/docs/crashlytics/customize-crash-reports?platform=android>
-- Deobfuscated reports and `mapping.txt`: <https://firebase.google.com/docs/crashlytics/get-deobfuscated-reports?platform=android>
-- NDK crash reports and symbol upload: <https://firebase.google.com/docs/crashlytics/ndk-reports>
-- Alternatives: <https://docs.sentry.io/platforms/android/> · <https://docs.bugsnag.com/platforms/android/>
-- App Center retirement dates: <https://learn.microsoft.com/en-us/appcenter/retirement>
-
----
-
 ## Play Vitals & Android Vitals
 
 ### 1 · In one line
-Vitals is the Play-owned quality signal collected on opted-in devices for every release, and the one tied directly to discoverability on Google Play.
+Android vitals is Google Play's own measurement of how often your app crashes, freezes, drains the battery or uses too much memory on real phones. If the figures are bad, Play shows your app to fewer people.
 
 ### 2 · The problem it solves
-Every SDK-side metric shares one blind spot: it needs your code to be running. Crashes before SDK init, authoritative pre-Android-11 ANR records, LMK kills, and battery enforcement signals are not available through ordinary in-process telemetry. Vitals is collected by the platform and aggregated by Play, so it sees failures your app was never alive to report — and it applies the same definitions across apps, which is what makes it a ranking input.
+Your crash reporter says that 99.9 % of users have no crashes. Play says that 0.6 % do. Who is right?
 
-### 3 · Why it was designed this way
-The metrics are normalised **per daily active user**, not per session or per launch, because sessions are gameable: an app that crashes on launch has short sessions and would look *better* on a per-session denominator. A daily active user is one user on one device on one day, regardless of how many sessions.
+Both are. They look at different people and count different things. Your reporter is part of your app, so it misses a crash that happens before the reporter has started, a memory kill, and anything in a process it was not installed in. Play's figures come from Android itself. But Play sees only users who installed from Play and agreed to share diagnostics, it is a day or two late, and it knows nothing about your screens.
 
-Play publishes **two** thresholds per core vital for the same reason: an app can be fine overall and catastrophic on one OEM's device. The per-model threshold lets Play surface and act on a device-specific regression without averaging it away.
+So use them for different questions. Your reporter answers "what broke in the last ten minutes, and where?". Play answers "how good is this app, by the same rule as every other app?", and that answer has consequences.
 
-### 4 · 🏗️ How it works internally
+Read each figure with its denominator, as in chapter 14. A **daily active user** is one person using your app on one device on one day, no matter how often. If 5,000 people used the app yesterday and 40 of them had an ANR, the rate is 40 ÷ 5,000 = 0.8 %. It stays 0.8 % if each of them had ten. Counting per opening of the app would reward an app that crashes at the start, because its users open it again and again.
 
-Data is gathered by Android and the Google Play telemetry pipeline on devices where the user opted into sharing usage and diagnostics, then aggregated per package, per version, per device model, and per Android version. That opt-in dependency is why Vitals is **sampled** — the absolute counts are not your install base.
-
-**Core vitals — these affect discoverability.**
-
-| Metric | Definition | Overall bad-behaviour threshold | Per-device-model threshold |
-|---|---|---|---|
-| **User-perceived crash rate** | % of **daily active users** with ≥ 1 crash while they were using the app | **1.09 %** | **8 %** |
-| **User-perceived ANR rate** | % of **daily active users** with ≥ 1 ANR of type *Input dispatching timed out* | **0.47 %** | **8 %** |
-
-> 🧠 The `8 %` figures are **per phone model**, not a second overall threshold. Quoting "8 % crash rate" as an app-wide target is one of the most common misreadings of this page.
-
-Play additionally reports an **overall** crash/ANR rate (all crash types, not just user-perceived) and a **multiple-ANR rate** (users hitting ≥ 2 ANRs). These are diagnostic, not ranking inputs.
-
-**Other Vitals metrics.** Most are diagnostic; excessive partial wake locks can also affect Play visibility at the threshold shown.
-
-| Metric | Definition |
-|---|---|
-| **Excessive partial wake locks** | All non-exempt partial wake locks total **≥ 2 hours within a 24-hour period**; Play visibility can be affected when this occurs in **> 5 % of sessions over 28 days** |
-| **Excessive wakeups** | Sessions where the app schedules alarm wakeups above the Vitals rate threshold, draining battery in the background |
-| **Excessive background Wi-Fi / mobile data** | Network sent/received while the app has no foreground presence |
-| **Slow rendering** | Sessions where a significant share of frames exceed the frame budget |
-| **Frozen frames** | Sessions with frames taking longer than **700 ms** |
-| **App startup time** | Cold/warm/hot start distributions against Play's excessive-start-time thresholds |
-| **Permission denials** | Users denying a permission, which usually means you asked at the wrong moment |
-
-**How it affects the store.** Exceeding a core-vital threshold can reduce app visibility; a per-model breach can affect visibility on those models and can trigger a store-listing warning. Excessive partial wake locks can also affect visibility under their separate threshold. Play Console can alert on metric spikes, and staged-rollout halting is the operational response.
-
-### 5 · Example
+### 3 · Example
 ```kotlin
-// Turn Vitals' definitions into an in-app SLO you can gate a rollout on, well below Play's
+// An SLO (service level objective) is a limit you set for yourself, stricter than the one
+// others hold you to. This turns Vitals' definitions into one, well below Play's
 // thresholds. Play reports per DAU with ~1-2 days of lag, so your own signal must be faster.
 data class ReleaseHealth(
     val dauSampled: Int,
@@ -1312,7 +1474,7 @@ data class ReleaseHealth(
     val crashRate: Double get() = rate(usersWithCrash)
     val anrRate: Double get() = rate(usersWithUserPerceivedAnr)
 
-    // Supply release-specific values from your power analysis and internal SLO.
+    // minimumDau: see "How many users are enough?" in the triage playbook.
     fun rolloutDecision(
         minimumDau: Int,
         internalCrashSlo: Double,
@@ -1346,6 +1508,42 @@ wakeLock.release()
 wakeLock.acquire(30_000L)
 try { sync() } finally { if (wakeLock.isHeld) wakeLock.release() }
 ```
+
+### 4 · Why it was designed this way
+The metrics are normalised **per daily active user**, not per session or per launch, because sessions are gameable: an app that crashes on launch has short sessions and would look *better* on a per-session denominator. A daily active user is one user on one device on one day, regardless of how many sessions.
+
+For crashes and ANRs, Play publishes **two** thresholds, because an app can be fine overall and unusable on one manufacturer's phone. The per-model threshold lets Play surface and act on a device-specific regression without averaging it away.
+
+### 5 · 🏗️ How it works internally
+
+Data is gathered by Android and the Google Play telemetry pipeline on devices where the user opted into sharing usage and diagnostics, then aggregated per package, per version, per device model, and per Android version. That opt-in dependency is why Vitals is **sampled** — the absolute counts are not your install base.
+
+**Core vitals — these affect discoverability.**
+
+| Metric | Definition | Overall bad-behaviour threshold | Per-device-model threshold |
+|---|---|---|---|
+| **User-perceived crash rate** | % of **daily active users** with ≥ 1 crash while they were using the app | **1.09 %** | **8 %** |
+| **User-perceived ANR rate** | % of **daily active users** with ≥ 1 ANR of type *Input dispatching timed out* | **0.47 %** | **8 %** |
+
+> 🧠 The `8 %` figures are **per phone model**, not a second overall threshold. Quoting "8 % crash rate" as an app-wide target is one of the most common misreadings of this page.
+
+Four more core vitals exist, and chapter 14 gives their limits: [excessive partial wake locks](14-performance-and-memory.md#battery--network-efficiency) for all apps, [memory usage and bitmap memory usage](14-performance-and-memory.md#the-performance-mental-model) (Play may act on these two from 15 February 2027), and excessive battery use for watch faces (limit 1 % overall, and 1 % on one watch model).
+
+Play additionally reports an **overall** crash/ANR rate (all crash types, not just user-perceived) and a **multiple-ANR rate** (users hitting ≥ 2 ANRs). These are diagnostic, not ranking inputs.
+
+**Other Vitals metrics.** Except for the first, which is a core vital, they are diagnostic.
+
+| Metric | Definition |
+|---|---|
+| **Excessive partial wake locks** | All non-exempt partial wake locks total **≥ 2 hours within a 24-hour period**; Play visibility can be affected when this occurs in **> 5 % of sessions over 28 days** |
+| **Excessive wakeups** | Sessions where the app schedules alarm wakeups above the Vitals rate threshold, draining battery in the background |
+| **Excessive background Wi-Fi / mobile data** | Network sent/received while the app has no foreground presence |
+| **Slow frames** | Frames that take longer than **16 ms** |
+| **Frozen frames** | Frames that take longer than **700 ms** |
+| **App startup time** | Cold/warm/hot start distributions against Play's excessive-start-time thresholds |
+| **Permission denials** | Users denying a permission, which usually means you asked at the wrong moment |
+
+**How it affects the store.** Exceeding a core-vital threshold can reduce app visibility; a per-model breach can affect visibility on those models and can trigger a store-listing warning. Excessive partial wake locks can also affect visibility under their separate threshold. Play Console can alert on metric spikes, and staged-rollout halting is the operational response.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **1–2 days of lag.** Vitals cannot gate a same-day rollout decision; you need SDK-side signal for that and Vitals for the authoritative verdict.
@@ -1387,6 +1585,7 @@ try { sync() } finally { if (wakeLock.isHeld) wakeLock.release() }
 Play Console → **Quality → Android vitals**, then **Crashes and ANRs**, **Excessive wake locks**, **Excessive wakeups**, **Slow rendering / Frozen frames**, and **App start-up time**. Filter by app version, Android version, and device model; the per-model view is where OEM regressions show up. The Play Developer Reporting API exposes the same metrics programmatically for dashboards and rollout automation.
 
 ### 11 · 📚 References
+- All core vitals and their limits: <https://developer.android.com/google/play/vitals>
 - Crash rate metric and thresholds: <https://developer.android.com/topic/performance/vitals/crash>
 - ANR rate, user-perceived definition, and thresholds: <https://developer.android.com/topic/performance/vitals/anr>
 - Vitals overview: <https://developer.android.com/topic/performance/vitals>
@@ -1397,17 +1596,707 @@ Play Console → **Quality → Android vitals**, then **Crashes and ANRs**, **Ex
 - Play Console vitals documentation: <https://support.google.com/googleplay/android-developer/answer/9844486>
 
 ---
+
+## On-call triage playbook
+
+### 1 · In one line
+When an alarm goes off, look up the signal, collect the named evidence, and apply the rule you wrote before the release. The playbook exists so that you do not have to think it all out at two in the morning.
+
+### 2 · The problem it solves
+It is 02:00. The crash rate of the new version is climbing, and 5 % of your users have it. Most of the time lost in such a night is not spent repairing. It is spent *searching* (which dashboard? which filter? who may stop the rollout?) and *arguing* (is it real? shall we wait another hour?).
+
+Both can be settled on a calm afternoon. A table says where to look for each kind of signal. A list of numbers says when to stop. During the incident you follow them.
+
+Take the first ten minutes of the shop app's 3.4.0:
+
+1. **Is it real, and is it new?** Filter the dashboard by version. 3.4.0 has 0.9 % of users with a crash, 3.3.2 has 0.3 %. Three times the old rate, and 40,000 users have the new version, so it is not chance.
+2. **Is it one problem?** The first entry in the list makes up most of the increase: `ProfileMapper.toUi`.
+3. **Does it hit everybody?** All phone models, all Android versions. So it is our code and not a device.
+4. **Decide by the rule.** "Halt if the rate is more than 20 % above the stable version." 0.9 against 0.3 is 200 % above. Halt now, and discuss afterwards.
+5. **Then repair.** Halting does not help the people who already have 3.4.0. They need 3.4.1.
+
+Step 5 surprises people. Google Play cannot take a version back from a phone. "Rollback" means only that nobody new receives it.
+
+### 3 · Why it was designed this way
+A staged rollout works like a fuse. A small first group limits the damage while you wait for enough users to judge by. The limits have to be written *before* the release, because during trouble everybody hopes that the numbers will turn out to be harmless.
+
+Rollout percentage cannot be *decreased* on Play, and users who took the new version keep it — so "halt" means stop new users receiving it, not undo. That asymmetry is why the criteria must be conservative and why a forward hotfix is usually faster than any rollback.
+
+### 4 · 🏗️ How it works internally
+
+| Signal | Where to look | Likely cause | First fix |
+|---|---|---|---|
+| Crash spike in one version | Crashlytics issue + retraced stack + release diff | Regression; often a missing `-keep` rule or a schema change | Halt rollout, hotfix, verify `mapping.txt` archived |
+| Crash spike on **one device model** | Vitals per-model view | OEM/driver/ABI-specific path | Reproduce in Test Lab on that model |
+| Crash spike with **no code change** | Vitals + backend deploy log | Server contract change, expired cert, flag flip | Roll back the *server* change first |
+| User-perceived ANR rise | Vitals ANR cluster → `ApplicationExitInfo` trace → Perfetto | Main-thread I/O, lock contention, slow provider/receiver | Move work off main; bound transactions |
+| ANR with `main` `Runnable`, low `utm` | ANR trace `schedstat` | CPU starvation, not your code path | Reduce background thread count/priority |
+| Frozen frames, no ANR | `JankStats` + Frame Timeline + Firebase Perf screen traces | Layout/draw cost, GC, image decode, main-thread decode | Profile the screen, defer or cache |
+| Wake-lock warning | `dumpsys batterystats --charged` + Vitals | Missing `release()` on an exception path; unbounded loop | Timeout on `acquire()`, `finally { release() }` |
+| Excessive wakeups | Vitals + `dumpsys alarm` | Aggressive `AlarmManager` use, often inside an SDK | Move to WorkManager with constraints |
+| Funnel drop, clean crash rate | GA4 funnel; Crashlytics correlation only with a privacy-reviewed shared key | Silent failure, layout break, latency | Segment by version, device, locale, connection |
+| Report volume collapses | Crashlytics upload logs + release config | SDK init broken, consent gate stuck, handler chain broken | Verify with a forced test crash on a release-configured build |
+| LMK-kill rate rises | `ApplicationExitInfo` `REASON_LOW_MEMORY` + PSS | Leak or new cache | Heap dump; compare PSS across versions |
+
+**Release-health gating.** An illustrative staged sequence, with each stage held until its precomputed sample requirement is met:
+
+```text
+1 % → 5 % → 20 % → 50 % → 100 %
+```
+
+| Halt criterion | Threshold |
+|---|---|
+| Crash rate vs the previous stable release | Any statistically significant increase |
+| Absolute user-perceived crash rate | > **1.09 %** of daily active users (Play's bad-behaviour line) |
+| Absolute user-perceived ANR rate | > **0.47 %** of daily active users |
+| Any single new crash signature | > 0.1 % of sessions in the stage |
+| Per-device-model crash or ANR rate | > **8 %** on any model with meaningful volume |
+| Non-crash guard (checkout/sign-in success) | Any drop outside the pre-agreed noise band |
+
+Only the bold Play thresholds are platform-defined. The signature and business thresholds above are example team policy and require release-specific sample/error bounds.
+
+**How many users are enough?** With few users a rate jumps about by chance: 2 crashes among 200 people are 1 %, and 1 among 200 is 0.5 %. A common estimate for the number needed in *each* of two versions is
+
+n ≈ 16 × p × (1 − p) ÷ d²
+
+where *p* is the old rate and *d* the difference you want to notice. It finds a real difference of that size about four times in five (its **power** is 80 %), and raises a false alarm about one time in twenty. With an old rate of 0.3 % and a rise of a fifth, *d* is 0.06 percentage points, and n ≈ 16 × 0.003 × 0.997 ÷ 0.0006² ≈ 133,000 users. A rate that triples is visible with a few thousand. So small stages catch disasters, and only large ones catch small changes for the worse.
+
+There is no universal "5,000 DAU" significance floor. Compute the required sample from the baseline rate, minimum detectable regression, desired power, and sequential-testing policy; until that release-specific floor is reached, hold rather than promote.
+
+### 5 · Example
+```kotlin
+/**
+ * Encode the halt criteria so promotion is a computation, not an argument. Run this against
+ * the Play Developer Reporting API and your own SDK metrics on a schedule.
+ */
+data class StageMetrics(
+    val sampledDau: Int,
+    val minimumSampledDau: Int,   // computed before release from baseline/effect size/power
+    val crashRate: Double,          // user-perceived, per DAU
+    val anrRate: Double,            // user-perceived (input dispatch), per DAU
+    val baselineCrashRate: Double,  // the currently stable release
+    val worstModelCrashRate: Double,
+    val worstCrashModelSampledDau: Int,
+    val worstModelAnrRate: Double,
+    val worstAnrModelSampledDau: Int,
+    val minimumModelSampledDau: Int,
+    val crashRegressionConfirmed: Boolean,
+    val checkoutSuccessRate: Double,
+    val baselineCheckoutSuccessRate: Double,
+    val checkoutRegressionConfirmed: Boolean,
+)
+
+sealed interface RolloutAction {
+    data object Promote : RolloutAction
+    data object Hold : RolloutAction
+    data class Halt(val reason: String) : RolloutAction
+}
+
+fun evaluate(m: StageMetrics): RolloutAction = when {
+    m.sampledDau < m.minimumSampledDau -> RolloutAction.Hold
+    m.crashRate > 0.0109 -> RolloutAction.Halt("crash rate ${pct(m.crashRate)} > Play 1.09%")
+    m.anrRate > 0.0047 -> RolloutAction.Halt("ANR rate ${pct(m.anrRate)} > Play 0.47%")
+    m.worstCrashModelSampledDau >= m.minimumModelSampledDau &&
+        m.worstModelCrashRate > 0.08 ->
+        RolloutAction.Halt("per-model crash rate > 8%")
+    m.worstAnrModelSampledDau >= m.minimumModelSampledDau &&
+        m.worstModelAnrRate > 0.08 ->
+        RolloutAction.Halt("per-model ANR rate > 8%")
+    m.crashRegressionConfirmed && m.crashRate > m.baselineCrashRate * 1.20 ->
+        RolloutAction.Halt("crash rate regressed 20% vs stable")
+    m.checkoutRegressionConfirmed &&
+        m.checkoutSuccessRate < m.baselineCheckoutSuccessRate - 0.01 ->
+        RolloutAction.Halt("checkout success dropped >1pp with a clean crash rate")
+    else -> RolloutAction.Promote
+}
+
+private fun pct(v: Double) = "%.3f%%".format(v * 100)
+```
+
+The business guard on the last branch is the one teams forget: a release can be *more* stable and still be a disaster, because the crash you removed was the one that reset a broken cart. The 20 % and one-point comparisons are policy thresholds; the two `...Confirmed` inputs represent the chosen confidence/credible-interval test crossing those boundaries.
+
+### 6 · ⚠️ Caveats & gotchas
+- **Vitals lags 1–2 days.** Your rollout tripwire must be SDK-side; Vitals is the verdict, not the alarm.
+- **Play rollout percentage cannot be decreased**, and existing installs keep the new version. Halting stops *new* users only.
+- **A halted rollout still leaves users on the bad build.** Plan the forward hotfix at the same time you halt.
+- **Version mixing.** During a rollout, dashboards blend versions unless filtered — always filter by version code before drawing a conclusion.
+- **Crash-rate improvements can be artefacts.** A crash on startup means fewer sessions, which can *lower* per-session rates. Per-DAU denominators are less gameable.
+- **A "no code change" spike is usually a server or flag change.** Check deploy and flag timelines before reading a single stack trace.
+- **Alert fatigue is the real failure mode.** An alert nobody acts on is worse than no alert.
+
+### 7 · 🧠 Misconceptions
+| Myth | Reality |
+|---|---|
+| "Rolling back the release fixes it." | Play cannot un-install a version. Halt + hotfix is the only real path; a rollback only helps users who have not updated yet. |
+| "Crash-free rate is the release gate." | It misses ANRs, frozen frames, LMK kills, and every silent functional regression. Gate on a small set including a business metric. |
+| "1 % is always enough to learn." | The useful sample depends on total DAU, baseline rate, and the effect size; compute it rather than reasoning from rollout percentage. |
+| "The on-call engineer decides whether to halt." | Halt criteria are decided before the release. On-call executes them. |
+| "One dashboard is the source of truth." | Vitals, your crash SDK, and your analytics disagree by design. Know which is authoritative for which question. |
+| "Fix forward is always faster." | Only if the release train is fast. If a hotfix takes 12 hours through review, halting sooner matters more. |
+
+### 8 · ✅❌ Pros & cons
+| Practice | ✅ Pros | ❌ Cons / real cost |
+|---|---|---|
+| Staged rollout with written halt criteria | Bounds blast radius; removes argument from the decision | Adds hold time; needs enough DAU per stage |
+| Automated evaluation against the Reporting API | Consistent, unemotional, runs at 02:00 | Needs API integration and maintenance; false halts erode trust |
+| A business-metric guard alongside crash/ANR | Catches silent functional regressions | Requires a stable, low-noise metric and an agreed noise band |
+| Per-model Vitals monitoring | Finds OEM-specific breakage the average hides | Noisy for low-volume models |
+| A written triage table | Compresses the first ten minutes | Goes stale unless it is updated after each incident |
+
+### 9 · 🎯 When to use / avoid
+| Use | Avoid / use instead |
+|---|---|
+| Staged rollout for every release | 100 % rollouts for anything but a verified hotfix |
+| SDK-side metrics as the tripwire | Vitals as the tripwire — it is 1–2 days late |
+| Per-DAU denominators | Per-session rates — a startup crash improves them |
+| Halting at the first threshold breach | Debating whether the signal is real while the rollout continues |
+| A pre-agreed hotfix path | Planning the hotfix after halting |
+| Filtering every dashboard by version code | Reading blended-version data during a rollout |
+
+### 10 · 🔍 How to observe it
+Play Console → **Release → Production** shows the rollout percentage, the per-version Vitals split, and the halt control. The Play Developer Reporting API exposes crash/ANR rate metric sets programmatically for automated gating. Pair it with your crash SDK's velocity alerts (minutes, not days) and a single dashboard that shows crash rate, ANR rate, and one business metric side by side, all filtered by version code.
+
+### 11 · 📚 References
+- Vitals metrics used as gates: <https://developer.android.com/topic/performance/vitals/crash> · <https://developer.android.com/topic/performance/vitals/anr>
+- Vitals overview and Play Console integration: <https://developer.android.com/topic/performance/vitals> · <https://support.google.com/googleplay/android-developer/answer/9844486>
+- Post-mortem evidence sources: <https://developer.android.com/studio/debug/bug-report> · <https://developer.android.com/reference/android/app/ApplicationExitInfo>
+
+---
+
+## Analytics & product observability
+
+### 1 · In one line
+Analytics records what users do: which screens they reach and where they give up. It finds the failures that raise no error at all.
+
+### 2 · The problem it solves
+Version 3.5 has no crashes and no ANRs. Orders have fallen by a third. On phones with large text, the **Pay** button has slipped below the edge of the screen. Nothing failed, so nothing was reported.
+
+You would see it if the app recorded an **event** for each step of the checkout: opened the basket, entered the address, paid. Put the steps side by side and you have a **funnel**: 1,000 people opened the basket, 820 entered an address, 510 paid. If the last number was 740 last week, you know where to look.
+
+The function call is one line, and that is the danger. Within a year there are `checkout_paid`, `CheckoutPayment`, and `pay_clicked_v2`, written by three teams, and nobody can compare anything. So treat the events as you treat a database table. Agree on names, put the variation into **parameters** (`checkout_step_completed` with `step = "payment"`), and let one class in the app be the only place that sends them. That class is also where the user's consent is checked.
+
+The most common tool is **Google Analytics 4** (GA4) through Firebase, and its limits shape the design: an app can send up to 500 different event names of its own per user, and define 25 user properties.
+
+### 3 · Example
+```kotlin
+// 🔴 Anti-pattern: schema decisions scattered through the UI layer.
+@Composable
+fun CheckoutButton(cart: Cart, onCheckout: () -> Unit) {
+    Button(onClick = {
+        Firebase.analytics.logEvent("checkout_button_tapped_v2") {   // schema drift
+            param("cart", cart.toString())                           // unbounded + PII risk
+            param("user_email", cart.userEmail)                      // 🔴 never
+        }
+        onCheckout()
+    }) { Text("Checkout") }
+}
+
+// 🟢 A sealed taxonomy: reviewable in one file, testable, vendor-agnostic.
+sealed interface AnalyticsEvent {
+    val name: String
+    fun parameters(): Bundle
+
+    data class CheckoutStarted(val itemCount: Int, val totalCents: Long, val currency: String) :
+        AnalyticsEvent {
+        override val name = "checkout_started"
+        override fun parameters() = bundleOf(
+            "item_count" to itemCount.toLong(),
+            "value" to totalCents / 100.0,
+            "currency" to currency,          // ISO code, never a formatted price string
+        )
+    }
+
+    // Variation lives in a PARAMETER, so adding a step costs zero event names.
+    data class CheckoutStepCompleted(val step: String) : AnalyticsEvent {
+        override val name = "checkout_step_completed"
+        override fun parameters() = bundleOf("step" to step)
+    }
+}
+
+interface Analytics {
+    fun track(event: AnalyticsEvent)
+    fun setUserProperty(key: String, value: String?)   // max 25 distinct names
+}
+
+class FirebaseAnalyticsClient(
+    private val delegate: FirebaseAnalytics,
+    private val consent: ConsentRepository,
+) : Analytics {
+    override fun track(event: AnalyticsEvent) {
+        if (!consent.analyticsAllowed()) return
+        delegate.logEvent(event.name, event.parameters())
+    }
+
+    override fun setUserProperty(key: String, value: String?) {
+        if (!consent.analyticsAllowed()) return
+        require(
+            USER_PROPERTY_NAME.matches(key) &&
+                RESERVED_PREFIXES.none { prefix -> key.startsWith(prefix, ignoreCase = true) }
+        ) {
+            "Invalid or reserved Analytics user-property name: $key"
+        }
+        require(value == null || value.length <= 36) {
+            "Analytics user-property values are limited to 36 characters"
+        }
+        delegate.setUserProperty(key, value)
+    }
+
+    private companion object {
+        val USER_PROPERTY_NAME = Regex("[A-Za-z][A-Za-z0-9_]{0,23}")
+        val RESERVED_PREFIXES = listOf("firebase_", "google_", "ga_")
+    }
+}
+
+// Tests assert on a list instead of mocking a final SDK class.
+class RecordingAnalytics : Analytics {
+    val events = mutableListOf<AnalyticsEvent>()
+    override fun track(event: AnalyticsEvent) { events += event }
+    override fun setUserProperty(key: String, value: String?) = Unit
+}
+```
+For opt-in collection, also set `firebase_analytics_collection_enabled=false` in the manifest so the SDK does not collect before the first runtime decision; the runtime override persists across launches.
+
+```kotlin
+// Consent must reach the SDK, not just your wrapper: GA4 has its own consent signals.
+Firebase.analytics.setConsent(
+    mapOf(
+        FirebaseAnalytics.ConsentType.ANALYTICS_STORAGE to
+            if (granted) FirebaseAnalytics.ConsentStatus.GRANTED
+            else FirebaseAnalytics.ConsentStatus.DENIED,
+        FirebaseAnalytics.ConsentType.AD_STORAGE to
+            FirebaseAnalytics.ConsentStatus.DENIED,
+        FirebaseAnalytics.ConsentType.AD_USER_DATA to
+            FirebaseAnalytics.ConsentStatus.DENIED,
+        FirebaseAnalytics.ConsentType.AD_PERSONALIZATION to
+            FirebaseAnalytics.ConsentStatus.DENIED,
+    )
+)
+Firebase.analytics.setAnalyticsCollectionEnabled(granted)
+```
+```bash
+adb shell setprop debug.firebase.analytics.app com.example.app   # stream to DebugView
+adb shell setprop debug.firebase.analytics.app .none.            # turn it off again
+```
+
+### 4 · Why it was designed this way
+GA4's model — an **event name** plus up to **25 parameters**, with **user properties** as slow-changing per-user dimensions — replaced Universal Analytics' rigid category/action/label triple because mobile behaviour does not decompose into three strings. For app streams, the collection cap is **500 distinct developer-defined event names per app user**; automatically collected events do not count. This is not a permanent project-wide registry: different users can trigger different sets, so a property can display more than 500 names in aggregate.
+
+The constraint still drives the correct design: **parameters carry variation, names carry kind.** `checkout_step_completed(step="payment")` scales; `checkout_step_payment_completed` fragments reports and consumes one of an individual user's 500 names if that user encounters it. Historical events cannot be retroactively renamed, but stopping an event does not reserve a project slot forever.
+
+### 5 · 🏗️ How it works internally
+
+The SDK buffers events locally and uploads them in batches. Debug mode reduces the delay for device-level validation in DebugView; standard reports remain processed, aggregate data. Automatically collected events such as `first_open`, `session_start`, `screen_view`, `app_update`, and `app_exception` arrive without your own `logEvent` call.
+
+| Limit | Value | Consequence when exceeded |
+|---|---|---|
+| Developer-defined event names per app user (app streams) | **500** | Additional distinct names for that user are not collected; automatic events are excluded |
+| User-property names | **25** | Additional names are not supported/collected |
+| Parameters per event | 25 | Extra parameters dropped |
+| Event name length | 40 chars | Rejected |
+| User-property name / value length | 24 / 36 chars | Invalid names are rejected; overlong values are not a safe truncation strategy |
+
+**Reserved prefixes.** `firebase_`, `google_`, and `ga_` are reserved for event names, parameter names, and user property names alike.
+
+**DebugView** shows a single device's event stream in near real time once debug mode is enabled — the only practical way to validate a taxonomy before it is baked into a release.
+
+**BigQuery export** is where analytics stops being a dashboard and becomes data: one row per event with nested parameter records. Do **not** assume GA4's `user_pseudo_id` and Crashlytics' `installation_uuid` are a guaranteed common `app_instance_id`; they are different schema fields with no documented automatic join contract. Cross-product joins need an explicitly shared, privacy-reviewed identifier or a documented Firebase Sessions integration where the products expose the same session id.
+
+**Why a wrapper.** Calling `FirebaseAnalytics.logEvent` from a Composable or ViewModel spreads three separate decisions (name, parameter schema, consent) across hundreds of files. A typed facade centralises all three, makes the taxonomy reviewable in one place, makes the whole thing fakeable in tests, and makes a vendor swap a one-module change.
+
+### 6 · ⚠️ Caveats & gotchas
+- **Historical event names remain historical.** You cannot retroactively rename a typo in already collected data, but the 500-name limit is per app user, not a permanent project slot.
+- **High-cardinality parameters make reports unusable.** `order_id` as a parameter is fine for BigQuery and useless in the console; the UI cannot aggregate millions of values.
+- **`setUserId` and any user-linked property are personal data** and must be covered by your privacy policy and Play Data safety declaration.
+- **Debug builds pollute production data** unless you use a separate Firebase project or filter by a `build_type` user property.
+- **`screen_view` auto-collection is Activity-based.** A single-Activity Compose app reports one screen unless you log screen views manually at navigation boundaries.
+- **Events are batched, not realtime.** Absence of an event in the console within an hour means nothing.
+- **BigQuery export is not retroactive** — enable it before you need the history.
+
+### 7 · 🧠 Misconceptions
+| Myth | Reality |
+|---|---|
+| "500 events is plenty." | It is 500 distinct developer-defined names **per app user**. Ungoverned experiments still fragment reports and can exhaust the cap for heavy users. |
+| "Log everything now, decide later." | Historical data cannot be renamed retroactively, and high-cardinality schemas remain expensive to query and govern. |
+| "Analytics is the product team's problem." | Analytics failures look exactly like product failures. Owning the schema is an engineering responsibility. |
+| "A wrapper is over-engineering." | The wrapper is what makes consent enforceable in one place and the taxonomy reviewable in one diff. |
+| "GA4 gives realtime data." | DebugView is near-realtime for one device. Standard reporting lags hours. |
+| "User properties are just more parameters." | They are per-user state, capped at **25**, and applied to every subsequent event. |
+
+### 8 · ✅❌ Pros & cons
+| Option | ✅ Pros | ❌ Cons / real cost |
+|---|---|---|
+| Firebase/GA4 | Free at high volume, BigQuery export, DebugView | 500-name-per-user and 25-property caps; no automatic documented Crashlytics join key |
+| Amplitude / Mixpanel | Purpose-built funnels/cohorts, better exploratory UI | Priced per event or MTU; another SDK and another consent surface |
+| Segment-style routing | One instrumentation, many destinations | Adds a hop, a cost, and a second place consent can go wrong |
+| Self-hosted (PostHog etc.) | Full data ownership and residency control | You operate ingestion, storage, and dashboards |
+| Typed wrapper over any of the above | Vendor swap is one module; tests assert on typed events; consent in one place | Additional API/governance work and the discipline to keep the taxonomy curated |
+
+### 9 · 🎯 When to use / avoid
+| Use | Avoid / use instead |
+|---|---|
+| Parameters for variation (`step`, `source`, `result`) | A new name per variation — it fragments reporting and counts toward each exposed user's 500-name cap |
+| A sealed/typed event hierarchy behind an interface | `logEvent` calls in Composables and Fragments |
+| A separate Firebase project for debug builds | Filtering production data after the fact |
+| BigQuery export from day one for anything analytical | The console UI for high-cardinality analysis |
+| Manual `screen_view` in single-Activity Compose apps | Relying on automatic screen tracking there |
+| Ids you can join server-side | Emails, names, addresses, or free text in parameters |
+
+### 10 · 🔍 How to observe it
+DebugView (per-device live stream) for taxonomy validation; **Realtime** for a 30-minute aggregate sanity check; **Events** for the name inventory and the count against 500; BigQuery for anything that needs a join, a funnel with retroactive definitions, or a crash-to-conversion correlation. `adb logcat -s FA FA-SVC` shows the SDK's own event dispatch when debug logging is enabled.
+
+### 11 · 📚 References
+- GA4 event model and reference events: <https://firebase.google.com/docs/analytics/events?platform=android>
+- User properties: <https://firebase.google.com/docs/analytics/user-properties?platform=android>
+- DebugView: <https://firebase.google.com/docs/analytics/debugview>
+- GA4 collection and configuration limits: <https://support.google.com/analytics/answer/9267744>
+- Firebase Android setup (project separation per variant): <https://firebase.google.com/docs/android/setup>
+
+---
+
+## Firebase Performance Monitoring
+
+### 1 · In one line
+Firebase Performance Monitoring measures start-up, network calls and any piece of code you mark, on your users' phones, and shows you how the times are spread.
+
+### 2 · The problem it solves
+The benchmarks of chapter 14 run on one good phone, cool, with nothing else going on. A user in a train has an old phone, a weak signal and forty other apps. For her, loading the list takes 6 seconds, and your benchmark says 400 ms.
+
+You cannot run a benchmark on her phone, but the app can note how long things took and send the figures. A piece of code timed like this is called a **trace** (a simpler thing than the system traces of chapter 14: only a name, a start, a stop and a few labels). With thousands of them you see the spread: half of the users wait less than 0.8 s, and one in ten more than 6 s.
+
+The two methods complete each other. The benchmark tells you, before a release, whether *your change* made things worse. The field data tells you afterwards *which* things are bad for real people, and so what to work on.
+
+The first version in the example has a mistake that makes the numbers look better than they are: it forgets the loads that failed.
+
+### 3 · Example
+```kotlin
+// 🔴 Broken — the trace leaks on every failure path, so the metric only ever samples successes.
+suspend fun loadFeed(): Feed {
+    val trace = Firebase.performance.newTrace("feed_load")
+    trace.start()
+    val feed = api.feed()          // throws -> stop() never called -> trace discarded
+    trace.stop()
+    return feed
+}
+
+// 🟢 Fixed — always stopped, with attributes for slicing and counters for cache behaviour.
+suspend fun loadFeed(source: FeedSource): Feed {
+    val connection = networkClass()
+    val trace = Firebase.performance.newTrace("feed_load").apply {
+        start()
+        // Attributes are console filter dimensions. Max 5 per trace, low cardinality only.
+        putAttribute("source", source.name)
+        putAttribute("connection", connection)       // "wifi" | "cellular" | "offline"
+    }
+    return try {
+        val feed = repository.feed(source)
+        trace.incrementMetric("items", feed.items.size.toLong())
+        trace.incrementMetric("cache_hits", feed.cacheHits.toLong())
+        trace.putAttribute("result", "ok")
+        feed
+    } catch (error: IOException) {
+        trace.putAttribute("result", "io_error")     // failures must be sampled too
+        throw error
+    } finally {
+        trace.stop()
+    }
+}
+
+// A client the plugin cannot instrument (custom transport, gRPC, WebSocket upgrade).
+fun recordUpload(url: String, bytes: Long, block: () -> Int) {
+    val metric = Firebase.performance.newHttpMetric(url, FirebasePerformance.HttpMethod.POST)
+    metric.setRequestPayloadSize(bytes)
+    metric.start()
+    try {
+        metric.setHttpResponseCode(block())
+    } finally {
+        metric.stop()
+    }
+}
+```
+
+### 4 · Why it was designed this way
+Instrumenting app start, screen rendering, and supported HTTP client calls *without* code changes requires touching bytecode, so Firebase ships a Gradle plugin that rewrites classes at build time. That is the central trade-off: you get automatic coverage of supported `OkHttp`/`URLConnection` paths and activity rendering, and you pay a measurable build-time cost.
+
+The SDK samples aggressively because uploading a trace per screen per session from every user would cost more than the insight is worth. That makes it a **distribution** tool, not an audit log: you can trust p50/p90 shapes, and you cannot ask "what happened to this specific user at 14:32".
+
+### 5 · 🏗️ How it works internally
+
+**Automatic traces.**
+
+| Trace | What it measures |
+|---|---|
+| `_app_start` | Completion of Firebase Performance's documented early provider initialisation to the first Activity's `onResume()`; no trace for a process cold-started only by a service or receiver |
+| `_app_in_foreground` / `_app_in_background` | Session-level foreground/background durations |
+| Screen traces | Per-Activity frame statistics: slow frames (> 16 ms) and frozen frames (> 700 ms) |
+| Network requests | Response time, payload sizes, and response codes for `OkHttp` and `HttpURLConnection` calls, captured by the instrumentation plugin |
+
+**Custom traces.** `Trace` is a start/stop timer that can also carry counters (`incrementMetric`) and attributes (string dimensions you can filter by in the console). `HttpMetric` is the manual equivalent for a network client the plugin does not instrument.
+
+> 🟡 *Verify against current release notes.* Firebase's public trace-boundary page names an internal provider class, but that class is not an app-facing API and current SDK startup wiring is implementation-specific. Depend on the `_app_start` metric contract, not the provider's name.
+
+**Build-time cost and how to remove it.** The plugin's transform runs per variant. On large multi-module builds this is one of the more expensive plugins in the graph, and it hurts most where it matters least — the debug edit-build-run loop.
+
+```kotlin
+// app/build.gradle.kts — official switch: skip instrumentation for debug variants.
+plugins { id("com.google.firebase.firebase-perf") }
+
+android {
+    buildTypes {
+        debug {
+            configure<com.google.firebase.perf.plugin.FirebasePerfExtension> {
+                setInstrumentationEnabled(false)
+            }
+        }
+    }
+}
+```
+```properties
+# gradle.properties — same effect globally, e.g. for CI unit-test jobs.
+firebasePerformanceInstrumentationEnabled=false
+```
+
+**Runtime collection is a separate switch** from build-time instrumentation, and confusing the two is the usual source of "we disabled it but builds are still slow" (or "builds are fast but we lost release data"):
+- `firebase_performance_collection_enabled=false` in the manifest → collection off, toggleable at runtime via `FirebasePerformance.getInstance().isPerformanceCollectionEnabled = true`.
+- `firebase_performance_collection_deactivated=true` → hard off for that build; **cannot** be re-enabled at runtime.
+
+### 6 · ⚠️ Caveats & gotchas
+- **A `Trace` that is never `stop()`ped is silently discarded**, which biases the metric towards success. Always `finally`.
+- **Attributes are for low-cardinality dimensions** (max 5 per trace). A user id or URL as an attribute makes the console useless and is a privacy problem.
+- **Firebase aggregates network traces under URL patterns and does not use query parameters in the reported pattern.** Still never put credentials or personal data in URLs: proxies, servers, other logs, and manual instrumentation can expose them.
+- **Sampling means small-N traces are noise.** A custom trace on a screen 0.1 % of users reach will not produce a usable distribution.
+- **Console processing is not guaranteed to be immediate.** Use local SDK logs to validate capture; use the console for aggregated field data.
+- **The plugin instruments *your* code paths, not the OS.** A slow frame caused by another app's background work still lands on your screen trace.
+- **`_app_start` is not process-fork-to-fully-drawn.** It uses Firebase's SDK-defined early-start boundary and ends at the first `onResume()`, so it excludes some bootstrap work and usually ends before meaningful content. Use Macrobenchmark/Perfetto for end-to-end startup.
+
+### 7 · 🧠 Misconceptions
+| Myth | Reality |
+|---|---|
+| "Disabling collection speeds up builds." | Collection is runtime; the build cost is the *instrumentation plugin*. They are different switches. |
+| "It replaces Macrobenchmark." | Macrobenchmark is a controlled, reproducible, pre-merge regression gate. Firebase Perf is an uncontrolled field distribution. You need both. |
+| "It replaces JankStats." | Firebase Perf reports slow/frozen frame *counts* per screen. `JankStats` gives per-frame data with your own state attached, so you can attribute jank to a specific UI condition. |
+| "Network traces cover everything." | Only clients the plugin instruments. gRPC, WebSocket, and custom transports need `HttpMetric`. |
+| "`_app_start` is my complete cold-start time." | It uses an SDK-defined early-start point and ends at first `onResume()`, usually before meaningful content. Use platform startup metrics and instrument your fully-drawn point. |
+| "Traces are exact." | They are sampled. Treat them as distributions, not as an event log. |
+
+### 8 · ✅❌ Pros & cons
+| ✅ Pros | ❌ Cons / real cost |
+|---|---|
+| Real-device, real-network percentiles you cannot get in a lab | Sampled and delayed; useless for individual-user debugging |
+| Automatic app-start, screen, and network traces with no code | The instrumentation plugin adds real build time on every assemble |
+| Custom traces with counters and filterable attributes | 5 attributes/trace and low-cardinality only |
+| Free tier covers most apps | Adds SDK size and a small runtime overhead |
+| Screen traces give slow/frozen frame counts without wiring anything | Coarser than `JankStats`/Frame Timeline; no per-frame attribution |
+
+### 9 · 🎯 When to use / avoid
+| Use | Avoid / use instead |
+|---|---|
+| Field p50/p90 for start-up, key screens, and API latency | Debugging one user's slow session — use logs and traces you control |
+| Custom traces around business-critical flows (checkout, sync, first render) | A trace around every function — sampling will bury the signal |
+| `setInstrumentationEnabled(false)` for debug variants | Leaving the plugin on for the edit-build-run loop |
+| `HttpMetric` for non-instrumented transports | Assuming coverage you have not verified in the console |
+| Macrobenchmark in CI as the regression gate | Firebase Perf as a pre-merge gate — it is too slow and too noisy |
+| `JankStats` when you need per-frame attribution | Screen traces for that purpose |
+
+### 10 · 🔍 How to observe it
+```bash
+# With firebase_performance_logcat_enabled=true in a debug manifest overlay:
+adb logcat -s FirebasePerformance
+```
+Verbose logging confirms that the SDK recorded a trace or request; it does **not** force immediate upload or console processing.
+Console → **Performance**: the *Traces* tab for custom and automatic traces (with the attribute filters you set), the *Network* tab for per-endpoint success rate and latency, and per-screen slow/frozen frame percentages. Cross-check against `adb shell dumpsys gfxinfo <package>` and Perfetto's Frame Timeline for anything that looks wrong.
+
+### 11 · 📚 References
+- Get started on Android: <https://firebase.google.com/docs/perf-mon/get-started-android>
+- App-start/foreground/background trace boundaries: <https://firebase.google.com/docs/perf-mon/app-start-foreground-background-traces?platform=android>
+- Custom code traces, counters, and attributes: <https://firebase.google.com/docs/perf-mon/custom-code-traces?platform=android>
+- Disabling the SDK and the build-time instrumentation: <https://firebase.google.com/docs/perf-mon/disable-sdk?platform=android>
+- `JankStats` for per-frame field data: <https://developer.android.com/topic/performance/jankstats>
+- Rendering vitals for the Play-side view: <https://developer.android.com/topic/performance/vitals/render>
+
+---
+
+## Debugging toolbox
+
+### 1 · In one line
+These are the tools for looking inside a running app: its network calls, database, layout and background jobs. They belong in debug builds only, because each of them shows private data.
+
+### 2 · The problem it solves
+A tester says "the list is empty". Is the server sending nothing, is the answer not being understood, is the database empty, or is the list simply not drawn? Four places, and guessing is slow. With the right tool you look at each in turn:
+
+1. **Network Inspector:** the server answered with 40 items. So it is not the server.
+2. **Database Inspector:** the table has 40 rows. So the answer was understood and stored.
+3. **Layout Inspector:** the list is there, with a height of 0. Found it.
+
+That took two minutes. All three are part of Android Studio and need nothing in your app, only a debug build and a cable.
+
+Testers have no Android Studio. For them there are tools inside the app: **Chucker** keeps the last network calls and shows them on the phone, and a **debug drawer** is a hidden screen of your own with buttons such as "make the login expire" or "crash now".
+
+Anything of this kind in the published app would be a hole through which private data leaks. The example shows how to make sure that it *cannot* be in there, and not merely that it is switched off.
+
+### 3 · Example
+```kotlin
+// A debug drawer that exists ONLY in the debug source set. The release variant has no such
+// class, so there is nothing to accidentally route to.
+
+// src/debug/java/com/example/debug/DebugDrawer.kt
+@Composable
+fun DebugDrawer(state: DebugState, actions: DebugActions) {
+    Column(Modifier.padding(16.dp)) {
+        Text("Build ${BuildConfig.VERSION_NAME} (${BuildConfig.BUILD_ID})")
+        Text("Endpoint: ${state.apiEndpoint}")
+        HorizontalDivider()
+        state.featureFlags.forEach { (flag, enabled) ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(checked = enabled, onCheckedChange = { actions.setFlag(flag, it) })
+                Text(flag)
+            }
+        }
+        Button(onClick = actions::clearHttpCache) { Text("Clear HTTP cache") }
+        Button(onClick = actions::forceTokenExpiry) { Text("Expire access token") }
+        Button(onClick = actions::triggerTestCrash) { Text("Throw test crash") }
+    }
+}
+```
+```kotlin
+// OkHttp wiring that is identical in every variant. In release, ChuckerInterceptor comes
+// from the no-op artefact and R8 removes it.
+val client = OkHttpClient.Builder()
+    .addInterceptor(AuthInterceptor(tokenStore))
+    .addNetworkInterceptor(
+        ChuckerInterceptor.Builder(context)
+            .maxContentLength(250_000L)
+            .redactHeaders("Authorization", "Cookie", "Set-Cookie")   // 🔴 non-negotiable
+            .build()
+    )
+    .build()
+```
+```kotlin
+// build.gradle.kts — make it structurally impossible to ship the drawer.
+android {
+    sourceSets {
+        getByName("debug") { java.srcDir("src/debug/java") }
+    }
+    buildTypes {
+        debug { applicationIdSuffix = ".debug" }   // debug and release coexist on one device
+    }
+}
+```
+
+### 4 · Why it was designed this way
+The industry moved from **in-app debug servers** to **host-side inspectors** for one reason: an in-app server is code in your APK that speaks a protocol to an outside process. Stetho exposed a Chrome DevTools endpoint from inside the app; if it ever shipped in a release build, it was a data-exfiltration surface.
+
+Android Studio's inspectors instead attach over `adb` to a **debuggable** process using the JVMTI/app-inspection transport. There is nothing in your APK to leak, the capability is gated by the `debuggable` manifest flag rather than by your build discipline, and the platform enforces it.
+
+### 5 · 🏗️ How it works internally
+
+| Tool | What it is | Status |
+|---|---|---|
+| **Chucker** | An OkHttp `Interceptor` that persists request/response pairs to a Room database and surfaces them in an in-app UI plus a notification | ✅ Actively maintained; publishes a no-op release artefact |
+| **Stetho** | An in-app server exposing the Chrome DevTools protocol over `adb forward` | 🔴 **Archived / read-only.** Not maintained. Do not adopt |
+| **Network Inspector** | Studio inspector over the app-inspection transport; full request/response, timing, and threads | ✅ Replaces Stetho's network tab |
+| **Database Inspector** | Live SQLite browsing and query execution against the running app, with live-updating queries | ✅ Replaces Stetho's database tab |
+| **Layout Inspector** | Live view/Compose hierarchy with attributes and recomposition counts | ✅ Replaces Stetho's DOM tab |
+| **Background Task Inspector** | WorkManager graph: worker state, constraints, retry counts, chained dependencies | ✅ No Stetho equivalent ever existed |
+
+**Chucker's split-artefact trick** is worth copying in your own debug tooling:
+```kotlin
+dependencies {
+    debugImplementation("com.github.chuckerteam.chucker:library:<version>")
+    releaseImplementation("com.github.chuckerteam.chucker:library-no-op:<version>")
+}
+```
+Both artefacts expose the same `ChuckerInterceptor` type, so the OkHttp wiring compiles in every variant while the release build contains an implementation that does nothing. R8 can then remove no-op wiring that it proves dead; the safety property does not depend on that optimisation.
+
+**adb essentials.**
+
+| Command | Use |
+|---|---|
+| `adb logcat -v threadtime` | The only format with timestamp + pid + tid; everything else loses correlation |
+| `adb shell dumpsys activity <pkg>` | Activity/task/process state |
+| `adb shell dumpsys gfxinfo <pkg> framestats` | Per-frame timings for the last 120 frames |
+| `adb shell dumpsys meminfo <pkg>` | PSS breakdown: Java heap, native heap, graphics, code |
+| `adb shell dumpsys jobscheduler` | Whether your `WorkManager` job is actually scheduled |
+| `adb shell dumpsys batterystats --charged <pkg>` | Wake locks and wakeups behind Vitals battery warnings |
+| `adb bugreport out.zip` | Everything at once — tombstones, ANR traces, dropbox, dumpsys, logs |
+| `adb shell am start -W -n <pkg>/<activity>` | Cold-start timing (`TotalTime`) |
+| `adb shell am broadcast -a <action> --receiver-foreground` | Exercise the 10 s broadcast ANR path |
+| `adb shell pm clear <pkg>` / `pm revoke <pkg> <perm>` | First-run and permission-denial states without a reinstall |
+| `adb shell setprop log.tag.<TAG> VERBOSE` | Flip `Log.isLoggable` gates without rebuilding |
+
+**Distribution and lab.** Firebase App Distribution gets a build onto testers' devices without the Play review loop; Firebase Test Lab runs instrumented tests and Robo crawls on physical devices across OEMs and API levels — the practical way to catch the OEM-specific crash that only Vitals' per-model view would otherwise find.
+
+### 6 · ⚠️ Caveats & gotchas
+- **Chucker persists bodies to the app's database.** Without `redactHeaders`, every access token a tester's device saw is sitting on disk and in a notification preview.
+- **Studio inspectors require `android:debuggable="true"`**, which means a *profileable* release build is not enough for Database or Network Inspector.
+- **`adb bugreport` is tens of megabytes and contains everything** — other apps' package names, account types, Wi-Fi SSIDs. Treat it as sensitive when attaching to a ticket.
+- **`dumpsys batterystats` needs `--charged` after a reset** to give a usable window; otherwise it reports since-boot noise.
+- **A debug drawer that flips real feature flags can corrupt real data** if it points at production. Force a non-production endpoint whenever the drawer is present.
+- **`applicationIdSuffix` changes the package**, which breaks deep links, OAuth redirect URIs, Firebase config, and signing-hash-based SDKs unless you register the debug id too.
+- **Stetho's archive means unpatched transitive dependencies**, which is a supply-chain concern independent of its functionality.
+
+### 7 · 🧠 Misconceptions
+| Myth | Reality |
+|---|---|
+| "Stetho still works, so it's fine." | 🔴 It is archived and read-only. No fixes, no releases, unpatched transitive dependencies. Studio's inspectors cover every tab it had. |
+| "`debugImplementation` guarantees safety." | Only if nothing in a shared source set references it. The no-op-artefact pattern is what makes the wiring compile everywhere while shipping nothing. |
+| "Network Inspector shows what Chucker shows." | Chucker runs *on the device* and is available to testers with no cable and no Studio; the inspector needs a connected debuggable process. They are complements. |
+| "Test Lab replaces real-device testing." | It catches OEM/API-level breakage. It cannot reproduce thermal throttling, poor connectivity, or a two-year-old device with 400 apps installed. |
+| "A debug drawer is a nice-to-have." | It is often a high-leverage internal tool: forcing token expiry, empty states, and error paths makes otherwise difficult states deterministic. |
+
+### 8 · ✅❌ Pros & cons
+| Tool | ✅ Pros | ❌ Cons / real cost |
+|---|---|---|
+| Chucker | On-device, no cable, works for non-technical testers, notification shortcut | Persists bodies to disk; needs header redaction; a real (if small) debug APK size cost |
+| Studio Network/Database/Layout Inspectors | Nothing in the APK; live queries; recomposition counts | Requires a debuggable process and a connected Studio |
+| Background Task Inspector | The only good view of WorkManager state and constraints | Debuggable builds only |
+| Debug drawer | Turns unreachable states into one tap | You maintain it; a leak into release is a security incident |
+| Firebase Test Lab / App Distribution | Real OEM coverage; fast tester distribution | Per-minute cost; flaky-device noise; tester onboarding friction |
+| 🔴 Stetho | — | Archived. Do not adopt |
+
+### 9 · 🎯 When to use / avoid
+| Use | Avoid / use instead |
+|---|---|
+| Chucker for tester-facing network inspection | Chucker without `redactHeaders` |
+| Studio inspectors for developer-machine debugging | Stetho — archived; the inspectors replace it entirely |
+| `debugImplementation` + a `-no-op` release artefact | `if (BuildConfig.DEBUG)` guards around real debug code — it still ships |
+| A `src/debug` source set for the whole drawer | A drawer behind a runtime flag in the release variant |
+| `adb bugreport` when you need everything at once | Attaching a raw bugreport to a public ticket |
+| Test Lab for OEM/API matrix coverage | Test Lab as a substitute for field telemetry |
+
+### 10 · 🔍 How to observe it
+```bash
+adb shell dumpsys package com.example.app | grep -i debuggable   # confirm what you shipped
+adb shell am start -W -n com.example.app/.MainActivity           # TotalTime = cold start
+adb shell dumpsys gfxinfo com.example.app framestats | head -40
+adb shell dumpsys jobscheduler | grep -A20 com.example.app
+```
+Studio: **View → Tool Windows → App Inspection** hosts the Network, Database, and Background Task inspectors against a running debuggable process.
+
+### 11 · 📚 References
+- Chucker: <https://github.com/ChuckerTeam/chucker>
+- Stetho (🔴 archived): <https://github.com/facebookarchive/stetho>
+- Network profiler/inspector: <https://developer.android.com/studio/profile/network-profiler>
+- Database Inspector: <https://developer.android.com/studio/inspect/database>
+- Layout Inspector: <https://developer.android.com/studio/debug/layout-inspector>
+- Background Task Inspector for WorkManager: <https://developer.android.com/topic/libraries/architecture/workmanager/how-to/debugging>
+- `adb` and `dumpsys`: <https://developer.android.com/tools/adb> · <https://developer.android.com/tools/dumpsys>
+- Firebase Test Lab and App Distribution: <https://firebase.google.com/docs/test-lab> · <https://firebase.google.com/docs/app-distribution>
+
+---
+
 ## Building your own crash reporter (a mini-Crashlytics)
 
 ### 1 · In one line
-A crash reporter is a consent-aware, disk-first failure recorder plus a reliable next-start uploader — and every genuinely hard part (surviving a damaged process, correlating sessions, grouping, symbolication, ANR attribution) is a correctness problem, not plumbing.
+This section builds a small crash reporter, so that you understand what a real one does and why its reports sometimes arrive late or not at all. It is advanced, and you will probably never publish it.
+
+The idea fits in three sentences. When a crash happens, write a small file. At the next start, send the files and delete them. Everything below exists because the first sentence has to work in a process that is already broken.
 
 > 🏗️ This is a reference design, not a drop-in library. App-specific contracts such as `CrashApi`, redaction, consent persistence, and Hilt bindings are shown as explicit interfaces. The JVM exposes no public allocation-free stack iterator: non-OOM capture is bounded **best effort**, and the OOM path deliberately omits the message and frames.
 
 ### 2 · The problem it solves
 Defensible reasons to build this include an on-prem/air-gapped or regulated environment where no vendor SDK may receive data; a consent regime no vendor SDK models; an existing internal incident pipeline you must feed; or a learning implementation used to understand and debug vendor behavior.
 
-The reason it is instructive is that the crash path violates normal engineering assumptions: allocation can fail, blocking can outlive the process, the network is unusable, the heap and stack may be damaged, and asynchronous work may never run.
+It is instructive because almost nothing you normally rely on is safe in the moment of a crash. There may be no memory left for a new object. The network takes too long. A coroutine you start may never run. The heap or the stack may be damaged.
 
 ### 3 · Why it was designed this way
 
@@ -1416,7 +2305,7 @@ The reason it is instructive is that the crash path violates normal engineering 
 | Capture before process death | The process is already on a terminal path; no later callback is guaranteed | The handler must write **synchronously**; anything asynchronous may never run |
 | Never crash itself | A throw inside the handler recurses or loses the original failure | `AtomicBoolean` re-entry guard, `try/catch` around everything, no reflection |
 | Minimise and bound allocation | The crash may be an `OutOfMemoryError`; public stack APIs allocate | Preallocate buffers/paths, omit the OOM message/frames, and treat capture as best effort |
-| Bounded write | The user is waiting and the kernel may be busy | Fixed byte budget, one `fsync`, no fallback copying |
+| Bounded write | The user is waiting and the kernel may be busy | Fixed byte budget, one `fsync` (the call that forces data from memory onto the storage), no fallback copying |
 | Survive process death | In-memory queues die with the process | Atomic temp-file + rename, then chain to the previous handler |
 | Work offline | Crashes cluster in bad-connectivity conditions | Upload on next cold start via WorkManager, never in the handler |
 | Tiny startup cost | This runs in every process start | Install handler, reserve slots, enqueue upload; defer everything else |
@@ -2166,8 +3055,7 @@ class SessionCorrelator(private val context: Context) {
                 exit.reason == ApplicationExitInfo.REASON_FREEZER ||
                 exit.reason == ApplicationExitInfo.REASON_DEPENDENCY_DIED ->
                 PreviousExit.SystemKill
-            Build.VERSION.SDK_INT >= 37 &&
-                exit.reason == ApplicationExitInfo.REASON_MEMORY_LIMITER ->
+            exit.reason == 17 -> // REASON_MEMORY_LIMITER, needs compileSdk 37.2
                 PreviousExit.SystemKill
             exit.reason == ApplicationExitInfo.REASON_OTHER &&
                 exit.description?.contains("MemoryLimiter:") == true ->
@@ -2703,652 +3591,88 @@ The value of building it is diagnostic literacy. Once you have written the handl
 - Build pipeline and mapping archival: [16 · Gradle, Build, R8 & App Delivery](16-gradle-build-r8-delivery.md)
 
 ---
-## Analytics & product observability
 
-### 1 · In one line
-Analytics is a schema you govern, not a function you call — GA4 app streams allow up to **500 developer-defined event names per app user**, while Firebase supports **25 user-property names**.
+## Exercises
 
-### 2 · The problem it solves
-Crash and ANR data answer "did it break". They cannot answer "did anyone reach checkout", "did the new onboarding lose 8 % of users", or "is the failure concentrated in one country". Product observability closes that loop, and it is also how you detect the *silent* regressions: a release with a perfect crash rate that quietly halves conversion because a button became invisible on one screen size.
-
-### 3 · Why it was designed this way
-GA4's model — an **event name** plus up to **25 parameters**, with **user properties** as slow-changing per-user dimensions — replaced Universal Analytics' rigid category/action/label triple because mobile behaviour does not decompose into three strings. For app streams, the collection cap is **500 distinct developer-defined event names per app user**; automatically collected events do not count. This is not a permanent project-wide registry: different users can trigger different sets, so a property can display more than 500 names in aggregate.
-
-The constraint still drives the correct design: **parameters carry variation, names carry kind.** `checkout_step_completed(step="payment")` scales; `checkout_step_payment_completed` fragments reports and consumes one of an individual user's 500 names if that user encounters it. Historical events cannot be retroactively renamed, but stopping an event does not reserve a project slot forever.
-
-### 4 · 🏗️ How it works internally
-
-The SDK buffers events locally and uploads them in batches. Debug mode reduces the delay for device-level validation in DebugView; standard reports remain processed, aggregate data. Automatically collected events such as `first_open`, `session_start`, `screen_view`, `app_update`, and `app_exception` arrive without your own `logEvent` call.
-
-| Limit | Value | Consequence when exceeded |
-|---|---|---|
-| Developer-defined event names per app user (app streams) | **500** | Additional distinct names for that user are not collected; automatic events are excluded |
-| User-property names | **25** | Additional names are not supported/collected |
-| Parameters per event | 25 | Extra parameters dropped |
-| Event name length | 40 chars | Rejected |
-| User-property name / value length | 24 / 36 chars | Invalid names are rejected; overlong values are not a safe truncation strategy |
-
-**Reserved prefixes.** `firebase_`, `google_`, and `ga_` are reserved for event names, parameter names, and user property names alike.
-
-**DebugView** shows a single device's event stream in near real time once debug mode is enabled — the only practical way to validate a taxonomy before it is baked into a release.
-
-**BigQuery export** is where analytics stops being a dashboard and becomes data: one row per event with nested parameter records. Do **not** assume GA4's `user_pseudo_id` and Crashlytics' `installation_uuid` are a guaranteed common `app_instance_id`; they are different schema fields with no documented automatic join contract. Cross-product joins need an explicitly shared, privacy-reviewed identifier or a documented Firebase Sessions integration where the products expose the same session id.
-
-**Why a wrapper.** Calling `FirebaseAnalytics.logEvent` from a Composable or ViewModel spreads three separate decisions (name, parameter schema, consent) across hundreds of files. A typed facade centralises all three, makes the taxonomy reviewable in one place, makes the whole thing fakeable in tests, and makes a vendor swap a one-module change.
-
-### 5 · Example
-```kotlin
-// 🔴 Anti-pattern: schema decisions scattered through the UI layer.
-@Composable
-fun CheckoutButton(cart: Cart, onCheckout: () -> Unit) {
-    Button(onClick = {
-        Firebase.analytics.logEvent("checkout_button_tapped_v2") {   // schema drift
-            param("cart", cart.toString())                           // unbounded + PII risk
-            param("user_email", cart.userEmail)                      // 🔴 never
-        }
-        onCheckout()
-    }) { Text("Checkout") }
-}
-
-// 🟢 A sealed taxonomy: reviewable in one file, testable, vendor-agnostic.
-sealed interface AnalyticsEvent {
-    val name: String
-    fun parameters(): Bundle
-
-    data class CheckoutStarted(val itemCount: Int, val totalCents: Long, val currency: String) :
-        AnalyticsEvent {
-        override val name = "checkout_started"
-        override fun parameters() = bundleOf(
-            "item_count" to itemCount.toLong(),
-            "value" to totalCents / 100.0,
-            "currency" to currency,          // ISO code, never a formatted price string
-        )
-    }
-
-    // Variation lives in a PARAMETER, so adding a step costs zero event names.
-    data class CheckoutStepCompleted(val step: String) : AnalyticsEvent {
-        override val name = "checkout_step_completed"
-        override fun parameters() = bundleOf("step" to step)
-    }
-}
-
-interface Analytics {
-    fun track(event: AnalyticsEvent)
-    fun setUserProperty(key: String, value: String?)   // max 25 distinct names
-}
-
-class FirebaseAnalyticsClient(
-    private val delegate: FirebaseAnalytics,
-    private val consent: ConsentRepository,
-) : Analytics {
-    override fun track(event: AnalyticsEvent) {
-        if (!consent.analyticsAllowed()) return
-        delegate.logEvent(event.name, event.parameters())
-    }
-
-    override fun setUserProperty(key: String, value: String?) {
-        if (!consent.analyticsAllowed()) return
-        require(
-            USER_PROPERTY_NAME.matches(key) &&
-                RESERVED_PREFIXES.none { prefix -> key.startsWith(prefix, ignoreCase = true) }
-        ) {
-            "Invalid or reserved Analytics user-property name: $key"
-        }
-        require(value == null || value.length <= 36) {
-            "Analytics user-property values are limited to 36 characters"
-        }
-        delegate.setUserProperty(key, value)
-    }
-
-    private companion object {
-        val USER_PROPERTY_NAME = Regex("[A-Za-z][A-Za-z0-9_]{0,23}")
-        val RESERVED_PREFIXES = listOf("firebase_", "google_", "ga_")
-    }
-}
-
-// Tests assert on a list instead of mocking a final SDK class.
-class RecordingAnalytics : Analytics {
-    val events = mutableListOf<AnalyticsEvent>()
-    override fun track(event: AnalyticsEvent) { events += event }
-    override fun setUserProperty(key: String, value: String?) = Unit
-}
-```
-For opt-in collection, also set `firebase_analytics_collection_enabled=false` in the manifest so the SDK does not collect before the first runtime decision; the runtime override persists across launches.
-
-```kotlin
-// Consent must reach the SDK, not just your wrapper: GA4 has its own consent signals.
-Firebase.analytics.setConsent(
-    mapOf(
-        FirebaseAnalytics.ConsentType.ANALYTICS_STORAGE to
-            if (granted) FirebaseAnalytics.ConsentStatus.GRANTED
-            else FirebaseAnalytics.ConsentStatus.DENIED,
-        FirebaseAnalytics.ConsentType.AD_STORAGE to
-            FirebaseAnalytics.ConsentStatus.DENIED,
-        FirebaseAnalytics.ConsentType.AD_USER_DATA to
-            FirebaseAnalytics.ConsentStatus.DENIED,
-        FirebaseAnalytics.ConsentType.AD_PERSONALIZATION to
-            FirebaseAnalytics.ConsentStatus.DENIED,
-    )
-)
-Firebase.analytics.setAnalyticsCollectionEnabled(granted)
-```
-```bash
-adb shell setprop debug.firebase.analytics.app com.example.app   # stream to DebugView
-adb shell setprop debug.firebase.analytics.app .none.            # turn it off again
-```
-
-### 6 · ⚠️ Caveats & gotchas
-- **Historical event names remain historical.** You cannot retroactively rename a typo in already collected data, but the 500-name limit is per app user, not a permanent project slot.
-- **High-cardinality parameters make reports unusable.** `order_id` as a parameter is fine for BigQuery and useless in the console; the UI cannot aggregate millions of values.
-- **`setUserId` and any user-linked property are personal data** and must be covered by your privacy policy and Play Data safety declaration.
-- **Debug builds pollute production data** unless you use a separate Firebase project or filter by a `build_type` user property.
-- **`screen_view` auto-collection is Activity-based.** A single-Activity Compose app reports one screen unless you log screen views manually at navigation boundaries.
-- **Events are batched, not realtime.** Absence of an event in the console within an hour means nothing.
-- **BigQuery export is not retroactive** — enable it before you need the history.
-
-### 7 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| "500 events is plenty." | It is 500 distinct developer-defined names **per app user**. Ungoverned experiments still fragment reports and can exhaust the cap for heavy users. |
-| "Log everything now, decide later." | Historical data cannot be renamed retroactively, and high-cardinality schemas remain expensive to query and govern. |
-| "Analytics is the product team's problem." | Analytics failures look exactly like product failures. Owning the schema is an engineering responsibility. |
-| "A wrapper is over-engineering." | The wrapper is what makes consent enforceable in one place and the taxonomy reviewable in one diff. |
-| "GA4 gives realtime data." | DebugView is near-realtime for one device. Standard reporting lags hours. |
-| "User properties are just more parameters." | They are per-user state, capped at **25**, and applied to every subsequent event. |
-
-### 8 · ✅❌ Pros & cons
-| Option | ✅ Pros | ❌ Cons / real cost |
-|---|---|---|
-| Firebase/GA4 | Free at high volume, BigQuery export, DebugView | 500-name-per-user and 25-property caps; no automatic documented Crashlytics join key |
-| Amplitude / Mixpanel | Purpose-built funnels/cohorts, better exploratory UI | Priced per event or MTU; another SDK and another consent surface |
-| Segment-style routing | One instrumentation, many destinations | Adds a hop, a cost, and a second place consent can go wrong |
-| Self-hosted (PostHog etc.) | Full data ownership and residency control | You operate ingestion, storage, and dashboards |
-| Typed wrapper over any of the above | Vendor swap is one module; tests assert on typed events; consent in one place | Additional API/governance work and the discipline to keep the taxonomy curated |
-
-### 9 · 🎯 When to use / avoid
-| Use | Avoid / use instead |
-|---|---|
-| Parameters for variation (`step`, `source`, `result`) | A new name per variation — it fragments reporting and counts toward each exposed user's 500-name cap |
-| A sealed/typed event hierarchy behind an interface | `logEvent` calls in Composables and Fragments |
-| A separate Firebase project for debug builds | Filtering production data after the fact |
-| BigQuery export from day one for anything analytical | The console UI for high-cardinality analysis |
-| Manual `screen_view` in single-Activity Compose apps | Relying on automatic screen tracking there |
-| Ids you can join server-side | Emails, names, addresses, or free text in parameters |
-
-### 10 · 🔍 How to observe it
-DebugView (per-device live stream) for taxonomy validation; **Realtime** for a 30-minute aggregate sanity check; **Events** for the name inventory and the count against 500; BigQuery for anything that needs a join, a funnel with retroactive definitions, or a crash-to-conversion correlation. `adb logcat -s FA FA-SVC` shows the SDK's own event dispatch when debug logging is enabled.
-
-### 11 · 📚 References
-- GA4 event model and reference events: <https://firebase.google.com/docs/analytics/events?platform=android>
-- User properties: <https://firebase.google.com/docs/analytics/user-properties?platform=android>
-- DebugView: <https://firebase.google.com/docs/analytics/debugview>
-- GA4 collection and configuration limits: <https://support.google.com/analytics/answer/9267744>
-- Firebase Android setup (project separation per variant): <https://firebase.google.com/docs/android/setup>
-
----
-
-## Firebase Performance Monitoring
-
-### 1 · In one line
-Field performance telemetry — automatic app-start, screen-rendering, and network traces plus your own `Trace`s — bought at the price of a build-time bytecode instrumentation pass you should disable for debug builds.
-
-### 2 · The problem it solves
-Macrobenchmark tells you what your app does on *your* device, on a warm filesystem, at full CPU frequency, with no other apps installed. The p90 of your real user base is a different app: thermally throttled, on an encrypted nearly-full filesystem, behind a congested cell tower, with 40 other apps competing for memory. Lab numbers set direction; field numbers set priorities.
-
-### 3 · Why it was designed this way
-Instrumenting app start, screen rendering, and supported HTTP client calls *without* code changes requires touching bytecode, so Firebase ships a Gradle plugin that rewrites classes at build time. That is the central trade-off: you get automatic coverage of supported `OkHttp`/`URLConnection` paths and activity rendering, and you pay a measurable build-time cost.
-
-The SDK samples aggressively because uploading a trace per screen per session from every user would cost more than the insight is worth. That makes it a **distribution** tool, not an audit log: you can trust p50/p90 shapes, and you cannot ask "what happened to this specific user at 14:32".
-
-### 4 · 🏗️ How it works internally
-
-**Automatic traces.**
-
-| Trace | What it measures |
-|---|---|
-| `_app_start` | Completion of Firebase Performance's documented early provider initialisation to the first Activity's `onResume()`; no trace for a process cold-started only by a service or receiver |
-| `_app_in_foreground` / `_app_in_background` | Session-level foreground/background durations |
-| Screen traces | Per-Activity frame statistics: slow frames (> 16 ms) and frozen frames (> 700 ms) |
-| Network requests | Response time, payload sizes, and response codes for `OkHttp` and `HttpURLConnection` calls, captured by the instrumentation plugin |
-
-**Custom traces.** `Trace` is a start/stop timer that can also carry counters (`incrementMetric`) and attributes (string dimensions you can filter by in the console). `HttpMetric` is the manual equivalent for a network client the plugin does not instrument.
-
-> 🟡 *Verify against current release notes.* Firebase's public trace-boundary page names an internal provider class, but that class is not an app-facing API and current SDK startup wiring is implementation-specific. Depend on the `_app_start` metric contract, not the provider's name.
-
-**Build-time cost and how to remove it.** The plugin's transform runs per variant. On large multi-module builds this is one of the more expensive plugins in the graph, and it hurts most where it matters least — the debug edit-build-run loop.
-
-```kotlin
-// app/build.gradle.kts — official switch: skip instrumentation for debug variants.
-plugins { id("com.google.firebase.firebase-perf") }
-
-android {
-    buildTypes {
-        debug {
-            configure<com.google.firebase.perf.plugin.FirebasePerfExtension> {
-                setInstrumentationEnabled(false)
-            }
-        }
-    }
-}
-```
-```properties
-# gradle.properties — same effect globally, e.g. for CI unit-test jobs.
-firebasePerformanceInstrumentationEnabled=false
-```
-
-**Runtime collection is a separate switch** from build-time instrumentation, and confusing the two is the usual source of "we disabled it but builds are still slow" (or "builds are fast but we lost release data"):
-- `firebase_performance_collection_enabled=false` in the manifest → collection off, toggleable at runtime via `FirebasePerformance.getInstance().isPerformanceCollectionEnabled = true`.
-- `firebase_performance_collection_deactivated=true` → hard off for that build; **cannot** be re-enabled at runtime.
-
-### 5 · Example
-```kotlin
-// 🔴 Broken — the trace leaks on every failure path, so the metric only ever samples successes.
-suspend fun loadFeed(): Feed {
-    val trace = Firebase.performance.newTrace("feed_load")
-    trace.start()
-    val feed = api.feed()          // throws -> stop() never called -> trace discarded
-    trace.stop()
-    return feed
-}
-
-// 🟢 Fixed — always stopped, with attributes for slicing and counters for cache behaviour.
-suspend fun loadFeed(source: FeedSource): Feed {
-    val connection = networkClass()
-    val trace = Firebase.performance.newTrace("feed_load").apply {
-        start()
-        // Attributes are console filter dimensions. Max 5 per trace, low cardinality only.
-        putAttribute("source", source.name)
-        putAttribute("connection", connection)       // "wifi" | "cellular" | "offline"
-    }
-    return try {
-        val feed = repository.feed(source)
-        trace.incrementMetric("items", feed.items.size.toLong())
-        trace.incrementMetric("cache_hits", feed.cacheHits.toLong())
-        trace.putAttribute("result", "ok")
-        feed
-    } catch (error: IOException) {
-        trace.putAttribute("result", "io_error")     // failures must be sampled too
-        throw error
-    } finally {
-        trace.stop()
-    }
-}
-
-// A client the plugin cannot instrument (custom transport, gRPC, WebSocket upgrade).
-fun recordUpload(url: String, bytes: Long, block: () -> Int) {
-    val metric = Firebase.performance.newHttpMetric(url, FirebasePerformance.HttpMethod.POST)
-    metric.setRequestPayloadSize(bytes)
-    metric.start()
-    try {
-        metric.setHttpResponseCode(block())
-    } finally {
-        metric.stop()
-    }
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-- **A `Trace` that is never `stop()`ped is silently discarded**, which biases the metric towards success. Always `finally`.
-- **Attributes are for low-cardinality dimensions** (max 5 per trace). A user id or URL as an attribute makes the console useless and is a privacy problem.
-- **Firebase aggregates network traces under URL patterns and does not use query parameters in the reported pattern.** Still never put credentials or personal data in URLs: proxies, servers, other logs, and manual instrumentation can expose them.
-- **Sampling means small-N traces are noise.** A custom trace on a screen 0.1 % of users reach will not produce a usable distribution.
-- **Console processing is not guaranteed to be immediate.** Use local SDK logs to validate capture; use the console for aggregated field data.
-- **The plugin instruments *your* code paths, not the OS.** A slow frame caused by another app's background work still lands on your screen trace.
-- **`_app_start` is not process-fork-to-fully-drawn.** It uses Firebase's SDK-defined early-start boundary and ends at the first `onResume()`, so it excludes some bootstrap work and usually ends before meaningful content. Use Macrobenchmark/Perfetto for end-to-end startup.
-
-### 7 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| "Disabling collection speeds up builds." | Collection is runtime; the build cost is the *instrumentation plugin*. They are different switches. |
-| "It replaces Macrobenchmark." | Macrobenchmark is a controlled, reproducible, pre-merge regression gate. Firebase Perf is an uncontrolled field distribution. You need both. |
-| "It replaces JankStats." | Firebase Perf reports slow/frozen frame *counts* per screen. `JankStats` gives per-frame data with your own state attached, so you can attribute jank to a specific UI condition. |
-| "Network traces cover everything." | Only clients the plugin instruments. gRPC, WebSocket, and custom transports need `HttpMetric`. |
-| "`_app_start` is my complete cold-start time." | It uses an SDK-defined early-start point and ends at first `onResume()`, usually before meaningful content. Use platform startup metrics and instrument your fully-drawn point. |
-| "Traces are exact." | They are sampled. Treat them as distributions, not as an event log. |
-
-### 8 · ✅❌ Pros & cons
-| ✅ Pros | ❌ Cons / real cost |
-|---|---|
-| Real-device, real-network percentiles you cannot get in a lab | Sampled and delayed; useless for individual-user debugging |
-| Automatic app-start, screen, and network traces with no code | The instrumentation plugin adds real build time on every assemble |
-| Custom traces with counters and filterable attributes | 5 attributes/trace and low-cardinality only |
-| Free tier covers most apps | Adds SDK size and a small runtime overhead |
-| Screen traces give slow/frozen frame counts without wiring anything | Coarser than `JankStats`/Frame Timeline; no per-frame attribution |
-
-### 9 · 🎯 When to use / avoid
-| Use | Avoid / use instead |
-|---|---|
-| Field p50/p90 for start-up, key screens, and API latency | Debugging one user's slow session — use logs and traces you control |
-| Custom traces around business-critical flows (checkout, sync, first render) | A trace around every function — sampling will bury the signal |
-| `setInstrumentationEnabled(false)` for debug variants | Leaving the plugin on for the edit-build-run loop |
-| `HttpMetric` for non-instrumented transports | Assuming coverage you have not verified in the console |
-| Macrobenchmark in CI as the regression gate | Firebase Perf as a pre-merge gate — it is too slow and too noisy |
-| `JankStats` when you need per-frame attribution | Screen traces for that purpose |
-
-### 10 · 🔍 How to observe it
-```bash
-# With firebase_performance_logcat_enabled=true in a debug manifest overlay:
-adb logcat -s FirebasePerformance
-```
-Verbose logging confirms that the SDK recorded a trace or request; it does **not** force immediate upload or console processing.
-Console → **Performance**: the *Traces* tab for custom and automatic traces (with the attribute filters you set), the *Network* tab for per-endpoint success rate and latency, and per-screen slow/frozen frame percentages. Cross-check against `adb shell dumpsys gfxinfo <package>` and Perfetto's Frame Timeline for anything that looks wrong.
-
-### 11 · 📚 References
-- Get started on Android: <https://firebase.google.com/docs/perf-mon/get-started-android>
-- App-start/foreground/background trace boundaries: <https://firebase.google.com/docs/perf-mon/app-start-foreground-background-traces?platform=android>
-- Custom code traces, counters, and attributes: <https://firebase.google.com/docs/perf-mon/custom-code-traces?platform=android>
-- Disabling the SDK and the build-time instrumentation: <https://firebase.google.com/docs/perf-mon/disable-sdk?platform=android>
-- `JankStats` for per-frame field data: <https://developer.android.com/topic/performance/jankstats>
-- Rendering vitals for the Play-side view: <https://developer.android.com/topic/performance/vitals/render>
-
----
-
-## Debugging toolbox
-
-### 1 · In one line
-Ship debug capability, never debug *surface*: everything in this section belongs to `debugImplementation` or a variant-gated source set, because each one is a working exfiltration path if it reaches production.
-
-### 2 · The problem it solves
-The failures that survive to production are the ones you cannot reproduce on your desk: a specific OEM, a specific locale, a 3 % rollout, a cold cache, an expired token. A debug toolbox exists to compress the loop from "user reports it" to "I can see it" — network bodies, database rows, view hierarchy, scheduled work, and feature-flag state, all inspectable on the device that has the bug.
-
-### 3 · Why it was designed this way
-The industry moved from **in-app debug servers** to **host-side inspectors** for one reason: an in-app server is code in your APK that speaks a protocol to an outside process. Stetho exposed a Chrome DevTools endpoint from inside the app; if it ever shipped in a release build, it was a data-exfiltration surface.
-
-Android Studio's inspectors instead attach over `adb` to a **debuggable** process using the JVMTI/app-inspection transport. There is nothing in your APK to leak, the capability is gated by the `debuggable` manifest flag rather than by your build discipline, and the platform enforces it.
-
-### 4 · 🏗️ How it works internally
-
-| Tool | What it is | Status |
-|---|---|---|
-| **Chucker** | An OkHttp `Interceptor` that persists request/response pairs to a Room database and surfaces them in an in-app UI plus a notification | ✅ Actively maintained; publishes a no-op release artefact |
-| **Stetho** | An in-app server exposing the Chrome DevTools protocol over `adb forward` | 🔴 **Archived / read-only.** Not maintained. Do not adopt |
-| **Network Inspector** | Studio inspector over the app-inspection transport; full request/response, timing, and threads | ✅ Replaces Stetho's network tab |
-| **Database Inspector** | Live SQLite browsing and query execution against the running app, with live-updating queries | ✅ Replaces Stetho's database tab |
-| **Layout Inspector** | Live view/Compose hierarchy with attributes and recomposition counts | ✅ Replaces Stetho's DOM tab |
-| **Background Task Inspector** | WorkManager graph: worker state, constraints, retry counts, chained dependencies | ✅ No Stetho equivalent ever existed |
-
-**Chucker's split-artefact trick** is worth copying in your own debug tooling:
-```kotlin
-dependencies {
-    debugImplementation("com.github.chuckerteam.chucker:library:<version>")
-    releaseImplementation("com.github.chuckerteam.chucker:library-no-op:<version>")
-}
-```
-Both artefacts expose the same `ChuckerInterceptor` type, so the OkHttp wiring compiles in every variant while the release build contains an implementation that does nothing. R8 can then remove no-op wiring that it proves dead; the safety property does not depend on that optimisation.
-
-**adb essentials.**
-
-| Command | Use |
-|---|---|
-| `adb logcat -v threadtime` | The only format with timestamp + pid + tid; everything else loses correlation |
-| `adb shell dumpsys activity <pkg>` | Activity/task/process state |
-| `adb shell dumpsys gfxinfo <pkg> framestats` | Per-frame timings for the last 120 frames |
-| `adb shell dumpsys meminfo <pkg>` | PSS breakdown: Java heap, native heap, graphics, code |
-| `adb shell dumpsys jobscheduler` | Whether your `WorkManager` job is actually scheduled |
-| `adb shell dumpsys batterystats --charged <pkg>` | Wake locks and wakeups behind Vitals battery warnings |
-| `adb bugreport out.zip` | Everything at once — tombstones, ANR traces, dropbox, dumpsys, logs |
-| `adb shell am start -W -n <pkg>/<activity>` | Cold-start timing (`TotalTime`) |
-| `adb shell am broadcast -a <action> --receiver-foreground` | Exercise the 10 s broadcast ANR path |
-| `adb shell pm clear <pkg>` / `pm revoke <pkg> <perm>` | First-run and permission-denial states without a reinstall |
-| `adb shell setprop log.tag.<TAG> VERBOSE` | Flip `Log.isLoggable` gates without rebuilding |
-
-**Distribution and lab.** Firebase App Distribution gets a build onto testers' devices without the Play review loop; Firebase Test Lab runs instrumented tests and Robo crawls on physical devices across OEMs and API levels — the practical way to catch the OEM-specific crash that only Vitals' per-model view would otherwise find.
-
-### 5 · Example
-```kotlin
-// A debug drawer that exists ONLY in the debug source set. The release variant has no such
-// class, so there is nothing to accidentally route to.
-
-// src/debug/java/com/example/debug/DebugDrawer.kt
-@Composable
-fun DebugDrawer(state: DebugState, actions: DebugActions) {
-    Column(Modifier.padding(16.dp)) {
-        Text("Build ${BuildConfig.VERSION_NAME} (${BuildConfig.BUILD_ID})")
-        Text("Endpoint: ${state.apiEndpoint}")
-        HorizontalDivider()
-        state.featureFlags.forEach { (flag, enabled) ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(checked = enabled, onCheckedChange = { actions.setFlag(flag, it) })
-                Text(flag)
-            }
-        }
-        Button(onClick = actions::clearHttpCache) { Text("Clear HTTP cache") }
-        Button(onClick = actions::forceTokenExpiry) { Text("Expire access token") }
-        Button(onClick = actions::triggerTestCrash) { Text("Throw test crash") }
-    }
-}
-```
-```kotlin
-// OkHttp wiring that is identical in every variant. In release, ChuckerInterceptor comes
-// from the no-op artefact and R8 removes it.
-val client = OkHttpClient.Builder()
-    .addInterceptor(AuthInterceptor(tokenStore))
-    .addNetworkInterceptor(
-        ChuckerInterceptor.Builder(context)
-            .maxContentLength(250_000L)
-            .redactHeaders("Authorization", "Cookie", "Set-Cookie")   // 🔴 non-negotiable
-            .build()
-    )
-    .build()
-```
-```kotlin
-// build.gradle.kts — make it structurally impossible to ship the drawer.
-android {
-    sourceSets {
-        getByName("debug") { java.srcDir("src/debug/java") }
-    }
-    buildTypes {
-        debug { applicationIdSuffix = ".debug" }   // debug and release coexist on one device
-    }
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-- **Chucker persists bodies to the app's database.** Without `redactHeaders`, every access token a tester's device saw is sitting on disk and in a notification preview.
-- **Studio inspectors require `android:debuggable="true"`**, which means a *profileable* release build is not enough for Database or Network Inspector.
-- **`adb bugreport` is tens of megabytes and contains everything** — other apps' package names, account types, Wi-Fi SSIDs. Treat it as sensitive when attaching to a ticket.
-- **`dumpsys batterystats` needs `--charged` after a reset** to give a usable window; otherwise it reports since-boot noise.
-- **A debug drawer that flips real feature flags can corrupt real data** if it points at production. Force a non-production endpoint whenever the drawer is present.
-- **`applicationIdSuffix` changes the package**, which breaks deep links, OAuth redirect URIs, Firebase config, and signing-hash-based SDKs unless you register the debug id too.
-- **Stetho's archive means unpatched transitive dependencies**, which is a supply-chain concern independent of its functionality.
-
-### 7 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| "Stetho still works, so it's fine." | 🔴 It is archived and read-only. No fixes, no releases, unpatched transitive dependencies. Studio's inspectors cover every tab it had. |
-| "`debugImplementation` guarantees safety." | Only if nothing in a shared source set references it. The no-op-artefact pattern is what makes the wiring compile everywhere while shipping nothing. |
-| "Network Inspector shows what Chucker shows." | Chucker runs *on the device* and is available to testers with no cable and no Studio; the inspector needs a connected debuggable process. They are complements. |
-| "Test Lab replaces real-device testing." | It catches OEM/API-level breakage. It cannot reproduce thermal throttling, poor connectivity, or a two-year-old device with 400 apps installed. |
-| "A debug drawer is a nice-to-have." | It is often a high-leverage internal tool: forcing token expiry, empty states, and error paths makes otherwise difficult states deterministic. |
-
-### 8 · ✅❌ Pros & cons
-| Tool | ✅ Pros | ❌ Cons / real cost |
-|---|---|---|
-| Chucker | On-device, no cable, works for non-technical testers, notification shortcut | Persists bodies to disk; needs header redaction; a real (if small) debug APK size cost |
-| Studio Network/Database/Layout Inspectors | Nothing in the APK; live queries; recomposition counts | Requires a debuggable process and a connected Studio |
-| Background Task Inspector | The only good view of WorkManager state and constraints | Debuggable builds only |
-| Debug drawer | Turns unreachable states into one tap | You maintain it; a leak into release is a security incident |
-| Firebase Test Lab / App Distribution | Real OEM coverage; fast tester distribution | Per-minute cost; flaky-device noise; tester onboarding friction |
-| 🔴 Stetho | — | Archived. Do not adopt |
-
-### 9 · 🎯 When to use / avoid
-| Use | Avoid / use instead |
-|---|---|
-| Chucker for tester-facing network inspection | Chucker without `redactHeaders` |
-| Studio inspectors for developer-machine debugging | Stetho — archived; the inspectors replace it entirely |
-| `debugImplementation` + a `-no-op` release artefact | `if (BuildConfig.DEBUG)` guards around real debug code — it still ships |
-| A `src/debug` source set for the whole drawer | A drawer behind a runtime flag in the release variant |
-| `adb bugreport` when you need everything at once | Attaching a raw bugreport to a public ticket |
-| Test Lab for OEM/API matrix coverage | Test Lab as a substitute for field telemetry |
-
-### 10 · 🔍 How to observe it
-```bash
-adb shell dumpsys package com.example.app | grep -i debuggable   # confirm what you shipped
-adb shell am start -W -n com.example.app/.MainActivity           # TotalTime = cold start
-adb shell dumpsys gfxinfo com.example.app framestats | head -40
-adb shell dumpsys jobscheduler | grep -A20 com.example.app
-```
-Studio: **View → Tool Windows → App Inspection** hosts the Network, Database, and Background Task inspectors against a running debuggable process.
-
-### 11 · 📚 References
-- Chucker: <https://github.com/ChuckerTeam/chucker>
-- Stetho (🔴 archived): <https://github.com/facebookarchive/stetho>
-- Network profiler/inspector: <https://developer.android.com/studio/profile/network-profiler>
-- Database Inspector: <https://developer.android.com/studio/inspect/database>
-- Layout Inspector: <https://developer.android.com/studio/debug/layout-inspector>
-- Background Task Inspector for WorkManager: <https://developer.android.com/topic/libraries/architecture/workmanager/how-to/debugging>
-- `adb` and `dumpsys`: <https://developer.android.com/tools/adb> · <https://developer.android.com/tools/dumpsys>
-- Firebase Test Lab and App Distribution: <https://firebase.google.com/docs/test-lab> · <https://firebase.google.com/docs/app-distribution>
-
----
-
-## On-call triage playbook
-
-### 1 · In one line
-Triage is a lookup table from *signal* to *evidence* to *decision* — its value is that it removes judgement from the first ten minutes, when judgement is worst.
-
-### 2 · The problem it solves
-At 02:00, with a metric moving and a rollout in flight, the failure mode is not ignorance — it is **searching**. Which dashboard, which filter, which artefact, who can halt the rollout. A playbook converts that search into a lookup, and converts "should we roll back?" from an argument into a pre-agreed threshold.
-
-### 3 · Why it was designed this way
-Staged rollout is a **circuit breaker**: a small initial percentage limits blast radius while the release accumulates its precomputed sample requirement. The halt criteria have to be written *before* the release, because during an incident everyone is motivated to interpret ambiguous data optimistically. Committing to numbers in advance is the entire mechanism.
-
-Rollout percentage cannot be *decreased* on Play, and users who took the new version keep it — so "halt" means stop new users receiving it, not undo. That asymmetry is why the criteria must be conservative and why a forward hotfix is usually faster than any rollback.
-
-### 4 · 🏗️ How it works internally
-
-| Signal | Where to look | Likely cause | First fix |
-|---|---|---|---|
-| Crash spike in one version | Crashlytics issue + retraced stack + release diff | Regression; often a missing `-keep` rule or a schema change | Halt rollout, hotfix, verify `mapping.txt` archived |
-| Crash spike on **one device model** | Vitals per-model view | OEM/driver/ABI-specific path | Reproduce in Test Lab on that model |
-| Crash spike with **no code change** | Vitals + backend deploy log | Server contract change, expired cert, flag flip | Roll back the *server* change first |
-| User-perceived ANR rise | Vitals ANR cluster → `ApplicationExitInfo` trace → Perfetto | Main-thread I/O, lock contention, slow provider/receiver | Move work off main; bound transactions |
-| ANR with `main` `Runnable`, low `utm` | ANR trace `schedstat` | CPU starvation, not your code path | Reduce background thread count/priority |
-| Frozen frames, no ANR | `JankStats` + Frame Timeline + Firebase Perf screen traces | Layout/draw cost, GC, image decode, main-thread decode | Profile the screen, defer or cache |
-| Wake-lock warning | `dumpsys batterystats --charged` + Vitals | Missing `release()` on an exception path; unbounded loop | Timeout on `acquire()`, `finally { release() }` |
-| Excessive wakeups | Vitals + `dumpsys alarm` | Aggressive `AlarmManager` use, often inside an SDK | Move to WorkManager with constraints |
-| Funnel drop, clean crash rate | GA4 funnel; Crashlytics correlation only with a privacy-reviewed shared key | Silent failure, layout break, latency | Segment by version, device, locale, connection |
-| Report volume collapses | Crashlytics upload logs + release config | SDK init broken, consent gate stuck, handler chain broken | Verify with a forced test crash on a release-configured build |
-| LMK-kill rate rises | `ApplicationExitInfo` `REASON_LOW_MEMORY` + PSS | Leak or new cache | Heap dump; compare PSS across versions |
-
-**Release-health gating.** An illustrative staged sequence, with each stage held until its precomputed sample requirement is met:
+**1. Read the trace.** Which line do you open first, what is the original error, and what is your first question?
 
 ```text
-1 % → 5 % → 20 % → 50 % → 100 %
+java.lang.RuntimeException: Unable to start activity ComponentInfo{com.example.shop/.OrderActivity}
+  at android.app.ActivityThread.performLaunchActivity(ActivityThread.java:4048)
+  at android.app.ActivityThread.handleLaunchActivity(ActivityThread.java:4235)
+Caused by: java.lang.IllegalStateException: Required value was null.
+  at com.example.shop.order.OrderActivity.onCreate(OrderActivity.kt:27)
+  at android.app.Activity.performCreate(Activity.java:9002)
 ```
 
-| Halt criterion | Threshold |
-|---|---|
-| Crash rate vs the previous stable release | Any statistically significant increase |
-| Absolute user-perceived crash rate | > **1.09 %** of daily active users (Play's bad-behaviour line) |
-| Absolute user-perceived ANR rate | > **0.47 %** of daily active users |
-| Any single new crash signature | > 0.1 % of sessions in the stage |
-| Per-device-model crash or ANR rate | > **8 %** on any model with meaningful volume |
-| Non-crash guard (checkout/sign-in success) | Any drop outside the pre-agreed noise band |
+**2. Solve the freeze.** Which thread is at fault, and what are the two mistakes? Would `StrictMode` have found either of them?
 
-Only the bold Play thresholds are platform-defined. The signature and business thresholds above are example team policy and require release-specific sample/error bounds.
+```text
+"main" prio=5 tid=1 Blocked
+  at com.example.shop.cart.CartStore.count(CartStore.kt:12)
+  - waiting to lock <0x0a11c0de> (a com.example.shop.cart.CartStore) held by thread 31
+  at com.example.shop.home.HomeActivity.updateBadge(HomeActivity.kt:58)
 
-There is no universal "5,000 DAU" significance floor. Compute the required sample from the baseline rate, minimum detectable regression, desired power, and sequential-testing policy; until that release-specific floor is reached, hold rather than promote.
-
-### 5 · Example
-```kotlin
-/**
- * Encode the halt criteria so promotion is a computation, not an argument. Run this against
- * the Play Developer Reporting API and your own SDK metrics on a schedule.
- */
-data class StageMetrics(
-    val sampledDau: Int,
-    val minimumSampledDau: Int,   // computed before release from baseline/effect size/power
-    val crashRate: Double,          // user-perceived, per DAU
-    val anrRate: Double,            // user-perceived (input dispatch), per DAU
-    val baselineCrashRate: Double,  // the currently stable release
-    val worstModelCrashRate: Double,
-    val worstCrashModelSampledDau: Int,
-    val worstModelAnrRate: Double,
-    val worstAnrModelSampledDau: Int,
-    val minimumModelSampledDau: Int,
-    val crashRegressionConfirmed: Boolean,
-    val checkoutSuccessRate: Double,
-    val baselineCheckoutSuccessRate: Double,
-    val checkoutRegressionConfirmed: Boolean,
-)
-
-sealed interface RolloutAction {
-    data object Promote : RolloutAction
-    data object Hold : RolloutAction
-    data class Halt(val reason: String) : RolloutAction
-}
-
-fun evaluate(m: StageMetrics): RolloutAction = when {
-    m.sampledDau < m.minimumSampledDau -> RolloutAction.Hold
-    m.crashRate > 0.0109 -> RolloutAction.Halt("crash rate ${pct(m.crashRate)} > Play 1.09%")
-    m.anrRate > 0.0047 -> RolloutAction.Halt("ANR rate ${pct(m.anrRate)} > Play 0.47%")
-    m.worstCrashModelSampledDau >= m.minimumModelSampledDau &&
-        m.worstModelCrashRate > 0.08 ->
-        RolloutAction.Halt("per-model crash rate > 8%")
-    m.worstAnrModelSampledDau >= m.minimumModelSampledDau &&
-        m.worstModelAnrRate > 0.08 ->
-        RolloutAction.Halt("per-model ANR rate > 8%")
-    m.crashRegressionConfirmed && m.crashRate > m.baselineCrashRate * 1.20 ->
-        RolloutAction.Halt("crash rate regressed 20% vs stable")
-    m.checkoutRegressionConfirmed &&
-        m.checkoutSuccessRate < m.baselineCheckoutSuccessRate - 0.01 ->
-        RolloutAction.Halt("checkout success dropped >1pp with a clean crash rate")
-    else -> RolloutAction.Promote
-}
-
-private fun pct(v: Double) = "%.3f%%".format(v * 100)
+"DefaultDispatcher-worker-7" prio=5 tid=31 Native
+  at java.io.FileInputStream.readBytes(Native method)
+  at com.example.shop.cart.CartStore.load(CartStore.kt:20)
+  - locked <0x0a11c0de> (a com.example.shop.cart.CartStore)
 ```
 
-The business guard on the last branch is the one teams forget: a release can be *more* stable and still be a disaster, because the crash you removed was the one that reset a broken cart. The 20 % and one-point comparisons are policy thresholds; the two `...Confirmed` inputs represent the chosen confidence/credible-interval test crossing those boundaries.
+**3. Work out the rates.** Yesterday 80,000 people used the app. 640 had at least one crash while using it, and 90 of those had three each. 420 had a freeze after a tap. On one model with 2,500 users, 230 had a crash. Compute the three rates and compare them with Play's limits. Which one needs action?
 
-### 6 · ⚠️ Caveats & gotchas
-- **Vitals lags 1–2 days.** Your rollout tripwire must be SDK-side; Vitals is the verdict, not the alarm.
-- **Play rollout percentage cannot be decreased**, and existing installs keep the new version. Halting stops *new* users only.
-- **A halted rollout still leaves users on the bad build.** Plan the forward hotfix at the same time you halt.
-- **Version mixing.** During a rollout, dashboards blend versions unless filtered — always filter by version code before drawing a conclusion.
-- **Crash-rate improvements can be artefacts.** A crash on startup means fewer sessions, which can *lower* per-session rates. Per-DAU denominators are less gameable.
-- **A "no code change" spike is usually a server or flag change.** Check deploy and flag timelines before reading a single stack trace.
-- **Alert fatigue is the real failure mode.** An alert nobody acts on is worse than no alert.
+**4. Two dashboards.** Crashlytics says 99.95 % crash-free users, Play says 0.7 % user-perceived crash rate. Give three reasons why both can be right.
 
-### 7 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| "Rolling back the release fixes it." | Play cannot un-install a version. Halt + hotfix is the only real path; a rollback only helps users who have not updated yet. |
-| "Crash-free rate is the release gate." | It misses ANRs, frozen frames, LMK kills, and every silent functional regression. Gate on a small set including a business metric. |
-| "1 % is always enough to learn." | The useful sample depends on total DAU, baseline rate, and the effect size; compute it rather than reasoning from rollout percentage. |
-| "The on-call engineer decides whether to halt." | Halt criteria are decided before the release. On-call executes them. |
-| "One dashboard is the source of truth." | Vitals, your crash SDK, and your analytics disagree by design. Know which is authoritative for which question. |
-| "Fix forward is always faster." | Only if the release train is fast. If a hotfix takes 12 hours through review, halting sooner matters more. |
+**5. Crash or not?** An app counts a crash whenever it starts and finds that the last run did not end cleanly. Its crash rate is 31 %. What is it really counting, and what should it do instead?
 
-### 8 · ✅❌ Pros & cons
-| Practice | ✅ Pros | ❌ Cons / real cost |
-|---|---|---|
-| Staged rollout with written halt criteria | Bounds blast radius; removes argument from the decision | Adds hold time; needs enough DAU per stage |
-| Automated evaluation against the Reporting API | Consistent, unemotional, runs at 02:00 | Needs API integration and maintenance; false halts erode trust |
-| A business-metric guard alongside crash/ANR | Catches silent functional regressions | Requires a stable, low-noise metric and an agreed noise band |
-| Per-model Vitals monitoring | Finds OEM-specific breakage the average hides | Noisy for low-volume models |
-| A written triage table | Compresses the first ten minutes | Goes stale unless it is updated after each incident |
+**6. A quiet handler.** After a new advertising library is added, Crashlytics shows no more crashes, but Play's crash rate has not moved. Logcat on a test phone still shows `FATAL EXCEPTION`. What has happened, and how do you prove it?
 
-### 9 · 🎯 When to use / avoid
-| Use | Avoid / use instead |
-|---|---|
-| Staged rollout for every release | 100 % rollouts for anything but a verified hotfix |
-| SDK-side metrics as the tripwire | Vitals as the tripwire — it is 1–2 days late |
-| Per-DAU denominators | Per-session rates — a startup crash improves them |
-| Halting at the first threshold breach | Debating whether the signal is real while the rollout continues |
-| A pre-agreed hotfix path | Planning the hotfix after halting |
-| Filtering every dashboard by version code | Reading blended-version data during a rollout |
+**7. Unreadable.** A hotfix was built on a developer's laptop at night. Its crash reports read `at c.a.b(SourceFile:9)`. The next day CI builds "the same version" and uploads its `mapping.txt`. Does that help? What do you change for the future?
 
-### 10 · 🔍 How to observe it
-Play Console → **Release → Production** shows the rollout percentage, the per-version Vitals split, and the halt control. The Play Developer Reporting API exposes crash/ANR rate metric sets programmatically for automated gating. Pair it with your crash SDK's velocity alerts (minutes, not days) and a single dashboard that shows crash rate, ANR rate, and one business metric side by side, all filtered by version code.
+**8. Do it.** In a test app, cause one crash on a button and one freeze (`Thread.sleep(20_000)` on the main thread, then tap the screen twice, wait for the dialog and choose **Close app**). Use a phone or emulator with Android 11 or later. Start the app again after each, print the entries of `getHistoricalProcessExitReasons`, and look for the two reasons. For the freeze, if `traceInputStream` is not null, search the text for `"main"` and find your `sleep` below it.
 
-### 11 · 📚 References
-- Vitals metrics used as gates: <https://developer.android.com/topic/performance/vitals/crash> · <https://developer.android.com/topic/performance/vitals/anr>
-- Vitals overview and Play Console integration: <https://developer.android.com/topic/performance/vitals> · <https://support.google.com/googleplay/android-developer/answer/9844486>
-- Post-mortem evidence sources: <https://developer.android.com/studio/debug/bug-report> · <https://developer.android.com/reference/android/app/ApplicationExitInfo>
+<details>
+<summary>Answers</summary>
+
+**1.** `OrderActivity.kt`, line 27. The first exception is only a wrapper: Android caught the real one and threw a new one. **`Caused by`** names the original, and when there are several, the last one is usually the root. "Required value was null" with an `IllegalStateException` is what Kotlin's `checkNotNull` throws. (`requireNotNull` has the same text but throws `IllegalArgumentException`.) So the Activity expected something that was missing, probably an extra of the `Intent`. The first question is therefore: *who opens this screen without an order id?* Think of a notification, a deep link, or an old shortcut.
+
+**2.** Thread 31. It reads a file while holding the lock that the main thread needs. The first mistake is the slow work inside the lock. The second is that the main thread takes a lock at all to show a badge: it should observe a `StateFlow<Int>` that is always ready. `StrictMode` would have found neither. It watches for disk reads on the *main* thread, and this read is on a worker, where it is allowed. Waiting for a lock is not something it detects at all. That is why you need the ANR trace.
+
+**3.** Crashes: 640 ÷ 80,000 = 0.80 %, below 1.09 %. The number of crashes per person does not matter for this rate. Freezes: 420 ÷ 80,000 = 0.525 %, *above* 0.47 %. The one model: 230 ÷ 2,500 = 9.2 %, above 8 %. Two need action: the ANR rate for all users, and the crashes on that model, which can hide the app there and show a warning in the store.
+
+**4.** Any three of: the reporter starts after some crashes have already happened; native crashes are missing if its native part is not installed; the periods and the denominators differ; Play counts only users who installed from Play and share diagnostics; Crashlytics counts only users whose app was opened again and could send the report.
+
+**5.** It counts every end without a farewell: memory kills, swiping the app away, updates, restarts of the phone. Android gives no "I am closing" signal that one could rely on. Read `ApplicationExitInfo` and count only the reasons that are crashes and ANRs.
+
+**6.** Most likely the library replaced the uncaught exception handler and does not pass the call on, or passes it only to Android's. Logcat still shows the exception because that line is written by a separate hook that apps cannot replace. To prove it, print `Thread.getDefaultUncaughtExceptionHandler()` before and after the library starts, or start Crashlytics after it, and force a test crash. Then report it to the library's authors, or remove the library.
+
+**7.** No, unless the two builds are identical bit for bit, which is unusual. The mapping belongs to one build, not to a version number. The hotfix's own file exists only on the laptop. Find it there, upload it, and do it before the next `clean`. For the future: only CI builds releases, and `mapping.txt` is stored with each one, under an id that is also inside the app.
+
+**8.** You should see `REASON_CRASH` (4) and `REASON_ANR` (6), perhaps with other entries between them, such as a restart by Android Studio. In the trace, `main` is `Sleeping`, and `java.lang.Thread.sleep` is at the top, with your click listener below. If there is no ANR entry, there are several possible reasons: no touch was waiting, so no clock had started; you chose *Wait*, so the process never ended and has no exit record; or the app ran under the debugger.
+
+</details>
 
 ---
+
+## Precise definitions
+
+A reference list, to come back to. Many arguments about a dashboard are really about the meaning of one of these words.
+
+| Term | Precise definition | Why the sloppy version misleads |
+|---|---|---|
+| **Crash** | Process termination through Android's fatal uncaught-exception path or a fatal native signal. | "The app closed" also covers LMK kills, `finish()`, and user swipe-away — none of which are crashes. |
+| **Non-fatal** | An exception you caught and *chose* to report (`recordException`). The process keeps running. | Non-fatals do not affect Play Vitals and do not prove the user was affected. Thousands of them drown the crash list. |
+| **Exit** | The process ceased to exist, for any reason enumerated by `ApplicationExitInfo`. | A crash is one kind of exit. Most exits are perfectly normal cached-process reclamation. |
+| **ANR** | The system observed that your app failed to complete a *specific system-dispatched operation* (input, broadcast, service start, provider publish, job callback) within that operation's timeout, and recorded it. | An ANR is not "the app was slow". It is a missed deadline on a system contract; a busy app that never receives input can be slow forever without an ANR. |
+| **User-perceived ANR** | Currently, only `Input dispatching timed out` ANRs. This is the core vital Play ranks on. | Broadcast/service ANRs still hurt users but are counted separately and do not gate discoverability the same way. |
+| **Jank** | A single frame that missed its presentation deadline (16.6 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz). | Jank is per-frame and recoverable. Tens of thousands of janky frames can occur with zero ANRs. |
+| **Frozen frame** | A frame that took longer than 700 ms to render, in Play Vitals terminology. | Feels like a hang, is *not* an ANR, and will never appear in an ANR dashboard. |
+| **User-perceived crash rate (Vitals)** | Percentage of **daily active users** who experienced at least one crash while actively using the app. | Crashlytics' "crash-free users" uses a different window, a different denominator, and only counts crashes its SDK saw. The two numbers will never match. |
+| **Tombstone** | The native crash report `debuggerd`/`crash_dump` writes to `/data/tombstones/`. Android 12+ also writes a protobuf form, which is the form exposed through `ApplicationExitInfo`. | It is not produced by your process; it is produced by a separate process that ptrace-attaches to yours. |
+| **Breadcrumb** | A small, bounded, redacted event recorded during normal execution and attached to a later failure report. | It is not a log. Logcat is not uploaded; breadcrumbs are. Anything you put in one leaves the device. |
+
+---
+
 ## 🧩 Design patterns in play
 
 | Component | Pattern | Why it qualifies | Participants & wiring |
@@ -3462,5 +3786,9 @@ flowchart TD
 - 🟠 Check the per-device-model Vitals view first when a metric moves with no code change.
 
 ---
+
+You can now read a crash and a freeze from the report to the line at fault, keep the files that make reports readable, ask Android why the app ended, and release in a way that lets you stop in time. You know which dashboard answers which question, and why they disagree.
+
+**Next on the [README's route](README.md): [chapter 19](19-platform-internals.md)**, which goes below your app to the parts of Android that wrote these reports. The link below follows the file numbers.
 
 **Previous:** [← 14 · Performance, Memory & Leaks](14-performance-and-memory.md) · **Index:** [README](README.md) · **Next:** [16 · Gradle, Build, R8 & App Delivery →](16-gradle-build-r8-delivery.md)
