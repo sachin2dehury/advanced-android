@@ -1848,7 +1848,7 @@ Android suspends aggressively when no wakeup source requires the SoC to remain a
 |---|---|
 | Kernel | autosleep: with no active **wakeup source**, the kernel suspends. Wakeup sources are held by drivers and, on behalf of userspace, by `PowerManagerService` |
 | Framework wakelock | `PowerManager.WakeLock` (`PARTIAL_WAKE_LOCK` keeps the CPU alive with the screen off); PMS holds a kernel wakeup source while any userspace lock is held, and attributes time to the holding UID |
-| Doze | under screen-off, unplugged idle conditions the device enters light/deep idle according to platform/device policy; jobs, ordinary alarms, network and app wakelock activity are restricted, with maintenance windows |
+| Doze | under screen-off, unplugged idle conditions the device enters light/deep idle according to platform/device policy; jobs, ordinary alarms, network and app wakelocks are restricted, with maintenance windows. An app that is running a foreground service keeps its network and wakelocks; its jobs and ordinary alarms still wait |
 | App standby buckets | `ACTIVE` → `WORKING_SET` → `FREQUENT` → `RARE` → `RESTRICTED`, assigned from usage; the bucket caps job/alarm frequency (`UsageStatsManager.getAppStandbyBucket()`) |
 | CPU frequency | governor/EAS behavior is device-specific; load, boost policy and thermals influence frequency, so short bursts may see different clocks |
 | Core placement | task profiles/cgroups/cpusets can restrict process/thread groups. `Process.setThreadPriority(THREAD_PRIORITY_BACKGROUND)` changes Linux niceness; it does **not by itself** move the thread to a cpuset |
@@ -1857,15 +1857,15 @@ Android suspends aggressively when no wakeup source requires the SoC to remain a
 **Why placement and heat invalidate comparisons.** Niceness, scheduling group/cpuset, core topology, clocks and thermal state are separate variables. A background-priority thread merely has a less favorable nice value unless system policy also changes its task profile. Compare traces and repeated measurements under controlled foreground/thermal conditions rather than attributing a result to “big” or “little” cores by assumption.
 
 ### 6 · ⚠️ Caveats & gotchas
-- A wakelock keeps the **CPU** awake. It does not stop `lmkd` from killing you, does not exempt you from Doze deferral, and does not keep the network up.
+- A wakelock keeps the **CPU** awake. It does not stop `lmkd` from killing you, and it does not keep the network up. In Doze it is ignored, unless your app is running a foreground service or is on the battery-optimisation exemption list.
 - `getThermalHeadroom` is a forecast. The API documents `NaN` when called more often than about once per second; sample at coarse work-unit boundaries.
 - A device on a charger never enters Doze, so background behaviour tested on a plugged-in desk device is not the behaviour users get. Force it with `dumpsys deviceidle`.
 - Standby buckets are invisible until they bite: an app the user opens rarely lands in `RARE`/`RESTRICTED` and its jobs are throttled far below what testing showed.
 - Record process state, thread niceness, actual CPU scheduling/frequency and thermal state for benchmarks. Running foreground removes one major confounder but does not pin a universal cpuset or clock.
 
 ### 7 · 🧠 Misconceptions
-- *"Doze only blocks network."* It defers alarms, jobs, syncs and wakelocks too; network is just the most noticed.
-- *"A foreground service is exempt from everything."* It changes importance and Doze treatment, not physics or thermal limits, and it carries its own permission/type policy.
+- *"Doze only blocks network."* It also defers alarms, jobs and syncs and ignores wakelocks; network is just the most noticed.
+- *"A foreground service is exempt from everything."* It raises importance and keeps the app's network and wakelocks alive in Doze. The app's jobs and ordinary alarms still wait there, heat still slows the phone, and the service has its own permission, type and time limits.
 - *"Battery drain is measured per app."* Attribution is per **UID**, aggregated over wakelocks, CPU time, wakeups, radio and sensors — shared UIDs and system-triggered work blur the picture.
 - *"The CPU runs at its advertised clock."* It runs where the governor, the cpuset and the thermal budget put it — often not on a big core, often not at boost.
 - *"Releasing a wakelock in `onDestroy` is enough."* `onDestroy` is not guaranteed. Acquire with a timeout and release in `finally`.

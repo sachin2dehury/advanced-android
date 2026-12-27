@@ -341,7 +341,7 @@ Eight layers can say no. You do not have to memorise them; the table is for the 
 | PackageManagerService | `system_server` | Declared permissions, protection levels, grant state, signature comparison |
 | AppOps | `system_server` | A *second*, per-UID, per-operation mode checked at use time |
 | Verified Boot (AVB) | Bootloader + dm-verity | System/vendor partitions are hash-verified before Android starts; rollback protection blocks downgrade to a patched-out image |
-| APK signing | PackageManagerService, at install | v2 block-level integrity (7.0), v3 rotation lineage (9), v3.1 SDK-targeted rotation (13), v4 incremental-install stream (11) |
+| APK signing | PackageManagerService, at install | v2 block-level integrity (7.0), v3 rotation lineage (9), v3.1 SDK-targeted rotation (13), v3.2 with a second, post-quantum key (17), v4 incremental-install stream (11) |
 
 The UID arithmetic matters when you read a bug report: an app UID is `userId * 100000 + appId`, with third-party `appId`s allocated from 10000 upward. `10123` therefore means *appId 10123 on user 0*, which tools such as `ps` print as `u0_a123` (user 0, app 123 counted from 10000); `1010123`, printed as `u10_a123`, means the same app in work profile user 10 — a different UID, a different data directory, a different set of grants.
 
@@ -384,7 +384,7 @@ flowchart TB
 | Zero marginal runtime cost — a UID check is an integer comparison in the kernel | Sharing requires IPC ceremony: provider, Binder, or URI grant, each with its own failure modes |
 | Survives framework bugs, JNI, reflection and ancient `targetSdk` values | Diagnosing a denial spans four subsystems (DAC, MAC, permissions, AppOps) with four different log formats |
 | Per-UID storage means "delete the app, delete the data" is genuinely true | 1 UID per app caps installable third-party apps at ~10 000 per user (appId range) — 🟡 rarely hit, but real |
-| Signature-based trust needs no server | Play App Signing means the *installed* signature is not your local one; every fingerprint-bound integration must register three keys (debug, upload, Play) |
+| Signature-based trust needs no server | Play App Signing means the *installed* signature is not your local one; every fingerprint-bound integration must register several keys: debug, upload, and the one to three that Play signs with |
 
 ### 9 · 🎯 When to use / avoid
 | Rely on the sandbox when… | Use something else when… |
@@ -1167,7 +1167,7 @@ The trade-off is **granting authority versus friction**. Not every permission de
 Custom permissions live in the same table. If you declare one with `protectionLevel="signature"` and another app declares a permission with the *same name* first, install order decides whose definition wins — the classic "custom permission squatting" problem, mitigated in modern Android by refusing to install a package that redefines a permission owned by a differently-signed package.
 
 ### 6 · ⚠️ Caveats & gotchas
-- **Play App Signing breaks naive `signature` assumptions.** Locally you install two apps signed with your upload key and everything works; from Play both are signed with the *app signing key* — which is fine — but a mixed install (one sideloaded, one from Play) silently fails the signature match. This is the most common "works on my machine" signature bug. If two apps really must be signed with different keys, Android 12 added `signature|knownSigner` together with `android:knownCerts`, a list of further certificate digests that you accept.
+- **Play App Signing breaks naive `signature` assumptions.** Locally you install two apps signed with your upload key and everything works. From Play each app is signed with *its own* app signing key, because Google generates a new one for every new app, so the two no longer match and the permission is not granted. For apps that must trust each other, choose *Use the same key as another app in this developer account* on the Play app signing page before the first open-testing or production release. A mixed install (one sideloaded, one from Play) fails the match too. This is the most common "works on my machine" signature bug. If two apps really must be signed with different keys, Android 12 added `signature|knownSigner` together with `android:knownCerts`, a list of further certificate digests that you accept.
 - Declaring a `dangerous` permission you never request is not free: it appears in the Play listing, may trigger a sensitive-permissions declaration form, and inflates your Data safety obligations.
 - A `signature` permission protects *entry*, not *protocol*. A companion app you signed can still be driven by an attacker who found a bug in it. Validate inputs behind the permission gate too.
 - `normal` permissions cannot be revoked, so they are not a "safe" place to put anything the user might object to — they are simply not *asked* about.
@@ -1372,7 +1372,7 @@ fun Button.protectFromOverlays() {
 
 ```xml
 <!-- 8 · App Links. https://example.com/.well-known/assetlinks.json must list this
-     package name and the SHA-256 of the *Play app-signing* certificate, or
+     package name and the SHA-256 of every *Play app-signing* certificate, or
      verification fails and links silently open in the browser instead. -->
 <activity android:name=".DeepLinkActivity" android:exported="true">
     <intent-filter android:autoVerify="true">
@@ -1425,7 +1425,7 @@ Two of these deserve the full walk-through, because they are the ones that recur
 - `android:exported="false"` stops *direct entry* and nothing else. A screen that is not exported can still be reached through a mistake in one that is, so it should check its inputs too.
 - `FLAG_IMMUTABLE` freezes the operation but not the *target*. An immutable `PendingIntent` wrapping an implicit intent still resolves at trigger time to whatever app matches then.
 - Notification actions, `AlarmManager`, `MediaSession`, `AppWidget` and Bubbles all create `PendingIntent`s. It is easy to fix the obvious one and miss five.
-- App Links verification fails silently. The most common cause is a fingerprint mismatch after enabling Play App Signing — `assetlinks.json` must list the **Play app-signing** SHA-256, not your upload key's.
+- App Links verification fails silently. The most common cause is a fingerprint mismatch after enabling Play App Signing — `assetlinks.json` must list the **Play app-signing** SHA-256, not your upload key's. New apps get three such keys, two for Android 17 and one for older versions ([chapter 16](16-gradle-build-r8-delivery.md)), and Google says to list all three.
 - `WebViewAssetLoader` serves under `https://appassets.androidplatform.net`, which means your local content has a real https origin and normal same-origin rules apply — this is the point, and it is why it replaces `file://` loading.
 - Safe Browsing is enabled by default in WebView on modern Android, but a WebView loading only first-party content still needs the hardening above; Safe Browsing is not an allowlist.
 - `taskAffinity=""` changes back-stack behaviour. Test recents, back navigation and "open from notification" after applying it.
@@ -2372,7 +2372,7 @@ jadx -d review app/build/outputs/apk/release/app-release.apk
 Get-ChildItem review\sources -Recurse -Filter *.java | Select-String -SimpleMatch "the-value-you-hid"
 
 # And the native "hiding place":
-# (On Windows, `strings` comes with Git's or MSYS2's tools, or from Microsoft Sysinternals.)
+# (Windows has no `strings` of its own; Microsoft offers one in the free Sysinternals tools.)
 unzip -o app/build/outputs/apk/release/app-release.apk "lib/*" -d unpacked
 strings unpacked/lib/arm64-v8a/libnative.so | Select-String -Pattern "[A-Za-z0-9+/]{32,}"
 ```
@@ -2525,7 +2525,7 @@ Server-side sequence, in order — every step is mandatory:
 1. Standard request: recompute the request hash from the body you received. (Classic request: the server first issues a **nonce**, a random value used once, bound to `{action, accountId, timestamp}`, and remembers it for a short time.)
 2. Receive the token, decode it via Google's verification endpoint.
 3. Check `requestDetails.requestPackageName` equals your package.
-4. Check the certificate SHA-256 digest matches your Play app-signing certificate.
+4. Check the certificate SHA-256 digest is one of your Play app-signing certificates (an app with hybrid signing has three).
 5. Check that the request hash equals the one you computed, or that the nonce is one you issued and have not seen used; mark it as used.
 6. Check `timestampMillis` freshness against your allowed skew.
 7. *Then* read `appIntegrity`, `deviceIntegrity` and any opt-in verdicts.
@@ -2614,7 +2614,7 @@ flowchart TD
 | Graceful degradation (read-only mode, step-up auth) when no verdict is available | Hard-failing users without Play services |
 
 ### 10 · 🔍 How to observe it
-- Play Console → **App integrity** — verdict distributions and API usage against quota for your real install base.
+- Play Console → **Protected with Play → Play Integrity API** — verdict distributions and API usage against quota for your real install base.
 - Log verdicts server-side with device tier, market, app version and outcome, then compare against your own fraud/chargeback events before setting thresholds.
 - `adb shell pm dump your.package | Select-String "signatures|versionCode"` — the identity your server should be validating.
 - `apksigner verify --print-certs --verbose app-release.apk` — the SHA-256 digest to configure server-side; run it on the **Play-signed** artifact, not your upload build.
@@ -2761,7 +2761,7 @@ The platform's answer was **scoping plus resettability** rather than outright re
 ### 10 · 🔍 How to observe it
 - `apkanalyzer manifest permissions app-release.apk | Select-String "AD_ID"` — whether an SDK added it for you.
 - `app/build/outputs/logs/manifest-merger-release-report.txt` — which dependency contributed which permission.
-- Play Console → **App content → Data safety**, and the **Play SDK Index** for per-SDK declared behaviour.
+- Play Console → **Monitor and improve → Policy and programs → App content → Data safety**, and the **Play SDK Index** for per-SDK declared behaviour.
 - A proxy (Charles/mitmproxy on a debug build with `debug-overrides`) against a full user journey — the only reliable way to see what your SDKs actually send.
 - `Get-ChildItem app\src -File -Recurse | Select-String "ANDROID_ID|getDeviceId|getImei|AdvertisingIdClient"` — the identifier surface in your own code.
 - Device Settings → Privacy → **Privacy Dashboard**, and Play pre-launch report privacy warnings.
@@ -2918,7 +2918,7 @@ Run that once per feature. It takes twenty minutes and it produces the list that
 - `apkanalyzer manifest print`, `apkanalyzer dex packages`, `apkanalyzer files list` — three commands that answer most "what shipped?" questions.
 - `./gradlew :app:lintRelease` with security checks promoted to `error` in `lint.xml`.
 - `app/build/outputs/logs/manifest-merger-release-report.txt` — the provenance of every merged manifest element.
-- Play Console → **Pre-launch report** → Security & trust warnings, and → **App integrity** for signing and integrity state.
+- Play Console → **Test and release → Testing → Pre-launch report** for its security warnings, and → **Protected with Play** for signing and integrity state.
 - `adb shell am start` / `am broadcast` / `content query` against your own exported surface — the cheapest IPC fuzzing available.
 
 ### 11 · 📚 References
@@ -3095,7 +3095,7 @@ Tagged ✅ where the mapping is canonical, 🟡 where it is an approximation. Fu
 > A mutable `PendingIntent` runs with *your* app's identity but lets the receiving app fill in blank fields of the wrapped Intent via `Intent.fillIn()`. A malicious receiver could address an implicit one to his own app and attach a `content://` URI of yours with grant flags, and the system would hand over your file in your name — the confused-deputy pattern. Immutability removes the fill-in capability entirely. When the recipient really must supply data, as with a typed reply in a notification, you need `FLAG_MUTABLE`; then name the component explicitly and check every extra that comes back.
 
 **7. Diagnose: our signature-level permission works in debug but silently fails for Play-installed users.**
-> Play App Signing. Your locally-built APK is signed with the upload key; the artifact users install is re-signed by Google with the app-signing key. Any comparison against a hardcoded fingerprint, and any signature-permission relationship with a sibling app signed by a different key, breaks in production only. Read the app-signing certificate SHA-256 from Play Console → App integrity and use *that* everywhere — including the digest your Play Integrity server-side check compares.
+> Play App Signing. Your locally-built APK is signed with the upload key; the artifact users install is re-signed by Google with the app-signing key. Any comparison against a hardcoded fingerprint, and any signature-permission relationship with a sibling app signed by a different key, breaks in production only. By default Google gives each app a key of its own, so two of your apps match only if you chose a shared key. Read the app-signing certificates' SHA-256 from Play Console (Protected with Play → Play Store protection → Manage Play app signing) and use *those* everywhere — including the digest your Play Integrity server-side check compares.
 
 **8. Diagnose: users report "Sign in again" loops after changing their screen lock or enrolling a new fingerprint.**
 > A key that needs a biometric for every use is destroyed when a new finger or face is enrolled, unless `setInvalidatedByBiometricEnrollment(false)` was set. Any key created with `setUserAuthenticationRequired(true)` is destroyed when the lock screen is removed. Using them then throws `KeyPermanentlyInvalidatedException`. The bug is treating that as a fatal error. The correct handling is to catch it, delete the key alias, clear the ciphertext it protected, and route the user through a normal re-authentication — one prompt, not a loop.
