@@ -3360,7 +3360,7 @@ A north star is what you steer by when the map runs out. Libraries and fashions 
 
 | Force | Hard number | Architectural consequence | Failure when ignored |
 |---|---|---|---|
-| Frame deadline | 16.6 ms @60 Hz, 11.1 ms @90 Hz, 8.3 ms @120 Hz | UI renders an already-prepared immutable snapshot; mapping/IO happens upstream | Jank; frozen frames ≈700 ms |
+| Frame deadline | 16.7 ms @60 Hz, 11.1 ms @90 Hz, 8.3 ms @120 Hz | UI renders an already-prepared immutable snapshot; mapping/IO happens upstream | Jank; frozen frames ≈700 ms |
 | Process lifecycle | Process can be killed with **no callback** | Durable state lives on disk or in `SavedStateHandle`, not in a ViewModel field | Checkout draft vanishes from Recents |
 | Memory pressure | Binder ~1 MB per process, `CursorWindow` 2 MB | Limited lifetimes, reading in pages, no caches without an owner | `TransactionTooLargeException`; OOM on return from background |
 | Security sandbox | Permissions, scoped storage, a user id for each app | `Context` and permissions stay at the edges | Domain code cannot run on JVM tests or on KMP |

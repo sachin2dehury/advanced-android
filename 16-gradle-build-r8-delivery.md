@@ -2196,7 +2196,7 @@ flowchart LR
 | Rule / modifier | Meaning | When it is the right answer |
 |---|---|---|
 | `-keep class X { *; }` | Keep the class **and all members**, unrenamed, unoptimised | Almost never; the blunt instrument |
-| `-keepclassmembers class X { <fields>; }` | Keep those members **if the class is kept anyway** | Reflectively read/written fields (Gson DTOs) |
+| `-keepclassmembers class X { <fields>; }` | Keep those members **if the class is kept anyway** | Reflectively read/written fields. For Gson DTOs add `<init>(...);` |
 | `-keepclasseswithmembers` | Keep classes that have all the listed members | Classes identified by a signature (`main`, JNI entry points) |
 | `-keepnames` | Keep the **name** if the item survives shrinking | Name-based lookup where removal is still acceptable |
 | `-if … -keep …` | Conditional keep | Generated-code patterns; keep X only when Y exists |
@@ -2569,6 +2569,7 @@ Consequences that trip people up:
 - The **certificate fingerprint apps see at runtime is the app signing key's**, not the upload key's. Anything registered by SHA-1/SHA-256 — Google Maps API keys, Firebase, App Links (`assetlinks.json`), OAuth clients, or Play Integrity — must use the **app signing** certificate, which Play Console displays. Each asks for a particular form of it: Android OAuth clients and restrictions on Maps keys want the SHA-1, App Links and passkeys the SHA-256, and Firebase may want both.
 - **There may be more than one.** New apps are enrolled in hybrid signing, which has three keys: a classical one for phones up to Android 16, and a new classical one plus a post-quantum one for Android 17. Play Console lists all the fingerprints, and Google says to register every one of them with such services and in `assetlinks.json`.
 - If your upload key is compromised or lost, you request a **key reset** from Google; installs are unaffected because the app signing key never changed. That is what the second key is for.
+- **Google makes a new app signing key for every new app.** Two of your apps signed with the same upload key therefore have *different* signatures when they come from Play, and a `signature` permission between them is not granted. If they must trust each other, choose *Use the same key as another app in this account* before the first open-testing or production release ([chapter 18](18-security-and-privacy.md#permission-protection-levels)).
 - Rotating the *app signing* key (v3) is possible in Play but `signature`-level permissions, shared user IDs and some key-pinned integrations behave differently across the rotation boundary — plan it, don't discover it.
 
 **Debug signing** uses `~/.android/debug.keystore` with the well-known password `android`, regenerated automatically. It is why a debug build installed over a release build fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`: different signature, same package.

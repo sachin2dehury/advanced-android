@@ -527,8 +527,13 @@ data class User(
 Gson 2.11 and newer brings its own keep rules for annotated fields. With an older version, or where you cannot annotate, keep the names yourself:
 
 ```proguard
--keepclassmembers class com.example.app.data.model.** { <fields>; }
+-keepclassmembers class com.example.app.data.model.** {
+    <init>(...);
+    <fields>;
+}
 ```
+
+Keep the constructor as well. If no code of yours creates the class, R8 otherwise makes it abstract, and Gson fails with a different crash ([chapter 16](16-gradle-build-r8-delivery.md#r8-shrink-optimise-obfuscate-dex)).
 
 New code avoids the trap with `kotlinx.serialization`, which generates its code while the names are still known and reports a missing field as an error ([chapter 12](12-networking-serialization-images.md)).
 

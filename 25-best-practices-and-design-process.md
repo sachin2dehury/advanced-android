@@ -1325,7 +1325,7 @@ Screen-first design produces an architecture that is discovered rather than chos
 
 ### 3 · Why it was designed this way
 
-Five pressures of the platform shape an Android app ([chapter 00](00-introduction.md#the-five-forces-that-shaped-every-android-api) introduces them), and none of them is visible in a drawing of a screen: **process death** (your state is gone whenever the user backgrounds the app), **frame deadlines** (16.6 / 11.1 / 8.3 ms depending on the panel), **memory pressure** (`onTrimMemory`, the low-memory killer, per-app heap limits), **the sandbox** (permissions, scoped storage, exported components), and **fragmentation** (API level, OEM, form factor, locale).
+Five pressures of the platform shape an Android app ([chapter 00](00-introduction.md#the-five-forces-that-shaped-every-android-api) introduces them), and none of them is visible in a drawing of a screen: **process death** (your state is gone whenever the user backgrounds the app), **frame deadlines** (16.7 / 11.1 / 8.3 ms depending on the panel), **memory pressure** (`onTrimMemory`, the low-memory killer, per-app heap limits), **the sandbox** (permissions, scoped storage, exported components), and **fragmentation** (API level, OEM, form factor, locale).
 
 Ordering the design around those forces is not bureaucracy; it is the only order in which the decisions are independent. Non-functional requirements constrain the domain model (offline requires stable IDs), the domain model constrains the module topology (what does `:core:data` own?), the topology constrains the navigation graph, and only then do screens have a shape that will not need to be re-derived.
 
@@ -2433,7 +2433,7 @@ The list below is deduplicated from every chapter's own checklist. Each item is 
 |---|---|
 | 🔴 | Measure on release-like, non-debuggable builds on physical mid-range devices. Emulator and debug numbers are not evidence. |
 | 🔴 | Ship a Baseline Profile **and verify it applied** with `ProfileVerifier` or `dumpsys package dexopt`; packaging is not the same as ART using it. |
-| 🔴 | Budget frames against the panel's refresh period (16.6 / 11.1 / 8.3 ms), never a hard-coded 16 ms. |
+| 🔴 | Budget frames against the panel's refresh period (16.7 / 11.1 / 8.3 ms), never a hard-coded 16 ms. |
 | 🔴 | Call `reportFullyDrawn()` on the frame where real content appears — never earlier to improve a dashboard. |
 | 🟠 | Guard every performance fix with a CI gate — a Macrobenchmark threshold, a size gate, or a leak assertion — or it is slowly lost again. |
 

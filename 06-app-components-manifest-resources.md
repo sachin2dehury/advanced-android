@@ -1128,7 +1128,8 @@ The Activity that receives the link. The long comment is a checklist for the mos
 //
 // Root causes, in the order they actually occur:
 //   1. sha256_cert_fingerprints holds the local/debug keystore, not the Play
-//      App Signing certificate (Play Console -> Test and release -> App integrity).
+//      App Signing certificates (Play Console -> Protected with Play -> Play Store
+//      protection -> Manage Play app signing). A new app has three: list them all.
 //   2. assetlinks.json is behind a redirect, a 403, or not served as JSON.
 //   3. The filter is missing android:autoVerify, CATEGORY_BROWSABLE, or the host
 //      differs (www.shop.example.com is NOT shop.example.com).
@@ -1432,10 +1433,17 @@ class ExportService : LifecycleService() {
         super.onStartCommand(intent, flags, startId)
 
         // ❗ FIRST statement. Any I/O before this risks the 5-second timeout.
-        ServiceCompat.startForeground(
-            this, NOTIFICATION_ID, buildProgressNotification(0),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-        )
+        try {
+            ServiceCompat.startForeground(
+                this, NOTIFICATION_ID, buildProgressNotification(0),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+        } catch (e: IllegalStateException) {
+            // Refused, for example because the daily dataSync hours (API 35+) are used up.
+            // Chapter 13 shows how to hand the work to WorkManager instead.
+            Log.w(TAG, "Not allowed to run in the foreground", e)
+            stopSelf(startId); return START_NOT_STICKY
+        }
 
         val exportId = intent?.getStringExtra(EXTRA_EXPORT_ID) ?: run {
             stopSelf(startId); return START_NOT_STICKY
@@ -1711,7 +1719,7 @@ API 34 then closed the other hole: a context-registered receiver was implicitly 
 |---|---|
 | Manifest receiver for `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` | Manifest receivers for connectivity → `WorkManager` constraints or `NetworkCallback` |
 | Context-registered receiver for a live screen observing a system event | `LocalBroadcastManager` 🔴 → `SharedFlow` |
-| Explicit broadcast between two of your own apps (signature permission) | Implicit broadcast for in-app events — any app can hear it |
+| Explicit broadcast between two of your own apps (signature permission; needs [one signing key for both](18-security-and-privacy.md#permission-protection-levels)) | Implicit broadcast for in-app events — any app can hear it |
 | `goAsync()` for sub-second async work | `goAsync()` for anything slow → `WorkManager` |
 | `ContextCompat.registerReceiver` with an explicit export flag | `registerReceiver` without a flag → `SecurityException` on targetSdk 34+ for anything but system broadcasts |
 
@@ -1897,7 +1905,7 @@ Note `exported="false"` **and** `grantUriPermissions="true"`: nobody may query i
 | Sharing files with other apps → `FileProvider` | `file://` URIs, which throw since API 24 |
 | Exposing app storage to the system picker → `DocumentsProvider` | Custom file-browser intents |
 | A platform feature requires one (search suggestions, sync adapters, widgets) | — no alternative |
-| Publishing data to a companion app you also ship | A signature-permission-guarded `Service` with AIDL if the API is not CRUD-shaped |
+| Publishing data to a companion app you also ship | A signature-permission-guarded `Service` with AIDL if the API is not CRUD-shaped. Google Play signs each app with a key of its own, so either way choose a shared key for the two apps before the first public release, or the permission is not granted |
 | Library auto-initialisation | `androidx.startup`, or an explicit `init()` call |
 | In-app data access | Room / DataStore — see [11 · Data & persistence](11-data-and-persistence.md) |
 

@@ -221,7 +221,7 @@ class EditorActivity : ComponentActivity() {
 }
 ```
 
-For production adaptive layouts prefer the window-size-class / `currentWindowAdaptiveInfo()` APIs over raw `screenWidthDp`; see [05 · Compose UI performance & adaptive](05-compose-ui-performance-and-adaptive.md).
+For production adaptive layouts prefer the window size class from `currentWindowAdaptiveInfoV2()` over raw `screenWidthDp`; see [05 · Compose UI performance & adaptive](05-compose-ui-performance-and-adaptive.md).
 
 ### 4 · Why it was designed this way
 The design is a deliberate **forcing function**. Because recreation happens constantly on real devices, any state your screen cannot rebuild breaks visibly and immediately in development, rather than silently at 3 % of sessions in production. Rotation is the cheap, frequent rehearsal for the expensive, rare event: **process death**. An app that survives rotation by hoisting state into `ViewModel` + `SavedStateHandle` gets most of process-death survival for free.

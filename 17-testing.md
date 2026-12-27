@@ -1971,7 +1971,7 @@ Each of these tools replaces as little as possible:
 | `SavedStateHandle` reconstruction | `ActivityScenario.recreate()` | The risk is process death, not configuration change |
 
 ### 10 · 🔍 How to observe it
-- **Room:** `Room.databaseBuilder(...).setQueryCallback({ sql, args -> println(sql) }, Runnable::run)` prints every statement the DAO actually issued; Database Inspector for live devices.
+- **Room:** in Room 2.x, `Room.databaseBuilder(...).setQueryCallback({ sql, args -> println(sql) }, Runnable::run)` prints every statement the DAO actually issued; Database Inspector for live devices.
 - **Migrations:** the exported `schemas/<version>.json` files are reviewable in code review — a migration PR that does not change them is suspicious.
 - **WorkManager:** `WorkManager.getWorkInfoByIdFlow(id)` (or `.get()`) shows the state machine; `adb shell dumpsys jobscheduler` on device.
 - **MockWebServer:** `server.requestCount` plus `takeRequest()` gives the exact request sequence; an OkHttp `HttpLoggingInterceptor` at `BODY` level prints what the client really sent.
@@ -3185,7 +3185,7 @@ class BookmarksNavigationLeakTest {
 | Signal | Gate it as | Failure means |
 |---|---|---|
 | Cold startup median | Regression vs. the previous release, with a tolerance band | Something added work before the first frame |
-| `FrameTimingMetric` P90/P99 | Absolute budget (16.6 / 11.1 / 8.3 ms depending on refresh rate) | Jank users will feel while scrolling |
+| `FrameTimingMetric` P90/P99 | Absolute budget (16.7 / 11.1 / 8.3 ms depending on refresh rate) | Jank users will feel while scrolling |
 | Microbenchmark median | Percentage regression on a hot function | An algorithmic or allocation change |
 | Retained instance count | Zero retained Activities/Fragments after navigation | A listener, static, or coroutine outliving its owner |
 

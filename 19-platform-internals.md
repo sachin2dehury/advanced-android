@@ -2023,7 +2023,7 @@ Two framework-side rules follow from this, and both are routinely violated:
 | Do this | Instead of |
 |---|---|
 | Protect exported components with manifest permissions; check `getCallingUid()`/permissions in exported Binder methods | Assuming an exported service is internal because only your app normally calls it 🔴 |
-| Define a `signature`-level permission for app-to-app APIs within your own suite | Ad-hoc package-name checks alone (package names are not identities; signatures are) |
+| Define a `signature`-level permission for app-to-app APIs within your own suite, and give those apps one shared app signing key on Google Play (by default each has its own) | Ad-hoc package-name checks alone (package names are not identities; signatures are) |
 | Clear the calling identity only after authorisation, and restore in `finally` | `clearCallingIdentity()` at the top of a method 🔴 |
 | Enforce authorisation on your server | Trusting a client-side check for anything that matters |
 | `setUserAuthenticationRequired` + Keystore for keys that must follow the lock state | Rolling your own key storage in SharedPreferences 🔴 |

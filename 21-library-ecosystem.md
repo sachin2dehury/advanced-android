@@ -801,7 +801,7 @@ First ask whether you need a camera *in* your app. For one profile photo you do 
 | Any picture the user already has | The photo picker ([below](#ui--misc-libraries)); no camera, no permission |
 | One new photo, no special screen | `ActivityResultContracts.TakePicture()`, which opens the phone's camera app |
 | Your own preview, a scanner, a live filter | CameraX |
-| Full manual control for a camera app | Camera2, or CameraX with `Camera2Interop` |
+| Full manual control for a camera app | Camera2, or CameraX with its Camera2 options (`camera2Interop { }`) |
 
 Underneath CameraX lies **Camera2**, the system's own interface. It is powerful and close to the hardware: you open the device, list the surfaces that should receive pictures, negotiate a session, and send requests. The trouble is not the number of steps. It is that phones differ. Their makers support different combinations of picture sizes, report the sensor's rotation differently, and sometimes deliver a black picture where an error should be. Before CameraX, serious camera apps kept a list of exceptions per phone model.
 
@@ -1010,7 +1010,7 @@ That last clause is the one people miss: blocking mode does not block only your 
 | Myth | Reality |
 |---|---|
 | "CameraX makes all devices behave the same." | It normalises *behaviour*, not *capability*. Stream-combination limits are hardware bandwidth and HAL constraints; no library invents ISP throughput. |
-| "CameraX replaces Camera2." | CameraX is built **on** Camera2. `Camera2Interop` lets you set Camera2 keys on a CameraX use case, which is the correct escape hatch before a full rewrite. |
+| "CameraX replaces Camera2." | CameraX is built **on** Camera2. For an option that CameraX does not offer, set the Camera2 key with `camera2Interop { }` on the `SessionConfig`, or later through `CameraControl` ([chapter 30](30-graphics-shaders-camera-and-connectivity.md)). The older `Camera2Interop.Extender` for a single use case is deprecated since CameraX 1.7. Try this before a full rewrite. |
 | "`KEEP_ONLY_LATEST` means I can skip `close()`." | The strategy decides *which* frame you get, not whether the buffer is returned. Every `ImageProxy` must be closed either way. |
 | "`PERFORMANCE` is strictly better than `COMPATIBLE`." | `PERFORMANCE` is cheaper but `SurfaceView`-based, so transforms, animated overlays and some screenshot paths are harder. `COMPATIBLE` (`TextureView`) trades power for flexibility. |
 | "ML needs a `Bitmap`." | ML Kit accepts `YUV_420_888` via `InputImage.fromMediaImage()`. Converting YUV→RGB→`Bitmap` on every frame is the single most common cause of camera-screen jank. |
@@ -1021,7 +1021,7 @@ That last clause is the one people miss: blocking mode does not block only your 
 | Dimension | ✅ CameraX | ❌ Cost |
 |---|---|---|
 | Device compatibility | Quirk workarounds ship inside the library, validated on real hardware | Cannot exceed hardware stream-combination limits |
-| API complexity | Four declarative use cases instead of session/surface negotiation | Less direct control; advanced control needs `Camera2Interop` |
+| API complexity | Four declarative use cases instead of session/surface negotiation | Less direct control; advanced control needs Camera2 options (`camera2Interop { }`) |
 | Lifecycle correctness | `bindToLifecycle()` removes the classic open/close mismatch bugs | Custom lifecycles must call `unbindAll()` explicitly |
 | Binary size | Extensions and video are separate modules, so you add only what you use | Non-zero, and you cannot drop `camera-camera2` — it is the backend |
 | Memory / allocations | Frame buffers are pooled and reused | A retained `ImageProxy` stops the analysis; per-frame `Bitmap` conversion causes GC churn |
@@ -1038,7 +1038,7 @@ That last clause is the one people miss: blocking mode does not block only your 
 | Barcode / OCR / pose analysis on live frames | 🟢 CameraX `ImageAnalysis` | — |
 | One profile photo, no custom UX | 🔴 Don't build a camera | ✅ `ACTION_IMAGE_CAPTURE`, or the Photo Picker if existing media is acceptable |
 | Selecting existing photos | 🔴 Don't build a camera | ✅ `ActivityResultContracts.PickVisualMedia` — usually removes storage permissions entirely |
-| RAW (`DngCreator`), manual exposure/focus curves, per-frame `CaptureRequest` control | 🟠 CameraX + `Camera2Interop`, or Camera2 | Camera2 directly when the whole app is capture-controls |
+| RAW (`DngCreator`), manual exposure/focus curves, per-frame `CaptureRequest` control | 🟠 CameraX + `camera2Interop { }`, or Camera2 | Camera2 directly when the whole app is capture-controls |
 | Four simultaneous use cases on low-end hardware | 🔺 Do not count on it | Bind the minimum set and switch sets on demand |
 | Screen recording or capture from another app | 🔴 Wrong API entirely | `MediaProjection` |
 

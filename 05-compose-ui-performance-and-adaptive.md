@@ -33,7 +33,7 @@ A 120 Hz display shows a new picture 120 times a second, so there are 1000 ÷ 12
 Here is a fast frame and a slow one:
 
 ```text
-time (ms)     0        8.3       16.6      25
+time (ms)     0        8.3       16.7      25
 display       | shows A | shows B | shows B | shows C
                                     ↑ C was not ready: B is shown twice
 
@@ -3688,7 +3688,7 @@ fun Photo(url: String, scroll: ScrollState, onDelete: () -> Unit) {
 
 Exact wording for bug reports, reviews and interviews. Terms from chapter 04 (recomposition, stable, immutable, skippable) are [defined there](04-compose-internals-and-state.md#precise-definitions).
 
-**Frame deadline.** The time available for one frame: 16.6 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz. It covers the main thread, the RenderThread and the GPU. *Not* the time your draw code takes.
+**Frame deadline.** The time available for one frame: 16.7 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz. It covers the main thread, the RenderThread and the GPU. *Not* the time your draw code takes.
 
 **Dropped frame.** A frame that was not ready at its scheduled moment, so the previous one was shown again. *Not* always visible.
 

@@ -2363,7 +2363,7 @@ The mobile network decides how long the radio stays ready after a transfer, beca
 
 **Android vitals threshold — with its denominator:** wake-lock use is *excessive* when **all non-exempt partial wake locks together are held for ≥ 2 hours in a 24-hour period**, and it affects your Play visibility when that occurs in **more than 5 % of app sessions across a 28-day window**. Vitals counts a lock only while the app is in the background or running a foreground service, and it exempts locks created by audio, location, and user-initiated `JobScheduler` APIs.
 
-**Doze and App Standby.** With the screen off and the device stationary, Doze batches deferred work into periodic maintenance windows and restricts network access and wake locks between them. App Standby buckets (active → working set → frequent → rare → restricted) throttle jobs and alarms based on engagement. Narrow battery-optimization exemptions exist, but ordinary apps must design for these restrictions rather than request an exemption as a scheduling strategy.
+**Doze and App Standby.** With the screen off and the device stationary, Doze batches deferred work into periodic maintenance windows and restricts network access and wake locks between them. An app that is running a foreground service keeps both, but its jobs and ordinary alarms wait like everybody's. App Standby buckets (active → working set → frequent → rare → restricted) throttle jobs and alarms based on engagement. Narrow battery-optimization exemptions exist, but ordinary apps must design for these restrictions rather than request an exemption as a scheduling strategy.
 
 **Batching in practice:**
 
@@ -2386,9 +2386,9 @@ The mobile network decides how long the radio stays ready after a transfer, beca
 
 ### 7 · 🧠 Misconceptions
 - *"Small requests are always cheap."* Payload still matters, but scattered requests can spend disproportionate energy on wakeups, connection setup, and radio state.
-- *"A wake lock guarantees my work completes."* It keeps the CPU on. It does not exempt you from Doze network restrictions, from being killed by `lmkd`, or from App Standby throttling.
+- *"A wake lock guarantees my work completes."* It keeps the CPU on. In Doze it is ignored, unless your app is running a foreground service. It does not exempt you from being killed by `lmkd`, or from App Standby throttling.
 - *"Vitals measures a single long wake lock."* It sums **all** non-exempt partial wake locks over a 24-hour period, and the visibility impact needs > 5 % of sessions over 28 days.
-- *"Doze only affects background apps."* It affects the device. A foreground service changes your throttling class, not the device's power state.
+- *"Doze only affects background apps."* It affects the device. A foreground service keeps its network and wake locks in Doze; the app's jobs and ordinary alarms still wait.
 - *"Battery drain is only CPU time."* Screen, radios, sensors, wakeups, and thermal effects can dominate. Measure the relevant subsystem instead of inferring it from CPU time.
 
 ### 8 · ✅❌ Pros & cons

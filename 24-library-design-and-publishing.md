@@ -367,7 +367,7 @@ The forcing constraint is **the absence of a global recompile**. On a monorepo y
 | Force | Library-specific pressure | Concrete failure |
 |---|---|---|
 | Memory pressure | Your heap is charged to their process and their crash dashboard. | An image SDK's in-memory bitmap cache sized as a fraction of `Runtime.maxMemory()` OOMs on a 2 GB device the SDK author never tested. |
-| Frame deadline (16.6 ms) | Your code runs inside their draw and startup path. | A Composable that allocates a lambda per recomposition turns a 60 Hz list into a jank report the app team cannot explain. |
+| Frame deadline (16.7 ms) | Your code runs inside their draw and startup path. | A Composable that allocates a lambda per recomposition turns a 60 Hz list into a jank report the app team cannot explain. |
 | Process lifecycle | Your state can be destroyed between two calls. | An auth SDK caching a token only in memory silently re-authenticates after every process death, tripling login-endpoint traffic. |
 | Security sandbox | Your manifest entries become their permissions and their Play review. | An analytics AAR merging `<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>` into the app's manifest, triggering a Data-safety declaration the app never intended. |
 | Fragmentation | AGP, Kotlin, R8, minSdk, JVM target, and Java-vs-Kotlin all vary per consumer. | A `public inline fun` that calls an API added in API 31 compiles in your module and crashes on the consumer's API 26 device, because inlining copies the call into *their* bytecode. |

@@ -2435,7 +2435,7 @@ A `TextView` stores its own text. Your ViewModel stores the real text. Every cha
 </details>
 
 ### 3 · Why it was designed this way
-The forcing constraint is the **frame budget** (16.6 ms at 60 Hz, 8.3 ms at 120 Hz). A naive
+The forcing constraint is the **frame budget** (16.7 ms at 60 Hz, 8.3 ms at 120 Hz). A naive
 declarative UI re-runs the whole tree every frame — impossible on a phone. So Compose had to
 buy back the cost with *fine-grained skipping*, and fine-grained skipping needs three things
 the language does not provide:
@@ -2671,7 +2671,7 @@ If you know the classic design patterns, this list connects them to Compose; if 
 ## 🎤 Senior-level questions
 
 1. **Why did Compose need a compiler plugin at all? Why not a pure library?**
-   Skipping decisions must run for every node of every frame inside a 16.6 ms budget, so they
+   Skipping decisions must run for every node of every frame inside a 16.7 ms budget, so they
    have to compile to branches on integers. Only the compiler knows each call site's static
    position (for `SlotTable` identity) and each parameter's inferred stability (for the
    comparison rule). A library would need reflection or a virtual `shouldUpdate()` call per node,

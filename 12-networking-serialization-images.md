@@ -1544,7 +1544,11 @@ class RefreshApi(private val endpoint: TokenEndpoint, private val clientId: Stri
 }
 
 interface TokenStore {
-    fun current(): Session?                      // from memory; loaded from storage at start
+    /**
+     * From memory. Load it from storage before the first call is sent, also in a background job.
+     * A call that goes out earlier carries no login, and its 401 is not repaired below.
+     */
+    fun current(): Session?
     /** Saves only if this session is still the current one. */
     suspend fun replaceTokens(sessionId: String, access: String, refresh: String): Boolean
     suspend fun clear(sessionId: String)
@@ -1578,30 +1582,40 @@ class TokenAuthenticator(
         //    The caller gets the 401; that alone does not prove that the session is over.
         if (challengeCount(response) > 2) return null
 
-        val newToken = runBlocking {
-            refreshMutex.withLock {
-                val session = tokenStore.current()
-                if (session == null || session.id != sessionId) return@withLock null   // other account
+        val newToken = try {
+            runBlocking {
+                refreshMutex.withLock {
+                    val session = tokenStore.current()
+                    if (session == null || session.id != sessionId) return@withLock null   // other account
 
-                // 3. THE GUARD. While we waited for the lock another call may have refreshed.
-                if (session.accessToken != failedToken) return@withLock session.accessToken
+                    // 3. THE GUARD. While we waited for the lock another call may have refreshed.
+                    if (session.accessToken != failedToken) return@withLock session.accessToken
 
-                // 4. We are the one that refreshes.
-                when (val result = refreshApi.refresh(session.refreshToken)) {
-                    is RefreshResult.Success ->            // rotation: always store both tokens
-                        if (tokenStore.replaceTokens(sessionId, result.access, result.refresh)) {
-                            result.access
-                        } else {
+                    // 4. We are the one that refreshes.
+                    when (val result = refreshApi.refresh(session.refreshToken)) {
+                        is RefreshResult.Success ->            // rotation: always store both tokens
+                            if (tokenStore.replaceTokens(sessionId, result.access, result.refresh)) {
+                                result.access
+                            } else {
+                                null
+                            }
+                        RefreshResult.Invalid -> {             // invalid_grant: the session is over
+                            tokenStore.clear(sessionId)
+                            onSessionExpired()
                             null
                         }
-                    RefreshResult.Invalid -> {             // invalid_grant: the session is over
-                        tokenStore.clear(sessionId)
-                        onSessionExpired()
-                        null
+                        // 5xx or network failure: keep the session. The caller sees a network error,
+                        // not a 401 that it could mistake for "signed out".
+                        RefreshResult.Transient -> throw IOException("token refresh got no usable answer")
                     }
-                    RefreshResult.Transient -> null        // 5xx or network failure: fail this call, keep the session
                 }
             }
+        } catch (e: IOException) {
+            throw e
+        } catch (e: Exception) {
+            // Such as a failing Keystore. OkHttp takes only IOException for a failed call;
+            // anything else crashes the app.
+            throw IOException("token refresh failed", e)
         } ?: return null
 
         return response.request.newBuilder()
@@ -1682,7 +1696,7 @@ Key mechanics:
 - Without the staleness check inside the lock, the `Mutex` only *serialises* the stampede — you still perform N refreshes, just one after another, and rotation still kills you. **The check is the fix; the mutex only makes the check meaningful.**
 - Give the refresh call a `callTimeout`. While it runs, every request that got a 401 waits for it.
 - `Authenticator` is **not** called for `403`. Many APIs return `403` for an expired token; if yours does, you need an interceptor-based path instead — and then you must implement loop-breaking yourself.
-- Distinguish `invalid_grant` (session genuinely dead → log out) from a `5xx`/network failure during refresh (transient → fail the call, keep the session). Treating the latter as logout signs users out during backend incidents.
+- Distinguish `invalid_grant` (session genuinely dead → log out) from a `5xx`/network failure during refresh (transient → fail the call with an `IOException`, keep the session). Treating the latter as logout signs users out during backend incidents.
 - **The reply to a refresh can get lost too.** The server has then already replaced R1 by R2, and the phone only knows R1. The next refresh sends R1 and is refused, and with strict rotation the server may end the whole session, because a used token looks stolen. The phone cannot repair this. Ask the server team for a short grace period in which the previous refresh token still works, and expect a login as the last resort.
 - Tokens must survive the end of the process and be deleted at logout. Chapter 11 shows [how to store them encrypted](11-data-and-persistence.md#encrypted-storage-), chapter [23](23-authentication-and-identity.md) the whole login.
 - Never attach the `Authorization` header to requests that go to someone else's server, such as `@Url` downloads from a CDN. Let the interceptor compare scheme, host and port with your own.
@@ -3235,9 +3249,14 @@ val profiles: List<ProfileDto> = gson.fromJson(rawList, listType)
 ```
 
 ```proguard
-# If Gson must stay: your models are the wire contract, so keep their members
-# (or annotate every field with @SerializedName, which is more robust).
--keepclassmembers class com.example.network.dto.** { <fields>; }
+# If Gson must stay: your models are the wire contract, so keep their fields AND constructors.
+# With <fields> alone R8 sees nothing that creates the class, makes it abstract, and the
+# release crashes (chapter 16). More robust: @SerializedName on every field. Gson 2.11 and
+# newer has rules of its own for such classes.
+-keepclassmembers class com.example.network.dto.** {
+    <init>(...);
+    <fields>;
+}
 -keepattributes Signature, *Annotation*
 ```
 
@@ -3671,7 +3690,7 @@ For your second visit. Answer aloud before you read on.
 - 🔴 Route the refresh call through a derived client with **no** authenticator, no auth interceptor and its **own `Dispatcher`**.
 - 🔴 Attach a token only to requests for your own scheme, host and port. OkHttp removes `Authorization` when it is redirected elsewhere, but not a secret in any other header.
 - 🔴 At logout, clear the HTTP cache and the image caches as well as the tokens.
-- 🟠 Distinguish `invalid_grant` (log out) from a transient 5xx during refresh (fail the call, keep the session).
+- 🟠 Distinguish `invalid_grant` (log out) from a transient 5xx during refresh (throw an `IOException`, keep the session).
 
 **TLS and privacy**
 

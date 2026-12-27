@@ -99,7 +99,7 @@ title.doOnLayout { view -> Log.d("Size", "width = ${view.width}") }   // width =
 
 Each View now describes its looks as drawing commands: this text, here, in black. The list of commands goes to a separate thread, which has the graphics chip turn it into pixels.
 
-Measure, layout and draw together are a **traversal**. On a 60 Hz screen a new frame is due every 16.6 milliseconds, and on a 120 Hz screen every 8.3. A frame that takes longer is late, and the user sees a stutter, called **jank**.
+Measure, layout and draw together are a **traversal**. On a 60 Hz screen a new frame is due every 16.7 milliseconds, and on a 120 Hz screen every 8.3. A frame that takes longer is late, and the user sees a stutter, called **jank**.
 
 ### Step 5: changing something
 
@@ -1771,7 +1771,7 @@ The three-callback split exists because the questions are genuinely different:
 A list stutters when too much happens between two frames. Usually it is one of these: creating rows while scrolling, slow filling, filling too many rows, or a list that has been told to be endlessly tall.
 
 ### 2 · The problem it solves
-At 60 Hz there are 16.6 ms for a frame, and at 120 Hz 8.3 ms. While the user scrolls, that time has to cover placing the new row, creating it if none can be reused, filling it, measuring it, drawing, and everything else your app is doing. One layout that takes 12 ms to inflate is enough for a visible stutter, just when the finger is on the screen.
+At 60 Hz there are 16.7 ms for a frame, and at 120 Hz 8.3 ms. While the user scrolls, that time has to cover placing the new row, creating it if none can be reused, filling it, measuring it, drawing, and everything else your app is doing. One layout that takes 12 ms to inflate is enough for a visible stutter, just when the finger is on the screen.
 
 There are only two remedies. **Do less:** fill only the part that changed, reuse more, prepare text and dates beforehand. Or **do it earlier:** RecyclerView already uses the spare time at the end of one frame to prepare the rows for the next, and calls it **prefetch**.
 
@@ -3291,7 +3291,7 @@ A reference list, to come back to. These words have exact meanings in the framew
 
 **Vsync.** The signal that says the screen is ready for its next frame.
 
-**Jank.** A visible stutter, caused by one or more frames missing their deadline during motion: 16.6 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz.
+**Jank.** A visible stutter, caused by one or more frames missing their deadline during motion: 16.7 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz.
 
 ---
 

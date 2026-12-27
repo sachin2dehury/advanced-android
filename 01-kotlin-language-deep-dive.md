@@ -3357,7 +3357,7 @@ and the runtime can no longer guess the target and skip the lookup. For a standa
 built almost entirely out of higher-order functions — which
 is the whole point of Kotlin's collection and scope APIs — that would have made idiomatic
 code measurably slower than a hand-written `for` loop, on a platform where allocation causes
-GC pauses inside a 16.6 ms frame budget.
+GC pauses inside a 16.7 ms frame budget.
 
 ### 3 · Example
 
@@ -4263,7 +4263,7 @@ use `::class.java` freely without shipping the heavy machinery.
   analysis. The consequences are `ClassNotFoundException`/`NoSuchFieldException` **only in
   release builds**, which is the single most common "works in debug, crashes in release" bug.
   Fixes, in order of preference: (1) don't reflect — use code generation; (2) a narrow
-  `-keep class com.app.model.** { <fields>; }`; (3) `@Keep` on specific classes; (4) never a
+  `-keep class com.app.model.** { <init>(...); <fields>; }`; (3) `@Keep` on specific classes; (4) never a
   blanket `-keep class **`.
 - **`@Keep`** (`androidx.annotation.Keep`) is honoured by AGP's default R8 configuration and
   prevents removal *and* renaming of the annotated element, which also blocks most optimisation of
@@ -5020,7 +5020,7 @@ data class LegacyPayload(
 )
 // 🟢 Prefer: don't reflect. Use kotlinx.serialization / Moshi codegen, and keep
 // nothing. If you must keep, keep the minimum:
-//   -keepclassmembers class com.app.LegacyPayload { <fields>; }
+//   -keepclassmembers class com.app.LegacyPayload { <init>(...); <fields>; }
 
 // ══ ⑤ enum vs @IntDef on a genuinely hot, tiny value ═════════════════════
 enum class LoadState { Idle, Loading, Error }     // class + $VALUES + values() + valueOf()

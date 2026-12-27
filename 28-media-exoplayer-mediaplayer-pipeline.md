@@ -500,7 +500,7 @@ Since Android 7.0 (API 24) and modern Android `BLASTBufferQueue` (BufferQueue La
 | Dimension | `SurfaceView` (`SURFACE_TYPE_SURFACE_VIEW` — **Default**) | `TextureView` (`SURFACE_TYPE_TEXTURE_VIEW`) |
 |---|---|---|
 | **Composition path** | `MediaCodec` -> `BLASTBufferQueue` -> **`SurfaceFlinger` HWC Overlay Plane** (0 GPU copies) | `MediaCodec` -> `SurfaceTexture` -> **App GPU Shader (YUV->RGB)** -> App UI Buffer -> `SurfaceFlinger` |
-| **Power & Thermal cost** | **Lowest** — app `RenderThread` & GPU sleep between UI chrome updates. | **High** — wakes app `RenderThread` + GPU every `16.6 ms` even when controls are hidden |
+| **Power & Thermal cost** | **Lowest** — app `RenderThread` & GPU sleep between UI chrome updates. | **High** — wakes app `RenderThread` + GPU every `16.7 ms` even when controls are hidden |
 | **Widevine `L1` DRM** | ✅ **Supported** (`setSecure(true)` / protected `GRALLOC_USAGE_PROTECTED` plane) | 🔴 **Fails (Black Screen)** — untrusted GPU shaders cannot sample protected DRM memory |
 | **HDR10 / HLG / Dolby Vision** | ✅ **Full hardware luminance & color-gamut passthrough** | ⚠️ Degrades or requires expensive GPU tone-mapping |
 | **Frame pacing** | ✅ Calls `Surface.setFrameRate()` so `120 Hz` LTPO screens drop cleanly to `24 Hz`/`48 Hz`/`60 Hz` | ❌ Locked to UI `Choreographer` cadence |

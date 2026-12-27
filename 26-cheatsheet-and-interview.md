@@ -179,7 +179,7 @@ The label says at which level the question is usually asked. "Staff" questions a
 "An application interceptor runs once per call that my code makes, before cache, redirects and retries. It is the place for a header that every request needs. A network interceptor runs once per request that really goes over the network, so twice for one redirect and not at all for a cached answer. It sees what is really sent, including compression. Token refresh belongs in an `Authenticator`, which OkHttp calls after a 401." → [The interceptor chain](12-networking-serialization-images.md#the-interceptor-chain)
 
 **31. Users are logged out at random. What do you suspect?** *(Senior)*
-"Several requests were sent with an expired token. All get 401, and each starts a refresh. If the server replaces the refresh token on every use, the second refresh arrives with an old one, is refused, and the app thinks the session is over. I let only one refresh run at a time with a `Mutex`. Inside the lock I check whether the stored token already differs from the one that failed. If so, I use it." → [Token refresh](12-networking-serialization-images.md#authentication--token-refresh)
+"Several requests were sent with an expired token. All get 401, and each starts a refresh. If the server replaces the refresh token on every use, the second refresh arrives with an old one, is refused, and the app thinks the session is over. I let only one refresh run at a time with a `Mutex`. Inside the lock I check whether the stored token already differs from the one that failed. If so, I use it. And only the answer `invalid_grant` ends the session. If the refresh fails because of the network or a server error, the request fails with an `IOException` and the user stays signed in." → [Token refresh](12-networking-serialization-images.md#authentication--token-refresh)
 
 **32. Why was `AsyncTask` abandoned?** *(Senior)*
 "It had no owner. An inner task held the Activity while it ran, so a rotation leaked the screen and the result came back to the old one. Cancelling was awkward, and whether tasks ran one after another or together changed between Android versions. The lesson is that work needs a scope that ends with its owner, which is what `viewModelScope` provides." → [Async history](03-coroutines-and-flow.md#async-history-callbacks-asynctask-loaders-rxjava-coroutines)
@@ -191,7 +191,7 @@ The label says at which level the question is usually asked. "Staff" questions a
 "Android's low-memory killer, `lmkd`, probably stopped the process in the background. It chooses by an importance score, `oom_score_adj`, and background apps score badly. That is not a crash. `ApplicationExitInfo` tells me the reason on the next start; `REASON_LOW_MEMORY` would confirm it. Then I do two things: use less memory while in the background, so that it happens less often, and restore the screen properly, so that the user does not notice. On Android 17 I would also look for the memory limiter in the exit description." → [The low-memory killer](14-performance-and-memory.md#the-low-memory-killer) · [`ApplicationExitInfo`](15-crash-anr-and-observability.md#applicationexitinfo)
 
 **35. Coroutine, WorkManager or foreground service?** *(Mid)*
-"I ask what happens if the user leaves. If the work may stop, a coroutine in `viewModelScope` is enough. If it must finish at some time, even after a restart of the phone, WorkManager. If the user is following it now, such as navigation or playback, a foreground service with a notification and a declared type. For an exact moment that the user chose, `AlarmManager` with the exact-alarm permission. Work may run more than once, so it must be safe to repeat." → [WorkManager](13-concurrency-and-background-work.md#workmanager) · [Foreground services](13-concurrency-and-background-work.md#services--foreground-services)
+"I ask what happens if the user leaves. If the work may stop, a coroutine in `viewModelScope` is enough. If it must finish at some time, even after a restart of the phone, WorkManager. If the user is following it now, such as navigation or playback, a foreground service with a notification and a declared type. It has limits: with few exceptions it cannot be started from the background, and a `dataSync` service gets six hours a day. In Doze it keeps its network and wake locks, but the app's jobs and ordinary alarms wait. For a big transfer that the user started, a user-initiated job on Android 14 and later is the better choice. For an exact moment that the user chose, `AlarmManager` with the exact-alarm permission. Work may run more than once, so it must be safe to repeat." → [WorkManager](13-concurrency-and-background-work.md#workmanager) · [Foreground services](13-concurrency-and-background-work.md#services--foreground-services)
 
 ### Performance, build and security
 
@@ -205,7 +205,7 @@ The label says at which level the question is usually asked. "Staff" questions a
 "It watches objects that should disappear, such as destroyed Activities, through a `WeakReference` with a `ReferenceQueue`, which reports when the object was collected. If one is still there after a few seconds and a garbage collection, something holds it. LeakCanary then writes a heap dump and looks for the shortest chain of strong references from a garbage collection root to the object. That chain is the answer: I look for the first link that should not exist, for example a listener that was never removed." → [LeakCanary internals](14-performance-and-memory.md#leakcanary-internals)
 
 **39. It works in debug and crashes in release. Why?** *(Senior)*
-"The release build goes through R8, which removes code that nobody seems to use and renames the rest. It cannot see names that are used only at runtime: reflection, some JSON libraries, calls from native code. I reproduce it with a release build and translate the stack trace with that build's `mapping.txt`. Then I prefer to remove the reflection, for example with kotlinx.serialization, and otherwise add the narrowest keep rule. A rule for the whole package hides the problem and makes the app larger." → [R8](16-gradle-build-r8-delivery.md#r8-shrink-optimise-obfuscate-dex)
+"The release build goes through R8, which removes code that nobody seems to use and renames the rest. It cannot see names that are used only at runtime: reflection, some JSON libraries, calls from native code. I reproduce it with a release build and translate the stack trace with that build's `mapping.txt`. Then I prefer to remove the reflection, for example with kotlinx.serialization, and otherwise add the narrowest keep rule. For Gson that means the constructor *and* the fields; with the fields alone it still crashes. A rule for everything hides the problem and makes the app larger. A release that builds is no proof, so a test has to start a shrunk build before each release." → [R8](16-gradle-build-r8-delivery.md#r8-shrink-optimise-obfuscate-dex)
 
 **40. KAPT or KSP?** *(Staff)*
 "Both let a library generate code during the build. KAPT was made for Java processors, so it first writes Java stubs for all Kotlin code. That takes time and loses Kotlin details. KSP gives the processor the Kotlin declarations directly and can process only what changed. Google's migration guide says it can be up to twice as fast. As long as one processor in a module still uses KAPT, the stubs are generated, so I move a whole module at once." → [KAPT vs KSP](16-gradle-build-r8-delivery.md#kapt-vs-ksp)
@@ -417,7 +417,8 @@ In `onStop` the player pauses and releases its decoder. A phone call takes the a
 | Requirement | Use |
 |---|---|
 | Deferrable, must survive reboot/process death | **WorkManager** 🟢 |
-| User-visible, must run now, long-running | **Foreground service** (with a type) |
+| User-visible, must run now, long-running | **Foreground service** (with a type; `dataSync` and `mediaProcessing` get 6 hours a day each) |
+| A long upload or download that the user started, Android 14+ | **User-initiated data transfer job** (`setUserInitiated`) |
 | Exact user-facing time (alarm clock, calendar) | **AlarmManager** `setExactAndAllowWhileIdle` + permission |
 | Useful only while this screen exists, including during a rotation | Coroutine in `viewModelScope` |
 | Only while the screen is visible, such as location updates | Collect with `repeatOnLifecycle(STARTED)` or `collectAsStateWithLifecycle()` |
@@ -500,13 +501,13 @@ In an interview, answer a "what is the difference" question with the difference 
 | APK vs AAB | You upload an AAB; Play generates optimised split APKs per device | [16](16-gradle-build-r8-delivery.md) |
 | `requestLayout()` vs `invalidate()` | Re-measure/layout the tree vs redraw only | [08](08-view-system-and-recyclerview.md) |
 | `Serializable` vs `Parcelable` | Java's general mechanism, slower because it uses reflection vs Android's own, made for passing data between processes; not for storing data | [06](06-app-components-manifest-resources.md) |
-| Espresso vs Robolectric | Real device/emulator, real framework vs JVM with shadow classes (fast, less faithful) | [17](17-testing.md) |
+| Espresso vs Robolectric | A tool that operates views, usually on a real device or emulator vs Android's framework code running on your computer, with "shadows" in place of hardware and system services (fast, less faithful) | [17](17-testing.md) |
 | Fake vs Mock | A working lightweight implementation vs a recorded/verified stub — **prefer fakes** | [17](17-testing.md) |
 | Cold vs hot flow | Producer starts per collector vs producer runs independently of collectors | [03](03-coroutines-and-flow.md) |
 | `Mutex` vs `synchronized` | `Mutex.withLock` **suspends**; `synchronized` **blocks a thread** (never use it around suspension) | [03](03-coroutines-and-flow.md) |
 | `MediaPlayer` vs `ExoPlayer` (Media3) | Part of the phone, varies between manufacturers, little to configure vs part of your app, supports HLS and DASH with adaptive quality, own buffering and caching | [28](28-media-exoplayer-mediaplayer-pipeline.md) |
 | `SurfaceView` vs `TextureView` | Own layer, less power, HDR and protected video vs copied like an ordinary view, more power, no protected L1 video | [28](28-media-exoplayer-mediaplayer-pipeline.md) |
-| Upload key vs App Signing key | You sign the upload with the first and can have it replaced if it is lost vs Google signs what users install with the second. Sign-in, Maps and passkeys need the fingerprint of the *second* | [16](16-gradle-build-r8-delivery.md) · [27](27-cicd-github-actions-jenkins-release.md) |
+| Upload key vs App Signing key | You sign the upload with the first and can have it replaced if it is lost vs Google signs what users install with the second. Sign-in, Maps and passkeys need the fingerprints of the *second*. Google makes separate keys for each app, three for a new one; register all of them | [16](16-gradle-build-r8-delivery.md) · [27](27-cicd-github-actions-jenkins-release.md) |
 | GitHub Actions runner vs stateful Jenkins agent | A new machine for each job vs a machine that keeps files, daemons and locks from earlier jobs unless you clean it | [27](27-cicd-github-actions-jenkins-release.md) |
 | `JavaVM*` vs `JNIEnv*` | Process-global (safe to cache in `JNI_OnLoad`) vs strictly **thread-local** (never share across threads; call `AttachCurrentThread`) | [29](29-ndk-jni-native-and-16kb-pages.md) |
 | JNI local vs global reference | Freed when the native method returns, so delete it yourself in long loops vs stays valid across calls and threads until `DeleteGlobalRef` | [29](29-ndk-jni-native-and-16kb-pages.md) |
@@ -519,7 +520,7 @@ In an interview, answer a "what is the difference" question with the difference 
 
 | Number | What it is | Taught in |
 |---|---|---|
-| **16.6 / 11.1 / 8.3 ms** | Frame budget at 60 / 90 / 120 Hz | [05](05-compose-ui-performance-and-adaptive.md) · [14](14-performance-and-memory.md) |
+| **16.7 / 11.1 / 8.3 ms** | Frame budget at 60 / 90 / 120 Hz | [05](05-compose-ui-performance-and-adaptive.md) · [14](14-performance-and-memory.md) |
 | **~700 ms** | "Frozen frame" threshold | [14](14-performance-and-memory.md) |
 | **~1 MB** | Binder transaction buffer, **shared per process** | [19](19-platform-internals.md) |
 | **no safe size** | For saved instance state. The whole tree of saved values shares the 1 MB Binder buffer, so save ids and not content | [07](07-lifecycle-viewmodel-navigation.md) |
@@ -529,6 +530,7 @@ In an interview, answer a "what is the difference" question with the difference 
 | **5 s** | Limit for handling a touch or key before an ANR. `startForeground()` was long documented with the same limit and now says "a few seconds" | [15](15-crash-anr-and-observability.md) · [13](13-concurrency-and-background-work.md) |
 | **10 s / 60 s** | Broadcast ANR timeout (foreground / background). Since Android 14, up to twice that when the processor is overloaded | [15](15-crash-anr-and-observability.md) |
 | **20 s / 200 s** | Service-start ANR timeout (foreground / background) | [15](15-crash-anr-and-observability.md) |
+| **6 h in 24 h** | Running time in the background for `dataSync` and for `mediaProcessing` foreground services, counted separately (apps targeting API 35+) | [13](13-concurrency-and-background-work.md) |
 | **15 min** | Minimum `PeriodicWorkRequest` interval | [13](13-concurrency-and-background-work.md) |
 | **64K** | Method references per dex file | [16](16-gradle-build-r8-delivery.md) |
 | **64 / 5** | OkHttp `Dispatcher` maxRequests / maxRequestsPerHost | [12](12-networking-serialization-images.md) |
@@ -570,7 +572,7 @@ adb shell dumpsys jobscheduler | grep <pkg>
 
 # Diagnostics
 adb shell dumpsys meminfo <pkg>               # PSS/RSS, private dirty
-adb shell dumpsys activity anr
+adb shell dumpsys activity lastanr            # the most recent ANR
 adb shell dumpsys gfxinfo <pkg> framestats
 adb shell dumpsys package dexopt              # how each app is compiled; find yours (speed-profile = by profile)
 adb bugreport bug.zip
@@ -611,7 +613,7 @@ Read the list once and mark the ones that your own app could contain today. The 
 6. `ComposeView` in a Fragment with the default `ViewCompositionStrategy` → remembered state is lost when the view is detached and attached again. ([04](04-compose-internals-and-state.md))
 7. Storing an `Activity`/`View`/themed `Context` in a singleton or `ViewModel` → leak. ([14](14-performance-and-memory.md))
 8. A non-static `Handler` with a delayed message → keeps the Activity alive. ([13](13-concurrency-and-background-work.md))
-9. `SharedPreferences.apply()` still blocks at lifecycle transitions via `QueuedWork` → ANR. ([11](11-data-and-persistence.md))
+9. `SharedPreferences.apply()` still blocks the main thread when an Activity stops and in service callbacks, via `QueuedWork` → ANR. ([11](11-data-and-persistence.md))
 10. Two `DataStore` instances for the same file → `IllegalStateException`. ([11](11-data-and-persistence.md))
 11. Room `Flow` re-emits on **any** write to the table, not just your rows → add `distinctUntilChanged`. ([11](11-data-and-persistence.md))
 12. Shipping without exporting/committing Room schema JSON → untestable migrations. ([11](11-data-and-persistence.md))
@@ -620,7 +622,7 @@ Read the list once and mark the ones that your own app could contain today. The 
 15. `HttpLoggingInterceptor(BODY)` left on in release → PII in logcat. ([12](12-networking-serialization-images.md))
 16. Certificate pinning with no backup pin → app-wide outage on cert rotation. ([12](12-networking-serialization-images.md))
 17. Gson producing `null` in a non-null Kotlin field via `Unsafe` → NPE far from the cause. ([12](12-networking-serialization-images.md))
-18. Missing R8 keep rules for reflection/serialization → works in debug, crashes in release. ([16](16-gradle-build-r8-delivery.md))
+18. Missing R8 keep rules for reflection/serialization, or a Gson rule with `<fields>` but no `<init>(...)` → works in debug, crashes in release. ([16](16-gradle-build-r8-delivery.md))
 19. Losing `mapping.txt` → undecodable crash reports forever. ([15](15-crash-anr-and-observability.md))
 20. `targetSdk 36` without handling insets (the space taken by system bars and keyboard) → content under the system bars. ([05](05-compose-ui-performance-and-adaptive.md))
 21. `targetSdk 36` still using `onBackPressed()` → back button does nothing. ([07](07-lifecycle-viewmodel-navigation.md))
@@ -640,7 +642,7 @@ Read the list once and mark the ones that your own app could contain today. The 
 35. Blocking calls that never return on `Dispatchers.IO` → all its places are taken and other work waits. ([03](03-coroutines-and-flow.md))
 36. Benchmarking a **debug** build and drawing conclusions. ([14](14-performance-and-memory.md))
 37. Judging Compose performance without R8 + Baseline Profiles. ([05](05-compose-ui-performance-and-adaptive.md))
-38. Sign-in works in debug, fails in release → the fingerprint of the Play **app-signing** key was never registered (SHA-1 for Google sign-in, SHA-256 for App Links and passkeys). ([23](23-authentication-and-identity.md))
+38. Sign-in works in debug, fails in release → the fingerprints of the Play **app-signing** keys were never registered (SHA-1 for Google sign-in, SHA-256 for App Links and passkeys). ([23](23-authentication-and-identity.md))
 39. `mutableStateOf(mutableListOf<String>())` and then `.add()` on the inner list → no recomposition. ([04](04-compose-internals-and-state.md))
 40. Missing `key` in `LazyColumn` items → wrong scroll/animation state on reorder. ([05](05-compose-ui-performance-and-adaptive.md))
 41. Calling `ExoPlayer` from another thread than its own → `IllegalStateException: Player is accessed on the wrong thread`. ([28](28-media-exoplayer-mediaplayer-pipeline.md))
@@ -653,6 +655,9 @@ Read the list once and mark the ones that your own app could contain today. The 
 48. `gatt.disconnect()` without `gatt.close()` → the phone's Bluetooth service keeps the client until new connections fail with status 133. ([30](30-graphics-shaders-camera-and-connectivity.md))
 49. Adding a parameter with a default value to a published library function → `NoSuchMethodError` in code that was compiled earlier. ([24](24-library-design-and-publishing.md))
 50. Cached rows without an account → the next person who signs in sees them. ([25](25-best-practices-and-design-process.md))
+51. Treating every failed token refresh as a logout → users are signed out by a server fault or a tunnel. Only `invalid_grant` ends the session. ([12](12-networking-serialization-images.md))
+52. A `signature` permission between two of your apps → works with local builds, refused from Play, because each app gets its own signing key unless you choose a shared one. ([18](18-security-and-privacy.md))
+53. A used-up `dataSync` quota → `startForeground()` throws inside the service on Android 15+; catch it there and hand the work to WorkManager. ([13](13-concurrency-and-background-work.md))
 
 ---
 

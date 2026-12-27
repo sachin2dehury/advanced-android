@@ -2012,7 +2012,8 @@ sequenceDiagram
     "namespace": "android_app",
     "package_name": "com.example.app",
     "sha256_cert_fingerprints": [
-      "DD:EE:… Play App Signing key SHA-256 …"
+      "DD:EE:… Play App Signing key SHA-256 …",
+      "11:22:… a new app has three of them: list each …"
     ]
   }
 }]
@@ -2206,17 +2207,17 @@ The two configuration knobs that decide the UX:
 
 The idiomatic sequence: on cold start try filtered + auto-select for a silent return-user path; on `NoCredentialException`, fall back to the explicit button which requests unfiltered.
 
-**Signing-key registration** is where release builds break. Google binds an Android client to the package name and the **SHA-1** fingerprint of the certificate that the installed app is signed with. (Passkeys and App Links use the SHA-256 of the same certificate.) Up to three certificates are involved:
+**Signing-key registration** is where release builds break. Google binds an Android client to the package name and the **SHA-1** fingerprint of the certificate that the installed app is signed with. (Passkeys and App Links use the SHA-256 of the same certificate.) Three kinds of certificate are involved:
 
 | Key | Where it comes from | Symptom if unregistered |
 |---|---|---|
 | Debug key | `~/.android/debug.keystore` | Sign-in fails only on developer machines |
 | Upload key | Your CI keystore | Fails only in a release build that you install yourself, without Play |
-| Play App Signing key | Generated/held by Google Play | "Works in debug, fails from the Store", on test tracks too: the installed app is signed by a key you never registered |
+| Play App Signing key; a new app has three (two for Android 17, one for older phones) | Generated and held by Google Play, separately for each app | "Works in debug, fails from the Store", on test tracks too: the installed app is signed by a key you never registered |
 
 ### 6 · ⚠️ Caveats & gotchas
 - 🔴 The legacy Google Sign-In SDK (`GoogleSignInClient`/`GoogleSignInOptions`) is deprecated and superseded by Credential Manager; Google published a dedicated migration guide and its own legacy documentation is now filed under `identity/legacy`. Smart Lock for Passwords and One Tap are likewise 🔵 superseded. Migrate rather than pinning an old Play services version.
-- Register the SHA-1 of every certificate that installs of your app really have: always the Play App Signing one, copied from the Play Console and not from your keystore; the debug one in a separate development project; the upload one only if you install such builds. (Firebase also asks for SHA-256 for some of its features.)
+- Register the SHA-1 of every certificate that installs of your app really have: always every Play App Signing one, copied from the Play Console and not from your keystore; the debug one in a separate development project; the upload one only if you install such builds. (Firebase also asks for SHA-256 for some of its features.)
 - The `aud` your backend expects is normally the **web** client ID. Using the Android client ID here is the most common backend-rejection cause.
 - Authentication ≠ authorization. An ID token does not let you call Drive or Gmail. Requesting API scopes is a separate authorization flow, and mixing them into sign-in resurrects exactly the UX problem the split was meant to fix.
 - Brand verification affects what users see on the consent screen; unverified apps show a generic name. ✅ Documented as a prerequisite.
