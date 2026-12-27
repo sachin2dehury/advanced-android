@@ -1189,7 +1189,7 @@ Each store belongs to the program that knows when its contents go bad. Gradle ca
 | **Artifact transform** | `~/.gradle/caches/<gradle-version>/transforms` (older Gradle: `transforms-*`) | Results of `TransformAction`s (AAR→jar, jar→classes, dexing per artifact) | Transform implementation/parameters change; input artifact change | Build scan *Transforms* section | delete the directory |
 | **`build/` intermediates** | `<module>/build/intermediates`, `build/outputs` | Merged manifests/resources, compiled resources, DEX, mapping files | Corresponding task invalidation | Android Studio **APK Analyzer**, Build Analyzer | `./gradlew :module:clean` |
 
-**The critical relationship: `implementation` and the Kotlin incremental cache.** Kotlin's compile avoidance compares an **ABI snapshot** of each compile-classpath entry. When you change a `private` member or the body of an ordinary function in `:core:network`, its ABI snapshot is unchanged, so downstream compile tasks can remain avoided. (Do not count on `internal` for this: such members are public in the bytecode. The body of a public `inline` function also counts, because callers copy it.) When a public signature changes, affected downstream snapshots are invalidated; incremental compilation may still recompile only source files that depend on the changed symbols. `api` widens the set of modules that carry a dependency on their compile classpath — which is precisely why it is a build-speed lever and not a stylistic preference.
+**The critical relationship: `implementation` and the Kotlin incremental cache.** Kotlin's compile avoidance compares an **ABI snapshot** of each compile-classpath entry. When you change only the body of an ordinary function in `:core:network`, its ABI snapshot is unchanged, so downstream compile tasks can remain avoided. The body of a public `inline` function does count, because callers copy it. And *adding* a member, even a `private` or `internal` one, can still make the tasks of the callers run, as [the measurements in chapter 9](09-architecture-and-modularization.md#why-modularize) show. When a public signature changes, affected downstream snapshots are invalidated; incremental compilation may still recompile only source files that depend on the changed symbols. `api` widens the set of modules that carry a dependency on their compile classpath — which is precisely why it is a build-speed lever and not a stylistic preference.
 
 **`--refresh-dependencies` is not a clean.** It tells Gradle to re-check metadata and changing modules against the repositories, ignoring TTLs. It does not delete task outputs, `build/`, the build cache or the configuration cache. Reach for it when a repository served bad metadata or a SNAPSHOT was republished — not as a generic reset.
 
@@ -2497,9 +2497,9 @@ android {
         if (uploadStore.isPresent) {
             create("release") {
                 storeFile = rootProject.file(uploadStore.get())
-                storePassword = secret("UPLOAD_STORE_PASSWORD", "storePassword").get()
-                keyAlias = secret("UPLOAD_KEY_ALIAS", "keyAlias").get()
-                keyPassword = secret("UPLOAD_KEY_PASSWORD", "keyPassword").get()
+                storePassword = secret("UPLOAD_STORE_PASSWORD", "storePassword").orNull
+                keyAlias = secret("UPLOAD_KEY_ALIAS", "keyAlias").orNull
+                keyPassword = secret("UPLOAD_KEY_PASSWORD", "keyPassword").orNull
             }
         }
     }
@@ -4037,7 +4037,7 @@ This is for looking words up after you have met them. People often use them loos
 | **Configuration-cache reuse** | Gradle skipped the whole configuration phase and deserialised a previously stored task graph | Orthogonal to task-output reuse: you can get one without the other |
 | **Relocatable output** | Task output bytes and cache key are independent of the checkout directory | The single precondition for a remote cache to help CI agents |
 | **ABI change** | A change to a module's *public* compiled surface: signatures, supertypes, public constants, annotations | Invalidates affected downstream compilation snapshots; compilers may still avoid recompiling unaffected source files |
-| **Non-ABI change** | A change confined to ordinary function bodies or `private` members, and not to the body of a public `inline` function | Kotlin's compile avoidance lets downstream modules skip recompiling |
+| **Non-ABI change** | A change that callers cannot see, such as a different body of an ordinary function. The body of a public `inline` function does not belong here, because callers copy it | Kotlin's compile avoidance lets downstream modules skip recompiling |
 | **`api` vs `implementation`** | Both are on the declaring module's compile/runtime classpaths; `api` additionally exposes the dependency on consumers' compile classpaths | Every unnecessary `api` widens the potential ABI-invalidation blast radius |
 | **Shrinking / optimising / obfuscating / dexing** | Removing unreachable members / rewriting reachable ones / renaming survivors / emitting DEX | Four distinct R8 phases; a keep rule can block some and not others |
 | **APK vs AAB vs split APK** | Installable package / publishing format uploaded to Play / one of the per-device packages generated *from* an AAB | You never install an AAB; you install a set of splits derived from it |

@@ -14,7 +14,7 @@ For looking things up later: [Definitions](#precise-definitions) · [Patterns](#
 
 **On a first reading**, do part 1 up to step 6, and use it in a project of your own. Read steps 7 to 10 when you are about to publish. Of the later sections, read subsections 1 and 2, the release story in part 3, and the exercises. The long files in the later sections are for teams with many modules and many people. Skip Jenkins until you work somewhere that uses it.
 
-Checked in December 2026 against the documentation of GitHub Actions, `gradle/actions` 6.5.0, Gradle Play Publisher 4.1.2, Fastlane 2.243.0, Jenkins LTS 2.580.3 and Google Play. All GitHub workflow files were checked with `actionlint` 1.7.12, a program that finds mistakes in them. They were not run on GitHub, and nothing was uploaded to Google Play. The Jenkins files were compared with its documentation but not run. The Python parts of the watchdog script were run on made-up figures.
+Checked in December 2026 against the documentation of GitHub Actions, `gradle/actions` 6.5.0, Gradle Play Publisher 4.1.2, Fastlane 2.243.0, Jenkins LTS 2.580.3 and Google Play. All GitHub workflow files were checked with `actionlint` 1.7.12, a program that finds mistakes in them. (That version does not know the setting `queue` under `concurrency` yet and reports it by mistake.) They were not run on GitHub, and nothing was uploaded to Google Play. The Jenkins files were compared with its documentation but not run. The Python parts of the watchdog script were run on made-up figures.
 
 ---
 
@@ -182,9 +182,11 @@ gh secret set UPLOAD_KEY_ALIAS --env play-production-signing
 gh secret set UPLOAD_KEY_PASSWORD --env play-production-signing
 ```
 
-(On macOS use `base64 -i upload.jks`. `gh` is GitHub's command-line tool.)
+(On macOS use `base64 -i upload.jks`. In PowerShell on Windows, write `[Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD\upload.jks")) | gh secret set UPLOAD_KEYSTORE_BASE64 --env play-production-signing`. `gh` is GitHub's command-line tool.)
 
-`--env` puts them in an **environment**, a named group with rules of its own. Create `play-production-signing` first in the repository settings, and give it two rules: only tags that begin with `v` may use it, and a person must approve. That matters. Anybody who can push a branch can also change a workflow, and could print an ordinary secret. They cannot get at one that waits for somebody's approval. (On GitHub's Free, Pro and Team plans, required approval is available only in public repositories. In a private one, use at least the rule about tags, and protect who may create such tags.)
+`--env` puts them in an **environment**, a named group with rules of its own. Create `play-production-signing` first in the repository settings, and give it two rules: only tags that begin with `v` may use it, and a person must approve. That matters. Anybody who can push a branch can also change a workflow, and could print an ordinary secret. They cannot get at one that waits for somebody's approval.
+
+What you can use depends on your plan. In a public repository, everything above works. In a private one, environments exist only on the Pro, Team and Enterprise plans, and required approval only on Enterprise. So with Pro or Team, use the rule about tags and restrict who may create such tags. With a private repository on the Free plan, there is no environment, and every workflow on every branch can use your secrets. Do not store the key there if anybody else can push. Build and sign releases on your own computer, or change the plan.
 
 What else protects a secret? Pull requests from copies of your repository (**forks**) receive none. GitHub replaces the exact text of a secret with `***` in logs. That last one is only a safety net: the same secret in another notation is not recognised.
 
@@ -205,6 +207,7 @@ permissions:
 concurrency:
   group: play-publishing
   cancel-in-progress: false
+  queue: max
 
 jobs:
   internal:
@@ -267,11 +270,11 @@ jobs:
 
 There are **two separate locks** here, and it helps to keep them apart.
 
-*The first is the signature on the file.* The secret becomes a file again in `$RUNNER_TEMP`, a folder outside your project, so that no later step can pack it into an artifact by accident. `umask 077` makes it readable for this user only. The passwords reach Gradle as **environment variables**, named values that a process receives from its parent. Notice that the secrets are listed under `env` and not written into the command. GitHub would paste them into the script text, where a special character could break it, or do worse. The last step has `if: always()`, so the key is removed after a failure too. `test -s` ends the job if a file is missing or empty. The files are kept *before* the upload, so there can be no version in the Play Store whose `mapping.txt` you do not have. GitHub deletes artifacts after the 90 days, so copy both files to a permanent place as well, for as long as anybody uses that version. `--artifact-dir` tells the plugin to upload the finished file and not to build another.
+*The first is the signature on the file.* The secret becomes a file again in `$RUNNER_TEMP`, a folder outside your project, so that no later step can pack it into an artifact by accident. `umask 077` makes it readable for this user only. The passwords reach Gradle as **environment variables**, named values that a process receives from its parent. Notice that the secrets are listed under `env` and not written into the command. GitHub would paste them into the script text, where a special character could break it, or do worse. The last step has `if: always()`, so the key is removed after a failure too. `test -s` ends the job if a file is missing or empty. The files are kept *before* the upload, so there can be no version in the Play Store whose `mapping.txt` you do not have. GitHub deletes artifacts after the 90 days, so copy both files to a permanent place as well, for as long as anybody uses that version. (In a public repository, everybody with a GitHub account can download artifacts. The bundle holds no key, but `mapping.txt` gives your code its names back. If you mind that, send both files to private storage and leave this step out.) `--artifact-dir` tells the plugin to upload the finished file and not to build another.
 
 *The second is permission to use your Play account.* The old way is a file with a password for a Google robot account (a **service account**), which works until somebody remembers to change it. The new way needs no password. GitHub gives the job a signed statement, "this is a job of repository X, for tag Y, in environment Z". That is what `id-token: write` allows. Google checks the signature and compares the statement with conditions that you wrote down once. If they are met, it gives out an access key that expires within the hour. This is called **OIDC**, or Workload Identity Federation at Google. In Google Cloud you set up the conditions, and in Play Console you invite the service account with only the rights it needs. Write the condition for this repository *and* for the environments you use here. A condition that accepts only tags would refuse the workflow of step 9, which is started by hand on `main`. The two names are not secret, so they are stored as variables (`vars`). The sign-in step leaves a file named `gha-creds-….json` in the project folder until the job ends. It holds no lasting password, but it does hold a token that works during the job. So add `gha-creds-*.json` to `.gitignore`, and name the files you keep as an artifact one by one, as above, never the whole folder.
 
-Both workflows that talk to Google Play use the same `concurrency` group, because Google accepts one set of changes to an app at a time. GitHub keeps one run waiting in a group; a third would replace the second. So push one release tag at a time.
+Both workflows that talk to Google Play use the same `concurrency` group, because Google accepts one set of changes to an app at a time. Normally GitHub keeps only one run waiting in a group, and a third would replace the second. `queue: max` lets up to 100 wait and runs them one after another. A run that waits for approval also holds the group, so approve or reject it soon.
 
 `publishReleaseBundle` comes from **Gradle Play Publisher**, a community plugin. The build file needs:
 
@@ -321,6 +324,7 @@ permissions:
 concurrency:
   group: play-publishing
   cancel-in-progress: false
+  queue: max
 
 jobs:
   rollout:
@@ -659,15 +663,14 @@ jobs:
           path: app/build/outputs/androidTest-results/managedDevice/**
 
   populate-main-cache:
-    name: Populate Remote HTTP Cache & Submit Dependency Graph
+    name: Populate Remote HTTP Cache
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # ✅ Branch-protected GitHub Environment restricts CACHE_WRITER_* secrets strictly to 'main'
     environment:
       name: main-cache-writer
-    # ✅ GitHub Dependency Submission API requires 'contents: write' (prevents HTTP 403 error)
     permissions:
-      contents: write
+      contents: read
     timeout-minutes: 25
     env:
       CI: "true"
@@ -692,8 +695,26 @@ jobs:
           ./gradlew spotlessCheck detektDebug lintRelease testDebugUnitTest :app:assembleRelease
           --console=plain --stacktrace
 
-      - name: Submit Resolved Dependency Graph to Dependabot
-        uses: gradle/actions/dependency-submission@v6
+  submit-dependency-graph:
+    name: Submit Dependency Graph to Dependabot
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # ✅ Sending the list needs 'contents: write', which also allows pushing code. So it is a job of its own:
+    # the tests, lint and release build above never run with this right.
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false   # do not leave the token on disk for the build to find
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/dependency-submission@v6
 ```
 
 ```yaml
@@ -710,9 +731,10 @@ permissions:
   id-token: write  # Allows the job to ask GitHub for the signed statement that Google checks
 
 concurrency:
-  # One group for everything that changes the app on Google Play. Push one release tag at a time.
+  # One group for everything that changes the app on Google Play, so uploads never overlap.
   group: play-publishing
   cancel-in-progress: false # 🔴 CRITICAL: Never abort an active Play Store transaction mid-upload!
+  queue: max                # Let further runs wait. The default keeps one and cancels the others.
 
 jobs:
   sign-and-publish-internal:
@@ -829,15 +851,15 @@ flowchart TD
 
 Since version 6 this caching is a closed-source part with terms of its own: free for public repositories, and in December 2026 a "free preview" for private ones. With `cache-provider: basic` you get a simpler open-source version. Saving the configuration cache works only with the default provider and a key in `cache-encryption-key`, because a saved plan can contain secret values.
 
-A separate action, `gradle/actions/dependency-submission@v6`, sends GitHub the list of all your libraries, so that it can warn you about known security holes. It needs `contents: write`, so run it only after a merge.
+A separate action, `gradle/actions/dependency-submission@v6`, sends GitHub the list of all your libraries, so that it can warn you about known security holes. It needs `contents: write`, the right to change the repository, so run it only after a merge and in a job of its own.
 
 > 🗄️ **GitHub Actions Cache vs Remote HTTP Gradle Cache (2-sentence rule):** The **GitHub Actions branch-scoped cache** (`gradle/actions/setup-gradle@v6`) stores `~/.gradle` wrapper/dependency JARs and configuration-cache state in GitHub's storage for the repository (10 GB unless you pay for more) (scoped to the branch with read-only fallback to `main`), invisible to developer laptops and external CI systems. A **remote HTTP Gradle build cache** (`buildCache { remote<HttpBuildCache> }` backed by Artifactory, Nginx, or Develocity) serves content-addressed `@CacheableTask` outputs (`FROM-CACHE`) over HTTPS across *every* CI runner and every engineer's local Android Studio build alike.
 
 **2. Headless Emulators (`aosp-atd`) & Horizontal Test Sharding vs Firebase Test Lab.**
 - **Why `aosp-atd` (Automated Test Devices)—and where NOT to use it?** Standard `google_apis_playstore` system images boot Pixel Launcher, WallpaperService, Google Play Store auto-updaters, and background GMS sync—all fighting your test APK for CPU cycles. `aosp-atd` (the SDK manager offered it up to API 36 in December 2026) strips non-essential system UI and background services at the OS image level, cutting boot time and memory footprint dramatically for **functional UI / Compose / Espresso tests**. However, **never use `aosp-atd` to generate Baseline Profiles or run Macrobenchmarks**: stripped `SystemUI` and headless rendering paths skew ART profile guided compilation, so Baseline Profile generation requires a standard **`aosp`** GMD image (non-ATD) or physical device, and Macrobenchmark timing assertions require real physical hardware (see [14 · Performance & Memory](14-performance-and-memory.md)).
 - **Two completely different sharding knobs (don't mix them up):**
-  - **Several emulators on one machine** (*vertical* sharding). `-Pandroid.experimental.androidTest.numManagedDeviceShards=4`, or `numUniformShards=4` for a fixed, even split, tells AGP to start **4 emulators side by side on the same machine**. That is good on your own server with 32 cores. On a runner with 2 to 4 cores the emulators take the processor from each other, and tests time out.
-  - **One emulator on each of several machines** (*horizontal* sharding). `strategy.matrix.shard: [0, 1, 2, 3]` starts **4 separate runners**. Each allows KVM, starts **one** `aosp-atd` emulator, and passes `-Pandroid.testInstrumentationRunnerArguments.numShards=4` and `shardIndex=${{ matrix.shard }}`. The test runner sorts all `@Test` methods into four fixed groups and runs only the one with its number.
+  - **Several emulators on one machine** (*vertical* sharding). `-Pandroid.experimental.androidTest.numManagedDeviceShards=4` tells AGP to start **4 emulators side by side on the same machine**. That is good on your own server with 32 cores. On a runner with 2 to 4 cores the emulators take the processor from each other, and tests time out.
+  - **One emulator on each of several machines** (*horizontal* sharding). `strategy.matrix.shard: [0, 1, 2, 3]` starts **4 separate runners**. Each allows KVM, starts **one** `aosp-atd` emulator, and passes `-Pandroid.testInstrumentationRunnerArguments.numShards=4` and `shardIndex=${{ matrix.shard }}`. The test runner sorts all `@Test` methods into four fixed groups and runs only the one with its number. (A third name, `numUniformShards`, belongs to Firebase Test Lab and does nothing for these emulators.)
 - **When to hand off to Firebase Test Lab (FTL):** Use GMD `aosp-atd` on PRs/Merge Queue for fast, zero-extra-bill functional gates (`< 8 min`), and run **Firebase Test Lab** (`gcloud firebase test android run` with Flank or native sharding) nightly or pre-release against **real physical Samsung, Pixel, Xiaomi, and Motorola hardware** to catch OEM driver, camera, and Samsung OneUI quirks an AOSP emulator can never reproduce.
 
 **3. Keyless OIDC + `$RUNNER_TEMP` Ephemeral Secret Hygiene.**
@@ -847,7 +869,8 @@ Instead of pasting a permanent Google Cloud Service Account `.json` into GitHub 
 3. `${{ runner.temp }}` works in the `env:` of a step but not in that of a whole job, because the job has no runner yet when that part is read. So decode your Base64 Upload Keystore inside a `run:` step directly to `"${RUNNER_TEMP}/play-upload.jks"`, export `echo "UPLOAD_STORE_FILE=${RUNNER_TEMP}/play-upload.jks" >> "${GITHUB_ENV}"` (strictly outside `${{ github.workspace }}` so `actions/upload-artifact` can never bundle it), and shred/delete it inside an **`if: always()`** teardown step.
 
 ### 6 · ⚠️ Caveats & gotchas
-- **`concurrency` keeps one waiting run, not a queue.** Even with `cancel-in-progress: false`, a third run in a group replaces the second, which was waiting. For uploads to Google Play this leaves a choice. One group for the app means that two uploads never overlap, but if you push three tags in a minute, the middle one is lost. A group for each tag (`...-${{ github.ref }}`) loses none, but two may run together, and when one commits its changes at Google, the other's open *edit* becomes invalid and it fails. This chapter uses one group, because releases are rare and somebody is watching.
+- **By default, `concurrency` keeps one waiting run, not a queue.** Even with `cancel-in-progress: false`, a third run in a group replaces the second, which was waiting. For uploads to Google Play, add `queue: max`: up to 100 runs then wait their turn. (It cannot be combined with `cancel-in-progress: true`.) Do not use a group for each tag instead (`...-${{ github.ref }}`). Then two uploads may run together, and when one commits its changes at Google, the other's open *edit* becomes invalid and it fails.
+- **A release build trusts what it takes from a cache.** The release workflow here reads what `main` has stored, which is quicker. The strict way is to build a release from nothing: `cache-disabled: true` for `setup-gradle`, and `--no-build-cache` for Gradle. It costs some minutes, and a poisoned cache can no longer reach your users.
 - **`${{ runner.temp }}` is rejected inside job-level `env:`:** GitHub reads that part before a runner is assigned (`Unrecognized named-value: 'runner'`). Use it in the `env:` of a step, as in the opening, or set the value in a step through `"${GITHUB_ENV}"`.
 - **A version tag can be moved.** `@v7` is a name in somebody else's repository, and whoever controls it can point it at other code. For jobs that hold keys, name the exact commit: `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`. Dependabot can keep such lines up to date.
 - **GitHub Branch Protection gotcha with Merge Queues:** Once you enable a Merge Queue on `main`, every required status check must listen to **`merge_group:`** in addition to `pull_request:`. If a required workflow omits `merge_group:`, the queue waits forever for a status check that never triggers.
@@ -860,7 +883,7 @@ Instead of pasting a permanent Google Cloud Service Account `.json` into GitHub 
 |---|---|
 | *"Requiring 'branches must be up to date before merging' makes a Merge Queue unnecessary"* | Without a queue, merging PR #1 invalidates PRs #2–#10 simultaneously, forcing 9 manual rebases and 9 full CI reruns (`O(N²)` CI burn). A Merge Queue pipelines speculative batches automatically with zero human rebasing. |
 | *"GitHub Actions Linux runners cannot run hardware-accelerated Android emulators"* | Standard `ubuntu-latest` x64 runners expose `/dev/kvm` out of the box; only the non-root `runner` user's device-node permissions need the 2-line `udev` rule. |
-| *"Sharding tests always means setting `numManagedDeviceShards=4` or `numUniformShards=4`"* | Both `numManagedDeviceShards=4` and `numUniformShards=4` launch **4 emulators on 1 VM** (starving a 2–4 vCPU runner). Across GitHub matrix runners, pass `AndroidJUnitRunner`'s `numShards` + `shardIndex` so each VM boots **1** emulator. |
+| *"Sharding tests always means setting `numManagedDeviceShards=4`"* | `numManagedDeviceShards=4` launches **4 emulators on 1 VM** (starving a 2–4 vCPU runner). Across GitHub matrix runners, pass `AndroidJUnitRunner`'s `numShards` + `shardIndex` so each VM boots **1** emulator. |
 | *"Deleting `upload.jks` at the last step of the workflow cleans it up"* | Normal steps are skipped when an earlier build step fails. Cleanup **must** declare `if: always()` (and write to `$RUNNER_TEMP` in the first place). |
 
 ### 8 · ✅❌ Pros & cons
@@ -1246,7 +1269,8 @@ json_key_file(ENV["GOOGLE_APPLICATION_CREDENTIALS"]) if ENV["GOOGLE_APPLICATION_
 default_platform(:android)
 
 platform :android do
-  desc "Distribute debug/staging APK to QA testers via Firebase App Distribution"
+  # Needs the upload key in the environment: Firebase does not accept an unsigned APK.
+  desc "Distribute the signed release APK to QA testers via Firebase App Distribution"
   lane :qa_firebase do
     gradle(task: ":app:assembleRelease")
     firebase_app_distribution(
@@ -1308,8 +1332,13 @@ CRASH_SLO_LIMIT="0.0100" # 1.00% circuit-breaker (safely below Play's 1.09% bad-
 ANR_SLO_LIMIT="0.0040"   # 0.40% circuit-breaker (safely below Play's 0.47% bad-behavior cliff)
 MIN_USERS_SAMPLE=500     # Require >= 500 distinct devices before halting to prevent 1%-slice statistical noise
 
-ACCESS_TOKEN="$(gcloud auth application-default print-access-token \
-  --scopes=https://www.googleapis.com/auth/playdeveloperreporting,https://www.googleapis.com/auth/androidpublisher)"
+# On GitHub, the sign-in step hands over a token (see the workflow below). With a classic
+# service account key, for example in Jenkins, gcloud makes one.
+ACCESS_TOKEN="${PLAY_ACCESS_TOKEN:-}"
+if [ -z "${ACCESS_TOKEN}" ]; then
+  ACCESS_TOKEN="$(gcloud auth application-default print-access-token \
+    --scopes=https://www.googleapis.com/auth/playdeveloperreporting,https://www.googleapis.com/auth/androidpublisher)"
+fi
 
 # Calls Google with the token. curl reads the header from a pipe, so the token is not part of the
 # command line, which other programs on the machine could see. Do not add `set -x` to this script.
@@ -1425,6 +1454,56 @@ echo "🛑 Production rollout HALTED for ${ROLLING_VERSION_CODE} (fallback compl
 exit 3
 ```
 
+This workflow runs the script every half hour, as long as the repository variable `ROLLING_VERSION_CODE` has a value. Set it when a rollout starts (`gh variable set ROLLING_VERSION_CODE --body 41200001`) and delete it when the rollout is finished or halted. Its environment, `play-production-watchdog`, allows only `main` and needs *no* approval, because nobody is awake at three in the morning. The service account behind it should have no other work.
+
+```yaml
+# .github/workflows/watchdog.yml
+name: Watch the rollout
+on:
+  schedule:
+    - cron: "17,47 * * * *"      # GitHub may start it some minutes late
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  # Not the group play-publishing: a release that waits for approval would hold up the guard.
+  group: play-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    if: vars.ROLLING_VERSION_CODE != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: play-production-watchdog
+    steps:
+      - uses: actions/checkout@v7
+      - id: google
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.PLAY_WATCHDOG_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/playdeveloperreporting,https://www.googleapis.com/auth/androidpublisher
+      - name: Check the newest figures
+        env:
+          PLAY_ACCESS_TOKEN: ${{ steps.google.outputs.access_token }}
+          VERSION_CODE: ${{ vars.ROLLING_VERSION_CODE }}
+        run: |
+          code=0
+          bash scripts/play-vitals-watchdog.sh "$VERSION_CODE" || code=$?
+          if [ "$code" -eq 2 ]; then
+            echo "::warning::Not enough data yet. Do not increase the rollout."
+            exit 0
+          fi
+          exit "$code"
+```
+
+The run turns red when the rollout was halted or the script failed, and GitHub then sends a notification. Make sure that it reaches a person.
+
 ### 4 · Why it was designed this way
 **Why Android is so strict.** An app's private data belongs to a package name. Two checks protect it when an update arrives: the signature must come from the same author, and the version must not be lower. The second also stops an attacker from replacing your app with an old version whose security hole is known.
 
@@ -1457,8 +1536,8 @@ Copy the fingerprints of the **app signing key** from Play Console's **Play app 
 Android's `versionCode` max ceiling is `2,100,000,000` (`Int.MAX_VALUE` headroom reserved by Play at `2.1B`). Two battle-tested deterministic schemes avoid git-commit races:
 - **Scheme A — Semantic Slot Arithmetic (Best for structured `major.minor.patch` release branches):**
   `versionCode = major * 10_000_000 + minor * 100_000 + patch * 1_000 + buildPatchOffset`
-  Example: `v4.12.0` build `#1` -> `4 * 10_000_000 + 12 * 100_000 + 0 * 1_000 + 1 = 41,200,001` (supports up to `major = 209`, `99` minors, `99` patches, and `999` rebuilds per patch—and naturally leaves `41,200,002..41,201,001` open for a `v4.12.1` hotfix even after `main` moves on to `v4.13.0` (`41,300,001`).).
-- **Scheme B — Play Developer API Max-Track Lookup (`google_play_track_version_codes` in Fastlane):** Queries all active Play tracks (`internal`, `alpha`, `beta`, `production`), takes `max(existingVersionCodes) + 1`. Simple for trunk-based continuous delivery, though watch out if you maintain parallel `4.12.x` hotfix and `4.13.0-beta` tracks simultaneously (a hotfix on `production` must still have a *lower* `versionCode` than `4.13.0-beta` only if `beta` testers shouldn't be stranded, OR higher if everyone converges on the next train—Scheme A makes multi-track ordering explicit).
+  Example: `v4.12.0` build `#1` -> `4 * 10_000_000 + 12 * 100_000 + 0 * 1_000 + 1 = 41,200,001` (supports up to `major = 209`, `99` minors, `99` patches, and `999` rebuilds per patch—and naturally leaves `41,200,002..41,201,001` open for a `v4.12.1` hotfix even after `main` moves on to `v4.13.0` (`41,300,001`)).
+- **Scheme B — Play Developer API Max-Track Lookup (`google_play_track_version_codes` in Fastlane):** Queries all active Play tracks (`internal`, `alpha`, `beta`, `production`), takes `max(existingVersionCodes) + 1`. Simple if there is only one line of releases. With a `4.13.0` beta and a `4.12.x` hotfix at the same time it goes wrong: the hotfix is built later, so it gets the higher number, and beta testers are offered the older app as an update. Scheme A avoids that.
 
 **3. Fastlane (`supply`) and Gradle Play Publisher (`GPP`) compared:**
 
@@ -1473,7 +1552,7 @@ Android's `versionCode` max ceiling is `2,100,000,000` (`Int.MAX_VALUE` headroom
 
 **4. Automated Release Gate & Play Vitals Watchdog.**
 Google Play defines explicit **Bad Behavior Thresholds** in Play Vitals: **1.09%** for **User-perceived crash rate** and **0.47%** for **User-perceived ANR rate** (crossing these penalizes Play Store discovery and surfaces warning banners). There are also limits for a single phone model (8 % for both), so one brand can cause trouble while the average looks fine. Nobody wants to look at Play Console every hour on a Saturday, so define a tight internal **Service Level Objective (`SLO`)** inside those limits (`1.00%` crash, `0.40%` ANR) and run a scheduled GitHub Actions / Jenkins cron job every 30 minutes during active staged rollouts:
-1. Authenticate via OIDC (`gcloud auth application-default print-access-token --scopes=...`) for both `playdeveloperreporting` and `androidpublisher` scopes.
+1. Authenticate via OIDC and ask for a token with both scopes, `playdeveloperreporting` and `androidpublisher` (`token_format: access_token` and `access_token_scopes`).
 2. Query `crashRateMetricSet:query` and `anrRateMetricSet:query` for the `versionCode` that is being rolled out, by the hour in UTC (`HOURLY` `timelineSpec`). Choose the newest hour by its `startTime`; the API does not promise an order. Ignore it if it is too old.
 3. Judge each rate by its *own* `distinctUsers`, and only from 500 upwards. With fewer, the answer is "unknown", not "healthy". If a rate is at its limit (`userPerceivedCrashRate >= 0.0100` or `userPerceivedAnrRate >= 0.0040`), open an Edit on the **Google Play Android Publisher API (`v3`)**, **`GET` the current `tracks/production` first**, change *only* that release from `inProgress` to `halted` (keep its `userFraction` and the `"completed"` release beside it), **`PUT`** the track, and `:commit` the edit.
 
@@ -1556,7 +1635,7 @@ flowchart TD
 
 **From `main` to testers**
 
-5. **After the merge.** A job that only `main` may start builds once more, writes the results to the shared cache, and sends GitHub the list of libraries. *It is the only job with the password for writing.*
+5. **After the merge.** A job that only `main` may start builds once more, and writes the results to the shared cache. *It is the only job with the password for writing.* A second one sends GitHub the list of libraries.
 6. **The tag.** The release manager pushes the signed tag `v4.12.0` and approves the run. The version number is calculated as 41200001. The job writes the upload key to a temporary file, builds and signs the bundle, and deletes the file. It saves the bundle, `mapping.txt` and the native symbols, and only then uploads the bundle, with a Google key that lasts an hour. *If `mapping.txt` were lost, step 10 would be impossible.*
 7. **Internal track.** Google checks the upload key, makes APKs for each kind of phone, and signs them with the app signing key. Eighty colleagues install the app from the Play Store and try signing in and opening links. *Only here do you see the app as users will, with Google's signature.*
 
@@ -1970,9 +2049,9 @@ flowchart TD
     Question["What is your binding organizational constraint?"] --> AirGap{"Air-gapped VPC or Custom USB Hardware Racks?"}
     AirGap -->|"Yes"| SelfCtrl["Jenkins or Self-Managed GitLab + Bare-Metal/Rack Agents"]
     AirGap -->|"No (Cloud Control Plane OK)"| TeamSize{"Monthly Android CI Minutes?"}
-    TeamSize -->|"< 40,000 min/mo (~1-20 Android Devs)"| Hosted["GitHub Hosted Runners or Bitrise Managed Mobile PaaS"]
+    TeamSize -->|"< 40,000 min/mo (up to ~20 devs at 35 min per push)"| Hosted["GitHub Hosted Runners or Bitrise Managed Mobile PaaS"]
     TeamSize -->|"40,000 - 150,000 min/mo"| Larger["GitHub Larger Runners + Remote HTTP Gradle Cache"]
-    TeamSize -->|"> 150,000 min/mo (~50+ Android Devs)"| HybridARC["GitHub Control Plane + Self-Hosted Ephemeral K8s Runners (ARC)"]
+    TeamSize -->|"> 150,000 min/mo (~75+ devs at 35 min per push)"| HybridARC["GitHub Control Plane + Self-Hosted Ephemeral K8s Runners (ARC)"]
 ```
 
 **The options side by side:**
@@ -2093,7 +2172,7 @@ A time limit, `permissions` and `concurrency` are also missing.
 <details>
 <summary>Answer</summary>
 
-Everybody who can push a branch to the repository. They can add a workflow that starts on `push` and sends the secret somewhere, in a notation that the log filter does not recognise. The key works until somebody deletes it, from any computer in the world. Use OIDC, so that there is no password to steal, and let Google accept only this repository and tags. Put what must remain secret, such as the upload key, in an environment that only `v*` tags may use and that a person must approve. Restrict who may create such tags. In Play Console, give the service account only the rights it needs.
+Everybody who can push a branch to the repository. They can add a workflow that starts on `push` and sends the secret somewhere, in a notation that the log filter does not recognise. The key works until somebody deletes it, from any computer in the world. Use OIDC, so that there is no password to steal, and let Google accept only this repository and its protected environments. Put what must remain secret, such as the upload key, in an environment that only `v*` tags may use and that a person must approve. Restrict who may create such tags. In Play Console, give the service account only the rights it needs.
 
 </details>
 
@@ -2170,11 +2249,11 @@ Cross-referenced with the companion [Android Design Patterns Guide](https://gith
 **5. [Senior] Why is setting `isPush = System.getenv("BRANCH") == "main"` in `settings.gradle.kts` insufficient to secure a remote HTTP Gradle build cache?**
 > **A:** Because untrusted code in a pull request controls both `settings.gradle.kts` and `.github/workflows/ci.yml`. If `CACHE_WRITER_TOKEN` lives as an unprotected repository-level secret, a branch PR can edit `settings.gradle.kts` (or the workflow YAML) to exfiltrate the writer token and `PUT` poisoned `.class`/`.dex` bytes into task cache keys that future `main` or release builds download via `FROM-CACHE`. Enforce two boundaries together: (1) **server-side HTTP role separation** (`GET`/`HEAD`-only reader token vs `PUT` writer token), and (2) **branch-protected GitHub Environment isolation** (`environment: main-cache-writer` restricted to `main`) so GitHub never exposes `CACHE_WRITER_*` secrets to `pull_request` or `merge_group` jobs.
 
-**6. [Senior] Compare `-Pandroid.experimental.androidTest.numManagedDeviceShards=4` (or `numUniformShards=4`) with passing `-Pandroid.testInstrumentationRunnerArguments.numShards=4` across a 4-job GitHub Actions `strategy.matrix`. When does the first one backfire?**
-> **A:** `numManagedDeviceShards=4` and `numUniformShards=4` perform **vertical sharding on a single host**: AGP boots **4 separate QEMU emulators simultaneously on the same machine**. On a 32-core / 64 GB bare-metal server, that works well; on a standard GitHub `ubuntu-latest` VM (4 vCPU / 16 GB on public repos, or 2 vCPU / 8 GB on private repos), 4 emulators (~8 vCPUs + ~8 GB RAM demanded alongside Gradle) cause severe CPU steal, input-dispatch ANRs, and flaky Compose/Espresso timeouts. Passing `AndroidJUnitRunner`'s `numShards=4` and `shardIndex=0..3` across a 4-way GitHub Actions `strategy.matrix` performs **horizontal sharding across 4 independent VMs**: each VM boots **1** lightweight `aosp-atd` emulator with zero CPU contention.
+**6. [Senior] Compare `-Pandroid.experimental.androidTest.numManagedDeviceShards=4` with passing `-Pandroid.testInstrumentationRunnerArguments.numShards=4` across a 4-job GitHub Actions `strategy.matrix`. When does the first one backfire?**
+> **A:** `numManagedDeviceShards=4` performs **vertical sharding on a single host**: AGP boots **4 separate QEMU emulators simultaneously on the same machine**. On a 32-core / 64 GB bare-metal server, that works well; on a standard GitHub `ubuntu-latest` VM (4 vCPU / 16 GB on public repos, or 2 vCPU / 8 GB on private repos), 4 emulators (~8 vCPUs + ~8 GB RAM demanded alongside Gradle) cause severe CPU steal, input-dispatch ANRs, and flaky Compose/Espresso timeouts. Passing `AndroidJUnitRunner`'s `numShards=4` and `shardIndex=0..3` across a 4-way GitHub Actions `strategy.matrix` performs **horizontal sharding across 4 independent VMs**: each VM boots **1** lightweight `aosp-atd` emulator with zero CPU contention.
 
 **7. [Senior] In a Jenkins Declarative `Jenkinsfile`, why does `withCredentials([string(credentialsId: 'pass', variable: 'PASS')]) { sh "./gradlew bundleRelease -Ppass=${PASS}" }` trigger a security warning even though Jenkins prints `****` in the build log?**
-> **A:** Double quotes (`"..."` or `"""..."""`) in Groovy are **GStrings**, evaluated *on the Jenkins Controller* before the shell step runs. That creates three distinct leaks despite console log masking: (1) Jenkins' CPS engine serializes the interpolated string containing the plaintext password to disk inside `$JENKINS_HOME/jobs/.../build.xml`, (2) plugins inspecting step arguments see the raw secret, and (3) passing `-Ppass=...` on the command line exposes the secret in `/proc/<pid>/cmdline` (`ps aux`) to any other executor on a shared Linux agent. Fix both leaks by using **single quotes** (`sh ''' ./gradlew :app:bundleRelease '''`) so Jenkins injects `PASS` into the child process's OS environment table and Gradle reads `providers.environmentVariable("PASS")` directly from memory.
+> **A:** Double quotes (`"..."` or `"""..."""`) in Groovy are **GStrings**, evaluated *on the Jenkins Controller* before the shell step runs. That creates three distinct leaks despite console log masking: (1) Jenkins' CPS engine serializes the interpolated string containing the plaintext password to disk inside `$JENKINS_HOME/jobs/.../build.xml`, (2) plugins inspecting step arguments see the raw secret, and (3) passing `-Ppass=...` on the command line exposes the secret in `/proc/<pid>/cmdline` (`ps aux`) to any other executor on a shared Linux agent. Fix all three by using **single quotes** and no `-P` option for the password (`sh ''' ./gradlew :app:bundleRelease '''`) so Jenkins injects `PASS` into the child process's OS environment table and Gradle reads `providers.environmentVariable("PASS")` directly from memory.
 
 **8. [Senior] Your enterprise runs 3 executors per stateful 64 GB bare-metal Jenkins Linux KVM server. Builds intermittently fail with `adb: device offline`, disk-full errors, and `Timeout waiting to lock journal cache`. Walk through your architecture fix.**
 > **A:** Shared mutable host globals are colliding across executors:
@@ -2199,9 +2278,9 @@ Cross-referenced with the companion [Android Design Patterns Guide](https://gith
 **11. [Staff] Why must `concurrency.cancel-in-progress` be `true` on `pull_request` workflows, `false` on `merge_group` and `main` push workflows, and `false` on `release` workflows?**
 > **A:** Because workflow runs divide into **pure read-only queries** versus **shared-state mutations**:
 > - A `pull_request` run is a pure read-only check of the branch's latest `HEAD`; when commit `N+1` arrives, commit `N`'s result is obsolete, so `cancel-in-progress: true` reclaims 4–5 VMs immediately.
-> - A `main` push workflow mutates the shared remote HTTP Gradle cache (`PUT`) and submits Dependabot dependency snapshots; cancelling commit `M` when `M+1` merges leaves half-populated cache layers and gaps in commit bisectability.
+> - A `main` push workflow writes to the shared remote HTTP Gradle cache (`PUT`) and submits Dependabot dependency snapshots; cancelling commit `M` when `M+1` merges leaves half-populated cache layers and gaps in commit bisectability.
 > - A `merge_group` workflow validates a specific ordered prefix in the queue; cancelling it disrupts queue batch progression.
-> - A `release` workflow executes non-idempotent external side effects (uploading bundles, committing Play Publisher `Edit` transactions, publishing GitHub releases); killing it mid-flight risks half-promoted tracks or unarchived `mapping.txt` symbols. GitHub still replaces a *waiting* run when a third arrives in the same group. With one group per app, uploads never overlap, and people must not push several tags at once. With one group per tag, no run is lost, but two may collide at Google.
+> - A `release` workflow executes non-idempotent external side effects (uploading bundles, committing Play Publisher `Edit` transactions, publishing GitHub releases); killing it mid-flight risks half-promoted tracks or unarchived `mapping.txt` symbols. By default GitHub still replaces a *waiting* run when a third arrives in the same group. So give the release group `queue: max` as well: with one group per app, uploads never overlap, and none is lost. With one group per tag, two may collide at Google.
 
 **12. [Staff] How do you design a `versionCode` scheme when your team simultaneously ships weekly `main` betas (`4.13.0-beta02`) on Play's Open Testing track while maintaining emergency hotfixes (`4.12.1`, `4.12.2`) on the Production track?**
 > **A:** A naive auto-incrementing CI build counter (`BUILD_NUMBER = 1001, 1002, ...`) breaks here: if `4.13.0-beta01` ships as `1005` on Open Testing and you then build hotfix `4.12.1` on CI run `1006` for Production, Play sees `4.12.1 (1006) > 4.13.0-beta01 (1005)` and **downgrades Open Testing users' features from `4.13` back to `4.12.1`** (potentially crashing if `4.13` migrated local Room schemas). Using **positional semantic slot arithmetic** (`major * 10_000_000 + minor * 100_000 + patch * 1_000 + buildOffset`) preserves partial order across release trains: Production `4.12.0` is `41,200,001`, Production hotfix `4.12.1` is `41,201,001` (upgrading all `4.12.0` production devices cleanly), while Open Testing `4.13.0-beta01` sits higher at `41,300,001` so beta testers stay cleanly on the `4.13` train until `4.13.0` graduates.
@@ -2220,7 +2299,7 @@ Cross-referenced with the companion [Android Design Patterns Guide](https://gith
 - 🔴 **Guard `signingConfigs.create("release")` with `providers.environmentVariable("UPLOAD_STORE_FILE").isPresent`** so secretless PR builds still run R8 release shrinking (`:app:assembleRelease` / `:app:minifyReleaseWithR8`) cleanly on every PR.
 - 🔴 **Enable GitHub Merge Queue (`merge_group` trigger)** on busy repositories so semantic merge skew cannot break `main` when two individually green PRs collide logically.
 - 🔴 **Set `cancel-in-progress: true` ONLY on read-only `pull_request` runs**; set `cancel-in-progress: false` on `merge_group`, `main` cache writers, and one shared group for everything that publishes to Google Play.
-- 🟠 **Use `aosp-atd` headless system images with `/dev/kvm` for functional UI tests** (and standard `aosp` or physical hardware for Baseline Profiles), sharding `AndroidJUnitRunner` (`numShards` / `shardIndex`) across **1 emulator per 4-vCPU runner VM** rather than `numManagedDeviceShards` / `numUniformShards` on small VMs.
+- 🟠 **Use `aosp-atd` headless system images with `/dev/kvm` for functional UI tests** (and standard `aosp` or physical hardware for Baseline Profiles), sharding `AndroidJUnitRunner` (`numShards` / `shardIndex`) across **1 emulator per 4-vCPU runner VM** rather than `numManagedDeviceShards` on small VMs.
 - 🔴 **On Jenkins, set Controller (`Built-In Node`) executors to `0`**, pair stage `when { buildingTag() }` with `beforeAgent true` (+ Multibranch *Discover tags*), isolate `GRADLE_USER_HOME` (with per-slot `init.d/cache-retention.init.gradle.kts`) and ADB/container network namespaces (never `adb kill-server`), and run `cleanWs()` in `post { always }`.
 - 🔴 **Never interpolate Jenkins secrets inside double-quoted Groovy strings (`"""${SECRET}"""`)** or `-P` CLI flags; use single-quoted `sh '''...'''` blocks and read OS environment variables via `providers.environmentVariable(...)`.
 - 🟠 **Keep build logic inside Gradle `build-logic` convention plugins** so `./gradlew` behaves identically on laptops and CI; keep Jenkins Shared Libraries (`vars/`) and YAML workflows thin.
