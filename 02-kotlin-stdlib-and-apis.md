@@ -272,8 +272,8 @@ Java's a better interface.
 |---|---|---|
 | Read-only interfaces | Compile-time protection, **zero** wrapper allocation, covariance | No runtime guarantee; a leaked `MutableList` reference defeats it |
 | `ArrayList` backing | Cache-friendly indexed access; ~4 bytes/slot + header | Growth copies allocate a new array and `arraycopy` the old |
-| `HashMap` | Average O(1) get/put | One `Node` (~32 B) per entry + boxing for primitive keys |
-| `LinkedHashMap` | Deterministic order; access-order enables LRU in ~5 lines | Two extra references per entry (~16 B) |
+| `HashMap` | Average O(1) get/put | One `Node` (~24 B on Android) per entry + boxing for primitive keys |
+| `LinkedHashMap` | Deterministic order; access-order enables LRU in ~5 lines | Two extra references per entry (~8 B on Android) |
 | `listOf()` specialisation | Empty and single-element cases cost nothing extra | Concrete class is not contractual — never depend on it |
 | Defensive `toList()` | Real snapshot of the outer list | O(n) copy per call; shallow |
 
@@ -590,7 +590,7 @@ println(0.0 == -0.0)                              // true   — IEEE 754
 println(setOf(0.0).contains(-0.0))                // false  — equals() distinguishes them
 
 // 🔴 Never persist a hash code.
-val fileName = "thumb_${user.hashCode()}.png"     // different next process launch
+val fileName = "thumb_${user.hashCode()}.png"     // may differ after the next launch
 // ✅ Persist a stable domain identifier or a real content hash.
 val fileName = "thumb_${user.id}.png"
 val contentKey = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
@@ -610,7 +610,7 @@ the value. Both decisions are good defaults with one sharp edge each: overriding
   (`Int`, `Double`…), it compiles to a primitive comparison with **no** boxing and no `equals` call.
 - `a === b` compares references; on primitives it is the same as `==`. Comparing boxed values with
   `===` is the −128..127 `Integer`-cache trap: `val a: Int? = 127; val b: Int? = 127; a === b` is
-  `true`, while at `128` it is `false`.
+  `true`, while at `128` it is `false`. Kotlin 2.5 warns that such a comparison is prohibited.
 - **The contract** (`java.lang.Object`): `equals` must be reflexive, symmetric, transitive, and
   consistent; `x.equals(null)` is false; and **equal objects must have equal hash codes**. The reverse
   is not required — unequal objects may collide. Violating it does not throw; it makes `HashMap.get`
@@ -643,7 +643,8 @@ the value. Both decisions are good defaults with one sharp edge each: overriding
   excluded from `equals`/`hashCode`/`toString`/`copy` — which is sometimes exactly what you want and
   always worth a comment.
 - A `data class` that inherits from an open class with its own `equals` does **not** call it. Equality
-  is generated from the constructor properties, full stop.
+  is generated from the constructor properties. The exception is an inherited `equals` marked `final`:
+  then nothing is generated and the inherited one is used.
 - Overriding `equals` without `hashCode` compiles fine and breaks every hash-based structure. Let the
   IDE generate both, or make the class a `data class`.
 - `Set<Double>` and `Map<Double, T>` are usable but subtle because of the `equals` semantics above.
@@ -823,10 +824,11 @@ flow through the same call without a conversion.
   minimal common indent (or find the margin prefix), drop it, rejoin. That is a full scan plus a list
   of lines plus a new string **on every call**. Hoist multi-line templates into a `val` or a top-level
   constant rather than re-trimming inside a loop.
-- **`Regex` compiles a `java.util.regex.Pattern`.** Compilation parses the pattern into a node graph —
+- **`Regex` compiles a `java.util.regex.Pattern`.** (On Android that class is a front for the native
+  ICU library, so rare details of the syntax differ from a desktop JVM.) Compilation parses the pattern —
   orders of magnitude more expensive than matching a short input. There is **no** compilation cache
-  in the JDK or in Kotlin, so `Regex("…")` inside a function recompiles every call. Java's matching
-  engine is a **backtracking** NFA, so nested quantifiers over a long non-matching input
+  in the JDK or in Kotlin, so `Regex("…")` inside a function recompiles every call. Both
+  engines **backtrack**, so nested quantifiers over a long non-matching input
   (`(a+)+b` classic) explode exponentially — a real DoS vector when the pattern or the input comes
   from the network. Prefer possessive quantifiers, anchoring, and length limits on untrusted input.
 - **`split` differs from Java's.** `String.split(vararg delimiters: String)` in Kotlin is a **literal**
@@ -996,7 +998,7 @@ println(cart == 0.3)        // false — 0.30000000000000004
 // ✅ Option B — BigDecimal for percentage/tax maths. NOTE the String constructor.
 val price = BigDecimal("19.99")                 // ✅ exact
 val wrong = BigDecimal(19.99)                   // 🔴 19.989999999999998436805981327779591083526611328125
-val taxed = price.multiply(BigDecimal("0.18")).setScale(2, RoundingMode.HALF_UP)
+val tax = price.multiply(BigDecimal("0.18")).setScale(2, RoundingMode.HALF_UP)
 
 // ✅ Parsing untrusted input: null instead of an exception, then range-check.
 val port = raw.toIntOrNull()?.takeIf { it in 1..65535 }
@@ -1227,8 +1229,9 @@ that iteration is a simple compare-and-add with no modulo per step.
   with no `IntRange`, no iterator, and no boxing. (`withIndex()` on a *list* still uses the list's
   iterator, but creates no object per element.) If the range comes from a variable or parameter
   whose type is `IntRange`, the object exists, but the compiler still reads its ends and counts:
-  no iterator and no boxing. (Checked in the bytecode of Kotlin 2.5.0.) Boxing starts when the range
-  is treated as a general `Iterable<Int>`, for example in `(0..<n).map { }`.
+  no iterator and no boxing. (Checked in the bytecode of Kotlin 2.5.0.) When the range is treated as
+  a general `Iterable<Int>`, as in `(0..<n).sumOf { }`, an iterator object appears. Boxing starts when
+  the numbers go somewhere that holds only objects, such as the list that `(0..<n).map { }` builds.
 - **Operators.** `..` → `rangeTo` (inclusive both ends). `..<` → `rangeUntil` (inclusive start,
   exclusive end). `until` → the older infix function, same meaning as `..<`. `downTo` → a descending
   progression with `step = -1`. `step` → returns a **new** progression; the argument must be
@@ -1240,8 +1243,9 @@ that iteration is a simple compare-and-add with no modulo per step.
 - **Empty progressions are legal, not errors.** `(1..0)` is empty, `isEmpty()` is true, and
   `for (i in 1..0)` runs zero times. `(0..<0)` likewise. This is why `0..<list.size` is safe on an
   empty list while `0..list.size - 1` becomes `0..-1` — also empty, but only by accident.
-- `IntRange` implements `Iterable<Int>`, so every collection operator applies — and every one of them
-  **boxes**: `(0..<n).map { }` produces `List<Integer>`. Use `IntArray(n) { }` for numeric output.
+- `IntRange` implements `Iterable<Int>`, so every collection operator applies. Those that return a
+  collection **box** its elements: `(0..<n).map { }` produces `List<Integer>`. Use `IntArray(n) { }`
+  for numeric output.
 
 ### 6 · ⚠️ Caveats & gotchas
 - `a..b` with `a > b` is **empty**, not reversed. `for (i in 10..1)` runs zero times — use `downTo`.
@@ -1249,8 +1253,9 @@ that iteration is a simple compare-and-add with no modulo per step.
   runtime, not compile time.
 - `(0..<n)` requires `rangeUntil` support; on very old Kotlin versions only `until` exists. With the
   2.x baseline both are available and `..<` is preferred.
-- `IntRange.contains(Long)` and cross-type `in` checks may not do what you expect — there are typed
-  overloads, and a `Long` against an `IntRange` can silently take a slower generic path.
+- A `Long` can be tested against an `IntRange`, and the answer is right: `5_000_000_000L in 1..10` is
+  `false`. Do not convert it with `toInt()` first, which drops the high bits and can turn a value
+  that is far too large into one that passes.
 - `CharRange` (`'a'..'z'`) is Latin-only thinking: it does not match `é`, Cyrillic, or full-width
   forms. For real validation use `Character.isLetter`/`isDigit` or a regex with Unicode classes.
 - `(1..1_000_000).toList()` allocates a million boxed `Integer`s. Ranges are cheap; *materialising*
@@ -1270,7 +1275,7 @@ that iteration is a simple compare-and-add with no modulo per step.
 | Aspect | ✅ Benefit | ❌ Cost |
 |---|---|---|
 | Range in a `for` header | Zero allocation; the same code as a Java counted loop | None; a range from a variable adds one object in total |
-| Range as a value | Nameable, passable, testable interval; `in` reads like the spec | One small object; `Iterable<Int>` operators box |
+| Range as a value | Nameable, passable, testable interval; `in` reads like the spec | One small object; operators that build a list box its elements |
 | `..<` / `until` | Half-open intent is visible; matches `size`/`length` semantics | Two spellings for one concept in existing codebases |
 | Progression normalisation | Iteration is compare-and-add, no modulo per step | `last` ≠ the bound you wrote, which surprises on `reversed()` |
 | `ClosedRange<T>` for non-ints | `in` works for `Double`, `String`, `LocalDate`, any `Comparable` | Not iterable; `contains` is a real virtual call |
@@ -1293,8 +1298,8 @@ that iteration is a simple compare-and-add with no modulo per step.
   an iterator appears.
 - Unit-test the boundaries: empty list, single element, `size`, `size - 1`. Off-by-one bugs only fail
   at the edges.
-- Allocation profiler on a numeric hot loop: `java.lang.Integer` allocations mean a boxed progression
-  iterator or a `map` over a range.
+- Allocation profiler on a numeric hot loop: `java.lang.Integer` allocations mean a `map` over a range or
+  another list of boxed numbers.
 - Assert the normalisation once in a test (`assertEquals(10, (1..11 step 3).last)`) if your code
   depends on `last` or `reversed()`.
 
@@ -1475,7 +1480,8 @@ them, which is why `require(x != null)` narrows `x` for the rest of the function
   reproducible sequences for tests.
 - **`UUID.randomUUID()`** is a **version-4** UUID drawn from `SecureRandom`, so it is
   materially more expensive than an incrementing counter. Common Kotlin code can use
-  `kotlin.uuid.Uuid`, stable since Kotlin 2.4 except for some of its generating functions. It also allocates a `UUID` plus, on
+  `kotlin.uuid.Uuid`, stable since Kotlin 2.4; with 2.5.0, `Uuid.random()`, `generateV4()` and
+  `generateV7()` compile without an opt-in too. `randomUUID()` also allocates a `UUID` plus, on
   `toString()`, a 36-char `String`. Fine per request; wrong inside a per-item loop or a
   `RecyclerView` binder.
 
@@ -2011,7 +2017,7 @@ val took = measureTime { parser.parse(payload) }
 | `currentTimeMillis` delta for a timeout | ❌ | ✅ | Timeout fires instantly (clock jumped forward) or never (jumped back); flaky only for users whose clock drifts |
 | `uptimeMillis` delta for a cache lifetime / cooldown | ✅ | ❌ | Stale data served for hours; a one-minute cooldown lasts all night |
 | `elapsedRealtime` shown to the user as a date | ✅ | ✅ | "Last synced at 3:47" where 3:47 is time since boot |
-| `nanoTime` persisted across launches | ✅ | ❌ | Meaningless after reboot; the origin is arbitrary and process-relative |
+| `nanoTime` persisted across launches | ✅ | ❌ | Meaningless after reboot; its starting point is not defined |
 | `RTC` alarm for "2 hours from now" | ❌ | ✅ | Reminder fires early/late after the clock is corrected or changed by hand |
 | `ELAPSED_REALTIME` alarm for "8 a.m." | ✅ | ✅ | Fires at the wrong time of day once the clock or time zone changes |
 
@@ -2117,7 +2123,7 @@ flowchart TD
   minutes with the screen off, and log both again. The difference between the two increases is the
   time it slept. A USB cable usually keeps the processor awake. `adb shell dumpsys deviceidle
   force-idle` tests something else: Doze, the rules that postpone background work.
-- `adb shell dumpsys alarm | grep <your package>` lists your scheduled alarms with their type and
+- `adb shell "dumpsys alarm | grep <your package>"` lists your scheduled alarms with their type and
   trigger time — the fastest way to confirm you used the base you meant to.
 - `adb shell dumpsys power` and `dumpsys batterystats` show wake locks and sleep history when a device
   never seems to enter deep sleep in testing.
@@ -2285,8 +2291,8 @@ You need it here only if your `minSdk`, the oldest Android version you support, 
   one is correct.
 
 ### 6 · ⚠️ Caveats & gotchas
-- **Test on a real legacy-API device or emulator image**, not just your API 36 device. Every
-  desugaring limitation above only manifests below API 26.
+- **Test on a real legacy-API device or emulator image**, not just your API 36 device. The
+  limitations above are documented for devices below API 26.
 - `LocalDateTime` has **no time zone**. Two `LocalDateTime`s are not comparable as moments. Storing
   one for a deadline is a bug that only shows up when the user travels.
 - Governments change daylight-saving rules, sometimes with weeks of notice. If you store only a local
@@ -2561,7 +2567,8 @@ decoding.
   finds the `use {}` you forgot — it reports the **allocation** stack of the unclosed resource.
 - **Memory Profiler** during a large copy: the Okio path shows a small, stable set of `byte[8192]`
   allocations (the pool warming up) instead of growing byte-array copies.
-- `adb shell ls -l /proc/<pid>/fd | wc -l` while exercising the screen — a monotonically climbing FD
+- `adb shell "run-as <package> ls /proc/<pid>/fd | wc -l"` (debug build; the shell user may not look
+  into another app's process directly) while exercising the screen — a monotonically climbing FD
   count is a leak, and `EMFILE` is what you crash with if you ignore it.
 - **Perfetto**: main-thread slices sitting in `read`/`write`/`fsync` are exactly the jank StrictMode
   is warning about.
@@ -2762,8 +2769,8 @@ caveat below: because every stage is a separate object implementing the same int
 - Memory Profiler: the lazy version shows **fewer `ArrayList`/`Object[]`** and **more**
   `TransformingSequence$iterator$1` / `FilteringSequence$iterator$1` objects. If the second column
   grows faster than the first shrinks, the sequence is a loss.
-- Benchmark three sizes — 20, 1 000, 100 000 — in a **release** build. Debug builds disable R8 and
-  systematically flatter sequences.
+- Benchmark three sizes — 20, 1 000, 100 000 — in a **release** build. Timings from a debug
+  build do not carry over, because its code is not optimised.
 - Verify laziness with `constrainOnce()` in a test: if the code under test iterates twice, it throws.
 
 ### 11 · 📚 References
@@ -2966,7 +2973,7 @@ far fewer objects and slower inserts.**
 
 ### 2 · The problem it solves
 A `HashMap<Integer, ViewHolder>` with 10 entries is not one object. It is: the `HashMap`, a
-`Node[]` table of 16, ten `HashMap$Node` objects (~32 B each with header, hash, two refs, next), and
+`Node[]` table of 16, ten `HashMap$Node` objects (~24 B each on Android: header, hash, three references), and
 ten boxed `java.lang.Integer` keys for any value outside the −128..127 cache. That is ~22 objects and
 several hundred bytes to store ten int→object pairs. Multiply by every view-type map, resource
 cache, attribute map, and per-item state bag in a framework, and object *count* — which drives GC
@@ -3032,7 +3039,9 @@ memory-for-CPU trade, documented as such.
   artifact ships **`ScatterMap`/`MutableScatterMap`** (and `ObjectList`, `ScatterSet`) — an
   open-addressing hash table with metadata bytes, no per-entry node objects, and no `ArrayMap`
   shifting cost. It is the modern default for a fast map that is not tiny; `ArrayMap` remains the
-  memory-minimal choice for genuinely small maps and for Java-`Map`-interface interop.
+  memory-minimal choice for genuinely small maps and for Java-`Map`-interface interop. The same
+  artifact has versions for primitive keys and values, such as `MutableIntObjectMap` and
+  `MutableIntIntMap`, which box nothing and also work in multiplatform code.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **Insertion cost is O(n).** Building a 5 000-entry `ArrayMap` by repeated `put` is O(n²) in
@@ -3051,8 +3060,8 @@ memory-for-CPU trade, documented as such.
   plain JVM unit tests without Robolectric.
 
 ### 7 · 🧠 Misconceptions
-- **"O(log n) is worse than O(1), so `HashMap` always wins."** At n ≤ ~100, three cache-resident
-  compares beat a hash + pointer chase, and you saved n node allocations. Big-O describes the tail,
+- **"O(log n) is worse than O(1), so `HashMap` always wins."** At n ≤ ~100, at most seven compares in
+  one small array cost about as much as a hash + pointer chase, and you saved n node allocations. Big-O describes the tail,
   not the common case.
 - **"Kotlin doesn't box, so `Map<Int, T>` is fine."** Kotlin generics are erased to `Object` exactly
   like Java's. `Map<Int, T>` boxes every key outside −128..127.
@@ -3528,7 +3537,7 @@ same model, so everything here applies unchanged on Android.
 - **Stress test in a release build**: N threads × 100 000 iterations against the shared structure,
   asserting the invariant at the end. Run it in CI. One passing run proves nothing; a failing run
   proves everything.
-- **ANR traces** (`/data/anr/traces.txt`, or the Play Console) show `waiting to lock <0x…> held by
+- **ANR traces** (in the Play Console, or in the `anr` folder of an `adb bugreport` archive) show `waiting to lock <0x…> held by
   thread N` — that is your deadlock or your main-thread lock contention, with both stacks.
 - **StrictMode** (`detectDiskReads`, `detectNetwork`, `detectCustomSlowCalls`, `penaltyDeath` in debug)
   catches the blocking work that usually accompanies bad locking.
@@ -3866,7 +3875,7 @@ fun main() {
 ₹123456.78
 ```
 
-An Indian reader expects ₹1,23,456.78, a German reader a comma before the decimals. `NumberFormat.getCurrencyInstance(locale)` knows these rules. The locale decides how the number looks; set the currency and its number of decimals separately, as in the `Money` example, or a reader in Japan sees your rupees as yen. Keep the hand-written version for logs and files that a program will read.
+An Indian reader expects ₹1,23,456.78, a German reader a comma before the decimals. On Android, `NumberFormat.getCurrencyInstance(locale)` knows these rules. (Desktop Java, which the playground and plain unit tests use, groups Indian amounts in threes: ₹123,456.78. So do not be surprised if a test disagrees with the phone.) The locale decides how the number looks; set the currency and its number of decimals separately, as in the `Money` example, or a reader in Japan sees your rupees as yen. Keep the hand-written version for logs and files that a program will read.
 
 </details>
 
@@ -3986,7 +3995,7 @@ rather than trivia.
 
 **11. Why does Compose care about `PersistentList`, and what exactly does strong skipping change?**
 - **Instance vs value comparison:** Since Kotlin 2.0.20 strong skipping is on by default, so all restartable composables become skippable and the question is no longer *whether* a composable can skip but *how its parameters are compared*. Unstable parameters are compared by **instance equality (`===`)**, stable ones by **`Object.equals()`**.
-- **Why `PersistentList` wins:** A `List` is unstable, so a freshly-built-but-equal list is a different instance and forces recomposition. `PersistentList` is annotated stable, so it is compared by value — and its structural sharing makes "unchanged" versions genuinely identical anyway. Thus persistent collections **restore value comparison and stability**, not just "enable skipping".
+- **Why `PersistentList` wins:** A `List` is unstable, so a freshly-built-but-equal list is a different instance and forces recomposition. `PersistentList` is on the compiler's list of stable types, so it is compared by value — and its structural sharing makes "unchanged" versions genuinely identical anyway. Thus persistent collections **restore value comparison and stability**, not just "enable skipping".
 
 **12. When are `ArrayMap`/`SparseArray` actually the right choice, and when are they a cargo cult?**
 - **The trade-off:** They win at small sizes because they avoid `HashMap`'s per-entry `Node` allocation and, for `SparseArray`, the autoboxing of `Integer` keys — two parallel arrays plus binary search instead. The trade is O(log n) lookup and O(n) insertion in the middle, so as `n` grows the constant-factor saving is overtaken by the algorithmic one ("hundreds of entries at most", measured on device).
@@ -4049,7 +4058,8 @@ rather than trivia.
   there.
 - 🟠 **Stream large or user-selected content with Okio**; never `readBytes()` a `content://` `Uri`.
 - 🟠 **Always `remove()` a `ThreadLocal`** in a `finally` — pooled threads outlive your components.
-- 🟠 **Keep `inline` function bodies small** and delegate the bulk to a non-inline private function.
+- 🟠 **Keep `inline` function bodies small** and delegate the bulk to a non-inline function
+  (`@PublishedApi internal` if the inline one is public).
 - 🟠 **Avoid `kotlin-reflect`**; prefer KSP code generation or `reified` + `::class.java`.
 - 🟠 **Use `entries` instead of `values()`** for enums in loops.
 - 🟠 **Enable StrictMode in debug** with `detectLeakedClosableObjects()` and `penaltyDeath()`.
