@@ -1,93 +1,347 @@
 # 10 · Dependency Injection at Scale
 
-> DI is not a clever way to create objects. It is a way to make **ownership, lifetime, error timing, test seams and startup cost** explicit enough that a hundred-module app can still be changed safely. Every DI decision is really a decision about *when* you find out you were wrong — at compile time, at process start, or on the one screen QA never opens.
+> Dependency injection means that a class receives the objects it needs and does not create them. That one habit makes a class testable. Everything else in this chapter, including the tools, is about who does the creating, how long each object lives, and when you find out that you connected something wrongly.
 
-**In this chapter:** [Beginner mental model](#-beginner-mental-model--60-second-intuition) · [Precise definitions](#precise-definitions) · [DI vs Service Locator vs manual construction](#di-vs-service-locator-vs-manual-construction) · [Manual DI with an AppContainer](#manual-di-with-an-appcontainer) · [Dagger's compile-time graph](#daggers-compile-time-graph) · [Bindings](#bindings) · [Scopes](#scopes) · [Provider, Lazy, and qualifiers](#provider-lazy-and-qualifiers) · [Multibindings](#multibindings) · [Assisted injection](#assisted-injection) · [Reading Dagger errors](#reading-dagger-errors) · [Hilt's component hierarchy](#hilts-component-hierarchy) · [Hilt's bytecode transform](#hilts-bytecode-transform) · [Hilt entry points & integrations](#hilt-entry-points--integrations) · [Multi-module Hilt at scale](#multi-module-hilt-at-scale) · [Koin](#koin) · [Other DI options](#other-di-options) · [Cross-cutting concerns](#cross-cutting-concerns) · [DI's cost](#dis-cost) · [Testing DI](#testing-di) · [Decision & migration](#decision--migration) · [🧩 Design patterns in play](#-design-patterns-in-play) · [🎤 Senior-level questions](#-senior-level-questions) · [✅ Best practices checklist](#-best-practices-checklist)
+You need Kotlin classes and interfaces ([01](01-kotlin-language-deep-dive.md)), `ViewModel` ([07](07-lifecycle-viewmodel-navigation.md)) and the repository from [chapter 09](09-architecture-and-modularization.md), whose reading app continues here. You do not need Dagger or Hilt, or any idea of what an annotation processor is.
+
+1. **Start here:** [wiring by hand until it hurts, then letting a tool do it](#-beginner-mental-model--60-second-intuition).
+2. **Everyday use:** [DI vs Service Locator](#di-vs-service-locator-vs-manual-construction) · [AppContainer](#manual-di-with-an-appcontainer) · [Bindings](#bindings) · [Scopes](#scopes) · [Hilt's components](#hilts-component-hierarchy) · [Qualifiers, Provider, Lazy](#provider-lazy-and-qualifiers) · [Dispatchers, Context, time](#cross-cutting-concerns) · [Assisted injection](#assisted-injection) · [Entry points, ViewModels, Workers](#hilt-entry-points--integrations) · [Reading errors](#reading-dagger-errors) · [Testing](#testing-di) · [Exercises](#exercises)
+3. **How it works, and large apps:** [Dagger's graph](#daggers-compile-time-graph) · [Hilt's bytecode transform](#hilts-bytecode-transform) · [Multibindings](#multibindings) · [Many modules](#multi-module-hilt-at-scale) · [What it costs](#dis-cost)
+4. **Choosing:** [Koin](#koin) · [Other tools](#other-di-options) · [Decision & migration](#decision--migration)
+
+For looking things up later: [Definitions](#precise-definitions) · [Design patterns](#-design-patterns-in-play) · [Senior questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+
+**On a first reading**, do parts 1 and 2, skipping "How it works internally". When a build fails with a page of Dagger output, go to [Reading errors](#reading-dagger-errors). Part 3 is for when you wonder what the tool does, or your app grows. Part 4 is for when you may choose the tool yourself.
+
+Checked in December 2026 with Dagger and Hilt 2.61, `androidx.hilt` 1.4.0, KSP 2.3.16 and Koin 4.2.2. The generated code and the error messages in the opening and in "Reading errors" were produced by real builds and then shortened.
 
 ---
 
 ## 🌱 Beginner Mental Model & 60-Second Intuition
 
-> 🌍 **Real-world analogy:** Imagine a surgeon walking into an operating theatre.
-> - **Hardcoded construction (`val scalpel = Scalpel()`)**: The surgeon brings a backyard furnace into the operating room and smelts their own scalpel right before the incision. You cannot swap the scalpel for a training laser during a simulation.
-> - **Service Locator (`ServiceRegistry.get<Scalpel>()`)**: The surgeon reaches blindly into a supply cabinet mid-surgery. Everything looks fine until the rare operation where someone forgot to restock Drawer #4 — and you only discover it while the patient is open on the table (runtime crash).
-> - **Compile-Time Dependency Injection (Dagger / Hilt)**: Before the hospital even opens its doors, a robotic scrub nurse (the compiler) verifies the surgical tray against the checklist for every procedure in the building. If a single clamp is missing or mismatched, the building inspection fails (compile error) before a patient ever enters.
+### A class that makes its own parts
 
-If you are new to Dependency Injection on Android, orient yourself with these four core questions before reading the internals:
+In chapter 09 the reading app got a repository. The simplest way for a ViewModel to have one is to create it:
 
-| Question a beginner asks | Plain-English answer | The tool / annotation that expresses it |
+```kotlin
+class FeedViewModel {
+    private val repository = ArticlesRepository(ServerApi(HttpClient(Session())), SavedArticles())
+    fun onSave(id: String) = repository.save(id)
+}
+```
+
+(To keep the examples short enough to run as a plain Kotlin program, these ViewModels do not extend Android's `ViewModel`, and `SavedArticles` keeps the ticks in memory where the real app has a database.)
+
+Now write a test that calls `onSave("1")` and checks that the article was saved. You cannot. The class built its own repository and keeps it private, so the test has no way to look inside. If the ViewModel also loaded articles, the test would call the real server.
+
+So ask for the repository instead:
+
+```kotlin
+class FeedViewModel(private val repository: ArticlesRepository) {
+    fun onSave(id: String) = repository.save(id)
+}
+```
+
+A test passes in a repository with a made-up API, and it needs no library to do so. The things a class needs are its **dependencies**, and handing them in from outside is **dependency injection (DI)**. Through the constructor, as here, it is called constructor injection. You have now seen the whole idea. The rest of the chapter answers the question it raises: who builds the parts?
+
+### Step 1: build them by hand
+
+Somebody has to call the constructors. Here is the app, with its parts:
+
+```kotlin
+data class Article(val id: String, val title: String)
+
+class Session { val token = "abc" }                       // who is signed in
+
+class HttpClient(private val session: Session) {          // imagine this comes from a library
+    fun get(path: String) = "GET $path with token ${session.token}"
+}
+
+interface ArticlesApi { fun download(): List<Article> }
+
+class ServerApi(private val http: HttpClient) : ArticlesApi {
+    override fun download(): List<Article> {
+        println(http.get("/articles"))
+        return listOf(Article("1", "Hello"), Article("2", "World"))
+    }
+}
+
+class SavedArticles { val ids = mutableSetOf<String>() }
+
+class ArticlesRepository(private val api: ArticlesApi, private val saved: SavedArticles) {
+    fun articles() = api.download()
+    fun save(id: String) { saved.ids += id }
+    fun savedIds(): Set<String> = saved.ids
+}
+
+class SavedViewModel(private val repository: ArticlesRepository) {
+    fun ids() = repository.savedIds()
+}
+```
+
+```kotlin
+fun main() {
+    val feed = FeedViewModel(ArticlesRepository(ServerApi(HttpClient(Session())), SavedArticles()))
+    val saved = SavedViewModel(ArticlesRepository(ServerApi(HttpClient(Session())), SavedArticles()))
+
+    feed.onSave("1")
+    println(saved.ids())      // prints []
+}
+```
+
+It prints an empty set. The user saved an article and the Saved screen does not show it. Count the calls to `SavedArticles()`: there are two, so there are two lists of ticks.
+
+This is the first real lesson. Building objects also decides **which of them are shared**. A `Session` or a database must exist once. These two screens should each have a ViewModel of their own. Nothing in the constructors says so.
+
+### Step 2: put the building in one place
+
+Move all the construction into one class that keeps the shared objects:
+
+```kotlin
+class AppContainer {
+    private val session = Session()
+    private val http = HttpClient(session)
+    private val api: ArticlesApi = ServerApi(http)
+    private val saved = SavedArticles()                    // one, shared
+
+    private fun repository() = ArticlesRepository(api, saved)
+    fun feedViewModel() = FeedViewModel(repository())      // a new one for each caller
+    fun savedViewModel() = SavedViewModel(repository())
+}
+
+fun main() {
+    val container = AppContainer()
+    container.feedViewModel().onSave("1")
+    println(container.savedViewModel().ids())              // prints [1]
+}
+```
+
+Such a class is called a **container**. A `val` in it means "one, shared". A function means "a new one each time". Notice that no other class changed.
+
+In an Android app you create it in your `Application` class, which exists once per process. For an app of this size, that is a finished solution. You could stop here, and many good apps do.
+
+### Step 3: where it begins to hurt
+
+Now let the app grow to eighty classes and eight feature modules. Three things happen.
+
+**One new need means edits everywhere.** `ServerApi` should also log errors, so it needs a `Logger`. You add the parameter, and then the container, and the containers of the tests, and every other place that builds one. The compiler finds them for you, but you still make the edits.
+
+**You keep the order in your head.** `http` needs `session`, so its line has to come after. Swap the first two lines in the container and Kotlin complains; with eighty lines you spend time on this.
+
+**One file knows everything.** Every team edits the container for every new screen.
+
+Look at the lines of the container again. `HttpClient(session)` says nothing new: the constructor already states that an `HttpClient` needs a `Session`. A program could write these lines, if you told it the few things that constructors do not say.
+
+### Step 4: tell a tool what it cannot guess
+
+**Dagger** is such a program. It runs during the build, reads your classes and writes the container as ordinary code. It is started by **KSP**, a part of the build that lets tools read your Kotlin code and generate more. You add small marks, called annotations.
+
+To follow along in a plain Kotlin project, use this build file, and start the Kotlin file with `import dagger.*` and `import javax.inject.*`:
+
+```kotlin
+plugins {
+    application
+    id("org.jetbrains.kotlin.jvm") version "2.5.0"
+    id("com.google.devtools.ksp") version "2.3.16"
+}
+repositories { mavenCentral() }
+application { mainClass = "MainKt" }
+dependencies {
+    implementation("com.google.dagger:dagger:2.61")
+    ksp("com.google.dagger:dagger-compiler:2.61")
+}
+```
+
+*"You may build this yourself."* The constructor lists the needs:
+
+```kotlin
+class ServerApi @Inject constructor(private val http: HttpClient) : ArticlesApi { /* … */ }
+class ArticlesRepository @Inject constructor(
+    private val api: ArticlesApi, private val saved: SavedArticles,
+) { /* … */ }
+class FeedViewModel @Inject constructor(private val repository: ArticlesRepository) { /* … */ }
+class SavedViewModel @Inject constructor(private val repository: ArticlesRepository) { /* … */ }
+```
+
+*"Keep one and share it."*
+
+```kotlin
+@Singleton class Session @Inject constructor() { val token = "abc" }
+@Singleton class SavedArticles @Inject constructor() { val ids = mutableSetOf<String>() }
+```
+
+*"This class is not mine, so here is how to build it."* You cannot put `@Inject` into a library's `HttpClient`, so you write a function:
+
+```kotlin
+@Module
+object NetworkModule {
+    @Provides @Singleton
+    fun httpClient(session: Session): HttpClient = HttpClient(session)
+}
+```
+
+*"When someone asks for the interface, use this class."* An interface has no constructor:
+
+```kotlin
+@Module
+interface DataModule {
+    @Binds fun api(impl: ServerApi): ArticlesApi
+}
+```
+
+(A Dagger *module* is a list of such instructions. It has nothing to do with the Gradle modules of chapter 09.)
+
+*"This is what I want to be able to ask for."*
+
+```kotlin
+@Singleton
+@Component(modules = [NetworkModule::class, DataModule::class])
+interface AppComponent {
+    fun feedViewModel(): FeedViewModel
+    fun savedViewModel(): SavedViewModel
+}
+
+fun main() {
+    val component = DaggerAppComponent.create()            // the class Dagger wrote
+    component.feedViewModel().onSave("1")
+    println(component.savedViewModel().ids())              // prints [1]
+}
+```
+
+### Step 5: read what it wrote
+
+There is no magic in the result, and you should see that once. After a build, the folder `build/generated/ksp` contains `DaggerAppComponent.java`. This is its heart, with nothing changed but the comments:
+
+```java
+ServerApi serverApi() {
+  return new ServerApi(httpClientProvider.get());
+}
+
+ArticlesRepository articlesRepository() {
+  return new ArticlesRepository(serverApi(), savedArticlesProvider.get());
+}
+
+private void initialize() {
+  // the shared ones, in the right order
+  this.sessionProvider = DoubleCheck.provider(Session_Factory.create());
+  this.httpClientProvider = DoubleCheck.provider(NetworkModule_HttpClientFactory.create(sessionProvider));
+  this.savedArticlesProvider = DoubleCheck.provider(SavedArticles_Factory.create());
+}
+
+public FeedViewModel feedViewModel() {
+  return new FeedViewModel(articlesRepository());
+}
+```
+
+Hold it beside your `AppContainer`. It is the same class. `new` is how Java calls a constructor. A **provider** is an object with a `get()` function that hands over the thing. `DoubleCheck` is a wrapper that creates the thing the first time and returns the same one afterwards, even if two threads ask at once. That is all `@Singleton` does.
+
+The `Logger` from step 3 is now one edit: add the parameter to `ServerApi` and build. Dagger rewrites the rest, provided it knows how to make a `Logger`.
+
+### Step 6: forget something
+
+Delete the `@Binds` line and build:
+
+```text
+e: [ksp] Main.kt:52: [Dagger/MissingBinding] ArticlesApi cannot be provided without an
+         @Provides-annotated method.
+
+    ArticlesApi is injected at
+        [AppComponent] ArticlesRepository(api, …)
+    ArticlesRepository is injected at
+        [AppComponent] FeedViewModel(repository)
+    FeedViewModel is requested at
+        [AppComponent] AppComponent.feedViewModel()
+```
+
+Read the first line for *what* is missing: Dagger does not know how to get an `ArticlesApi`. Read downwards for *who wanted it*: the parameter `api` of `ArticlesRepository`, which `FeedViewModel` needs, which you asked for in `AppComponent`. The fix belongs to the first line: say which class to use.
+
+The build stopped. Without this check, the app would have started and crashed when somebody opened the feed. That is the main thing you buy.
+
+### Step 7: Android builds some objects itself
+
+One problem remains. You never write `MainActivity(repository)`. Android creates your Activities, and it knows nothing about your container. So each Activity must fetch what it needs, at the right moment, and there must be containers that live as long as the app, a screen or a ViewModel.
+
+**Hilt** is a layer on top of Dagger that does this part. It brings ready-made components for Android's lifetimes, so you no longer write `AppComponent`:
+
+```kotlin
+@HiltAndroidApp
+class ReadingApp : Application()
+
+@Module
+@InstallIn(SingletonComponent::class)                      // "for the whole app"
+interface DataModule {
+    @Binds fun api(impl: ServerApi): ArticlesApi
+}
+// NetworkModule gets the same @InstallIn line. AppComponent is deleted.
+
+@HiltViewModel
+class FeedViewModel @Inject constructor(
+    private val repository: ArticlesRepository,
+) : ViewModel() { /* … */ }
+
+@AndroidEntryPoint
+class MainActivity : ComponentActivity() {
+    private val viewModel: FeedViewModel by viewModels()   // created by Hilt, with its repository
+}
+```
+
+`ReadingApp` must be named in the manifest: `<application android:name=".ReadingApp" …>`.
+
+The setup is two plugins and two libraries:
+
+```kotlin
+// app/build.gradle.kts (versions belong in the root build file or the version catalog)
+plugins {
+    id("com.google.devtools.ksp")
+    id("com.google.dagger.hilt.android")
+}
+dependencies {
+    implementation("com.google.dagger:hilt-android:2.61")
+    ksp("com.google.dagger:hilt-compiler:2.61")
+}
+```
+
+> **If the build fails with "Provided Metadata instance has version 2.5.0, while maximum supported version is 2.4.0":** Hilt 2.61 came out before it could read classes from Kotlin 2.5. Adding `ksp("org.jetbrains.kotlin:kotlin-metadata-jvm:2.5.0")` fixed it in our test project; staying on Kotlin 2.4 also works. Remove the line when a newer Hilt no longer needs it. The Hilt plugin also requires AGP 9 or newer since version 2.59.
+
+### What you have, and when not to use it
+
+| You wrote by hand | The tool's word for it | More |
 |---|---|---|
-| **"How does a class ask for what it needs?"** | Put the dependencies in the constructor parameters. Never reach out to a global singleton inside the class body. | `@Inject constructor(...)` |
-| **"How does the compiler know which implementation to pass for an interface?"** | You write a one-line wiring rule in a Module that aliases the interface to the concrete class. | `@Binds` (for interfaces) or `@Provides` (for builder-created objects like `OkHttpClient`) |
-| **"How long does the created object stay alive?"** | By default, a brand-new instance is created every time someone asks. Adding a scope caches one instance inside a specific lifecycle container (Component). | `@Singleton` (app lifetime), `@ActivityRetainedScoped` (survives rotation), `@ViewModelScoped` (one ViewModel) |
-| **"How do Android classes like `Activity` get dependencies if the OS calls their zero-arg constructor?"** | Hilt rewrites the compiled bytecode of your Activity to extend a generated base class that populates `@Inject lateinit var` fields inside `super.onCreate()`. | `@HiltAndroidApp`, `@AndroidEntryPoint`, `@HiltViewModel` |
+| A constructor parameter | `@Inject constructor` | [Bindings](#bindings) |
+| `HttpClient(session)` in the container | `@Provides` in a module | [Bindings](#bindings) |
+| `val api: ArticlesApi = ServerApi(http)` | `@Binds` | [Bindings](#bindings) |
+| `private val saved` in the container | a scope, such as `@Singleton` | [Scopes](#scopes) |
+| `AppContainer` | a component | [Hilt's components](#hilts-component-hierarchy) |
 
----
+The tool costs build time, new words and error messages like the one above. For a small app with fifteen shared objects, the container from step 2 is easier to understand and builds faster. Google's guidance accepts either for a simple app, and recommends Hilt once you have several screens with ViewModels, or WorkManager. A library that you publish should use neither: let its users call a constructor.
 
-## Precise definitions
-
-Three terms get used as synonyms in code review and are three different things.
-
-| Term | Precise definition | The distinguishing test |
-|---|---|---|
-| **Dependency injection** | A class receives its collaborators from outside — via constructor, field, or method — instead of constructing or locating them. | Can you read the constructor and know everything the class needs? |
-| **Service locator** | A registry object that a consumer *queries* by key for a dependency. | Does the class reach out to something to get a dependency? Then it is a locator, whatever the library calls itself. |
-| **Dependency inversion (DIP)** | A SOLID *design* principle: high-level policy and low-level detail both depend on an abstraction owned by the high-level module. | Which module owns the interface? If `:domain` declares `ArticleRepository` and `:data` implements it, you have inversion. |
-
-They are orthogonal. You can inject a concrete class (DI, no inversion). You can depend on an interface you fetch from a global (inversion, no DI). Dagger and Koin give you DI mechanics; only your module layout gives you inversion.
-
-| Term | Precise definition | Common misuse |
-|---|---|---|
-| **Binding key** | Type **plus qualifier** — `@IoDispatcher CoroutineDispatcher` is a different key from `CoroutineDispatcher`. | Forgetting the qualifier is part of the key when reading an error. |
-| **Component** | A runtime object that owns providers and scoped caches for one region of the graph. | Treating it as a process-global static. |
-| **Scope** | A *cache policy*: at most one instance per component **instance**. | Reading `@Singleton` as "one per process, forever". |
-| **Lifetime** | How long the component instance holding that cache actually lives. | Conflating scope (the annotation) with lifetime (the runtime fact). |
-| **Qualifier** | An annotation that disambiguates two bindings of the same type. | Using `@Named("io")` for policy that deserves a typed annotation. |
-| **`Provider<T>`** | An object with `get()` returning a `T` on demand. Whether it memoises depends on the underlying binding's scope, not on `Provider`. | Assuming `Provider` caches. |
-| **`Lazy<T>`** | A deferred dependency that memoises the first value **for that injection site**. | Assuming `Lazy` is shared between two classes. |
-| **Member injection** | Populating `@Inject` fields of an already-constructed object — Activities, Services, Views the framework created. | Using it where a constructor would work. |
-| **Composition root** | The one place that knows concrete types and wires them: `Application`, a `@Component`, a Koin `module {}`. | Letting every class touch the root. |
-| **Eager vs lazy** | Whether an instance is created during graph construction or on first request. Dagger creates scoped instances lazily; the *contents* of a provider decide the real cost. | Blaming "DI" for a slow start caused by `Room.databaseBuilder(…).build()` inside a provider. |
-| **Assisted injection** | Generated factory where some constructor parameters come from the graph and the rest are passed by the caller at runtime. | Binding a route ID globally to avoid writing a factory. |
+Whichever you choose, the classes look the same. That is worth remembering, because it means that the choice can be changed.
 
 ---
 
 ## DI vs Service Locator vs manual construction
 
 ### 1 · In one line
-
-✅ All three deliver collaborators; they differ in **who asks**, and therefore in when a wiring mistake becomes visible — compile time (Dagger), first lookup (locator/Koin), or never, because it compiled and silently used the wrong thing.
+✅ A class can create its parts, fetch them from a common store, or be given them. Only the last tells the reader, the test and the compiler what the class needs.
 
 ### 2 · The problem it solves
+The opening moved from *creating* to *being given*. There is a tempting third way in between. Put everything into one global object and let each class help itself:
 
-Pre-Dagger Android had two dominant styles, both painful. Static singletons (`ApiClient.getInstance(context)`) made every class a hidden consumer of process state: a unit test either got the real network stack or an exception from an uninitialised static, so teams wrote instrumentation tests for logic that had nothing to do with Android. Reflection DI (Guice, RoboGuice) fixed the constructor problem and paid for it at runtime — annotation scanning and reflective construction on the startup path, plus provisioning exceptions that only appeared once the screen opened. Dagger 1 (2012) moved part of the graph to compile time; Dagger 2 (2015) moved all of it and deleted reflection entirely.
+```kotlin
+class FeedViewModel {
+    private val repository = Registry.get<ArticlesRepository>()
+}
+```
 
-### 3 · Why it was designed this way
+Such a store is a **service locator**. It removes the wiring at once, and it hides the needs. `FeedViewModel()` looks as if it needs nothing. Create it in a test, or before `Registry` has been filled, and it crashes. If only the "Export" screen uses some class, the crash waits until somebody opens "Export".
 
-Android's constraint set is unusual: cold start is user-visible, the framework — not you — constructs Activities, Services and Workers, and objects have wildly different lifetimes (process, retained-across-rotation, per-Activity, per-request). Compile-time DI won on Android because a wiring error found by CI is free and one found by a user is a crash-rate regression. The cost — build time and generated code — is paid by machines, once per build.
+Android went through all of these. Early apps used static singletons such as `ApiClient.getInstance(context)`, so a test got the real network or an exception. Then came libraries such as RoboGuice that looked for constructors while the app was running (*reflection*), which slowed the start and reported mistakes only when a screen opened. Dagger 1 (2012) moved part of the work into the build, and Dagger 2 (2015) all of it.
 
-### 4 · 🏗️ How it works internally
-
-- **Manual construction** — ordinary Kotlin. The compiler checks the call, there is no framework. Failure mode: a constructor change ripples through every intermediate layer that has to pass the new argument down.
-- **Dagger/Hilt** — an annotation processor builds a graph of *binding keys* at compile time, proves it complete and acyclic, then emits plain Java factories. There is no runtime resolution: `component.repo()` is a field read plus a constructor call.
-- **Service locator (including Koin's `get()`)** — definitions live in a runtime map keyed by type + qualifier. `get<Repo>()` hashes the key, runs the definition lambda, and recurses into nested `get()` calls. A missing key throws when the lambda runs.
-
-The consequence table is the whole reason to care:
-
-| Consequence | Manual | Dagger/Hilt | Service locator / Koin |
-|---|---|---|---|
-| Wiring error surfaces | Kotlin compile error | KSP error with a full dependency path | Exception at first resolution |
-| Test seam | Constructor | Constructor + module replacement | Module override, or a global you must reset |
-| Build cost | None | KSP round + Hilt aggregation | ≈none (classic DSL); a KSP round with Koin annotations |
-| Startup cost | Only what you construct | Provider field init, then lazy | `startKoin` builds the registry; `single` bodies run on first request |
-| Refactor safety | Compiler-enforced but noisy | Compiler-enforced and centralised | Silent until that screen opens |
-| Dependency visibility | Total | Total, via constructors | Zero wherever `by inject()` is used inside a class |
-
-### 5 · Example
+### 3 · Example
 
 ```kotlin
 // 🔴 Service locator hidden inside domain code.
-// Compiles. Fails at runtime, inside a coroutine, on one screen.
+// Compiles. Fails while running, on one screen.
 object ServiceRegistry {
     lateinit var api: ArticleApi           // set in Application.onCreate — probably
 }
@@ -122,18 +376,39 @@ class PublishArticle(
 
 The `🟢` version is DI whether or not a framework is present. That is the point: a framework only automates wiring you could have written by hand.
 
+### 4 · Why it was designed this way
+
+Android's constraint set is unusual: cold start is user-visible, the framework — not you — constructs Activities, Services and Workers, and objects have wildly different lifetimes (process, retained-across-rotation, per-Activity, per-request). Compile-time DI won on Android because a wiring error found by CI is free and one found by a user is a crash-rate regression. The cost — build time and generated code — is paid by machines, once per build.
+
+### 5 · 🏗️ How it works internally
+
+- **Manual construction** — ordinary Kotlin. The compiler checks the call, there is no framework. Failure mode: a constructor change ripples through every intermediate layer that has to pass the new argument down.
+- **Dagger/Hilt** — a program that runs during the build (an *annotation processor*) works out who needs whom, checks that nothing is missing and nothing goes in a circle, and writes plain Java. Nothing is looked up while the app runs: `component.repo()` is a field read and a constructor call.
+- **Service locator (including Koin's `get()`)** — definitions live in a runtime map keyed by type + qualifier. `get<Repo>()` hashes the key, runs the definition lambda, and recurses into nested `get()` calls. A missing key throws when the lambda runs.
+
+The consequence table is the whole reason to care:
+
+| Consequence | Manual | Dagger/Hilt | Service locator / Koin |
+|---|---|---|---|
+| Wiring error surfaces | Kotlin compile error | KSP error with a full dependency path | Exception at first resolution |
+| Test seam | Constructor | Constructor + module replacement | Module override, or a global you must reset |
+| Build cost | None | Code generation, plus Hilt's collecting step | Almost none; some with Koin's compiler plugin |
+| Startup cost | Only what you construct | Provider field init, then lazy | `startKoin` builds the registry; `single` bodies run on first request |
+| Refactor safety | Compiler-enforced but noisy | Compiler-enforced and centralised | Silent until that screen opens |
+| Can you see what a class needs? | Yes | Yes, in the constructor | Not where a class calls `get()` or `by inject()` itself |
+
 ### 6 · ⚠️ Caveats & gotchas
 
 - "We use Hilt" says nothing about whether you inject dependencies. `@Inject lateinit var` fields plus `EntryPointAccessors` sprinkled through domain classes is a service locator that happens to be generated by Dagger.
 - A locator moves errors from build time to run time *unevenly*: the common path runs on every launch, so the failure lands on the rare screen, in the rare locale, for the rare user.
-- Constructor injection is not free of hazards — a constructor that starts a coroutine or touches disk makes graph construction do I/O. Constructors should assign fields and nothing else.
+- Constructor injection is not free of hazards — a constructor that starts a coroutine or touches disk makes graph construction do I/O. Constructors should store what they are given and do nothing else.
 - Manual construction hides a second cost: every intermediate class that exists only to pass a dependency down is a class you must edit on every signature change, and a merge conflict for another team.
 
 ### 7 · 🧠 Misconceptions
 
 - **"DI requires a framework."** No — DI is the constructor parameter. Frameworks automate *transitive* wiring; nothing else about the pattern needs codegen.
-- **"Service locator is always an anti-pattern."** At the *edges* — `ContentProvider`, a `View` inflated by the system, a legacy module you cannot change — a locator is the only option. Hilt names it `@EntryPoint` precisely so it stays at the edge.
-- **"Compile-time DI proves the app is correct."** It proves the graph is complete and acyclic. It cannot prove you bound the *right* implementation, scoped it correctly, or that `RealPaymentsApi` points at production.
+- **"Service locator is always an anti-pattern."** At the *edges* — `ContentProvider`, a `View` inflated by the system, a legacy module you cannot change — a locator is the only option. Hilt has a checked version of one, called `@EntryPoint`, for just these cases.
+- **"Compile-time DI proves the app is correct."** It proves that every need can be met and that there is no circle. (The set of objects and their needs is called the *graph*.) It cannot prove you bound the *right* implementation, scoped it correctly, or that `RealPaymentsApi` points at production.
 - **"Injecting an interface means you applied dependency inversion."** Only if the consumer's module owns the interface. An interface declared in `:data` and consumed by `:domain` still points the dependency arrow the wrong way.
 
 ### 8 · ✅❌ Pros & cons
@@ -172,38 +447,16 @@ The `🟢` version is DI whether or not a framework is present. That is the poin
 ## Manual DI with an AppContainer
 
 ### 1 · In one line
-
-✅ A hand-written `AppContainer` owned by `Application`, plus constructor injection everywhere else, is a complete and correct DI implementation — it fails only when transitive plumbing and per-feature factories start dominating every diff.
+✅ One container class, created by your `Application`, plus constructor injection everywhere else, is complete dependency injection. It becomes a burden only when many things must be passed through many layers.
 
 ### 2 · The problem it solves
+You have the `AppContainer` from step 2 of the opening and want to use it in a real app. There is one obstacle. Android creates your Activities, so you cannot hand the container to their constructor.
 
-Before Hilt, the official Android guidance for small apps was exactly this: a container holding process-lifetime dependencies, with factories for shorter-lived ones. It solves the singleton problem — there is one owner and it is `Application` — without paying for annotation processing. For an app with a Retrofit service, a Room database, a few repositories and ten ViewModels, that is genuinely the whole job.
+The answer is a single lookup. The `Application` object exists before any Activity, and every Activity can reach it: `(application as NewsApp).container`. That is a service locator, used once, at the edge, where nothing else works. From there on, everything goes through constructors again.
 
-### 3 · Why it was designed this way
+With a network service, a database, a few repositories and ten ViewModels, this is the whole job.
 
-The hard constraint is that **Android constructs your Activities, Fragments, Services and Workers**, so you cannot pass anything in. Manual DI works around it by giving those classes exactly one lookup — `(application as NewsApp).container` — and constructing everything else normally. That single lookup is a deliberate, visible service-locator call at the composition root, which is the one place a locator belongs.
-
-### 4 · 🏗️ How it works internally
-
-There is nothing internal; it is Kotlin. The mechanisms are:
-
-- `by lazy {}` on container properties, so process-scoped objects are created on first use rather than in `Application.onCreate()`. The default `LazyThreadSafetyMode.SYNCHRONIZED` performs double-checked locking equivalent to Dagger's `DoubleCheck`.
-- `ViewModelProvider.Factory` (or `viewModelFactory { initializer { … } }`) to bridge into the ViewModel API, which owns creation.
-- Feature sub-containers (`CheckoutContainer`) created and released by the owning Activity — manual scoping, and therefore manual leak risk.
-
-```mermaid
-flowchart TD
-  App["Application: process lifetime"] --> Container["AppContainer"]
-  Container --> Db["RoomDatabase (by lazy)"]
-  Container --> Api["Retrofit service (by lazy)"]
-  Container --> Repo["ArticleRepository (by lazy)"]
-  Activity["Activity: created by the framework"] --> Container
-  Activity --> Factory["ViewModel factory"]
-  Factory --> VM["ArticleViewModel"]
-  Repo --> VM
-```
-
-### 5 · Example
+### 3 · Example
 
 ```kotlin
 class AppContainer(private val app: Application) {
@@ -242,32 +495,56 @@ class ArticleListActivity : ComponentActivity() {
 }
 ```
 
-Now watch it break. Add "every network call needs the current session token", four layers deep:
+Now watch it grow. The server wants a session token with every call. `SessionStore` is needed at the bottom, and the container is at the top:
 
 ```kotlin
-// 🔴 What growth actually looks like: SessionStore is threaded through
-// classes that do not use it, only to reach the ones that do.
-class AppContainer(app: Application) {
-    private val sessionStore = SessionStore(app)
-
-    val syncScheduler = SyncScheduler(
-        repository = OfflineFirstArticleRepository(
-            dao = database.articleDao(),
-            api = ArticleApi(retrofit, sessionStore),   // +1
-            sessionStore = sessionStore,                // +2 — evict cache on logout
-            io = Dispatchers.IO,
-        ),
-        sessionStore = sessionStore,                    // +3 — cancel work on logout
-    )
+// 🔴 Three classes now take a SessionStore. Only the last one uses it.
+class SyncScheduler(context: Context, session: SessionStore) {
+    private val repository = ArticleRepositoryFactory(context, session).create()   // passes it on
 }
+class ArticleRepositoryFactory(private val context: Context, private val session: SessionStore) {
+    fun create() = OfflineFirstArticleRepository(ArticleDatabase.open(context), articleApi(session))   // passes it on
+}
+fun articleApi(session: SessionStore): ArticleApi =
+    Retrofit.Builder()
+        .baseUrl("https://api.example.internal/")
+        .client(OkHttpClient.Builder().addInterceptor(TokenInterceptor(session)).build())   // uses it
+        .build()
+        .create(ArticleApi::class.java)
 ```
 
-Every new cross-cutting dependency — session, feature flags, analytics, a `Clock` — costs one edit per intermediate node. Across eight feature modules that is dozens of mechanical edits per change.
+This is called *plumbing*: parameters that a class receives only to hand them on. Part of the cure costs nothing. Let `SyncScheduler` take a finished `ArticleRepository`, and let the container build everything, side by side and not one inside the other. Then a new need is one edit in the container.
+
+What remains is the container itself. Feature flags, analytics and a clock each add lines to it, and with eight feature modules every team is editing that one file.
+
+### 4 · Why it was designed this way
+
+Android itself creates your Activities, Fragments, Services and Workers. Giving these classes one lookup, and building everything else in the normal way, keeps the exception small and easy to see. The place where all the concrete classes are put together is called the **composition root**; here it is the container.
+
+### 5 · 🏗️ How it works internally
+
+There is nothing internal; it is Kotlin. The mechanisms are:
+
+- `by lazy {}` on container properties, so process-scoped objects are created on first use rather than in `Application.onCreate()`. By default it is safe when two threads ask at once, just as Dagger's `DoubleCheck` is.
+- `viewModelFactory { initializer { … } }`. Android creates ViewModels too, so that they survive a rotation. A *factory* is where you tell it how.
+- Feature sub-containers (`CheckoutContainer`) created and released by the owning Activity — manual scoping, and therefore manual leak risk.
+
+```mermaid
+flowchart TD
+  App["Application: process lifetime"] --> Container["AppContainer"]
+  Container --> Db["RoomDatabase (by lazy)"]
+  Container --> Api["Retrofit service (by lazy)"]
+  Container --> Repo["ArticleRepository (by lazy)"]
+  Activity["Activity: created by the framework"] --> Container
+  Activity --> Factory["ViewModel factory"]
+  Factory --> VM["ArticleViewModel"]
+  Repo --> VM
+```
 
 ### 6 · ⚠️ Caveats & gotchas
 
 - Storing an `Activity`, `Fragment`, `View` or their `Context` in `AppContainer` leaks it for the life of the process. The container must only ever see `Application`.
-- `by lazy` is per-property, not per-process. If a second container appears — a test, or a second process declared with `android:process` — you get two instances and two Room connections, with no annotation to blame.
+- `by lazy` is per-property, not per-process. If a second container appears — a test, or a second process declared with `android:process`, you get two instances. With two Room objects for one file, a change made through one does not refresh the queries of the other.
 - `(application as NewsApp).container` throws `ClassCastException` under a test `Application`. Expose the container through an interface the test application also implements.
 - Manual feature scopes have no framework watching them. Nothing errors if a `CheckoutContainer` is accidentally parked in the `AppContainer` and outlives checkout.
 
@@ -309,41 +586,1646 @@ Every new cross-cutting dependency — session, feature flags, analytics, a `Clo
 
 ### 11 · 📚 References
 
-- Dependency injection on Android, including manual DI — <https://developer.android.com/training/dependency-injection/hilt-android>
+- Manual dependency injection — <https://developer.android.com/training/dependency-injection/manual>
 - Creational patterns in the sibling guide — <https://github.com/sachin2dehury/android-design-patterns/blob/main/03-creational-patterns.md>
+
+---
+
+## Bindings
+
+### 1 · In one line
+✅ A binding is one instruction of the form "to get X, do this". There are four kinds, and which one you need depends on whether you own the class, whether it is an interface, and whether the object already exists.
+
+### 2 · The problem it solves
+Dagger can call a constructor marked `@Inject`. Three things in the opening did not fit that:
+
+- `ArticlesApi` is an interface. It has no constructor.
+- `HttpClient` came from a library. You cannot write `@Inject` into someone else's class, and real ones such as `OkHttpClient` or a Room database are made with builders.
+- Some objects exist before Dagger starts, such as the `Application` that Android made, or a setting from the build.
+
+Each has its own instruction:
+
+| You have | You write |
+|---|---|
+| A class of your own | `@Inject constructor` |
+| An interface and the class to use for it | `@Binds` |
+| A class you cannot change, or one that needs code to build | `@Provides` |
+| An object that already exists | `@BindsInstance` |
+
+When Dagger looks for an instruction it goes by the type, plus a label if there is one (the *qualifier*, explained [later](#provider-lazy-and-qualifiers)). The two together are the **key**. For one key there must be exactly one instruction.
+
+### 3 · Example
+
+In plain Dagger you list the modules in a `@Component`. In Hilt you write `@InstallIn(…)` on the module instead. The modules below work with Hilt once you add that line. Both can supply the `Application`: Hilt does it by itself, plain Dagger through the component at the end.
+
+```kotlin
+// 🔴 Three avoidable mistakes in four lines.
+@Module
+class NetworkModule {                                     // 1. a class: the component must keep an instance
+    @Provides fun repository(impl: OfflineFirstRepo): ArticleRepository = impl  // 2. only returns its argument
+    @Provides fun baseUrl(): String = "https://api.example.internal/"           // 3. the key is "String": who else wants one?
+}
+```
+
+```kotlin
+// 🟢 Each binding kind used for its purpose.
+
+// Interfaces: an abstract module, so @Binds is legal and free.
+@Module
+interface RepositoryBindings {
+    @Binds fun articleRepository(impl: OfflineFirstArticleRepository): ArticleRepository
+    @Binds fun syncScheduler(impl: WorkManagerSyncScheduler): SyncScheduler
+}
+
+// Third-party builders: an object module, so @Provides methods are static and
+// no module instance is allocated in the component.
+@Module
+object NetworkModule {
+
+    @Provides @Singleton
+    fun okHttp(app: Application): OkHttpClient =
+        OkHttpClient.Builder()
+            .cache(Cache(File(app.cacheDir, "http"), 20L * 1024 * 1024))
+            .build()
+
+    @Provides @Singleton
+    fun retrofit(client: OkHttpClient, @BaseUrl baseUrl: HttpUrl): Retrofit =
+        Retrofit.Builder().baseUrl(baseUrl).client(client).build()
+
+    // A qualified value type — HttpUrl, not String, so the key cannot collide.
+    @Provides @BaseUrl
+    fun baseUrl(): HttpUrl = BuildConfig.API_BASE_URL.toHttpUrl()
+
+    @Provides
+    fun articleApi(retrofit: Retrofit): ArticleApi = retrofit.create(ArticleApi::class.java)
+}
+
+@Qualifier @Retention(AnnotationRetention.BINARY) annotation class BaseUrl
+```
+
+```kotlin
+// Values that exist before the graph: @Component.Factory + @BindsInstance.
+@Singleton
+@Component(modules = [RepositoryBindings::class, NetworkModule::class])
+interface AppComponent {
+    fun syncScheduler(): SyncScheduler
+
+    @Component.Factory
+    interface Factory {
+        fun create(
+            @BindsInstance application: Application,
+            @BindsInstance @IsDebug isDebug: Boolean,
+        ): AppComponent
+    }
+}
+
+// In Application.onCreate():
+val component = DaggerAppComponent.factory().create(this, BuildConfig.DEBUG)
+```
+
+`@Component.Factory` replaced `@Component.Builder` for this case precisely because a single method with all parameters lets the *compiler* catch a forgotten `@BindsInstance`, whereas a builder could be called with one setter missed and fail at runtime.
+
+### 4 · Why it was designed this way
+
+You could do without `@Binds` by writing `@Provides fun repo(impl: RealRepo): Repo = impl`. That works. But it is a function that must be generated for, called and checked, only to return what it was given. With `@Binds` there is no body, so Dagger can see during the build that `Repo` simply *means* `RealRepo`, and use that class directly.
+
+### 5 · 🏗️ How it works internally
+
+| Declaration | What the processor does | Generated artefacts |
+|---|---|---|
+| `@Inject constructor` | Creates a binding for the class key | `Foo_Factory` |
+| `@Binds` (abstract) | Records `Interface → Impl` as an alias; resolution follows it | **none** — the alias is erased |
+| `@Provides` (concrete) | Creates a binding backed by a call to the module method | `Module_MethodFactory`, plus a module instance unless the method is static |
+| `@BindsInstance` on a component-factory parameter | Binds a value supplied at component creation | an `InstanceFactory.create(value)` field |
+| `@Component` | Emits the graph | `DaggerFooComponent` |
+| `@Subcomponent` | Emits a child graph that can see the parent's bindings | `FooSubcomponentImpl`, nested in the parent |
+
+Here is the difference in real output, for `ArticlesApi` in the opening example:
+
+```java
+// @Provides fun api(impl: ServerApi): ArticlesApi = impl
+// → an extra class, DataModule_ApiFactory, and an extra call with a null check:
+ArticlesApi articlesApi() {
+  return DataModule_ApiFactory.api(serverApi());
+}
+
+// @Binds fun api(impl: ServerApi): ArticlesApi
+// → nothing. The component writes serverApi() wherever an ArticlesApi is needed.
+```
+
+It is one class and one call per interface. That hardly matters while the app runs; it is less code to generate and compile, and `@Binds` says what you mean.
+
+Since Dagger 2.60 a `@Binds` function may also have *no* parameter. It then declares an `@Inject` class as bound in this module. This is new, so expect to meet the one-parameter form nearly everywhere.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **`@Binds` methods must be abstract, have at most one parameter, and that parameter must be a kind of the return type.** A `@Binds` with a body, or in an `object`, is a build error, explained in [Reading Dagger errors](#reading-dagger-errors).
+- **Do not mix abstract `@Binds` with non-static `@Provides` in one module.** Simple rule: `interface` module for `@Binds`, `object` module for `@Provides`, or put `@Provides` in a `companion object`.
+- **Unqualified `String`, `Boolean` and `Long` bindings are graph-wide collisions waiting to happen.** Bind `HttpUrl`, `Duration` or a value class instead; two features binding an unqualified `String` is a duplicate-binding build failure at best and the wrong value at worst.
+- **A `@Provides` function must not return null** unless its return type is nullable. Dagger checks the result and throws otherwise. This matters mostly for functions that return something from Java.
+- **`@BindsInstance` binds the instance under the declared *type*, not its supertypes.** Binding `Application` does not make `Context` available; Hilt offers `@ApplicationContext` for that.
+- **Subcomponents see the parent's bindings, never the reverse.** That asymmetry is the whole point of a hierarchy — and the reason a `@Singleton` binding cannot depend on an `@ActivityScoped` one.
+
+### 7 · 🧠 Misconceptions
+
+- **"`@Binds` is shorthand for `@Provides`."** Different mechanisms: `@Provides` produces a provider that *runs code*; `@Binds` produces an alias the processor *resolves away*. The generated component differs.
+- **"Modules hold state."** A module is a declaration site. A `class` module with fields forces the component to keep the module instance and almost always means the value should have been `@BindsInstance` or a qualified binding.
+- **"Adding a module adds all its bindings to the app."** It makes them *available*. Unreached bindings are never instantiated, and R8 strips factories nothing references.
+- **"`@Provides` is bad practice."** It is mandatory for anything you did not write. The real rule is narrower: never use `@Provides` where `@Binds` would do.
+
+### 8 · ✅❌ Pros & cons
+
+| Binding kind | ✅ | ❌ |
+|---|---|---|
+| `@Inject` constructor | Zero declaration; refactor-safe; the constructor is the documentation | Only for classes you own and compile with the processor |
+| `@Binds` | No generated code; says what it means | Only in an interface or abstract class; no logic |
+| `@Provides` | Arbitrary construction logic; the only option for third-party types | A factory class per method; a module instance unless static |
+| `@BindsInstance` | Compile-checked injection of pre-graph values | Only at component creation; over-use turns the factory into a parameter bag |
+| `@Subcomponent` | Child scope sees the entire parent graph | Manual lifecycle management — the problem Hilt exists to solve |
+
+### 9 · 🎯 When to use / avoid
+
+| You need to bind | Use | Not |
+|---|---|---|
+| A class you wrote | `@Inject constructor` | `@Provides` returning `Foo(…)` |
+| An interface to your implementation | `@Binds` in an `interface` module | Pass-through `@Provides` |
+| `Retrofit`, `OkHttpClient`, `RoomDatabase` | `@Provides` in an `object` module | `@Inject` — you cannot annotate their constructors |
+| `Application`, a build flag, a launch argument | `@BindsInstance` on `@Component.Factory` | A `lateinit var` inside a module |
+| One of N implementations chosen at build time | Flavour-specific module + `@Binds` | A runtime `if` inside `@Provides` |
+| One of N chosen at runtime | `@Provides` reading a flag, or a multibound `Map` | Two `@Binds` for one key — that is a duplicate binding |
+
+### 10 · 🔍 How to observe it
+
+- Prove the `@Binds` claim in your own build: convert one pass-through `@Provides` to `@Binds`, rebuild, and diff `app/build/generated/ksp/` — a `*_Factory` class disappears.
+- `rg -n "@Provides fun \w+\(impl: \w+\)" --type kotlin` finds pass-through providers that should be `@Binds`.
+- `rg -n "@Provides" --type kotlin -B2 | rg -v "object|companion|@JvmStatic"` surfaces non-static providers that force module instances.
+- APK Analyzer on a release build: search the dex for `_Factory` to see what survived R8.
+
+### 11 · 📚 References
+
+- Dagger users guide — modules, components, `@Binds`, `@BindsInstance` — <https://dagger.dev/dev-guide/>
+- Hilt modules on Android — <https://developer.android.com/training/dependency-injection/hilt-android>
+
+---
+
+## Scopes
+
+### 1 · In one line
+✅ A scope answers one question: when two classes ask for the same thing, do they get the same object? `@Singleton`, `@ActivityScoped` and the others say yes, for as long as one particular component lives.
+
+### 2 · The problem it solves
+Take the opening example and delete `@Singleton` from `SavedArticles`. It still builds. Run it and it prints `[]` again: the feed and the Saved screen each got their own list. Dagger did what it does by default, which is to create a new object for every request.
+
+So a missing scope is not an error. It is a silent bug, and it appears whenever an object holds something that others must see: a cache, the signed-in session, an open connection.
+
+The opposite mistake is just as quiet. If you mark everything `@Singleton`, nothing is ever released, and the contents of the shopping basket are still there after the user has left the checkout.
+
+### 3 · Example
+
+```kotlin
+// 🔴 Two mistakes. Written by hand, both would compile and leak.
+// Hilt refuses both: the app-wide component has no Activity to offer (MissingBinding),
+// and it may not hold an @ActivityScoped object (IncompatiblyScopedBindings).
+
+@Singleton
+class CheckoutTracker @Inject constructor(
+    private val activity: Activity,   // app-scoped object holding an Activity
+) { /* leaks the Activity for the life of the process */ }
+
+@Singleton
+class SessionCache @Inject constructor(
+    private val draft: CheckoutDraft, // suppose CheckoutDraft is @ActivityScoped
+)
+```
+
+```kotlin
+// 🟢 Scope only what must be shared, at the shortest lifetime that works.
+
+// Shared state that two screens must agree on -> scoped. If checkout is an Activity of
+// its own, the retained-Activity lifetime fits: it survives rotation and goes when the Activity is finished.
+@ActivityRetainedScoped
+class CheckoutDraft @Inject constructor() {
+    private val _lines = MutableStateFlow<List<CartLine>>(emptyList())
+    val lines: StateFlow<List<CartLine>> = _lines.asStateFlow()
+    fun add(line: CartLine) { _lines.update { it + line } }
+}
+
+// Stateless mapper -> unscoped. Constructing it is cheaper than caching it.
+class CartLineFormatter @Inject constructor(private val locale: Locale)
+
+// A custom scope for a flow that spans several screens but not the app.
+@Scope @Retention(AnnotationRetention.RUNTIME) annotation class OnboardingScope
+```
+
+Whether two requests give the same object can be tested, so there is no need to argue about it. With the component from the opening, plus one more function `fun savedArticles(): SavedArticles`:
+
+```kotlin
+@Test fun `saved articles are shared within one component`() {
+    val component = DaggerAppComponent.create()
+    assertSame(component.savedArticles(), component.savedArticles())
+
+    val other = DaggerAppComponent.create()
+    assertNotSame(component.savedArticles(), other.savedArticles())   // two components, two "singletons"
+}
+```
+
+**In an app with a single Activity, think again.** There, `@ActivityRetainedScoped` lasts nearly as long as the app: leaving the checkout does not end it, and the old basket is still there on the next visit. Then keep the draft in a ViewModel that belongs to the checkout *flow*, so that it goes when the user leaves the flow ([chapter 07](07-lifecycle-viewmodel-navigation.md)), or in the database.
+
+### 4 · Why it was designed this way
+
+Dagger creates a new object by default because most objects are small, hold nothing and are cheap to make again. Keeping one costs memory, so you have to ask for it. And once you have asked, Dagger can check something you would easily miss: that an object with a long life never holds one with a shorter life. That mistake is how an Activity stays in memory after it has been closed, which is called a **leak**.
+
+### 5 · 🏗️ How it works internally
+
+1. A `@Scope`-annotated annotation is metadata; it has no behaviour of its own.
+2. During validation, Dagger requires that a scoped binding is installed in a component carrying the same scope annotation. `@ActivityScoped` in a `SingletonComponent` module is a build error.
+3. For each scoped binding, the generated component wraps the code that creates it: `DoubleCheck.provider(Foo_Factory.create(…))`. That wrapper is a **field of the component instance**, so the cache dies with the component.
+4. Validation walks dependencies: a binding scoped to a component may only depend on bindings visible in that component or its ancestors. Since ancestors outlive descendants, this rule is exactly "never hold a reference to something shorter-lived than you".
+
+```mermaid
+flowchart LR
+  C1["Component instance A"] --> D1["DoubleCheck field"] --> I1["Repository instance A"]
+  C2["Component instance B"] --> D2["DoubleCheck field"] --> I2["Repository instance B"]
+```
+
+Two component instances ⇒ two "singletons". That is not a bug; it is the definition. It is also why Hilt can give every test a fresh `@Singleton`: it creates a new component for each.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **Scoping is retention.** An `@Singleton` object is never collected while the process lives. Scoping a 30 MB bitmap cache is a decision, not a detail.
+- **A scoped binding whose constructor is expensive still costs nothing until first request** — Dagger constructs scoped instances lazily. The startup problem is caused by *requesting* it during `onCreate()`, not by scoping it.
+- **`@Singleton` in `@InstallIn(ActivityComponent::class)` is a build error**; the scope annotation must match the component. Copy-pasting a module between components and forgetting to change the scope is the most common version of this.
+- **Custom scopes need a component to live in.** Under Hilt you cannot invent `@OnboardingScope` and use it without defining a custom component (`@DefineComponent`) — otherwise there is no component instance to own the cache.
+- **`@AssistedInject` types cannot be scoped**, by design: they take caller-supplied arguments, so "one instance" is meaningless.
+- **Scoping does not create thread safety.** Two threads calling `get()` race only on *construction*; concurrent use of the shared object is your problem.
+
+### 7 · 🧠 Misconceptions
+
+- **"`@Singleton` means one per process."** It means one per `SingletonComponent` *instance*. In production there is normally one — but tests, multi-process apps (`android:process`) and any code that builds a second component get more than one.
+- **"`@FragmentScoped` means all fragments share it."** Every Fragment instance gets its own `FragmentComponent`, so every Fragment gets its own instance. The Dagger docs call this out explicitly as a common misconception.
+- **"Scoping makes it faster."** After the first construction, scoping saves one constructor call and costs one volatile read. If the object is a data holder, the win is zero and the retained memory is real. Scope for *identity*, not speed — unless you measured.
+- **"Unscoped means a new instance per class."** It means a new instance per **request**. A class that injects `Provider<Foo>` and calls `get()` five times gets five unscoped instances.
+
+### 8 · ✅❌ Pros & cons
+
+| Axis | Scoped binding | Unscoped binding |
+|---|---|---|
+| Memory | ❌ Retained for the component's whole lifetime | ✅ Collected when the consumer is |
+| Allocation | ✅ One construction | 🟠 One per request (usually trivial) |
+| Access cost | 🟠 Volatile read + branch | ✅ Direct factory call |
+| Shared state | ✅ The only way to guarantee identity | ❌ Impossible |
+| Leak risk | ❌ High if the lifetime is wrong | ✅ Structurally low |
+| Compile-time safety | ✅ Scope mismatches are build errors | ✅ Nothing to get wrong |
+
+### 9 · 🎯 When to use / avoid
+
+| Object | Scope it? | Use instead |
+|---|---|---|
+| `RoomDatabase`, `OkHttpClient` | ✅ `@Singleton` — connection pools and caches are the shared resource | — |
+| Repository holding an in-memory cache | ✅ `@Singleton` | Unscoped, if it is a stateless facade over Room |
+| Stateless mapper / formatter / use case | ❌ Leave unscoped | — |
+| Draft shared by the screens of one Activity | ✅ `@ActivityRetainedScoped`; in a single-Activity app, a ViewModel for the flow | A `@Singleton` cleared manually — that is a leak with extra steps |
+| State that must die with the ViewModel | ✅ `@ViewModelScoped` | `@Singleton` plus `onCleared()` bookkeeping |
+| Anything holding `Activity`/`Fragment`/`View` | ❌ Never above `ActivityComponent` | Pass it as a parameter, or use `@ActivityContext` |
+| An object you want "for performance" | 🟠 Measure first | Unscoped until a benchmark says otherwise |
+
+### 10 · 🔍 How to observe it
+
+- `assertSame` / `assertNotSame` on two graph requests, as above — identity is a testable property, not a belief.
+- LeakCanary reports the retention path. If it passes through `DaggerSingletonComponent` fields, a scope is too wide.
+- Android Studio Memory Profiler → heap dump → filter for your class → *References*: a scoped instance is referenced by a `DoubleCheck` field of the component.
+- Read `initialize()` in the generated component: every `DoubleCheck.provider(…)` is a scoped binding, and the list is short enough to review.
+
+### 11 · 📚 References
+
+- Hilt components, scopes and lifetimes (including the `@FragmentScoped` warning) — <https://dagger.dev/hilt/components>
+- Dagger users guide — scopes — <https://dagger.dev/dev-guide/>
+
+---
+
+## Hilt's component hierarchy
+
+### 1 · In one line
+✅ Hilt has a ready-made container for each lifetime Android has: the app, an Activity, a ViewModel, a Fragment, a View, a Service. You say which one an instruction belongs to with `@InstallIn`.
+
+### 2 · The problem it solves
+A basket should survive a rotation and be empty the next time the user shops. `@Singleton` is too long. "New each time" is too short. You need a container that lives exactly as long as that visit.
+
+With plain Dagger you would write a component for the app, one for each Activity and one for each Fragment, and create and drop them at the right lifecycle calls. Everybody wrote the same code, and many got the part about rotation wrong.
+
+Hilt supplies the set. The question that remains is the interesting one: *how long should this object live?*
+
+### 3 · Example
+
+```kotlin
+// 🔴 Three times the wrong lifetime. None of this builds.
+@Module
+@InstallIn(SingletonComponent::class)
+object BadModule {
+    @Provides @ActivityScoped                        // wrong scope for this component: build error
+    fun formatter(@ActivityContext ctx: Context) = Formatter(ctx)  // and it would leak
+}
+
+@Singleton
+class NavigationTracker @Inject constructor(
+    private val activity: Activity,                  // app-scoped object holding an Activity
+)
+```
+
+```kotlin
+// 🟢 Each object at the lifetime its state actually has.
+
+// Process-wide: no Android lifecycle references at all.
+@Module
+@InstallIn(SingletonComponent::class)
+object DataModule {
+    @Provides @Singleton
+    fun database(@ApplicationContext context: Context): AppDatabase =
+        Room.databaseBuilder(context, AppDatabase::class.java, "articles.db").build()
+}
+
+// Shared by every ViewModel of one Activity task, surviving rotation:
+// the checkout basket the user is filling in.
+@ActivityRetainedScoped
+class CheckoutSession @Inject constructor()
+
+// Per-ViewModel state: dies when the ViewModel is cleared.
+@ViewModelScoped
+class FeedPagingCache @Inject constructor()
+
+// Per-Activity, and legitimately holds an Activity Context.
+@Module
+@InstallIn(ActivityComponent::class)
+object ActivityModule {
+    @Provides @ActivityScoped
+    fun snackbarHost(@ActivityContext context: Context): SnackbarHost = SnackbarHost(context)
+}
+```
+
+### 4 · Why it was designed this way
+
+The components form a tree that follows Android's own lifetimes. `ActivityRetainedComponent` exists because `ViewModel`s survive configuration changes while `Activity` instances do not — it belongs to the Activity as the *user* sees it, however often the object behind it is replaced. `ViewModelComponent` is a child of the retained component rather than of `ActivityComponent` for exactly that reason: a ViewModel must not be able to reach an `Activity`.
+
+### 5 · 🏗️ How it works internally
+
+```mermaid
+flowchart TD
+  S["SingletonComponent · @Singleton<br/>Application.onCreate → process death"]
+  AR["ActivityRetainedComponent · @ActivityRetainedScoped<br/>survives configuration change"]
+  SV["ServiceComponent · @ServiceScoped<br/>Service.onCreate → onDestroy"]
+  VM["ViewModelComponent · @ViewModelScoped<br/>ViewModel created → cleared"]
+  A["ActivityComponent · @ActivityScoped<br/>Activity.onCreate → onDestroy"]
+  F["FragmentComponent · @FragmentScoped<br/>Fragment.onAttach → onDestroy"]
+  V["ViewComponent · @ViewScoped"]
+  VWF["ViewWithFragmentComponent · @ViewScoped<br/>needs @WithFragmentBindings"]
+  S --> AR
+  S --> SV
+  AR --> VM
+  AR --> A
+  A --> F
+  A --> V
+  F --> VWF
+```
+
+| Component | Scope | Created at | Destroyed at | Default bindings it adds |
+|---|---|---|---|---|
+| `SingletonComponent` | `@Singleton` | `Application#onCreate()` | process destroyed | `Application`, `@ApplicationContext Context` |
+| `ActivityRetainedComponent` | `@ActivityRetainedScoped` | `Activity#onCreate()` | `Activity#onDestroy()` — but **survives configuration changes** | `Application` |
+| `ViewModelComponent` | `@ViewModelScoped` | `ViewModel` created | `ViewModel` destroyed | `SavedStateHandle` |
+| `ActivityComponent` | `@ActivityScoped` | `Activity#onCreate()` | `Activity#onDestroy()` | `Activity`, `@ActivityContext Context` |
+| `FragmentComponent` | `@FragmentScoped` | `Fragment#onAttach()` | `Fragment#onDestroy()` | `Fragment` |
+| `ViewComponent` | `@ViewScoped` | `View#super()` | `View` destroyed | `View` |
+| `ViewWithFragmentComponent` | `@ViewScoped` | `View#super()` | `View` destroyed | `View`, `Fragment` |
+| `ServiceComponent` | `@ServiceScoped` | `Service#onCreate()` | `Service#onDestroy()` | `Service` |
+
+The visibility rule follows from the tree: a binding in a child may depend on anything in an ancestor; nothing may depend on a descendant. So a `@Singleton` repository cannot take an `Activity`, and a `@ViewModelScoped` object cannot take a `Fragment` — the compiler enforces it.
+
+> `ActivityRetainedComponent` is created at `Activity#onCreate()` and destroyed at `Activity#onDestroy()` as Dagger's table states, with the crucial qualifier that it is *retained across configuration changes* — it is backed by the same retained-instance mechanism as `ViewModel`, so a rotation does not recreate it.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **`@ActivityRetainedScoped` is the one people forget.** State that must survive rotation and end with the *Activity* belongs there; `@Singleton` in its place gives you "the old basket is still there".
+- **A new `Activity` instance means a new `ActivityComponent`** — but the *same* `ActivityRetainedComponent` across a configuration change. Objects in the two components have visibly different behaviour after a rotation.
+- **Every Fragment instance gets its own `FragmentComponent`.** `@FragmentScoped` does not mean "shared by all fragments".
+- **`ViewWithFragmentComponent` requires `@WithFragmentBindings` on the `@AndroidEntryPoint` View**; without it, a custom View inside a Fragment gets `ViewComponent` and cannot see `Fragment` bindings.
+- **`ServiceComponent` is a direct child of `SingletonComponent`.** A Service cannot see Activity or ViewModel bindings — relevant for foreground services that "just need the same object the screen uses". That object belongs in `SingletonComponent`.
+- **Custom components are possible (`@DefineComponent`) but rarely worth it.** They cannot be inserted arbitrarily into the tree and they lose the automatic lifecycle management that is Hilt's entire value.
+
+### 7 · 🧠 Misconceptions
+
+- **"`ViewModelComponent` is a child of `ActivityComponent`."** It is a child of `ActivityRetainedComponent`. If it were a child of `ActivityComponent`, a ViewModel could depend on an `Activity` — the exact leak ViewModels exist to prevent.
+- **"`ActivityRetainedComponent` and `ViewModelComponent` are the same thing."** The retained component is shared by *all* ViewModels of that Activity; each ViewModel gets its own `ViewModelComponent`. Sharing state between two ViewModels of one screen is `@ActivityRetainedScoped`, not `@ViewModelScoped`.
+- **"`@Singleton` means it exists for the app."** It exists for the `SingletonComponent` instance. In Hilt tests a new one is created for every test function.
+- **"Hilt hides Dagger."** It generates Dagger components. Every Dagger concept — keys, scopes, multibindings, subcomponents — applies unchanged; you just do not write the component classes.
+
+### 8 · ✅❌ Pros & cons
+
+| Axis | Hilt's fixed hierarchy |
+|---|---|
+| Correctness | ✅ Retained scope, ViewModel isolation and context qualifiers are right by construction |
+| Consistency | ✅ Every Hilt codebase has the same shape; onboarding cost drops sharply |
+| Flexibility | ❌ You cannot restructure the tree; custom components attach only at defined points |
+| Non-Android graphs | ❌ Pure-JVM or KMP modules get nothing from it |
+| Build time | ❌ Aggregation across modules; see [Multi-module Hilt at scale](#multi-module-hilt-at-scale) |
+| Memory discipline | 🟠 Makes the right thing easy, but `@Singleton` is still one keystroke away |
+
+### 9 · 🎯 When to use / avoid
+
+| State you are placing | Component | Not |
+|---|---|---|
+| Database, HTTP client, settings store | `SingletonComponent` | Activity-scoped, recreated per screen |
+| State of a flow that has its own Activity | `ActivityRetainedComponent`; in a single-Activity app use a ViewModel scoped to the flow | `SingletonComponent` cleared by hand |
+| One ViewModel's paging/scroll cache | `ViewModelComponent` | `ActivityRetainedComponent` |
+| Snackbar host, dialog manager, `Activity`-context objects | `ActivityComponent` | Anything above it |
+| Fragment-specific presenter | `FragmentComponent` | `ActivityComponent`, which outlives the Fragment |
+| Foreground-service state | `ServiceComponent` | `ActivityComponent` — not an ancestor |
+| A lifetime Android does not have | 🟠 `@DefineComponent`, reluctantly | Inventing a scope with no component |
+
+### 10 · 🔍 How to observe it
+
+- Read the generated tree: `app/build/generated/hilt/component_sources/debug/…/App_HiltComponents.java` (named after your `Application` class) has one nested class per component.
+- Log identity across a rotation: inject the same `@ActivityRetainedScoped` object in two ViewModels and print `System.identityHashCode(it)` — identical before and after rotation, different after finishing the Activity.
+- LeakCanary after rotation: a retained `Activity` almost always means a binding scoped above `ActivityComponent` captured it.
+- `adb shell dumpsys meminfo <package>` before and after repeatedly entering/leaving a flow shows whether component-scoped objects are actually being released.
+
+### 11 · 📚 References
+
+- Hilt component hierarchy, lifetimes and default bindings — <https://dagger.dev/hilt/components>
+- Dependency injection with Hilt (Android guide) — <https://developer.android.com/training/dependency-injection/hilt-android>
+
+---
+
+## Provider, Lazy, and qualifiers
+
+### 1 · In one line
+✅ Three small additions to a constructor parameter: a label when the type is not enough (`@IoDispatcher`), `Provider<T>` for "give me one whenever I ask", and `Lazy<T>` for "make it the first time I need it, then keep it".
+
+### 2 · The problem it solves
+**Two things of one type.** A repository needs the coroutine dispatcher for disk and network work, and a report needs the one for calculations. Both have the type `CoroutineDispatcher`. Dagger goes by type, so it cannot tell them apart. You need a label, which is called a **qualifier**.
+
+**Something expensive you may not need.** An export screen has a PDF engine that takes 40 ms to build. Most visitors never press Export, yet the engine is built with the screen, because injected objects are created together with the class that asks for them.
+
+**A new one each time.** Every export should write its own trace, so one `RequestTracer` given to the constructor is not enough.
+
+### 3 · Example
+
+```kotlin
+// 🔴 Everything eager and everything ambiguous.
+class ReportExporter @Inject constructor(
+    private val pdfEngine: PdfEngine,            // 40 ms to construct, used on one button press
+    private val dispatcher: CoroutineDispatcher, // which one? For disk work, or for calculations?
+) {
+    suspend fun export(report: Report) = withContext(dispatcher) { pdfEngine.render(report) }
+}
+```
+
+```kotlin
+// 🟢 Deferred where it matters, unambiguous where it counts.
+@Qualifier @Retention(AnnotationRetention.BINARY) annotation class IoDispatcher
+@Qualifier @Retention(AnnotationRetention.BINARY) annotation class DefaultDispatcher
+@Qualifier @Retention(AnnotationRetention.BINARY) annotation class ApplicationScope
+
+@Module
+@InstallIn(SingletonComponent::class)
+object DispatchersModule {
+    @Provides @IoDispatcher fun io(): CoroutineDispatcher = Dispatchers.IO
+    @Provides @DefaultDispatcher fun default(): CoroutineDispatcher = Dispatchers.Default
+
+    @Provides @Singleton @ApplicationScope
+    fun appScope(@DefaultDispatcher dispatcher: CoroutineDispatcher): CoroutineScope =
+        CoroutineScope(SupervisorJob() + dispatcher)
+}
+
+class ReportExporter @Inject constructor(
+    private val pdfEngine: dagger.Lazy<PdfEngine>,   // not built until the first export
+    @IoDispatcher private val io: CoroutineDispatcher,
+    private val tracer: Provider<RequestTracer>,     // a fresh tracer per export
+) {
+    suspend fun export(report: Report): File = withContext(io) {
+        val trace = tracer.get()                     // unscoped binding => new instance
+        trace.begin("export")
+        try { pdfEngine.get().render(report) }       // constructed once, on first export
+        finally { trace.end() }
+    }
+}
+```
+
+```kotlin
+// Breaking a circle. When the server says 401 ("token expired"), this OkHttp interceptor
+// needs the API to get a new token, and the API needs a client with this interceptor.
+// Provider asks for the API only when it is used, after everything has been built.
+class AuthInterceptor @Inject constructor(
+    private val refreshApi: Provider<TokenRefreshApi>,  // resolved at call time, not build time
+    private val tokens: TokenStore,
+) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val response = chain.proceed(chain.request().withToken(tokens.current()))
+        if (response.code != 401) return response
+        response.close()                            // or OkHttp refuses the second proceed()
+        val fresh = runBlocking { refreshApi.get().refresh(tokens.refreshToken()) }
+        tokens.update(fresh)
+        return chain.proceed(chain.request().withToken(fresh.accessToken))
+    }
+}
+```
+
+> 🟠 This builds, and it is not yet safe. The refresh call goes through the same interceptor, so a refused refresh would try to refresh again; and ten calls that get a 401 together would refresh ten times. [Cross-cutting concerns](#cross-cutting-concerns) shows a version without the circle, and [chapter 23](23-authentication-and-identity.md) the whole subject.
+
+### 4 · Why it was designed this way
+
+Dagger could delay everything, but creating a small object at once is simpler and cheaper, and delaying hides circles. So you ask for the delay, and it is *visible in the constructor*: a reviewer can see that `Lazy<MlModel>` means "not on the startup path". Qualifiers are annotations rather than strings because the compiler knows an annotation. Rename it, and the IDE changes every use; misspell it, and the build fails.
+
+### 5 · 🏗️ How it works internally
+
+- `Provider<T>` — the generated factory keeps the provider field and passes it through untouched. `get()` runs the binding: unscoped ⇒ a new instance every call; scoped ⇒ the same instance every call, because the provider *is* the `DoubleCheck`.
+- `Lazy<T>` — Dagger wraps the provider in `DoubleCheck.lazy(provider)`. Because that wrapper is created **per injection site**, two classes injecting `Lazy<Foo>` of an unscoped binding get two different `Foo`s, each memoised locally. `DoubleCheck` implements both `Provider` and `Lazy`, which is why a scoped binding's `Lazy` and `Provider` behave identically.
+- Qualifier — the annotation becomes part of the binding key. `@IoDispatcher CoroutineDispatcher` and `CoroutineDispatcher` are different nodes with no relationship whatsoever.
+
+| Request | Unscoped binding | `@Singleton` binding |
+|---|---|---|
+| `Foo` | New instance, constructed with the consumer | The shared instance, constructed on first request anywhere |
+| `Provider<Foo>` | New instance on **every** `get()` | Same instance on every `get()` |
+| `Lazy<Foo>` | One instance per **injection site**, on first `get()` | The shared instance |
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **`dagger.Lazy` is not `kotlin.Lazy`.** Import the wrong one and you get a confusing missing-binding error; `dagger.Lazy` has `get()`, `kotlin.Lazy` has `value`.
+- **`Lazy` moves cost, it does not remove it.** Deferring a 300 ms initialiser out of startup and into the first tap converts a startup regression into an interaction-jank regression, which Play Vitals also measures.
+- **`Provider` can hide a design problem.** If two classes genuinely own each other, deferring the edge makes the build pass and leaves the cycle in your design. Break ownership instead — usually by extracting the shared state into a third object.
+- **`@Named("io")` and `@IoDispatcher` are equally valid keys, but only one survives a refactor.** A typo in `@Named` is a missing-binding error at build time, or, if the misspelt name also exists, the wrong object.
+- **A qualifier must survive compilation.** Use `@Retention(AnnotationRetention.BINARY)` or `RUNTIME`. With `SOURCE`, other Gradle modules see the compiled class without the label.
+- **Injecting `Provider<T>` of a `@Singleton` and expecting fresh instances is a classic mistake.** The scope wins; `Provider` only controls *when* you ask.
+
+### 7 · 🧠 Misconceptions
+
+- **"`Provider` memoises."** It does not. Memoisation comes from the binding's scope, or from `Lazy`.
+- **"`Lazy` gives every consumer the same instance."** Only if the binding is scoped. For an unscoped binding, `Lazy` memoises *per injection site* — two classes, two instances.
+- **"Qualifiers are only for primitives."** They are for any type with more than one meaning: `CoroutineDispatcher`, `CoroutineScope`, `OkHttpClient` (authenticated vs anonymous), `Retrofit` (two backends), `DataStore<Preferences>` (settings vs cache).
+- **"Using `Provider` makes construction lazy for the whole subtree."** It defers only that edge. Everything the deferred object needs is still built when `get()` runs — on whatever thread called `get()`.
+
+### 8 · ✅❌ Pros & cons
+
+| Shape | ✅ | ❌ |
+|---|---|---|
+| `T` | Simplest; no wrapper allocation; visible dependency | Whole sub-graph constructed with the consumer |
+| `Provider<T>` | Defers; supports per-operation instances; breaks cycles | No memoisation; can hide cycles and repeated expensive work |
+| `Lazy<T>` | Defers *and* memoises per site; ideal for expensive optional work | One extra `DoubleCheck` allocation per site; can move jank to first use |
+| `@Qualifier` | Compile-time-checked disambiguation; renames are safe | One annotation class per policy; slight ceremony |
+| `@Named("…")` | No annotation class to declare | Names are plain text: no rename, easy to misspell |
+
+### 9 · 🎯 When to use / avoid
+
+| Need | Use | Not |
+|---|---|---|
+| Cheap dependency needed immediately | `T` | `Lazy<T>` for "performance" |
+| Expensive, used on one rare path | `Lazy<T>` | Eager `T` |
+| A fresh instance per operation | `Provider<T>` on an unscoped binding | A scoped binding you `copy()` |
+| Genuine construction cycle | `Provider<T>` on one edge | Two `lateinit var`s wired after construction |
+| Two dispatchers, two clients, two DataStores | `@Qualifier` annotations | Distinct wrapper types created only to fool the graph |
+| Values from build config | `@Qualifier` + `@Provides` | Unqualified `String`/`Boolean` |
+| Simple test double swap | Constructor parameter | `Provider` indirection |
+
+### 10 · 🔍 How to observe it
+
+- Grep the graph's ambiguity risk: `rg -n "CoroutineDispatcher|CoroutineScope|OkHttpClient" --type kotlin | rg -v "@\w+Dispatcher|@ApplicationScope"` — anything unqualified is a future duplicate binding.
+- Put a breakpoint in the expensive constructor and check the stack: if the frames come from `Application.onCreate`, the `Lazy` you added is being resolved eagerly by something else.
+- Trace it: `trace("PdfEngine.init") { … }` inside the constructor, then check whether the section lands before or after first frame in Perfetto.
+- Read the generated component: `DoubleCheck.lazy(…)` appears at the injection site, `DoubleCheck.provider(…)` at the binding — the two are visibly different in the output.
+
+### 11 · 📚 References
+
+- Dagger users guide — `Provider`, `Lazy`, qualifiers — <https://dagger.dev/dev-guide/>
+- Coroutine dispatchers and injection — see [03 · Coroutines & Flow](03-coroutines-and-flow.md) and [13 · Concurrency & Background Work](13-concurrency-and-background-work.md)
+
+---
+
+## Cross-cutting concerns
+
+### 1 · In one line
+✅ Four things are often written into the middle of a class and should be passed in: the dispatcher, the `Context`, the clock and the feature flags.
+
+### 2 · The problem it solves
+A test fails on the first of March and at no other time. The code asks for `LocalDate.now()`, so its answer depends on the day the test runs. Nobody can make it be 28 February on request.
+
+The same applies to three more:
+
+- `Dispatchers.IO` written in a repository. The test cannot control that thread, so it waits a little and hopes.
+- A `Context` that turned out to be an Activity, kept by an object that lives as long as the app. The closed Activity stays in memory.
+- Two classes that need each other. One of them has to be created first, and neither can be.
+
+They cut across the whole app, which is why they are called cross-cutting. Each is a decision about wiring that has been hidden inside a class.
+
+### 3 · Example
+
+```kotlin
+// 🔴 Four hardcoded policies, four missing test seams, one leak.
+@Singleton
+class ReportRepository @Inject constructor(
+    private val context: Context,          // which Context? If Activity: leaked for the process
+    private val dao: ReportDao,
+) {
+    suspend fun exportDaily(): File = withContext(Dispatchers.IO) {   // untestable threading
+        val today = LocalDate.now()                                   // untestable date boundary
+        val enabled = FeatureFlags.NEW_EXPORT                          // static global
+        dao.reportsFor(today).writeTo(File(context.cacheDir, "daily.csv"), enabled)
+    }
+}
+```
+
+```kotlin
+// 🟢 Every policy injected; every one replaceable in a plain JVM test.
+@Singleton
+class ReportRepository @Inject constructor(
+    @ApplicationContext private val context: Context,   // compile-checked lifetime
+    @IoDispatcher private val io: CoroutineDispatcher,
+    private val clock: Clock,
+    private val featureFlags: FeatureFlags,             // an interface, not an object
+    private val dao: ReportDao,
+) {
+    suspend fun exportDaily(): File = withContext(io) {
+        val today = LocalDate.now(clock)
+        dao.reportsFor(today)
+            .writeTo(File(context.cacheDir, "daily.csv"), featureFlags.newExportEnabled())
+    }
+}
+
+@Module
+@InstallIn(SingletonComponent::class)
+object TimeModule {
+    @Provides @Singleton fun clock(): Clock = Clock.systemDefaultZone()
+}
+```
+
+```kotlin
+// The payoff: a deterministic test of a date-boundary bug, with no sleeping,
+// no Robolectric, and no real I/O thread.
+@Test fun `daily export uses the local date at the configured zone`() = runTest {
+    val clock = Clock.fixed(Instant.parse("2026-03-01T00:30:00Z"), ZoneId.of("America/New_York"))
+    val dao = FakeReportDao()
+    val repository = ReportRepository(
+        context = tempContext,                  // a stand-in whose cacheDir is a temp folder
+        io = StandardTestDispatcher(testScheduler),
+        clock = clock,                          // 00:30 UTC == 19:30 previous day in NY
+        featureFlags = FakeFeatureFlags(newExport = true),
+        dao = dao,
+    )
+
+    repository.exportDaily()
+
+    assertEquals(LocalDate.of(2026, 2, 28), dao.lastQueriedDate)   // the bug this catches
+}
+```
+
+The last of the four, two classes that need each other, is best solved by looking at who needs what. The interceptor needs a token. Refreshing needs an HTTP client, but *not* the one with the interceptor:
+
+```kotlin
+// 🟢 No circle: the refresh API is built on a client without AuthInterceptor.
+@Singleton
+class TokenStore @Inject constructor(private val refreshApi: TokenRefreshApi) {
+    @Volatile var token: String = ""
+        private set
+
+    // Called on OkHttp's worker threads, where blocking is allowed.
+    @Synchronized fun renew(failed: String): String {
+        if (token != failed) return token              // someone else renewed it while we waited
+        token = runBlocking { refreshApi.refresh() }.accessToken
+        return token
+    }
+}
+
+class AuthInterceptor @Inject constructor(private val tokens: TokenStore) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val used = tokens.token
+        val response = chain.proceed(chain.request().withToken(used))
+        if (response.code != 401) return response
+        response.close()
+        return chain.proceed(chain.request().withToken(tokens.renew(used)))
+    }
+}
+```
+
+If ten calls get a 401 together, all ten call `renew`. `@Synchronized` lets one in at a time. The first refreshes. The other nine find that the token is no longer the one that failed, and use the new one. A lock without that comparison would only make ten refreshes happen one after another.
+
+### 4 · Why it was designed this way
+
+`Dispatchers.IO` is a global object. Android's guidance is to pass dispatchers in, so that a test can use one whose time it controls. Hilt ships `@ApplicationContext` and `@ActivityContext` as distinct qualifiers for the same reason: `Context` is one type with two radically different lifetimes, so the type cannot protect you, and a label can.
+
+### 5 · 🏗️ How it works internally
+
+- **Dispatchers** — a `CoroutineDispatcher` binding is an ordinary graph node; tests replace it with `StandardTestDispatcher`/`UnconfinedTestDispatcher` from `kotlinx-coroutines-test`, which makes `runTest` control virtual time. This works only if nothing calls `Dispatchers.IO` directly.
+- **Contexts** — Hilt binds `Application` under `@ApplicationContext` in `SingletonComponent` and the `Activity` under `@ActivityContext` in `ActivityComponent`. Because scope validation forbids a `@Singleton` binding depending on an `ActivityComponent` binding, using the wrong qualifier in a long-lived object is a *compile* error rather than a leak — the qualifier turns a memory bug into a build failure.
+- **Time** — `Clock` (`java.time`) and `TimeSource` (`kotlin.time`) are injectable objects with test implementations: `Clock.fixed(…)`, `Clock.offset(…)`, and `TestTimeSource` which you advance manually.
+- **Cycles** — Dagger detects them during graph validation. `Provider`/`Lazy` breaks the compile-time cycle by deferring one edge; ownership redesign breaks the actual cycle.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **Injecting a dispatcher does not help if the class also calls `Dispatchers.Main` internally**, e.g. via `viewModelScope` assumptions. Keep threading decisions at one level.
+- **`@ApplicationContext` is still a `Context`.** It cannot inflate themed views, show dialogs, or provide correct configuration-dependent resources. Using it for UI work is the mirror-image mistake of leaking an `Activity`.
+- **`Clock` belongs to `java.time`, which phones have since API 26.** If you support older ones, turn on core library desugaring, which packs these classes into your app; otherwise use `kotlin.time.Clock`, which is part of Kotlin. (`TimeSource` is for measuring how long something took. It cannot tell you the date.)
+- **`Provider` breaks a compile-time cycle without fixing a design cycle.** After adding it, ask which of the two classes actually owns the state — usually neither, and it belongs in a third.
+- **Injecting a `CoroutineScope` is powerful and dangerous.** An `@ApplicationScope CoroutineScope` with a `SupervisorJob` is right for fire-and-forget work that must outlive a screen; using it for work that should be cancelled with the screen leaks coroutines.
+- **Feature flags injected as `Boolean` are a duplicate-binding hazard** and cannot change at runtime. Inject a flag *reader* interface returning values or `Flow`s.
+
+### 7 · 🧠 Misconceptions
+
+- **"Injecting `Dispatchers.IO` is pointless because it is a singleton anyway."** The point is *substitutability* in tests, not instance count. `runTest` + a test dispatcher removes real concurrency from the test, which is where flakiness comes from.
+- **"`@ApplicationContext` prevents all leaks."** It prevents *Activity* leaks. An app-scoped object holding a growing list of listeners still leaks — DI does not manage your data structures.
+- **"A cycle means the design is wrong."** Sometimes it means the *graph* is wrong: two collaborators that both need shared state, which should be a third object. Genuine mutual recursion between services is rare.
+- **"Injecting `Clock` is over-engineering."** It costs one constructor parameter and buys deterministic tests of every date-boundary, expiry and timeout bug — the class of bug that otherwise reproduces once a month in one timezone.
+
+### 8 · ✅❌ Pros & cons
+
+| Injected policy | ✅ | ❌ |
+|---|---|---|
+| `CoroutineDispatcher` | Deterministic tests; caller controls threading | One qualifier annotation per dispatcher; one more parameter |
+| `@ApplicationContext` / `@ActivityContext` | Wrong lifetime becomes a compile error | Two qualifiers to remember; app context cannot do UI |
+| `Clock` / `TimeSource` | Date/expiry logic becomes testable | Every time-reading class gains a parameter |
+| Feature-flag reader | Flags become observable and fakeable | Indirection over a `Boolean` |
+| `@ApplicationScope CoroutineScope` | Work that must outlive a screen has an owner | Easy to abuse into uncancellable work |
+
+### 9 · 🎯 When to use / avoid
+
+| Concern | Inject | Do not |
+|---|---|---|
+| Background threading in repositories/use cases | `@IoDispatcher`/`@DefaultDispatcher CoroutineDispatcher` | Hardcode `Dispatchers.IO` |
+| Main-thread work in a ViewModel | Nothing — use `viewModelScope` | Inject `Dispatchers.Main` for its own sake |
+| `Context` in app-scoped objects | `@ApplicationContext` | Unqualified `Context` |
+| `Context` for dialogs, inflation, themed resources | `@ActivityContext`, at `ActivityComponent` or below | `@ApplicationContext` |
+| Current time / elapsed time | `Clock` / `TimeSource` | `System.currentTimeMillis()` in business logic |
+| Randomness, UUIDs | A seedable abstraction | `Random.nextInt()`/`UUID.randomUUID()` inline |
+| A true dependency cycle | Redesign; `Provider` as a last resort | `lateinit var` wiring after construction |
+
+### 10 · 🔍 How to observe it
+
+- Lint the hardcodes: `rg -n "Dispatchers\.(IO|Default)" --type kotlin -g '!**/di/**' -g '!**/test/**'` should return almost nothing outside DI modules.
+- `rg -n "System.currentTimeMillis|LocalDate.now\(\)|Instant.now\(\)" --type kotlin -g '!**/test/**'` finds untestable time reads.
+- LeakCanary plus a rotation loop (`adb shell settings put system accelerometer_rotation 0` and toggling `user_rotation`) reliably surfaces context-qualifier mistakes.
+- A test that runs the whole suite with `Dispatchers.setMain(StandardTestDispatcher())` will hang or flake on any class that escaped to a real dispatcher.
+
+### 11 · 📚 References
+
+- Hilt `@ApplicationContext` / `@ActivityContext` and predefined bindings — <https://dagger.dev/hilt/components>
+- Hilt on Android — <https://developer.android.com/training/dependency-injection/hilt-android>
+- Coroutine testing and dispatcher injection — [03 · Coroutines & Flow](03-coroutines-and-flow.md), [17 · Testing](17-testing.md)
+
+---
+
+## Assisted injection
+
+### 1 · In one line
+✅ Some objects need parts that Dagger can supply *and* a value that only the caller knows. Assisted injection generates a small factory that takes the value and adds the parts.
+
+### 2 · The problem it solves
+The user taps article 42. The detail screen's ViewModel needs a repository, which Dagger knows, and the id `42`, which only the tap knows.
+
+You could store "the current article id" in the graph, but it changes with every tap, and two open details would fight over it. You could write a factory by hand:
+
+```kotlin
+class DetailViewModelFactory @Inject constructor(private val repository: ArticleRepository) {
+    fun create(articleId: ArticleId) = DetailViewModel(repository, articleId)
+}
+```
+
+This is correct, and has to be edited each time the ViewModel gets another dependency. With assisted injection, you mark the caller's values with `@Assisted`, describe the `create` function in an interface, and Dagger writes the class.
+
+### 3 · Example
+
+The ViewModel case. `SavedStateHandle` is the small map that survives process death; the id is the assisted value:
+
+```kotlin
+data class DetailUiState(val article: Article? = null, val isExpanded: Boolean = false)
+
+@HiltViewModel(assistedFactory = DetailViewModel.Factory::class)
+class DetailViewModel @AssistedInject constructor(
+    private val repository: ArticleRepository,      // from the graph
+    private val savedStateHandle: SavedStateHandle, // from ViewModelComponent
+    @Assisted private val articleId: ArticleId,     // from the caller, at runtime
+) : ViewModel() {
+
+    // SavedStateHandle survives process death; the assisted arg does not.
+    private val isExpanded = savedStateHandle.getStateFlow(KEY_EXPANDED, false)
+
+    val uiState: StateFlow<DetailUiState> =
+        combine(repository.article(articleId), isExpanded, ::DetailUiState)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DetailUiState())
+
+    fun toggle() { savedStateHandle[KEY_EXPANDED] = !isExpanded.value }
+
+    @AssistedFactory
+    interface Factory {
+        fun create(articleId: ArticleId): DetailViewModel
+    }
+
+    private companion object { const val KEY_EXPANDED = "expanded" }
+}
+```
+
+```kotlin
+// In Compose. hiltViewModel is in androidx.hilt:hilt-lifecycle-viewmodel-compose (1.4.0),
+// package androidx.hilt.lifecycle.viewmodel.compose. Older code imports it from
+// androidx.hilt.navigation.compose, where it used to be.
+@Composable
+fun DetailRoute(articleId: ArticleId) {
+    val viewModel = hiltViewModel<DetailViewModel, DetailViewModel.Factory>(
+        key = articleId.value,     // another id gets another ViewModel
+        creationCallback = { factory -> factory.create(articleId) },
+    )
+    DetailScreen(state = viewModel.uiState.collectAsStateWithLifecycle().value)
+}
+```
+
+The Worker case, where the runtime arguments come from WorkManager rather than from you:
+
+```kotlin
+@HiltWorker
+class SyncWorker @AssistedInject constructor(
+    @Assisted appContext: Context,              // supplied by WorkManager
+    @Assisted params: WorkerParameters,         // supplied by WorkManager
+    private val repository: ArticleRepository,  // supplied by the graph
+    @IoDispatcher private val io: CoroutineDispatcher,
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result = withContext(io) {
+        try {
+            repository.sync()
+            Result.success()
+        } catch (e: IOException) {      // not runCatching: it would also swallow cancellation
+            Result.retry()
+        }
+    }
+}
+```
+
+Plain Dagger, no Hilt — the manual equivalent, to show what is generated:
+
+```kotlin
+class ReceiptPrinter @AssistedInject constructor(
+    private val formatter: CurrencyFormatter,
+    @Assisted("order") private val orderId: OrderId,
+    @Assisted("copy") private val copyNumber: Int,   // named: two assisted params could collide
+) {
+    fun print() { /* … */ }
+
+    @AssistedFactory
+    interface Factory {
+        fun create(
+            @Assisted("order") orderId: OrderId,
+            @Assisted("copy") copyNumber: Int,
+        ): ReceiptPrinter
+    }
+}
+
+class CheckoutController @Inject constructor(
+    private val printerFactory: ReceiptPrinter.Factory,  // the factory is the binding
+) {
+    fun printReceipt(orderId: OrderId) = printerFactory.create(orderId, copyNumber = 1).print()
+}
+```
+
+### 4 · Why it was designed this way
+
+Dagger's constraint is that a binding key must be resolvable at compile time, and `articleId` is not. Rather than weaken that guarantee, assisted injection *keeps* it: the assisted parameters are excluded from the graph, the factory interface becomes the binding, and the compiler still checks the non-assisted parameters. That is why `@AssistedInject` types cannot be injected directly and cannot be scoped — both would imply the runtime arguments are graph state.
+
+### 5 · 🏗️ How it works internally
+
+1. `@AssistedInject` marks a constructor whose `@Assisted` parameters are excluded from graph resolution.
+2. `@AssistedFactory` marks an interface with exactly one abstract method returning the `@AssistedInject` type, taking all `@Assisted` parameters.
+3. The processor generates `DetailViewModel_Factory` (holding `Provider`s for the graph parameters) plus an implementation of the factory interface that calls `factory.get(articleId)`.
+4. The **factory interface** is what gets a binding. Injecting `DetailViewModel` directly is a compile error; you inject the factory, as `CheckoutController` does with `ReceiptPrinter.Factory`. The factory of a `@HiltViewModel` is an exception: Hilt does not let you inject it, and hands it to the `creationCallback` of `hiltViewModel` or `viewModels`.
+5. Same-typed assisted parameters must be disambiguated with `@Assisted("name")` on both the constructor and the factory method — otherwise the build fails, because Dagger matches them by type.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **`@AssistedInject` types cannot be scoped.** Dagger rejects it, and the reason is semantic: caching an object built from caller arguments would return the wrong object for different arguments.
+- **Assisted parameters are matched by type and name, not by position.** The documentation tells you to keep the same order, which is kind to readers; in a test with Dagger 2.61, a factory with two differently typed parameters swapped also worked. Two parameters of the *same* type must have names, `@Assisted("order")`, on both sides. Without them the build fails with "constructor has duplicate @Assisted type".
+- **Do not use assisted injection for things `SavedStateHandle` should carry.** Navigation arguments that must survive process death belong in `SavedStateHandle`; an assisted value is gone with the process. (In the Compose example the screen passes the id again, because the navigation library restored it, so nothing is lost.)
+- **Under `@HiltWorker`, only `@Singleton` and unscoped bindings are injectable** — the Worker is created by WorkManager outside any Activity/Fragment lifetime, so narrower scopes have no component to come from.
+- **`@AssistedFactory` interfaces must have exactly one abstract method.** A `create()` overload set is a compile error; make two factories, or one method with a sealed parameter.
+- **Assisted arguments are strong references.** A factory captured in a long-lived object keeps the graph dependencies alive; construct the object at the point of use.
+
+### 7 · 🧠 Misconceptions
+
+- **"Assisted injection is for dependencies you forgot to bind."** It is for values that *cannot* be graph values — IDs, user input, framework-supplied parameters. A missing binding should be fixed by adding the binding.
+- **"`@Assisted` and `SavedStateHandle` do the same thing."** `SavedStateHandle` is persistent, process-death-surviving, key-value state provided by the `ViewModelComponent`. `@Assisted` is a plain constructor argument that exists only in memory.
+- **"You must choose between them."** The common shape uses both, as in the example above: the assisted argument identifies the entity; the handle carries restorable UI state.
+- **"Hilt ViewModels cannot take runtime arguments."** They can, with `@HiltViewModel(assistedFactory = …)`, and `hiltViewModel` has accepted such a factory since `androidx.hilt` 1.2 (2024). Older code passes everything through `SavedStateHandle`.
+
+### 8 · ✅❌ Pros & cons
+
+| Axis | Assisted injection | Hand-written factory |
+|---|---|---|
+| Boilerplate | ✅ One interface; the implementation is generated | ❌ One class per type, updated on every constructor change |
+| Refactor safety | ✅ Constructor changes fail the build at the factory | ❌ Silent drift until someone reads it |
+| Scoping | ❌ Not allowed (by design) | 🟠 Possible, and usually a bug |
+| Generated code | ❌ One extra factory implementation class per type | ✅ None |
+| Compose/Navigation integration | 🟠 Needs the right `hiltViewModel` overload or an entry point | 🟠 Needs a custom `ViewModelProvider.Factory` |
+| Readability at the call site | ✅ `factory.create(orderId)` reads like a constructor | ✅ Identical |
+
+### 9 · 🎯 When to use / avoid
+
+| Situation | Use | Instead of |
+|---|---|---|
+| ViewModel needs a navigation-supplied ID | `SavedStateHandle` if it must survive process death; assisted if it is a live object | Binding the ID in a module |
+| Worker needs graph dependencies | `@HiltWorker` + `@AssistedInject` | `WorkerFactory` written by hand |
+| Object needs a `Fragment`/`View` reference | Assisted parameter | Injecting a `Fragment` into an app-scoped object |
+| Every instance takes the same arguments | ❌ Not assisted | Plain `@Inject` with a bound dependency |
+| The "argument" is a config value | ❌ Not assisted | `@Qualifier` + `@Provides` |
+| Many different runtime shapes | 🟠 Consider a sealed parameter type | Five overloaded factory methods (illegal anyway) |
+
+### 10 · 🔍 How to observe it
+
+- Read `DetailViewModel_Factory.java` in `build/generated/ksp/`: the graph parameters are `Provider` fields, the assisted ones are method parameters of `get(…)`. The split is explicit in the generated signature.
+- Unit-test the factory contract without Android: `DetailViewModel.Factory` is an interface, so a fake implementation returning a stub ViewModel proves the call site works.
+- For Workers, `TestListenableWorkerBuilder<SyncWorker>(context).setWorkerFactory(hiltWorkerFactory).build()` proves the Hilt factory is actually wired.
+- If injection fails at runtime for a Worker, check the manifest first — see [Hilt entry points & integrations](#hilt-entry-points--integrations).
+
+### 11 · 📚 References
+
+- Dagger assisted injection — <https://dagger.dev/dev-guide/assisted-injection>
+- Hilt + ViewModel/WorkManager integrations, including assisted ViewModel factories — <https://developer.android.com/training/dependency-injection/hilt-jetpack>
+
+---
+
+## Hilt entry points & integrations
+
+### 1 · In one line
+✅ Hilt has a special arrangement for ViewModels and background Workers, and a general one, `@EntryPoint`, for classes that neither you nor Hilt creates. The arrangement for Workers has three parts, and forgetting one fails only when the app is running.
+
+### 2 · The problem it solves
+Your background sync worked in every test. On a phone it never runs, and the log says "Could not instantiate SyncWorker".
+
+WorkManager, the library for background jobs, creates Workers itself, just as Android creates Activities. It calls a constructor with two parameters, a `Context` and `WorkerParameters`. Yours has a third, the repository, so WorkManager needs to be told to ask Hilt instead. If you leave that out, everything compiles.
+
+Other classes are created at odd moments too: a `ContentProvider` before `Application.onCreate()`, a start-up initialiser, an object from an old module you may not change. For these, Hilt offers a door into the graph with a list of what may be taken through it.
+
+### 3 · Example
+
+```kotlin
+// 🔴 The common WorkManager failure: @HiltWorker with the default initializer
+// still in the manifest. WorkManager initializes itself with its default
+// factory before your Configuration is ever consulted, then throws when it
+// cannot construct a worker whose constructor has extra parameters.
+@HiltWorker
+class SyncWorker @AssistedInject constructor(/* … */) : CoroutineWorker(ctx, params)
+// Symptom: "Could not instantiate com.example.SyncWorker" / WorkerFactory
+// returned null, on a device, only for scheduled work.
+```
+
+Workers need two more libraries than ViewModels do. They come from AndroidX and have their own version:
+
+```kotlin
+dependencies {
+    implementation("androidx.work:work-runtime:2.12.0")
+    implementation("androidx.hilt:hilt-work:1.4.0")
+    ksp("androidx.hilt:hilt-compiler:1.4.0")       // besides com.google.dagger:hilt-compiler
+}
+```
+
+```kotlin
+// 🟢 All three pieces. Miss any one and workers fail at runtime, not at build.
+
+// 1. The worker, with runtime args assisted and graph deps injected.
+@HiltWorker
+class SyncWorker @AssistedInject constructor(
+    @Assisted appContext: Context,
+    @Assisted params: WorkerParameters,
+    private val repository: ArticleRepository,
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result =
+        try {
+            repository.sync()
+            Result.success()
+        } catch (e: IOException) {
+            Result.retry()
+        }
+}
+
+// 2. The Application supplies Hilt's WorkerFactory.
+//    WorkManager 2.9+ exposes this as a Kotlin property; older versions
+//    override fun getWorkManagerConfiguration().
+@HiltAndroidApp
+class NewsApp : Application(), Configuration.Provider {
+    @Inject lateinit var workerFactory: HiltWorkerFactory
+
+    override val workManagerConfiguration: Configuration
+        get() = Configuration.Builder()
+            .setWorkerFactory(workerFactory)
+            .setMinimumLoggingLevel(if (BuildConfig.DEBUG) Log.DEBUG else Log.INFO)
+            .build()
+}
+```
+
+```xml
+<!-- 3. Remove WorkManager's default initializer so on-demand initialization
+     uses YOUR Configuration. Keep androidx.startup itself if other libraries
+     use it: merge the provider and remove only the WorkManager node. -->
+<provider
+    android:name="androidx.startup.InitializationProvider"
+    android:authorities="${applicationId}.androidx-startup"
+    android:exported="false"
+    tools:node="merge">
+    <meta-data
+        android:name="androidx.work.WorkManagerInitializer"
+        android:value="androidx.startup"
+        tools:node="remove" />
+</provider>
+```
+
+```kotlin
+// @EntryPoint: for a class the platform constructs and Hilt does not manage.
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+interface ImageLoaderEntryPoint {
+    fun imageLoader(): ImageLoader
+}
+
+// Hilt has no @AndroidEntryPoint for ContentProvider. Fetch what you need on first use,
+// because onCreate() of a provider runs before Application.onCreate().
+class ThumbnailProvider : ContentProvider() {
+    private val imageLoader: ImageLoader by lazy {
+        EntryPointAccessors
+            .fromApplication(checkNotNull(context), ImageLoaderEntryPoint::class.java)
+            .imageLoader()
+    }
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? =
+        imageLoader.openThumbnail(uri, mode)
+
+    // … remaining ContentProvider overrides
+}
+```
+
+```kotlin
+// @HiltViewModel + SavedStateHandle: the everyday integration.
+@HiltViewModel
+class FeedViewModel @Inject constructor(
+    private val repository: ArticleRepository,
+    savedStateHandle: SavedStateHandle,   // default binding of ViewModelComponent
+) : ViewModel() {
+    private val filter = savedStateHandle.getStateFlow(KEY_FILTER, Filter.All)
+
+    val uiState = filter
+        .flatMapLatest { repository.articles(it) }
+        .map(FeedUiState::Content)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FeedUiState.Loading)
+
+    private companion object { const val KEY_FILTER = "filter" }
+}
+```
+
+### 4 · Why it was designed this way
+
+An entry point is a service locator, because nothing else works when you do not control the construction. But it is a checked one: the interface declares exactly what may be pulled out, it is installed in a specific component so the lifetime is explicit, and a missing binding is still a compile error. Nothing stops you from using it inside your own classes, so that part is up to you.
+
+### 5 · 🏗️ How it works internally
+
+- `@EntryPoint interface Foo` + `@InstallIn(SingletonComponent::class)` makes the processor add `Foo`'s methods to the generated component interface.
+- `EntryPointAccessors.fromApplication(context, Foo::class.java)` casts the `Application` to `GeneratedComponentManager`, obtains the `SingletonComponent`, and casts it to `Foo`. Siblings: `fromActivity`, `fromFragment`, `fromView` — each reaching the corresponding component.
+- `@HiltViewModel` generates a module that adds the ViewModel to a map in `ViewModelComponent`, which `HiltViewModelFactory` reads. That uses [multibindings](#multibindings), written for you. `SavedStateHandle` is a default binding of `ViewModelComponent`, sourced from the ViewModel creation extras.
+- `@HiltWorker` generates a `@Binds @IntoMap @StringKey("com.example.SyncWorker")` entry mapping the worker class name to its `@AssistedFactory`. `HiltWorkerFactory` looks the worker up by class name at runtime and calls the assisted factory. WorkManager only consults that factory if your `Configuration` supplies it.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **Do not use an entry point in a provider's `onCreate()`.** It runs before `Application.onCreate()`. In the real app Hilt creates its component on demand, so the call itself succeeds, but nothing that your `Application.onCreate()` sets up is ready. In Hilt tests it fails, because the test component does not exist yet; `@EarlyEntryPoint` is for that case.
+- **`@HiltWorker` supports only `@Singleton` and unscoped bindings.** WorkManager creates workers outside any Activity lifetime, so there is no narrower component available.
+- **Removing `androidx.startup`'s provider entirely breaks other libraries that use App Startup.** Merge and remove only the `androidx.work.WorkManagerInitializer` meta-data node unless you are certain nothing else uses it.
+- **`Configuration.Provider` changed shape.** WorkManager 2.9 and later expose a `workManagerConfiguration` property in Kotlin; older code overrides `getWorkManagerConfiguration()`. Google's own sample pages still show the older form in places — follow your dependency version, not the snippet.
+- **An entry point installed in the wrong component fails at runtime with a `ClassCastException`**, not a compile error: `fromApplication` with an `@InstallIn(ActivityComponent::class)` entry point cannot work, because the application's component is not that interface.
+- **`@HiltViewModel` classes must be obtained through the ViewModel APIs** (`by viewModels()`, `hiltViewModel()`). Constructing one directly bypasses the factory and gives you an unmanaged instance with no `SavedStateHandle`.
+- **Entry points are invisible to "find usages" on the binding.** A binding used only through an entry point looks unused; do not delete it on that evidence.
+
+### 7 · 🧠 Misconceptions
+
+- **"`@EntryPoint` is a code smell."** It is the documented mechanism for classes outside Hilt's control. The smell is using it *inside* code you do control.
+- **"`@HiltViewModel` needs `@Inject` on the class."** It needs `@Inject` on the **constructor**; the annotation on the class is `@HiltViewModel`, and both are required. (With assisted values the constructor has `@AssistedInject`.)
+- **"`SavedStateHandle` is a Hilt feature."** It is an AndroidX ViewModel feature. Hilt merely makes it an injectable default binding in `ViewModelComponent`.
+- **"If `HiltWorkerFactory` is injected, workers will be injected."** Only if WorkManager actually uses your `Configuration` — which requires removing the default initialiser. This is the single most common Hilt+WorkManager bug.
+- **"Entry points bypass scoping."** They respect it exactly: `fromActivity` reaches `ActivityComponent`, so an `@ActivityScoped` binding pulled through it is the same instance the Activity's own injections get.
+
+### 8 · ✅❌ Pros & cons
+
+| Mechanism | ✅ | ❌ |
+|---|---|---|
+| `@EntryPoint` | Typed, component-scoped, compile-checked access from unmanaged classes | It *is* a locator; easy to abuse; wrong component = runtime `ClassCastException` |
+| `@HiltViewModel` | Removes the ViewModel factory boilerplate entirely; `SavedStateHandle` for free | Ties the ViewModel to Hilt; direct construction in tests loses the handle unless you pass one |
+| `@HiltWorker` | Full DI in Workers with assisted framework parameters | Three-part setup (annotation + `Configuration.Provider` + manifest) with runtime-only failure |
+| Compose `hiltViewModel()` | Scopes the ViewModel to the navigation entry automatically | Needs the `androidx.hilt` Compose artifact; assisted overloads vary by version |
+
+### 9 · 🎯 When to use / avoid
+
+| Class | Use | Not |
+|---|---|---|
+| Activity, Fragment, View, Service, BroadcastReceiver | `@AndroidEntryPoint` | `@EntryPoint` |
+| `ContentProvider` | `@EntryPoint`, resolved lazily | `@AndroidEntryPoint` (unsupported; runs too early) |
+| `androidx.startup.Initializer` | `@EntryPoint` | A static holder populated in `Application` |
+| `ViewModel` | `@HiltViewModel` (+ assisted factory for runtime args) | A hand-written map factory |
+| `ListenableWorker` | `@HiltWorker` + factory + manifest edit | `Worker` reading a global |
+| A repository in your own code | Constructor injection | `@EntryPoint` — this is the abuse case |
+| Java/legacy module you cannot annotate | `@EntryPoint` at the boundary | Rewriting it just to inject it |
+
+### 10 · 🔍 How to observe it
+
+- Verify the WorkManager wiring on-device: `adb shell dumpsys jobscheduler | Select-String <package>` shows scheduled work; a worker that never runs and logs "Could not instantiate" is the manifest/factory bug.
+- Confirm your `Configuration` is used: put a log line in the `workManagerConfiguration` getter. If it never prints, WorkManager initialised itself first.
+- Merged manifest check: Android Studio → `AndroidManifest.xml` → *Merged Manifest* tab → confirm `androidx.work.WorkManagerInitializer` is absent.
+- Count entry points as a health metric: `rg -c "EntryPointAccessors" --type kotlin` — a number that grows means DI is leaking into code you control.
+
+### 11 · 📚 References
+
+- Using `@EarlyEntryPoint` in tests — <https://dagger.dev/hilt/early-entry-point>
+- Hilt in other Jetpack libraries — `@HiltViewModel`, `@HiltWorker`, Compose/Navigation — <https://developer.android.com/training/dependency-injection/hilt-jetpack>
+- WorkManager custom configuration and on-demand initialization (the manifest `tools:node="remove"` recipe) — <https://developer.android.com/develop/background-work/background-tasks/persistent/configuration/custom-configuration>
+- Dagger assisted injection (used by `@HiltWorker`) — <https://dagger.dev/dev-guide/assisted-injection>
+
+---
+
+## Reading Dagger errors
+
+### 1 · In one line
+✅ Read the first line for what is wrong, then downwards for who asked. The code in brackets, such as `[Dagger/MissingBinding]`, tells you which of a few kinds of mistake it is.
+
+### 2 · The problem it solves
+You add one parameter to a class and the build answers with forty lines, full of names you never wrote. It is easy to conclude that Dagger is unreadable, and to change things at random until it stops.
+
+The message is long because it contains the whole path from your Activity to the missing part. That is what you need, and it has a fixed layout. The four most common messages below come from the opening example, broken on purpose and built with Dagger 2.61.
+
+First, find the message. With plain Dagger it comes from the KSP task and starts with `e: [ksp]`. **With Hilt, errors about the graph come from a later task, `hiltJavaCompileDebug`,** and start with `error: [Dagger/…]`. They point at a line in a generated file such as `App_HiltComponents.java`. Ignore that file and read the text.
+
+### 3 · Why it was designed this way
+
+Dagger tags each error class (`[Dagger/MissingBinding]`, `[Dagger/DuplicateBindings]`, `[Dagger/IncompatiblyScopedBindings]`, `[Dagger/DependencyCycle]`) so the failure mode is identifiable before you read the body, and prints the *request chain* rather than only the failing node, because the same missing key is often needed in several places, and the path shows which one Dagger was working on.
+
+### 4 · 🏗️ How it works internally
+
+Dagger starts from what you ask for in a component and looks up each need in turn. A key without an instruction is a missing binding, a key with two is a duplicate, and a path that returns to a key it is still working on is a cycle. The lines it prints are the path it had taken when it failed. [Dagger's graph](#daggers-compile-time-graph) follows the whole process.
+
+---
+
+**Error 1: `[Dagger/MissingBinding]`, nobody told Dagger how to get this.** By far the most frequent.
+
+```text
+[Dagger/MissingBinding] ArticlesApi cannot be provided without an @Provides-annotated method.
+
+    ArticlesApi is injected at
+        [AppComponent] ArticlesRepository(api, …)
+    ArticlesRepository is injected at
+        [AppComponent] FeedViewModel(repository)
+    FeedViewModel is requested at
+        [AppComponent] AppComponent.feedViewModel()
+The following other entry points also depend on it:
+    AppComponent.savedViewModel()
+```
+
+*Line 1* names the missing key. The wording is a hint. "Without an `@Provides`-annotated method" means the type is an interface or cannot be constructed. For an ordinary class it says "without an **`@Inject` constructor** or an `@Provides`-annotated method".
+
+*The next lines* go from the need to the place where it started. `ArticlesRepository(api, …)` tells you the class *and the parameter*. The name in square brackets is the component in which Dagger was looking.
+
+**To fix it**, go by what the key is. Your own class: add `@Inject constructor`. An interface: add `@Binds`. A library's class: add `@Provides`.
+
+If you are sure that the instruction exists, one of these is true:
+
+- The label differs. `@IoDispatcher CoroutineDispatcher` and `CoroutineDispatcher` are different keys. Dagger often adds a note: "A similar binding is provided in the following other components".
+- It is installed in the wrong place. With Hilt the path shows the component, for example `[…NewsApp_HiltComponents.SingletonC]` for the app-wide one or `ActivityC` for an Activity. An app-wide class cannot use something from `ActivityComponent`. Asking for an `Activity` in a `@Singleton` class gives exactly this error, with a note that `Activity` "is provided in the following other components".
+- Its Gradle module is not among the dependencies of the app.
+
+---
+
+**Error 2: `[Dagger/DuplicateBindings]`, there are two answers.**
+
+```text
+[Dagger/DuplicateBindings] ArticlesApi is bound multiple times:
+        @Binds ArticlesApi DataModule.api(ServerApi)
+        @Provides ArticlesApi DebugModule.fakeApi()
+```
+
+Both instructions are listed, so you can go straight to them. Usually each was written for a reason: one for the real app, one for debugging. **To fix it**, decide what you meant:
+
+- Both are needed: give one a qualifier.
+- One is for tests: mark that module `@TestInstallIn(…, replaces = [DataModule::class])`.
+- One is for debug builds: put it in the `debug` source folder, and the real one in `release`.
+
+Deleting the one a colleague added is not a fix.
+
+---
+
+**Error 3: `[Dagger/IncompatiblyScopedBindings]`, this object would outlive its part.**
+
+```text
+[Dagger/IncompatiblyScopedBindings] …NewsApp_HiltComponents.SingletonC scoped with @Singleton …
+    may not reference bindings with different scopes:
+      @ActivityScoped class CheckoutDraft
+      CheckoutDraft is injected at
+          […SingletonC] SessionCache(draft)
+```
+
+An app-wide object asks for one that belongs to a single Activity. It would keep it after the Activity is gone. You get the same message, with only the first two lines, if a module installed in `SingletonComponent` contains an `@ActivityScoped` function.
+
+**To fix it**, decide how long the object should really live. If the draft belongs to the Activity, then so does whatever holds it. If it belongs to the app, change its scope. Removing the scope annotation makes the message go away and gives every user of the draft a copy of its own.
+
+---
+
+**Error 4: `[Dagger/DependencyCycle]`, each needs the other first.**
+
+```text
+[Dagger/DependencyCycle] Found a dependency cycle:
+    ArticlesRepository is injected at
+        [AppComponent] ServerApi(repository)
+    ServerApi is injected at
+        [AppComponent] DataModule.api(impl)
+    ArticlesApi is injected at
+        [AppComponent] ArticlesRepository(api, …)
+    ArticlesRepository is injected at
+        [AppComponent] ServerApi(repository)
+    ...
+
+The cycle is requested via:
+    …
+```
+
+The first and last entry are the same class. That is the circle. **To fix it**, in order of preference:
+
+1. Give one of them something smaller. The usual real case is a token refresher that needs an HTTP client, whose interceptor needs the refresher. Give the refresher a client of its own *without* that interceptor. It is also more correct, since a refresh must not trigger another refresh.
+2. Move what they share into a third class that both use.
+3. Ask for one of them later, with `Provider<T>` or `Lazy<T>`. Dagger accepts this, and the circle in your design remains.
+
+---
+
+**Error 5: messages about `@Binds`.** These have no code in brackets and point to your own line:
+
+| Message | What you did |
+|---|---|
+| `@Binds methods may have at most one parameter` | Tried to put building work into it. Use `@Provides` |
+| `@Binds methods' parameter type must be assignable to the return type` | The class does not implement the interface; perhaps you forgot `: ArticlesApi` |
+| `@Binds methods must be abstract` | Gave it a body, or put it in an `object`. Use an `interface` |
+| `A @Module may not contain both non-static and abstract binding methods` | Mixed `@Binds` and ordinary `@Provides` in one class. Use two modules, or put `@Provides` in a `companion object` |
+
+After any of these you will also see "DataModule has errors" and "Unresolved reference 'DaggerAppComponent'". They are consequences. Fix the first message and build again.
+
+### 5 · Example
+
+```kotlin
+// 🔴 Compiles in isolation; fails the graph with MissingBinding, because
+// @InstallIn puts this binding in a component the requester cannot see.
+@Module
+@InstallIn(ActivityComponent::class)          // visible only to Activities and below
+object AnalyticsModule {
+    @Provides fun tracker(): AnalyticsTracker = FirebaseAnalyticsTracker()
+}
+
+@HiltWorker
+class SyncWorker @AssistedInject constructor(
+    @Assisted ctx: Context,
+    @Assisted params: WorkerParameters,
+    private val tracker: AnalyticsTracker,    // Workers use SingletonComponent
+) : CoroutineWorker(ctx, params) {
+    override suspend fun doWork(): Result { tracker.track("sync"); return Result.success() }
+}
+```
+
+```kotlin
+// 🟢 Install at the lifetime that covers every consumer. Descendants can always
+// see ancestors' bindings; the reverse is never true.
+@Module
+@InstallIn(SingletonComponent::class)
+object AnalyticsModule {
+    @Provides @Singleton fun tracker(): AnalyticsTracker = FirebaseAnalyticsTracker()
+}
+```
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **The first error is the only one worth reading.** One missing key can produce dozens of downstream errors; fix the top one and rebuild.
+- **Qualifiers are printed but easy to skim past.** `@IoDispatcher CoroutineDispatcher cannot be provided` means the qualified key is missing — an unqualified binding does not satisfy it.
+- **Under Hilt, the failing component name is generated** (`App_HiltComponents.SingletonC`, `…ViewModelC`). That suffix tells you which lifetime the request came from, which is usually the fastest way to spot a wrong `@InstallIn`.
+- **The IDE may show only "Compilation failed".** Open the full text of the build output, or run the task in a terminal.
+- **A missing binding after adding a Gradle module is usually a classpath problem, not a graph problem.** Hilt's plugin looks through `implementation` dependencies as well, so it is enough that `:app` reaches the module somehow. Check with `./gradlew :app:dependencies`.
+- **KAPT and KSP disagree about types generated by the other.** If a binding depends on a type generated by a KAPT-only processor, Dagger KSP may report it missing. Keep a module's processors on one backend.
+
+### 7 · 🧠 Misconceptions
+
+- **"The cause is at the bottom."** For a missing binding, the cause is the *first* line, and the last one is where the request came from. For a cycle, the whole path matters.
+- **"Adding `@Inject` to the interface will fix it."** You cannot construct an interface. Put `@Inject` on the constructor of the class that implements it, *and* connect the two with `@Binds`; or build it in a `@Provides` function.
+- **"A duplicate binding means someone made a mistake."** Often both bindings are intentional and the mistake is the missing qualifier or the missing `replaces =` in a test module.
+- **"Dagger errors are unreadable."** They are long, and they are mechanical. Every one of the five above is fixable from the message alone once you know which line is the cause.
+
+### 8 · ✅❌ Pros & cons
+
+| Aspect | Reality |
+|---|---|
+| Error content | ✅ Full request chain with parameter names — strictly more than any runtime DI failure gives you |
+| Error timing | ✅ Build, not runtime, so it never reaches a user |
+| Signal-to-noise | ❌ One root cause can print pages; multi-module builds print generated component names |
+| Learning it | 🟠 A handful of kinds cover nearly everything |
+| IDE support | 🟠 Android Studio navigates Dagger bindings; the gutter icons help, generated names still leak into messages |
+| Cost of the guarantee | ❌ You pay for it on every build, including the ones with no DI changes |
+
+### 9 · 🎯 When to use / avoid
+
+| Symptom | Do this | Not this |
+|---|---|---|
+| `MissingBinding` on your own class | Add `@Inject constructor` | `@Provides` returning `Foo()` |
+| `MissingBinding` on an interface | `@Binds` in a module installed at the right lifetime | Making the class concrete |
+| `MissingBinding` on a third-party type | `@Provides` in an `object` module | Wrapping it in a class you can annotate, just to avoid a module |
+| `DuplicateBindings` in tests | `@TestInstallIn(replaces = …)` or `@UninstallModules` | Deleting the production binding |
+| `IncompatiblyScopedBindings` | Move the binding to the correct component | Removing the scope annotation to make it compile |
+| `DependencyCycle` | Redesign ownership | `Provider` as a first resort |
+| Error mentions a generated `Hilt_*`/`*_HiltComponents` name | Read it as "which lifetime asked" | Searching your source for that class |
+
+### 10 · 🔍 How to observe it
+
+- For Hilt, `./gradlew :app:hiltJavaCompileDebug 2>&1 | Select-String -Pattern "Dagger/" -Context 0,12` (PowerShell) prints each error with its path. For plain Dagger use `:app:kspDebugKotlin`.
+- When a binding "should" exist, search generated sources: `rg -l "ArticleApi" app/build/generated/ksp/` shows whether the processor ever saw a factory for it.
+- `./gradlew :app:dependencies --configuration debugCompileClasspath` confirms the module carrying the binding is actually on the compile classpath.
+
+### 11 · 📚 References
+
+- Dagger users guide — <https://dagger.dev/dev-guide/>
+- Dagger KSP, and the KAPT→KSP migration note — <https://dagger.dev/dev-guide/ksp>
+
+---
+
+## Testing DI
+
+### 1 · In one line
+✅ Most tests need no Hilt: create the class and pass in fakes. Use Hilt in a test only when the wiring of real screens is part of what you test, and then replace the parts that touch the outside world.
+
+### 2 · The problem it solves
+You want to know whether the feed shows an article. For the ViewModel, that is simple: `FeedViewModel(FakeRepository())`. No tool is involved, and this is the reason for doing dependency injection at all.
+
+But you cannot create `MainActivity` that way. Android creates it, and Hilt fills it with the real repository, which calls the real server. For a test that opens the actual screen, you need the app's graph with one part exchanged.
+
+### 3 · Example
+
+```kotlin
+// 🟢 Level 1: no DI framework at all. This should be ~90% of your tests.
+@Test fun `sync marks articles read after a successful fetch`() = runTest {
+    val repository = OfflineFirstArticleRepository(
+        dao = FakeArticleDao(),
+        api = FakeArticleApi(returns = listOf(article("a1"))),
+        io = StandardTestDispatcher(testScheduler),
+    )
+
+    repository.sync()
+
+    assertEquals(listOf("a1"), repository.cachedIds())
+}
+```
+
+```kotlin
+// Level 2: the graph is genuinely under test — Activity launch, navigation,
+// real Compose UI, fake data layer.
+
+// build.gradle.kts:
+//   testInstrumentationRunner = "com.example.HiltTestRunner"
+//   androidTestImplementation("com.google.dagger:hilt-android-testing:2.61")
+//   kspAndroidTest("com.google.dagger:hilt-compiler:2.61")
+class HiltTestRunner : AndroidJUnitRunner() {
+    override fun newApplication(cl: ClassLoader?, name: String?, context: Context?): Application =
+        super.newApplication(cl, HiltTestApplication::class.java.name, context)
+}
+
+// A shared fake for every test: installed once, replaces the production module.
+@Module
+@TestInstallIn(
+    components = [SingletonComponent::class],
+    replaces = [DataBindings::class],
+)
+interface TestDataBindings {
+    // @Singleton matters: the test fills this object, and the Activity must get the same one.
+    @Binds @Singleton fun articleRepository(fake: FakeArticleRepository): ArticleRepository
+}
+
+class FakeArticleRepository @Inject constructor() : ArticleRepository { /* a list you can seed */ }
+
+@HiltAndroidTest
+@UninstallModules(TimeModule::class)      // or Clock would have two bindings
+class FeedScreenTest {
+
+    // The Hilt rule must come first: it makes the test's components available,
+    // and the Activity asks for them as soon as it starts.
+    @get:Rule(order = 0) val hiltRule = HiltAndroidRule(this)
+    @get:Rule(order = 1) val composeRule = createAndroidComposeRule<MainActivity>()
+
+    // A binding for this class only. Give it its value here and not in @Before:
+    // the Activity is launched earlier and may already ask for it.
+    @BindValue
+    val clock: Clock = Clock.fixed(Instant.parse("2026-08-02T09:00:00Z"), ZoneOffset.UTC)
+
+    @Inject lateinit var repository: ArticleRepository
+
+    @Before fun setUp() {
+        hiltRule.inject()
+        (repository as FakeArticleRepository).seed(listOf(article("Compose internals")))
+    }
+
+    @Test fun `feed renders seeded articles`() {
+        composeRule.onNodeWithText("Compose internals").assertIsDisplayed()
+    }
+}
+```
+
+```kotlin
+// 🔴 The two failures that cost an afternoon each.
+
+@HiltAndroidTest
+class BrokenTest {
+    @get:Rule(order = 1) val hiltRule = HiltAndroidRule(this)          // too late
+    @get:Rule(order = 0) val composeRule = createAndroidComposeRule<MainActivity>()
+    // Activity launches first, is injected from a component that does not exist yet
+    // -> IllegalStateException about the test component / missing injection.
+
+    @BindValue lateinit var clock: Clock
+    @Before fun setUp() { clock = Clock.systemUTC() }                  // too late as well
+    // The Activity rule starts MainActivity before @Before runs. If anything there needs
+    // the clock, it is not set yet.
+}
+```
+
+```kotlin
+// One-off replacement for a single test class, when a shared @TestInstallIn
+// module would be wrong for everyone else.
+@HiltAndroidTest
+@UninstallModules(NetworkModule::class)
+class OfflineBehaviourTest {
+    @get:Rule(order = 0) val hiltRule = HiltAndroidRule(this)
+
+    @BindValue val api: ArticleApi = AlwaysFailingArticleApi()
+    // …
+}
+```
+
+### 4 · Why it was designed this way
+
+**Every test function gets new components**, so a `@Singleton` changed by one test is fresh in the next. We checked this with two tests in one class: the object was a different one each time, and empty. It follows from the rule that a scope is per component. Injection is explicit (`hiltRule.inject()`) rather than automatic, because a test must be able to configure `@BindValue` fields before injection happens.
+
+### 5 · 🏗️ How it works internally
+
+1. `@HiltAndroidTest` generates a test component and an `@EntryPoint`-style injector for the test class.
+2. `HiltTestApplication` implements the component manager interfaces; an `AndroidJUnitRunner` subclass installs it instead of your real `Application`, because the real one is `@HiltAndroidApp` and would build the production graph.
+3. `HiltAndroidRule` makes a new component available for each test. Its `inject()` fills the `@Inject` fields of the test class itself; the Activity is injected when it starts. A `@BindValue` field is read whenever something asks for that type, so it must have its value before the first request. With an Activity rule that request comes early, before `@Before` runs.
+4. `@UninstallModules(X::class)` removes a production module from *this test's* component. `@TestInstallIn(components = …, replaces = [X::class])` does the same for all tests that see the test module. That is the better default, because tests using `@UninstallModules`, `@BindValue` or modules of their own need a component generated for them, while all others share one.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **Rule order is not a style preference.** `HiltAndroidRule` must run before any rule that launches an Android component. Hilt's own documentation has a section on rule ordering precisely because this is the most common setup failure.
+- **You will see `@BindValue @JvmField` in older code.** With Hilt 2.61 a plain `@BindValue val` works. What still matters is *when* it gets its value.
+- **A custom runner is mandatory for instrumentation tests.** Without it the real `@HiltAndroidApp` application runs and the test component is never installed.
+- **`@UninstallModules` forces a separate component for that test class**, which slows the build. Prefer `@TestInstallIn` for fakes shared across many tests.
+- **Robolectric and instrumentation set the test application differently** — `@Config(application = HiltTestApplication::class)` for Robolectric, the runner for instrumentation. Copying one recipe into the other environment silently does nothing.
+- **Tests with their own bindings cost build time**, one generated component per class. The others share a default component.
+- **Statics and files are not reset.** New components give you new injected objects. A Kotlin `object`, a database file or DataStore keeps what the previous test wrote.
+
+### 7 · 🧠 Misconceptions
+
+- **"Using Hilt means testing with Hilt."** The opposite: DI's main benefit is that most classes become constructible with fakes in a plain JVM test. Reach for `@HiltAndroidTest` only when the Android graph is what you are testing.
+- **"`@BindValue` and `@TestInstallIn` are interchangeable."** `@BindValue` binds an *instance from this test class*; `@TestInstallIn` replaces a *module* for every test that sees it. Different granularity, different cost.
+- **"Mock everything at the DI boundary."** Fakes that implement the real interface with real (simplified) behaviour catch contract violations that mocks configured to return canned values cannot. Swap at module boundaries, but with fakes.
+- **"Hilt tests are unit tests."** They are integration tests running on a device or Robolectric, with the cost that implies. Budget them.
+
+### 8 · ✅❌ Pros & cons
+
+| Approach | ✅ | ❌ |
+|---|---|---|
+| Constructor + fakes (JVM) | Milliseconds; no Android; no graph; trivially debuggable | Cannot test entry points, navigation or real UI |
+| `@BindValue` | The replacement stands next to the assertions | Must have its value early; one more generated component |
+| `@TestInstallIn` | One fake shared by the whole suite; no per-test boilerplate | Global — a fake that is wrong for one test is wrong everywhere |
+| `@UninstallModules` | Precise per-class removal | Forces an extra generated component; slows the suite |
+| Full Hilt UI test | Exercises the real wiring end to end | Slowest, and most easily disturbed |
+
+### 9 · 🎯 When to use / avoid
+
+| Test target | Use | Not |
+|---|---|---|
+| Use case, mapper, repository logic | Constructor + fakes, JVM | `@HiltAndroidTest` |
+| ViewModel | Constructor + fakes + `TestDispatcher` | Hilt + Activity launch |
+| Compose screen with real navigation | `@HiltAndroidTest` + `createAndroidComposeRule` | Constructing the Activity by hand |
+| One test needs a fixed clock | `@BindValue` | Editing the production module |
+| Whole suite needs a fake API | `@TestInstallIn(replaces = …)` | `@UninstallModules` in every class |
+| Worker with injected dependencies | `TestListenableWorkerBuilder` + `HiltWorkerFactory` | Constructing the Worker directly |
+| Verifying the graph itself compiles | The build already did it | A test that resolves every binding |
+
+### 10 · 🔍 How to observe it
+
+- Assert the fake is in play rather than assuming: `assertTrue(repository is FakeArticleRepository)` after `inject()` catches a `@TestInstallIn` that did not apply.
+- A rule-order bug shows as an exception naming the test component or a null injected field — check `@get:Rule(order = …)` first, always.
+- Count the cost: compare `./gradlew :app:testDebugUnitTest` and `connectedDebugAndroidTest` durations; if the second dominates, logic is in the wrong place.
+- `rg -c "@HiltAndroidTest" --type kotlin` versus the total test count is a decent proxy for how testable your architecture actually is.
+
+### 11 · 📚 References
+
+- Hilt testing — setup, rule order, `@BindValue`, `@UninstallModules`, `@TestInstallIn` — <https://dagger.dev/hilt/testing>
+- Hilt on Android (test dependencies and runner) — <https://developer.android.com/training/dependency-injection/hilt-android>
+- Testing strategy — [17 · Testing](17-testing.md)
+
+---
+
+## Exercises
+
+Write your answers down before opening the solutions. The first four use the reading app from the opening.
+
+**1. Shared or not?** For each object, say whether it should be shared, and for how long: (a) the Room database; (b) a class that turns a date into "3 days ago"; (c) the signed-in session; (d) the items in a checkout that spans three screens of one Activity; (e) the `OkHttpClient`.
+
+**2. Which instruction?** `@Inject constructor`, `@Binds`, `@Provides` or `@BindsInstance`: (a) `Retrofit`; (b) your `OfflineRepository`, wanted as `ArticlesRepository`; (c) a `Clock`; (d) your `DateFormatter`; (e) in plain Dagger, the `Application`.
+
+**3. Read the error.** What is wrong, and what is the fix?
+
+```text
+[Dagger/MissingBinding] @IoDispatcher kotlinx.coroutines.CoroutineDispatcher cannot be
+    provided without an @Provides-annotated method.
+    @IoDispatcher CoroutineDispatcher is injected at
+        [App_HiltComponents.SingletonC] ReportRepository(io, …)
+```
+
+The project contains `@Provides fun io(): CoroutineDispatcher = Dispatchers.IO` in a module installed in `SingletonComponent`.
+
+**4. It builds, and it is wrong.** Somebody removed `@Singleton` from `SavedArticles`. What does the user notice? Why did Dagger not complain? Write a test that would have caught it.
+
+**5. Find the leak.** `@Singleton class Tracker @Inject constructor(@ApplicationContext c: Context)` has a method `fun watch(listener: ScreenListener)` that adds to a list. `MainActivity` passes itself. LeakCanary, a tool that reports objects that should be gone, shows the Activity held by `Tracker`. Hilt accepted all of this. Why, and what do you change?
+
+**6. Do you need a tool?** (a) An app with two screens, one server and one table. (b) A map-drawing library that other companies use. (c) An app with fourteen Gradle modules and three teams. (d) Shared code for Android and iOS.
+
+**7. Build it.** Type in the example from step 1 of the opening and make it print `[]`, then `[1]` with the container, then `[1]` with Dagger. Open `DaggerAppComponent.java` and find the line that creates `ServerApi`. Then cause errors 1, 2 and 4 on purpose.
+
+<details>
+<summary>Answers</summary>
+
+**1.** (a) Shared for the whole app: two of them for one file would not notice each other's changes. (b) Not shared; it holds nothing. (c) Shared for the whole app. (d) Shared for as long as the user keeps that Activity, including rotation: `@ActivityRetainedScoped`. If the draft must survive process death, it belongs in the database. (e) Shared for the whole app, because it keeps open connections and a cache for reuse.
+
+**2.** (a) `@Provides`; it is not yours and comes from a builder. (b) `@Inject constructor` on the class *and* `@Binds` for the interface. (c) `@Provides`, for example `Clock.systemDefaultZone()`. (d) `@Inject constructor`. (e) `@BindsInstance`; Android has already created it.
+
+**3.** The key that is wanted has the label `@IoDispatcher`. The one provided has none, so they are different keys. Add `@IoDispatcher` to the `@Provides` function. Removing it from the parameter would build too, and lose the meaning.
+
+**4.** An article saved in the feed does not appear on the Saved screen. For Dagger, creating a new object for each request is normal, so nothing is wrong. The test: save through one ViewModel and read through the other, both from the same component. Testing each ViewModel alone would not find it.
+
+**5.** Hilt checks what is *injected*. The Activity was handed over in an ordinary call, and Hilt never sees those. Either remove the listener in `onStop`, or let `Tracker` offer a `Flow` that screens collect while they are visible, so that it holds no screen at all.
+
+**6.** (a) No; a container of about twenty lines. (b) No, and do not force one on your users; offer a constructor or a factory function. (c) Yes, Hilt, because features can contribute without all teams editing one file. (d) Hilt does not run on iOS. Use constructors and a hand-written container, or Koin, kotlin-inject or Metro.
+
+**7.** The line is `return new ServerApi(httpClientProvider.get());`. For error 1 remove `@Binds`. For error 2 add a module with `@Provides fun fake(): ArticlesApi = …` and list it. For error 4 give `ServerApi` a parameter of type `ArticlesRepository`.
+
+</details>
 
 ---
 
 ## Dagger's compile-time graph
 
-### 1 · In one line
+**This is where part 3 begins: how the tools work, and what changes in a large app.** You can use Hilt well for a long time without it.
 
-✅ Dagger's processor builds a **directed acyclic graph of binding keys**, proves it complete and acyclic at compile time, and emits plain Java — `Dagger*Component` (the graph), `*_Factory` (one per injectable constructor), `*_MembersInjector` (field injection) and `DoubleCheck` (scoping) — so at runtime there is no resolution step, only constructor calls.
+### 1 · In one line
+✅ During the build, Dagger draws a map of who needs whom, checks that it is complete and has no circles, and writes the code that creates everything in the right order. While the app runs, that code is all there is.
 
 ### 2 · The problem it solves
+In the opening you read `DaggerAppComponent`. How did Dagger get there, and what else did it write? You need to know when a build is slow, when you step through generated code in a debugger, or when someone claims that "DI makes the app slow".
 
-Reflection DI paid three taxes Android could not afford: classpath scanning at startup, reflective `Constructor.newInstance` for every object, and errors that arrived as runtime exceptions pointing at the framework rather than at your wiring mistake. Dagger 2's stated thesis is to *generate the code a careful engineer would have written by hand*, so the graph is traceable in a debugger and nearly free at runtime.
+Libraries before Dagger did this work while the app was running. They searched for constructors with reflection, which cost time at every start, and reported mistakes as crashes. Dagger's aim is to write the code a careful engineer would have written by hand.
 
-### 3 · Why it was designed this way
+### 3 · Example
 
-Two constraints forced it. **Cold start** — every millisecond before the first frame is user-visible, so the runtime must be field reads, not reflection. **Shrinking** — reflection-based DI needs broad keep rules that defeat R8; generated code references constructors directly, so R8 shrinks and inlines normally. The price is build time, and that price is paid deliberately.
+```kotlin
+// 🔴 Hidden construction: not injectable, not testable, and Dagger cannot help.
+class SyncScheduler {
+    private val api = RetrofitArticleApi()   // constructs the world
+    private val clock = Clock.systemUTC()
+}
 
-### 4 · 🏗️ How it works internally
+// 🟢 Every edge is a graph edge; Dagger owns the transitive wiring.
+class SyncScheduler @Inject constructor(
+    private val api: ArticleApi,
+    private val clock: Clock,
+    private val workManager: WorkManager,
+) {
+    fun scheduleDailySync() {
+        val request = PeriodicWorkRequestBuilder<SyncWorker>(24, TimeUnit.HOURS).build()
+        workManager.enqueueUniquePeriodicWork(
+            "daily-sync", ExistingPeriodicWorkPolicy.KEEP, request,
+        )
+    }
+}
+```
 
-The processor (KSP2 today; javac/KAPT historically) runs in phases:
+To read the generated code for this class, build and open `app/build/generated/ksp/debug/java/<package>/SyncScheduler_Factory.java`. With Hilt, the components themselves are in another folder: `app/build/generated/hilt/component_sources/debug/`.
+
+### 4 · Why it was designed this way
+
+There were two reasons. The user waits for every millisecond before the first picture, so nothing should be searched for at start. And **R8**, the tool that removes unused code from a release build, can only judge code that is called in the ordinary way; a constructor found by reflection has to be protected with special rules. Generated code calls constructors directly. The price is a longer build, which machines pay and users do not.
+
+### 5 · 🏗️ How it works internally
+
+The processor runs inside KSP (in older projects inside KAPT, which first turned Kotlin into Java stubs). It works in steps:
 
 1. **Collect** — every `@Inject` constructor, `@Provides`/`@Binds` method, `@Component`/`@Subcomponent`, qualifier and scope annotation on the compile classpath.
 2. **Key** — reduce each to a *binding key* = fully-qualified type + optional qualifier. `@IoDispatcher CoroutineDispatcher` and `CoroutineDispatcher` are two different nodes.
 3. **Resolve** — starting from component entry points (provision methods, `inject(activity)` members-injection methods), walk each dependency edge and look the key up. Unresolvable ⇒ `[Dagger/MissingBinding]`. Two bindings for one key ⇒ `[Dagger/DuplicateBindings]`.
 4. **Validate** — the graph must be acyclic (a cycle is legal only if some edge is deferred through `Provider`/`Lazy`), and a scoped binding may not depend on a shorter-lived scope.
-5. **Order** — topologically sort so provider fields can be initialised in dependency order inside `initialize()`.
+5. **Order** — sort the objects so that each comes after the ones it needs (a *topological sort*). `initialize()` follows that order.
 6. **Emit** — one `*_Factory` per injectable constructor, one `*_MembersInjector` per class with `@Inject` fields, one `Dagger*Component` per `@Component`, plus a factory class per `@Provides` method.
 
-Source for a concrete case:
+Here is a slightly larger example than the opening, with an analytics class that is shared and needs an `Application`:
 
 ```kotlin
 interface AnalyticsLogger { fun log(event: AnalyticsEvent) }
 
+@Singleton
 class FirebaseAnalyticsLogger @Inject constructor(
     private val app: Application,
     private val clock: Clock,
@@ -366,7 +2248,7 @@ interface AppComponent {
 }
 ```
 
-Generated — 🟡 the shape is accurate; exact formatting varies by Dagger version and by `fastInit` mode:
+What Dagger generates, 🟡 shortened and with comments added:
 
 ```java
 // FirebaseAnalyticsLogger_Factory.java — one per @Inject constructor.
@@ -416,8 +2298,7 @@ public final class DaggerAppComponent implements AppComponent {
   }
 
   @Override public AnalyticsLogger analyticsLogger() {
-    // @Binds generated NOTHING here: the interface key resolves directly to
-    // the implementation's provider. Zero indirection at runtime.
+    // @Binds left no trace: the interface leads straight to the implementation.
     return firebaseAnalyticsLoggerProvider.get();
   }
 }
@@ -433,81 +2314,61 @@ public final class DoubleCheck<T> implements Provider<T>, Lazy<T> {
   private volatile Object instance = UNINITIALIZED;
 
   @Override public T get() {
-    Object result = instance;            // 1st volatile read — the fast path
+    Object result = instance;            // 1st read: usually finished here
     if (result == UNINITIALIZED) {
-      synchronized (this) {              // slow path: one thread constructs
-        result = instance;               // 2nd read, inside the lock
-        if (result == UNINITIALIZED) {
-          result = provider.get();
-          instance = result;             // volatile write publishes safely
-          provider = null;               // drop the factory so it can be collected
-        }
-      }
+      result = getSynchronized();
     }
     return (T) result;
+  }
+
+  private synchronized Object getSynchronized() {   // one thread at a time
+    Object result = instance;            // 2nd read, inside the lock
+    if (result == UNINITIALIZED) {
+      result = provider.get();
+      instance = reentrantCheck(instance, result);  // store it; throws if creating it
+                                                    // recursively produced another one
+      provider = null;                   // the factory is no longer needed
+    }
+    return result;
   }
 }
 ```
 
-That is textbook **double-checked locking**, and it is correct only because `instance` is `volatile`: the volatile write is a release and the volatile read an acquire, so any thread that sees a non-`UNINITIALIZED` reference is guaranteed to see the fully-constructed object rather than a partially-initialised one. Without `volatile` the JMM permits the reference to be published before the constructor's writes complete — the classic broken DCL from Java 1.4. Steady-state cost of a scoped access is one volatile read plus one branch, which is why over-scoping is a *memory* decision, not a speed one.
+**Why two checks?** Taking a lock at every access would make each use a little slower, forever. So the first check is done without one. It can be fooled: two threads may both see "not created yet". The second check, inside the lock, settles it. This technique is called **double-checked locking**.
 
-> 🌍 **Real-world analogy:** `DoubleCheck<T>` is like an office coffee machine with an "EMPTY" sticky note (`UNINITIALIZED`) on the pot. The first two coworkers who arrive at 8:00 AM both see the note and walk up to brew; the first one in locks the kitchen door (`synchronized (this)`), brews the pot, replaces the sticky note with the full pot (`instance = result`), and throws away the coffee filter packet (`provider = null`). The second coworker enters once the lock opens, sees the pot is already full, and pours a cup without brewing a second batch. Everyone arriving after 8:01 AM glances at the pot from the hallway (single `volatile` read) and pours immediately without ever touching the lock.
+**Why `volatile`?** Without it, another thread could see the reference before the object's fields had been written, and use a half-built object. Writing to a `volatile` field guarantees that everything written before it is visible to a thread that reads it. (Early Java got this wrong, and it is a famous bug.)
+
+After the first time, access costs one read and one comparison. So the price of making something a singleton is memory and not speed.
 
 #### Step-by-Step Dry Run: `DoubleCheck.provider()` Across Two Concurrent Threads
 
-Suppose `firebaseAnalyticsLoggerProvider` is `@Singleton`-scoped inside `DaggerAppComponent`, and two threads request `analyticsLogger()` at the exact same millisecond during cold start:
+The main thread and a background thread ask for the same `@Singleton` at the same moment.
 
-| Step | Thread | Operation Executed | `this.instance` State | `this.provider` State | Monitor Lock (`this`) | Why this transition is safe |
-|---|---|---|---|---|---|---|
-| **0 (Init)** | `main` (`onCreate`) | `DoubleCheck.provider(Factory)` | `UNINITIALIZED` | `FirebaseAnalyticsLogger_Factory` | Free | Component creation only allocates the lightweight wrapper; zero work runs yet. |
-| **1** | `Thread-Main` | `Object result = instance;` (1st volatile read) | `UNINITIALIZED` | `Factory` | Free | Sees sentinel `UNINITIALIZED`; must enter slow path. |
-| **2** | `Thread-IO` | `Object result = instance;` (1st volatile read) | `UNINITIALIZED` | `Factory` | Free | Races with `Thread-Main`; also sees `UNINITIALIZED`. |
-| **3** | `Thread-Main` | Enters `synchronized (this)` & re-reads `instance` | `UNINITIALIZED` | `Factory` | **Held by `Thread-Main`** (`Thread-IO` blocks) | Second read inside lock confirms no other thread beat us into the critical section. |
-| **4** | `Thread-Main` | Calls `provider.get()`, writes `instance = result; provider = null;` | `Logger@4a9f` | `null` (eligible for GC) | **Released by `Thread-Main`** | `volatile` store establishes a happens-before edge: all constructor field writes inside `Logger@4a9f` flush before the reference becomes visible. |
-| **5** | `Thread-IO` | Acquires `synchronized (this)` & re-reads `result = instance;` | `Logger@4a9f` | `null` | **Held & released by `Thread-IO`** | Sees `result != UNINITIALIZED` on the inner check! Skips `provider.get()` and returns `Logger@4a9f`. |
-| **6 (Steady)** | Any thread | `Object result = instance;` (1st volatile read) | `Logger@4a9f` | `null` | Never touched | Fast path: 1 `volatile` acquire read + 1 branch (`!= UNINITIALIZED`). Zero lock contention for the rest of the process lifetime. |
+| Step | Main thread | Background thread | `instance` |
+|---|---|---|---|
+| 1 | Reads: not created | Reads: not created | `UNINITIALIZED` |
+| 2 | Takes the lock, reads again: not created | Waits for the lock | `UNINITIALIZED` |
+| 3 | Calls `provider.get()`, stores the object, lets go of the lock | Waits | the object |
+| 4 | Uses it | Gets the lock, reads again: **created**. Returns it | the object |
+| Later | Reads: created. No lock | Reads: created. No lock | the object |
 
-> 🟡 In `fastInit` mode — used on Android to cut class count — Dagger emits one nested `SwitchingProvider` per component with an integer `switch` over binding IDs instead of a provider class per binding. `DoubleCheck` semantics are unchanged. Check `dagger.fastInit` in your compiler args before quoting a default.
+The constructor ran once. Notice what the background thread did in step 4: without the second check, it would have built another one.
 
-### 5 · Example
-
-```kotlin
-// 🔴 Hidden construction: not injectable, not testable, and Dagger cannot help.
-class SyncScheduler {
-    private val api = RetrofitArticleApi()   // constructs the world
-    private val clock = Clock.systemUTC()
-}
-
-// 🟢 Every edge is a graph edge; Dagger owns the transitive wiring.
-class SyncScheduler @Inject constructor(
-    private val api: ArticleApi,
-    private val clock: Clock,
-    private val workManager: WorkManager,
-) {
-    fun scheduleDailySync() {
-        val request = PeriodicWorkRequestBuilder<SyncWorker>(24, TimeUnit.HOURS).build()
-        workManager.enqueueUniquePeriodicWork(
-            "daily-sync", ExistingPeriodicWorkPolicy.KEEP, request,
-        )
-    }
-}
-```
-
-To read the generated code for this class: build, then open `app/build/generated/ksp/debug/java/<package>/SyncScheduler_Factory.java`. There is no mystery left after you have read one.
+**With Hilt the code looks a little different.** Hilt's Gradle plugin turns on `fastInit`, which aims at a quick start. In place of one factory object per binding, each component has a single class, `SwitchingProvider`, with a numbered `switch`: number 0 creates this, number 1 creates that. Fewer classes have to be loaded when the component is created. `DoubleCheck` works as before.
 
 ### 6 · ⚠️ Caveats & gotchas
 
 - **Dagger sees the compile classpath, not your architecture.** A binding declared in a module no component includes simply does not exist; the error is a missing binding, never "unused module".
 - **`@Inject` does not *install* anything.** It makes a type constructible if something asks for it. Nothing asks ⇒ nothing is generated into the component.
 - **Stale generated sources are a real failure mode.** After changing processor or Kotlin versions, incremental KSP can resolve against a previous round's output; a `clean` is occasionally genuinely required.
-- **The graph is per-component-*type*, not per-app.** Two `@Component`s that both include `PlatformModule` hold two independent copies of every scoped binding in it.
+- **Each component has its own graph.** Two `@Component`s that both include `PlatformModule` hold two independent copies of every scoped binding in it.
 - **`@Inject` inside a precompiled AAR only works if that AAR was built with the Dagger processor.** Otherwise you need an explicit `@Provides` on your side.
 - **Members injection order.** `*_MembersInjector` populates fields *after* the object is constructed, so `@Inject lateinit var` fields are unusable in an Activity's constructor or field initialisers — only from `onCreate()` after `super.onCreate()`.
 
 ### 7 · 🧠 Misconceptions
 
 - **"Dagger uses reflection."** Dagger 2 does not. The only reflection in a typical Hilt app is `Class` literals used as multibinding map keys, plus whatever Retrofit/Room/kotlinx-serialization do.
-- **"The generated component is a big type→object map."** It is a set of **fields** initialised in topological order. Lookup is a field read, not a hash lookup — that is the entire performance argument.
+- **"The generated component is a big type→object map."** It is a class with fields and functions. Getting something is a function call, with no search.
 - **"`DoubleCheck` makes a binding thread-safe."** It makes *creation* thread-safe and exactly-once. The object it creates is as thread-safe as you wrote it.
 - **"Adding one binding recompiles the whole app."** It reprocesses the component-owning module. Under Hilt, aggregation means `:app` reprocesses — a real build-time topic, covered in [Multi-module Hilt at scale](#multi-module-hilt-at-scale).
 
@@ -535,7 +2396,7 @@ To read the generated code for this class: build, then open `app/build/generated
 
 ### 10 · 🔍 How to observe it
 
-- Read the real thing: open `app/build/generated/ksp/debug/java/**/Dagger*.java`. Every scoped binding is a `DoubleCheck.provider(…)` line in `initialize()`.
+- Read the real thing: `Dagger*.java`, in the KSP output for plain Dagger and in `app/build/generated/hilt/component_sources/` for Hilt. Every scoped binding is a `DoubleCheck.provider(…)` line in `initialize()`.
 - Count what you generate: `(Get-ChildItem -Recurse app\build\generated\ksp -Filter *_Factory.java).Count`.
 - Measure the processor: `./gradlew :app:assembleDebug --scan` and look for KSP tasks on the critical path.
 - In Android Studio, *Find Usages* on a `@Provides` method jumps to generated call sites — the fastest way to see which component installed it.
@@ -548,1126 +2409,19 @@ To read the generated code for this class: build, then open `app/build/generated
 
 ---
 
-## Bindings
-
-### 1 · In one line
-
-✅ A binding answers "given this key, how do I get an instance": `@Inject` constructor (a class you own), `@Binds` (interface → implementation — an abstract alias that generates *no* runtime code), `@Provides` (construction needs executable logic), `@BindsInstance` (a value that existed before the graph).
-
-### 2 · The problem it solves
-
-Dagger can construct any class you annotate, but three categories defeat it: interfaces (no constructor to call), third-party types (`Retrofit`, `OkHttpClient`, `RoomDatabase` — built with builders whose constructors you cannot annotate), and values known only at runtime (the `Application` instance, a base URL from a build flavour). Each binding kind exists for exactly one of those.
-
-### 3 · Why it was designed this way
-
-`@Binds` exists because the pass-through provider — `@Provides fun repo(impl: RealRepo): Repo = impl` — is pure overhead: a generated factory class, possibly a module instance, and a call whose only job is to return its argument. Declaring the alias *abstractly* lets the processor collapse it during graph construction, so the interface key resolves straight to the implementation's provider and the component contains no evidence the alias existed.
-
-### 4 · 🏗️ How it works internally
-
-| Declaration | What the processor does | Generated artefacts |
-|---|---|---|
-| `@Inject constructor` | Creates a binding for the class key | `Foo_Factory` |
-| `@Binds` (abstract) | Records `Interface → Impl` as an alias; resolution follows it | **none** — the alias is erased |
-| `@Provides` (concrete) | Creates a binding backed by a call to the module method | `Module_MethodFactory`, plus a module instance unless the method is static |
-| `@BindsInstance` on a component-factory parameter | Binds a value supplied at component creation | an `InstanceFactory.create(value)` field |
-| `@Component` | Emits the graph | `DaggerFooComponent` |
-| `@Subcomponent` | Emits a child graph that can see the parent's bindings | `FooSubcomponentImpl`, nested in the parent |
-
-The `@Binds`-vs-`@Provides` difference in generated output, for identical behaviour:
-
-```java
-// @Provides fun repo(impl: RealRepo): Repo = impl   -->   a whole extra class:
-public final class RepoModule_RepoFactory implements Factory<Repo> {
-  private final Provider<RealRepo> implProvider;
-  @Override public Repo get() {
-    return Preconditions.checkNotNullFromProvides(
-        RepoModule.INSTANCE.repo(implProvider.get()));
-  }
-}
-// component field: this.repoProvider = RepoModule_RepoFactory.create(realRepoProvider);
-
-// @Binds fun repo(impl: RealRepo): Repo   -->   nothing at all. The component
-// simply uses realRepoProvider wherever Repo was requested.
-```
-
-One class, one allocation and one virtual call removed per interface — small individually, multiplied by every interface in a large graph, and paid at exactly the wrong time.
-
-### 5 · Example
-
-```kotlin
-// 🔴 Three avoidable mistakes in four lines.
-@Module
-class NetworkModule {                                     // 1. class module => instance held by the component
-    @Provides fun repository(impl: OfflineFirstRepo): ArticleRepository = impl  // 2. pass-through @Provides
-    @Provides fun baseUrl(): String = "https://api.example.internal/"           // 3. unqualified String key
-}
-```
-
-```kotlin
-// 🟢 Each binding kind used for its purpose.
-
-// Interfaces: an abstract module, so @Binds is legal and free.
-@Module
-interface RepositoryBindings {
-    @Binds fun articleRepository(impl: OfflineFirstArticleRepository): ArticleRepository
-    @Binds fun syncScheduler(impl: WorkManagerSyncScheduler): SyncScheduler
-}
-
-// Third-party builders: an object module, so @Provides methods are static and
-// no module instance is allocated in the component.
-@Module
-object NetworkModule {
-
-    @Provides @Singleton
-    fun okHttp(@ApplicationContext context: Context): OkHttpClient =
-        OkHttpClient.Builder()
-            .cache(Cache(File(context.cacheDir, "http"), 20L * 1024 * 1024))
-            .build()
-
-    @Provides @Singleton
-    fun retrofit(client: OkHttpClient, @BaseUrl baseUrl: HttpUrl): Retrofit =
-        Retrofit.Builder().baseUrl(baseUrl).client(client).build()
-
-    // A qualified value type — HttpUrl, not String, so the key cannot collide.
-    @Provides @BaseUrl
-    fun baseUrl(): HttpUrl = BuildConfig.API_BASE_URL.toHttpUrl()
-
-    @Provides
-    fun articleApi(retrofit: Retrofit): ArticleApi = retrofit.create(ArticleApi::class.java)
-}
-
-@Qualifier @Retention(AnnotationRetention.BINARY) annotation class BaseUrl
-```
-
-```kotlin
-// Values that exist before the graph: @Component.Factory + @BindsInstance.
-@Singleton
-@Component(modules = [RepositoryBindings::class, NetworkModule::class])
-interface AppComponent {
-    fun syncScheduler(): SyncScheduler
-
-    @Component.Factory
-    interface Factory {
-        fun create(
-            @BindsInstance application: Application,
-            @BindsInstance @IsDebug isDebug: Boolean,
-        ): AppComponent
-    }
-}
-
-// In Application.onCreate():
-val component = DaggerAppComponent.factory().create(this, BuildConfig.DEBUG)
-```
-
-`@Component.Factory` replaced `@Component.Builder` for this case precisely because a single method with all parameters lets the *compiler* catch a forgotten `@BindsInstance`, whereas a builder could be called with one setter missed and fail at runtime.
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **`@Binds` methods must be abstract, take exactly one parameter, and that parameter must be assignable to the return type.** A `@Binds` with a body, or in a `class` module, is a compile error whose message is easy to misread — decoded in [Reading Dagger errors](#reading-dagger-errors).
-- **Do not mix abstract `@Binds` with non-static `@Provides` in one module.** Simple rule: `interface` module for `@Binds`, `object` module for `@Provides`, or put `@Provides` in a `companion object`.
-- **Unqualified `String`, `Boolean` and `Long` bindings are graph-wide collisions waiting to happen.** Bind `HttpUrl`, `Duration` or a value class instead; two features binding an unqualified `String` is a duplicate-binding build failure at best and the wrong value at worst.
-- **`@Provides` methods must not return null** unless the binding is declared nullable — Dagger inserts `checkNotNullFromProvides` and throws otherwise.
-- **`@BindsInstance` binds the instance under the declared *type*, not its supertypes.** Binding `Application` does not make `Context` available; Hilt papers over this with `@ApplicationContext`.
-- **Subcomponents see the parent's bindings, never the reverse.** That asymmetry is the whole point of a hierarchy — and the reason a `@Singleton` binding cannot depend on an `@ActivityScoped` one.
-
-### 7 · 🧠 Misconceptions
-
-- **"`@Binds` is shorthand for `@Provides`."** Different mechanisms: `@Provides` produces a provider that *runs code*; `@Binds` produces an alias the processor *resolves away*. The generated component differs.
-- **"Modules hold state."** A module is a declaration site. A `class` module with fields forces the component to keep the module instance and almost always means the value should have been `@BindsInstance` or a qualified binding.
-- **"Adding a module adds all its bindings to the app."** It makes them *available*. Unreached bindings are never instantiated, and R8 strips factories nothing references.
-- **"`@Provides` is bad practice."** It is mandatory for anything you did not write. The real rule is narrower: never use `@Provides` where `@Binds` would do.
-
-### 8 · ✅❌ Pros & cons
-
-| Binding kind | ✅ | ❌ |
-|---|---|---|
-| `@Inject` constructor | Zero declaration; refactor-safe; the constructor is the documentation | Only for classes you own and compile with the processor |
-| `@Binds` | No generated class, no allocation, no call; states intent | Abstract module only; exactly one parameter; no logic |
-| `@Provides` | Arbitrary construction logic; the only option for third-party types | A factory class per method; a module instance unless static |
-| `@BindsInstance` | Compile-checked injection of pre-graph values | Only at component creation; over-use turns the factory into a parameter bag |
-| `@Subcomponent` | Child scope sees the entire parent graph | Manual lifecycle management — the problem Hilt exists to solve |
-
-### 9 · 🎯 When to use / avoid
-
-| You need to bind | Use | Not |
-|---|---|---|
-| A class you wrote | `@Inject constructor` | `@Provides` returning `Foo(…)` |
-| An interface to your implementation | `@Binds` in an `interface` module | Pass-through `@Provides` |
-| `Retrofit`, `OkHttpClient`, `RoomDatabase` | `@Provides` in an `object` module | `@Inject` — you cannot annotate their constructors |
-| `Application`, a build flag, a launch argument | `@BindsInstance` on `@Component.Factory` | A `lateinit var` inside a module |
-| One of N implementations chosen at build time | Flavour-specific module + `@Binds` | A runtime `if` inside `@Provides` |
-| One of N chosen at runtime | `@Provides` reading a flag, or a multibound `Map` | Two `@Binds` for one key — that is a duplicate binding |
-
-### 10 · 🔍 How to observe it
-
-- Prove the `@Binds` claim in your own build: convert one pass-through `@Provides` to `@Binds`, rebuild, and diff `app/build/generated/ksp/` — a `*_Factory` class disappears.
-- `rg -n "@Provides fun \w+\(impl: \w+\)" --type kotlin` finds pass-through providers that should be `@Binds`.
-- `rg -n "@Provides" --type kotlin -B2 | rg -v "object|companion|@JvmStatic"` surfaces non-static providers that force module instances.
-- APK Analyzer on a release build: search the dex for `_Factory` to see what survived R8.
-
-### 11 · 📚 References
-
-- Dagger users guide — modules, components, `@Binds`, `@BindsInstance` — <https://dagger.dev/dev-guide/>
-- Hilt modules on Android — <https://developer.android.com/training/dependency-injection/hilt-android>
-
----
-
-## Scopes
-
-### 1 · In one line
-
-✅ A scope annotation is not magic and is not global: `@Singleton`, `@ActivityScoped` and any `@Scope` annotation you invent all mean exactly **"at most one instance per instance of the component this binding lives in"**, implemented by wrapping the provider in `DoubleCheck`.
-
-### 2 · The problem it solves
-
-Some objects must be shared for *correctness*, not speed: an in-memory cache that two screens must agree on, a WebSocket connection, a `MutableStateFlow` holding session state. Without scoping, every injection point gets a fresh instance and the shared state silently splits into N copies. Scoping is the graph's way to say "these consumers must observe the same object", and to have the compiler check that the object lives at least as long as its consumers.
-
-### 3 · Why it was designed this way
-
-Dagger could have made everything a singleton by default (like a naive locator) — instead it defaults to **unscoped**, because caching is a memory decision and most objects are cheap, stateless and better recreated. Making scope opt-in and *checked* means the compiler can reject the dangerous direction: a longer-lived binding depending on a shorter-lived one, which is precisely how Activities leak.
-
-### 4 · 🏗️ How it works internally
-
-1. A `@Scope`-annotated annotation is metadata; it has no behaviour of its own.
-2. During validation, Dagger requires that a scoped binding is installed in a component carrying the same scope annotation. `@ActivityScoped` in a `SingletonComponent` module is a build error.
-3. For each scoped binding, the generated component wraps the factory: `DoubleCheck.provider(Foo_Factory.create(…))`. That wrapper is a **field of the component instance**, so the cache dies with the component.
-4. Validation walks dependencies: a binding scoped to a component may only depend on bindings visible in that component or its ancestors. Since ancestors outlive descendants, this rule is exactly "never hold a reference to something shorter-lived than you".
-
-```mermaid
-flowchart LR
-  C1["Component instance A"] --> D1["DoubleCheck field"] --> I1["Repository instance A"]
-  C2["Component instance B"] --> D2["DoubleCheck field"] --> I2["Repository instance B"]
-```
-
-Two component instances ⇒ two "singletons". That is not a bug; it is the definition. It is also why every Hilt test class gets its own graph and why `@Singleton` state does not leak between tests.
-
-### 5 · Example
-
-```kotlin
-// 🔴 Two separate mistakes that both compile in a manual setup and both
-// fail loudly under Dagger — which is the point of scope validation.
-
-@Singleton
-class CheckoutTracker @Inject constructor(
-    private val activity: Activity,   // app-scoped object holding an Activity
-) { /* leaks the Activity for the life of the process */ }
-
-@Singleton
-class SessionCache @Inject constructor(
-    private val draft: CheckoutDraft, // @ActivityScoped dependency of a @Singleton
-)
-```
-
-```kotlin
-// 🟢 Scope only what must be shared, at the shortest lifetime that works.
-
-// Shared state that two screens must agree on -> scoped, and the scope is
-// the retained-Activity lifetime, so it survives rotation but dies with the task.
-@ActivityRetainedScoped
-class CheckoutDraft @Inject constructor() {
-    private val _lines = MutableStateFlow<List<CartLine>>(emptyList())
-    val lines: StateFlow<List<CartLine>> = _lines.asStateFlow()
-    fun add(line: CartLine) { _lines.update { it + line } }
-}
-
-// Stateless mapper -> unscoped. Constructing it is cheaper than caching it.
-class CartLineFormatter @Inject constructor(private val locale: Locale)
-
-// A custom scope for a flow that spans several screens but not the app.
-@Scope @Retention(AnnotationRetention.RUNTIME) annotation class OnboardingScope
-```
-
-```kotlin
-// Diagnostic: prove instance identity in a test rather than arguing about it.
-@Test fun `draft is shared across ViewModels in the same Activity`() {
-    val a = component.checkoutDraft()
-    val b = component.checkoutDraft()
-    assertSame(a, b)                       // same component instance -> same object
-
-    val other = DaggerAppComponent.factory().create(app).checkoutDraft()
-    assertNotSame(a, other)                // different component -> different "singleton"
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **Scoping is retention.** An `@Singleton` object is never collected while the process lives. Scoping a 30 MB bitmap cache is a decision, not a detail.
-- **A scoped binding whose constructor is expensive still costs nothing until first request** — Dagger constructs scoped instances lazily. The startup problem is caused by *requesting* it during `onCreate()`, not by scoping it.
-- **`@Singleton` in `@InstallIn(ActivityComponent::class)` is a build error**; the scope annotation must match the component. Copy-pasting a module between components and forgetting to change the scope is the most common version of this.
-- **Custom scopes need a component to live in.** Under Hilt you cannot invent `@OnboardingScope` and use it without defining a custom component (`@DefineComponent`) — otherwise there is no component instance to own the cache.
-- **`@AssistedInject` types cannot be scoped**, by design: they take caller-supplied arguments, so "one instance" is meaningless.
-- **Scoping does not create thread safety.** Two threads calling `get()` race only on *construction*; concurrent use of the shared object is your problem.
-
-### 7 · 🧠 Misconceptions
-
-- **"`@Singleton` means one per process."** It means one per `SingletonComponent` *instance*. In production there is normally one — but tests, multi-process apps (`android:process`) and any code that builds a second component get more than one.
-- **"`@FragmentScoped` means all fragments share it."** Every Fragment instance gets its own `FragmentComponent`, so every Fragment gets its own instance. The Dagger docs call this out explicitly as a common misconception.
-- **"Scoping makes it faster."** After the first construction, scoping saves one constructor call and costs one volatile read. If the object is a data holder, the win is zero and the retained memory is real. Scope for *identity*, not speed — unless you measured.
-- **"Unscoped means a new instance per class."** It means a new instance per **request**. A class that injects `Provider<Foo>` and calls `get()` five times gets five unscoped instances.
-
-### 8 · ✅❌ Pros & cons
-
-| Axis | Scoped binding | Unscoped binding |
-|---|---|---|
-| Memory | ❌ Retained for the component's whole lifetime | ✅ Collected when the consumer is |
-| Allocation | ✅ One construction | 🟠 One per request (usually trivial) |
-| Access cost | 🟠 Volatile read + branch | ✅ Direct factory call |
-| Shared state | ✅ The only way to guarantee identity | ❌ Impossible |
-| Leak risk | ❌ High if the lifetime is wrong | ✅ Structurally low |
-| Compile-time safety | ✅ Scope mismatches are build errors | ✅ Nothing to get wrong |
-
-### 9 · 🎯 When to use / avoid
-
-| Object | Scope it? | Use instead |
-|---|---|---|
-| `RoomDatabase`, `OkHttpClient` | ✅ `@Singleton` — connection pools and caches are the shared resource | — |
-| Repository holding an in-memory cache | ✅ `@Singleton` | Unscoped, if it is a stateless facade over Room |
-| Stateless mapper / formatter / use case | ❌ Leave unscoped | — |
-| Per-screen draft state surviving rotation | ✅ `@ActivityRetainedScoped` | A `@Singleton` cleared manually — that is a leak with extra steps |
-| State that must die with the ViewModel | ✅ `@ViewModelScoped` | `@Singleton` plus `onCleared()` bookkeeping |
-| Anything holding `Activity`/`Fragment`/`View` | ❌ Never above `ActivityComponent` | Pass it as a parameter, or use `@ActivityContext` |
-| An object you want "for performance" | 🟠 Measure first | Unscoped until a benchmark says otherwise |
-
-### 10 · 🔍 How to observe it
-
-- `assertSame` / `assertNotSame` on two graph requests, as above — identity is a testable property, not a belief.
-- LeakCanary reports the retention path. If it passes through `DaggerSingletonComponent` fields, a scope is too wide.
-- Android Studio Memory Profiler → heap dump → filter for your class → *References*: a scoped instance is referenced by a `DoubleCheck` field of the component.
-- Read `initialize()` in the generated component: every `DoubleCheck.provider(…)` is a scoped binding, and the list is short enough to review.
-
-### 11 · 📚 References
-
-- Hilt components, scopes and lifetimes (including the `@FragmentScoped` warning) — <https://dagger.dev/hilt/components>
-- Dagger users guide — scopes — <https://dagger.dev/dev-guide/>
-
----
-
-## Provider, Lazy, and qualifiers
-
-### 1 · In one line
-
-✅ Ask for the shape you need: `T` (construct now), `Provider<T>` (construct on each `get()`, subject to the binding's scope), `Lazy<T>` (construct on first `get()`, memoised **for this injection site**) — and use `@Qualifier` when the type alone does not identify the binding.
-
-### 2 · The problem it solves
-
-Direct injection constructs the whole transitive sub-graph at the moment the consumer is built. That is wrong in three situations: the dependency is expensive and rarely used (an ML model, a `WorkManager` instance, a crypto `KeyStore`), the consumer needs a *fresh* instance per operation (a request-scoped tracer), or the graph has a legitimate cycle that must be broken by deferring one edge. Qualifiers solve an unrelated but equally common problem: `CoroutineDispatcher` appears four times in a graph with four different meanings, and the type system cannot tell them apart.
-
-### 3 · Why it was designed this way
-
-Dagger could have made everything lazy — Guice-style — but eager construction is faster and simpler when the dependency is cheap, and deferral hides cycles. So deferral is opt-in and *visible in the constructor signature*: a reviewer can see that `Lazy<MlModel>` means "not on the startup path". Qualifiers are annotations rather than strings because an annotation is a compile-time symbol: rename it and the build tells you every use site.
-
-### 4 · 🏗️ How it works internally
-
-- `Provider<T>` — the generated factory keeps the provider field and passes it through untouched. `get()` runs the binding: unscoped ⇒ a new instance every call; scoped ⇒ the same instance every call, because the provider *is* the `DoubleCheck`.
-- `Lazy<T>` — Dagger wraps the provider in `DoubleCheck.lazy(provider)`. Because that wrapper is created **per injection site**, two classes injecting `Lazy<Foo>` of an unscoped binding get two different `Foo`s, each memoised locally. `DoubleCheck` implements both `Provider` and `Lazy`, which is why a scoped binding's `Lazy` and `Provider` behave identically.
-- Qualifier — the annotation becomes part of the binding key. `@IoDispatcher CoroutineDispatcher` and `CoroutineDispatcher` are different nodes with no relationship whatsoever.
-
-| Request | Unscoped binding | `@Singleton` binding |
-|---|---|---|
-| `Foo` | New instance, constructed with the consumer | The shared instance, constructed on first request anywhere |
-| `Provider<Foo>` | New instance on **every** `get()` | Same instance on every `get()` |
-| `Lazy<Foo>` | One instance per **injection site**, on first `get()` | The shared instance |
-
-### 5 · Example
-
-```kotlin
-// 🔴 Everything eager and everything ambiguous.
-class ReportExporter @Inject constructor(
-    private val pdfEngine: PdfEngine,            // 40 ms to construct, used on one button press
-    private val dispatcher: CoroutineDispatcher, // which one? IO? Main? whatever was bound last
-) {
-    suspend fun export(report: Report) = withContext(dispatcher) { pdfEngine.render(report) }
-}
-```
-
-```kotlin
-// 🟢 Deferred where it matters, unambiguous where it counts.
-@Qualifier @Retention(AnnotationRetention.BINARY) annotation class IoDispatcher
-@Qualifier @Retention(AnnotationRetention.BINARY) annotation class DefaultDispatcher
-@Qualifier @Retention(AnnotationRetention.BINARY) annotation class ApplicationScope
-
-@Module
-@InstallIn(SingletonComponent::class)
-object DispatchersModule {
-    @Provides @IoDispatcher fun io(): CoroutineDispatcher = Dispatchers.IO
-    @Provides @DefaultDispatcher fun default(): CoroutineDispatcher = Dispatchers.Default
-
-    @Provides @Singleton @ApplicationScope
-    fun appScope(@DefaultDispatcher dispatcher: CoroutineDispatcher): CoroutineScope =
-        CoroutineScope(SupervisorJob() + dispatcher)
-}
-
-class ReportExporter @Inject constructor(
-    private val pdfEngine: dagger.Lazy<PdfEngine>,   // not built until the first export
-    @IoDispatcher private val io: CoroutineDispatcher,
-    private val tracer: Provider<RequestTracer>,     // a fresh tracer per export
-) {
-    suspend fun export(report: Report): File = withContext(io) {
-        val trace = tracer.get()                     // unscoped binding => new instance
-        trace.begin("export")
-        try { pdfEngine.get().render(report) }       // constructed once, on first export
-        finally { trace.end() }
-    }
-}
-```
-
-```kotlin
-// Breaking a cycle: AuthInterceptor needs the API to refresh a token,
-// and the API needs the interceptor. Provider defers one edge.
-class AuthInterceptor @Inject constructor(
-    private val refreshApi: Provider<TokenRefreshApi>,  // resolved at call time, not build time
-    private val tokens: TokenStore,
-) : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val response = chain.proceed(chain.request().withToken(tokens.current()))
-        if (response.code != 401) return response
-        val fresh = runBlocking { refreshApi.get().refresh(tokens.refreshToken()) }
-        tokens.update(fresh)
-        return chain.proceed(chain.request().withToken(fresh.accessToken))
-    }
-}
-```
-
-> 🟠 That `Provider` breaks the *compile-time* cycle. It does not make concurrent 401s safe — see [Cross-cutting concerns](#cross-cutting-concerns) and [23 · Authentication & Identity](23-authentication-and-identity.md).
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **`dagger.Lazy` is not `kotlin.Lazy`.** Import the wrong one and you get a confusing missing-binding error; `dagger.Lazy` has `get()`, `kotlin.Lazy` has `value`.
-- **`Lazy` moves cost, it does not remove it.** Deferring a 300 ms initialiser out of startup and into the first tap converts a startup regression into an interaction-jank regression, which Play Vitals also measures.
-- **`Provider` can hide a design problem.** If two classes genuinely own each other, deferring the edge makes the build pass and leaves the cycle in your design. Break ownership instead — usually by extracting the shared state into a third object.
-- **`@Named("io")` and `@IoDispatcher` are equally valid keys, but only one survives a refactor.** A typo in a `@Named` string is a missing-binding error at build time if you are lucky and a *different valid binding* if you are not.
-- **Qualifiers must be retained.** `@Retention(AnnotationRetention.BINARY)` (or `RUNTIME`) is required; `SOURCE` retention makes the qualifier invisible to the processor in downstream modules.
-- **Injecting `Provider<T>` of a `@Singleton` and expecting fresh instances is a classic mistake.** The scope wins; `Provider` only controls *when* you ask.
-
-### 7 · 🧠 Misconceptions
-
-- **"`Provider` memoises."** It does not. Memoisation comes from the binding's scope, or from `Lazy`.
-- **"`Lazy` gives every consumer the same instance."** Only if the binding is scoped. For an unscoped binding, `Lazy` memoises *per injection site* — two classes, two instances.
-- **"Qualifiers are only for primitives."** They are for any type with more than one meaning: `CoroutineDispatcher`, `CoroutineScope`, `OkHttpClient` (authenticated vs anonymous), `Retrofit` (two backends), `DataStore<Preferences>` (settings vs cache).
-- **"Using `Provider` makes construction lazy for the whole subtree."** It defers only that edge. Everything the deferred object needs is still built when `get()` runs — on whatever thread called `get()`.
-
-### 8 · ✅❌ Pros & cons
-
-| Shape | ✅ | ❌ |
-|---|---|---|
-| `T` | Simplest; no wrapper allocation; visible dependency | Whole sub-graph constructed with the consumer |
-| `Provider<T>` | Defers; supports per-operation instances; breaks cycles | No memoisation; can hide cycles and repeated expensive work |
-| `Lazy<T>` | Defers *and* memoises per site; ideal for expensive optional work | One extra `DoubleCheck` allocation per site; can move jank to first use |
-| `@Qualifier` | Compile-time-checked disambiguation; renames are safe | One annotation class per policy; slight ceremony |
-| `@Named("…")` | No annotation class to declare | Typos are silent or produce confusing errors; no IDE rename |
-
-### 9 · 🎯 When to use / avoid
-
-| Need | Use | Not |
-|---|---|---|
-| Cheap dependency needed immediately | `T` | `Lazy<T>` for "performance" |
-| Expensive, used on one rare path | `Lazy<T>` | Eager `T` |
-| A fresh instance per operation | `Provider<T>` on an unscoped binding | A scoped binding you `copy()` |
-| Genuine construction cycle | `Provider<T>` on one edge | Two `lateinit var`s wired after construction |
-| Two dispatchers, two clients, two DataStores | `@Qualifier` annotations | Distinct wrapper types created only to fool the graph |
-| Values from build config | `@Qualifier` + `@Provides` | Unqualified `String`/`Boolean` |
-| Simple test double swap | Constructor parameter | `Provider` indirection |
-
-### 10 · 🔍 How to observe it
-
-- Grep the graph's ambiguity risk: `rg -n "CoroutineDispatcher|CoroutineScope|OkHttpClient" --type kotlin | rg -v "@\w+Dispatcher|@ApplicationScope"` — anything unqualified is a future duplicate binding.
-- Put a breakpoint in the expensive constructor and check the stack: if the frames come from `Application.onCreate`, the `Lazy` you added is being resolved eagerly by something else.
-- Trace it: `trace("PdfEngine.init") { … }` inside the constructor, then check whether the section lands before or after first frame in Perfetto.
-- Read the generated component: `DoubleCheck.lazy(…)` appears at the injection site, `DoubleCheck.provider(…)` at the binding — the two are visibly different in the output.
-
-### 11 · 📚 References
-
-- Dagger users guide — `Provider`, `Lazy`, qualifiers — <https://dagger.dev/dev-guide/>
-- Coroutine dispatchers and injection — see [03 · Coroutines & Flow](03-coroutines-and-flow.md) and [13 · Concurrency & Background Work](13-concurrency-and-background-work.md)
-
----
-
-## Multibindings
-
-### 1 · In one line
-
-✅ `@IntoSet` and `@IntoMap` let independent modules contribute elements into a `Set<T>` or `Map<K, V>` that a central consumer injects — turning "the app must know all features" into "features register themselves", with the graph doing the collecting.
-
-### 2 · The problem it solves
-
-Two concrete Android problems. **(1)** A single `ViewModelProvider.Factory` must be able to construct every ViewModel in the app; the naive implementation is a giant `when (modelClass)` in `:app` that every feature must edit — a merge-conflict magnet and a module-dependency magnet. **(2)** A navigation host, a deep-link router, an app-startup initialiser list or a settings screen must enumerate contributions from every feature module; without multibindings, `:app` (or worse, a feature) needs a compile dependency on every other feature, which is exactly the graph shape modularisation was meant to eliminate.
-
-### 3 · Why it was designed this way
-
-The collection is assembled by the *graph*, not by a class, so contribution is possible from any module on the compile classpath without the consumer knowing the contributors. It is the plugin/registry idea implemented with compile-time checking: a duplicate map key is a build error, and a contributed element whose dependencies are missing is a build error, whereas a hand-rolled `ServiceLoader` registry would fail at runtime.
-
-### 4 · 🏗️ How it works internally
-
-- `@IntoSet` — the processor collects every contribution to the key `Set<T>` and generates a `SetFactory` that builds an immutable set from the individual providers. `@ElementsIntoSet` contributes a whole `Set<T>` at once. Duplicate elements follow `java.util.Set` semantics — first wins, no error.
-- `@IntoMap` + a `@MapKey` annotation — the processor generates a `MapFactory` (or `MapProviderFactory`) whose entries are the annotation values. **Duplicate keys are a compile error**, unlike duplicate set elements.
-- Injecting `Map<K, Provider<V>>` instead of `Map<K, V>` means the values are *not* constructed until you call `get()` on the one you need — essential for a ViewModel factory, where constructing all ViewModels to build the map would be absurd.
-- Kotlin generics caveat: Kotlin compiles `Set<Foo>` to `Set<? extends Foo>` in Java, which is a different key from `Set<Foo>`. Dagger's own docs prescribe `@JvmSuppressWildcards` at the injection site.
-
-### 5 · Example
-
-**Use case 1 — the ViewModel factory map** (the classic, still useful in plain Dagger; Hilt automates it with `@HiltViewModel`):
-
-```kotlin
-@MapKey
-@Retention(AnnotationRetention.RUNTIME)
-annotation class ViewModelKey(val value: KClass<out ViewModel>)
-
-// Each feature module contributes its own ViewModels. :app never edits.
-@Module
-@InstallIn(ActivityRetainedComponent::class)
-interface FeedViewModelModule {
-    @Binds @IntoMap @ViewModelKey(FeedViewModel::class)
-    fun feedViewModel(viewModel: FeedViewModel): ViewModel
-}
-
-class AppViewModelFactory @Inject constructor(
-    // Provider<ViewModel>, not ViewModel: only the requested one is constructed.
-    private val creators: Map<Class<out ViewModel>, @JvmSuppressWildcards Provider<ViewModel>>,
-) : ViewModelProvider.Factory {
-
-    override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
-        val creator = creators[modelClass]
-            ?: creators.entries.firstOrNull { (key, _) -> modelClass.isAssignableFrom(key) }?.value
-            ?: throw IllegalArgumentException("No binding for $modelClass — missing @IntoMap?")
-        @Suppress("UNCHECKED_CAST")
-        return creator.get() as T
-    }
-}
-```
-
-**Use case 2 — cross-module feature contribution.** `:feature:profile` and `:feature:checkout` must appear in the app's navigation and in its logout cleanup, without any feature depending on another:
-
-```kotlin
-// :core:navigation — owns the contract. Both features depend on this, not on each other.
-interface FeatureEntry {
-    fun register(builder: NavGraphBuilder)
-}
-
-interface LogoutHook {
-    suspend fun onLogout()
-}
-```
-
-```kotlin
-// :feature:profile — contributes upward. Knows nothing about :app or :feature:checkout.
-class ProfileFeatureEntry @Inject constructor() : FeatureEntry {
-    override fun register(builder: NavGraphBuilder) { /* destinations */ }
-}
-
-class ProfileLogoutHook @Inject constructor(
-    private val cache: ProfileCache,
-) : LogoutHook {
-    override suspend fun onLogout() = cache.clear()
-}
-
-@Module
-@InstallIn(SingletonComponent::class)
-interface ProfileContributions {
-    @Binds @IntoSet fun entry(impl: ProfileFeatureEntry): FeatureEntry
-    @Binds @IntoSet fun logoutHook(impl: ProfileLogoutHook): LogoutHook
-}
-```
-
-```kotlin
-// :core:navigation or :app — consumes the whole set, still with zero knowledge
-// of which features exist. Adding :feature:settings requires no edit here.
-class FeatureRegistry @Inject constructor(
-    private val entries: Set<@JvmSuppressWildcards FeatureEntry>,
-    private val logoutHooks: Set<@JvmSuppressWildcards LogoutHook>,
-) {
-    fun installAll(builder: NavGraphBuilder) = entries.forEach { it.register(builder) }
-
-    suspend fun runLogoutHooks() = coroutineScope {
-        logoutHooks.map { async { it.onLogout() } }.awaitAll()
-    }
-}
-```
-
-The Gradle dependency arrows now all point at `:core:navigation`. Neither feature can reach the other, and `:app` does not enumerate features — which is the modularisation property described in [09 · Architecture & Modularization](09-architecture-and-modularization.md).
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **Forget `@JvmSuppressWildcards` and you get a baffling error**: `Set<? extends FeatureEntry> cannot be provided…`. Kotlin's variance translation produced a different key than the one Dagger bound.
-- **An empty multibinding is only available if something declares it.** If no module contributes and none declares `@Multibinds`, `Set<FeatureEntry>` is a missing binding rather than an empty set. Declare `@Multibinds fun entries(): Set<FeatureEntry>` in a module to guarantee the empty case compiles.
-- **Set order is unspecified.** If your plugins must run in order, contribute to a `Map<Int, T>` and sort by key, or give the elements an explicit priority field — never rely on iteration order.
-- **Every contributed element is a class R8 can no longer see as unused**, because the set factory references it. Contributing a feature keeps its whole implementation graph alive in the APK.
-- **Contributions are eager to *construct* when you inject `Set<T>`** — the entire set is built at injection time. Inject `Set<Provider<T>>` or `Lazy<Set<T>>` if construction is expensive.
-- **Duplicate map keys fail the build; duplicate set elements do not.** A feature accidentally contributing twice to a set silently gets deduplicated by `equals`, or silently runs twice if instances differ.
-
-### 7 · 🧠 Misconceptions
-
-- **"Multibindings are a Hilt feature."** They are core Dagger. Hilt only makes them convenient across Gradle modules by aggregating `@InstallIn` modules.
-- **"A ViewModel map is needed with Hilt."** It is not — `@HiltViewModel` generates the equivalent. The map is still the right tool for *non*-ViewModel registries: initialisers, logout hooks, deep-link handlers, workers, feature toggles.
-- **"`@IntoMap` needs a `String` key."** Any `@MapKey` annotation works: `@ClassKey`, `@StringKey`, `@IntKey` ship with Dagger, and a custom `@MapKey` with a `KClass` or enum value is usually better because typos become compile errors.
-- **"This is just a `ServiceLoader`."** `ServiceLoader` resolves at runtime from `META-INF/services`, cannot inject dependencies into the contributed instances, and fails at runtime. Multibindings resolve at compile time with full DI on each element.
-
-### 8 · ✅❌ Pros & cons
-
-| Axis | Multibindings |
-|---|---|
-| Module coupling | ✅ Contributors depend only on the contract module; consumers know no contributors |
-| Error timing | ✅ Duplicate map keys and missing element dependencies fail the build |
-| Merge conflicts | ✅ Adding a feature touches only that feature's module |
-| Build time | ❌ Every contributing module's bindings must be aggregated into the root component |
-| APK size | ❌ Contributed classes are reachable, so R8 keeps them and their transitive graph |
-| Construction cost | 🟠 `Set<T>` constructs all elements; `Map<K, Provider<V>>` constructs none |
-| Discoverability | ❌ "Find Usages" on the implementation shows only the `@Binds`; the wiring is invisible in source |
-
-### 9 · 🎯 When to use / avoid
-
-| Need | Use | Instead of |
-|---|---|---|
-| Feature modules contributing navigation destinations | `@IntoSet` of a contract interface | `:app` depending on every feature |
-| Cross-cutting hooks (logout, cache clear, app startup) | `@IntoSet` | A hand-maintained list in `:app` |
-| Key → handler dispatch (deep links, push types, workers) | `@IntoMap` with a typed `@MapKey` | `when (type)` in a god object |
-| ViewModel construction under Hilt | `@HiltViewModel` | A hand-rolled map factory |
-| Two or three implementations you own, in one module | Direct injection of each | A registry that hides the wiring |
-| Ordered pipeline (interceptors) | Explicit ordered list in a `@Provides` | `@IntoSet` — order is unspecified |
-
-### 10 · 🔍 How to observe it
-
-- Log the registry at startup in debug builds: `entries.forEach { Log.d("Features", it::class.java.name) }`. A feature module that is on the runtime classpath but not the compile classpath silently contributes nothing.
-- Read the generated `SetFactory.builder(n, m)` call in the component — `n` is the exact number of contributions Dagger found.
-- Assert it in a test: `assertEquals(EXPECTED_FEATURES, registry.entries.size)` catches a feature that stopped contributing after a module refactor.
-- `./gradlew :app:dependencies --configuration debugRuntimeClasspath` proves which feature modules are actually on the classpath.
-
-### 11 · 📚 References
-
-- Dagger multibindings, including the `@JvmSuppressWildcards` requirement — <https://dagger.dev/dev-guide/multibindings>
-- Modularisation strategy — [09 · Architecture & Modularization](09-architecture-and-modularization.md)
-
----
-
-## Assisted injection
-
-### 1 · In one line
-
-✅ `@AssistedInject` + `@AssistedFactory` generate the factory you would otherwise hand-write for objects that need **both** graph dependencies and caller-supplied runtime arguments — an article ID, a `WorkerParameters`, a `SavedStateHandle`-adjacent value the graph cannot know.
-
-### 2 · The problem it solves
-
-A `DetailViewModel` needs an `ArticleRepository` (graph) and an `articleId` (runtime, from navigation). Before assisted injection the choices were all bad: bind the ID as a graph value (wrong — it changes per screen and forces a scope), pass the repository into a factory you write by hand (boilerplate that must be updated on every constructor change), or inject the whole graph into the ViewModel and construct dependencies inside it (destroys testability). `WorkManager` is the same shape: it hands you `Context` and `WorkerParameters` at runtime; everything else must come from the graph.
-
-### 3 · Why it was designed this way
-
-Dagger's constraint is that a binding key must be resolvable at compile time, and `articleId` is not. Rather than weaken that guarantee, assisted injection *keeps* it: the assisted parameters are excluded from the graph, the factory interface becomes the binding, and the compiler still checks the non-assisted parameters. That is why `@AssistedInject` types cannot be injected directly and cannot be scoped — both would imply the runtime arguments are graph state.
-
-### 4 · 🏗️ How it works internally
-
-1. `@AssistedInject` marks a constructor whose `@Assisted` parameters are excluded from graph resolution.
-2. `@AssistedFactory` marks an interface with exactly one abstract method returning the `@AssistedInject` type, taking all `@Assisted` parameters **in the same order**.
-3. The processor generates `DetailViewModel_Factory` (holding `Provider`s for the graph parameters) plus an implementation of the factory interface that calls `factory.get(articleId)`.
-4. The **factory interface** is what gets a binding. Injecting `DetailViewModel` directly is a compile error; injecting `DetailViewModel.Factory` works.
-5. Same-typed assisted parameters must be disambiguated with `@Assisted("name")` on both the constructor and the factory method — otherwise the processor cannot map them positionally with confidence.
-
-### 5 · Example
-
-The ViewModel case, with `SavedStateHandle` for state Android can restore *and* an assisted argument for the runtime value:
-
-```kotlin
-@HiltViewModel(assistedFactory = DetailViewModel.Factory::class)
-class DetailViewModel @AssistedInject constructor(
-    private val repository: ArticleRepository,      // from the graph
-    private val savedStateHandle: SavedStateHandle, // from ViewModelComponent
-    @Assisted private val articleId: ArticleId,     // from the caller, at runtime
-) : ViewModel() {
-
-    // SavedStateHandle survives process death; the assisted arg does not.
-    private val isExpanded = savedStateHandle.getStateFlow(KEY_EXPANDED, false)
-
-    val uiState: StateFlow<DetailUiState> =
-        combine(repository.article(articleId), isExpanded, ::DetailUiState)
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DetailUiState.Loading)
-
-    fun toggle() = savedStateHandle.set(KEY_EXPANDED, !isExpanded.value)
-
-    @AssistedFactory
-    interface Factory {
-        fun create(articleId: ArticleId): DetailViewModel
-    }
-
-    private companion object { const val KEY_EXPANDED = "expanded" }
-}
-```
-
-```kotlin
-// Compose call site. 🟡 Verify the exact hiltViewModel overload against the
-// androidx.hilt:hilt-lifecycle-viewmodel-compose version you depend on.
-@Composable
-fun DetailRoute(articleId: ArticleId) {
-    val viewModel = hiltViewModel<DetailViewModel, DetailViewModel.Factory>(
-        creationCallback = { factory -> factory.create(articleId) },
-    )
-    DetailScreen(state = viewModel.uiState.collectAsStateWithLifecycle().value)
-}
-```
-
-The Worker case, where the runtime arguments come from WorkManager rather than from you:
-
-```kotlin
-@HiltWorker
-class SyncWorker @AssistedInject constructor(
-    @Assisted appContext: Context,              // supplied by WorkManager
-    @Assisted params: WorkerParameters,         // supplied by WorkManager
-    private val repository: ArticleRepository,  // supplied by the graph
-    @IoDispatcher private val io: CoroutineDispatcher,
-) : CoroutineWorker(appContext, params) {
-
-    override suspend fun doWork(): Result = withContext(io) {
-        runCatching { repository.sync() }
-            .fold(onSuccess = { Result.success() }, onFailure = { Result.retry() })
-    }
-}
-```
-
-Plain Dagger, no Hilt — the manual equivalent, to show what is generated:
-
-```kotlin
-class ReceiptPrinter @AssistedInject constructor(
-    private val formatter: CurrencyFormatter,
-    @Assisted("order") private val orderId: OrderId,
-    @Assisted("copy") private val copyNumber: Int,   // named: two assisted params could collide
-) {
-    @AssistedFactory
-    interface Factory {
-        fun create(
-            @Assisted("order") orderId: OrderId,
-            @Assisted("copy") copyNumber: Int,
-        ): ReceiptPrinter
-    }
-}
-
-class CheckoutController @Inject constructor(
-    private val printerFactory: ReceiptPrinter.Factory,  // the factory is the binding
-) {
-    fun printReceipt(orderId: OrderId) = printerFactory.create(orderId, copyNumber = 1).print()
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **`@AssistedInject` types cannot be scoped.** Dagger rejects it, and the reason is semantic: caching an object built from caller arguments would return the wrong object for different arguments.
-- **Parameter order matters.** The factory method's assisted parameters must match the constructor's assisted parameters in order and type; adding one to the constructor without updating the factory is a compile error (good), but reordering two same-typed parameters is silently wrong unless they are `@Assisted("named")`.
-- **Do not use assisted injection for things `SavedStateHandle` should carry.** Navigation arguments that must survive process death belong in `SavedStateHandle`; an assisted constructor argument is gone after the process is killed and the ViewModel is recreated.
-- **Under `@HiltWorker`, only `@Singleton` and unscoped bindings are injectable** — the Worker is created by WorkManager outside any Activity/Fragment lifetime, so narrower scopes have no component to come from.
-- **`@AssistedFactory` interfaces must have exactly one abstract method.** A `create()` overload set is a compile error; make two factories, or one method with a sealed parameter.
-- **Assisted arguments are strong references.** A factory captured in a long-lived object keeps the graph dependencies alive; construct the object at the point of use.
-
-### 7 · 🧠 Misconceptions
-
-- **"Assisted injection is for dependencies you forgot to bind."** It is for values that *cannot* be graph values — IDs, user input, framework-supplied parameters. A missing binding should be fixed by adding the binding.
-- **"`@Assisted` and `SavedStateHandle` do the same thing."** `SavedStateHandle` is persistent, process-death-surviving, key-value state provided by the `ViewModelComponent`. `@Assisted` is a plain constructor argument that exists only in memory.
-- **"You must choose between them."** The common shape uses both, as in the example above: the assisted argument identifies the entity; the handle carries restorable UI state.
-- **"Hilt ViewModels cannot take runtime arguments."** They can, via `@HiltViewModel(assistedFactory = …)` — a comparatively recent addition; before it, teams passed arguments through `SavedStateHandle` or wrote custom factories.
-
-### 8 · ✅❌ Pros & cons
-
-| Axis | Assisted injection | Hand-written factory |
-|---|---|---|
-| Boilerplate | ✅ One interface; the implementation is generated | ❌ One class per type, updated on every constructor change |
-| Refactor safety | ✅ Constructor changes fail the build at the factory | ❌ Silent drift until someone reads it |
-| Scoping | ❌ Not allowed (by design) | 🟠 Possible, and usually a bug |
-| Generated code | ❌ One extra factory implementation class per type | ✅ None |
-| Compose/Navigation integration | 🟠 Needs the right `hiltViewModel` overload or an entry point | 🟠 Needs a custom `ViewModelProvider.Factory` |
-| Readability at the call site | ✅ `factory.create(orderId)` reads like a constructor | ✅ Identical |
-
-### 9 · 🎯 When to use / avoid
-
-| Situation | Use | Instead of |
-|---|---|---|
-| ViewModel needs a navigation-supplied ID | `SavedStateHandle` if it must survive process death; assisted if it is a live object | Binding the ID in a module |
-| Worker needs graph dependencies | `@HiltWorker` + `@AssistedInject` | `WorkerFactory` written by hand |
-| Object needs a `Fragment`/`View` reference | Assisted parameter | Injecting a `Fragment` into an app-scoped object |
-| Every instance takes the same arguments | ❌ Not assisted | Plain `@Inject` with a bound dependency |
-| The "argument" is a config value | ❌ Not assisted | `@Qualifier` + `@Provides` |
-| Many different runtime shapes | 🟠 Consider a sealed parameter type | Five overloaded factory methods (illegal anyway) |
-
-### 10 · 🔍 How to observe it
-
-- Read `DetailViewModel_Factory.java` in `build/generated/ksp/`: the graph parameters are `Provider` fields, the assisted ones are method parameters of `get(…)`. The split is explicit in the generated signature.
-- Unit-test the factory contract without Android: `DetailViewModel.Factory` is an interface, so a fake implementation returning a stub ViewModel proves the call site works.
-- For Workers, `TestListenableWorkerBuilder<SyncWorker>(context).setWorkerFactory(hiltWorkerFactory).build()` proves the Hilt factory is actually wired.
-- If injection fails at runtime for a Worker, check the manifest first — see [Hilt entry points & integrations](#hilt-entry-points--integrations).
-
-### 11 · 📚 References
-
-- Dagger assisted injection — <https://dagger.dev/dev-guide/assisted-injection>
-- Hilt + ViewModel/WorkManager integrations, including assisted ViewModel factories — <https://developer.android.com/training/dependency-injection/hilt-jetpack>
-
----
-
-## Reading Dagger errors
-
-### 1 · In one line
-
-✅ A Dagger error is a **proof obligation the compiler could not discharge**: read the tag in brackets, jump to the last line (the key it could not satisfy), then read upward to see who asked for it.
-
-### 2 · The problem it solves
-
-The compile-time guarantee is only useful if the failure is actionable. Dagger's errors are verbose because they print the full dependency path — which is exactly the information you need, and exactly what a runtime `NoSuchElementException` from a service locator cannot give you. The skill is knowing which line to read first.
-
-### 3 · Why it was designed this way
-
-Dagger tags each error class (`[Dagger/MissingBinding]`, `[Dagger/DuplicateBindings]`, `[Dagger/IncompatiblyScopedBindings]`, `[Dagger/DependencyCycle]`) so the failure mode is identifiable before you read the body, and prints the *request chain* rather than only the failing node, because in a large graph the same missing key is usually requested from several places and the chain tells you which component boundary is wrong.
-
-### 4 · 🏗️ How it works internally
-
-Errors map one-to-one onto the validation phases described in [Dagger's compile-time graph](#daggers-compile-time-graph): resolution failure ⇒ missing binding; key collision ⇒ duplicate; scope-compatibility check ⇒ incompatibly scoped; cycle detection ⇒ dependency cycle; declaration validation ⇒ `@Binds` signature errors. The printed chain is the resolution stack at the moment the phase failed, unwound from the entry point.
-
----
-
-**Error 1 — `[Dagger/MissingBinding]`.** The most common by a wide margin.
-
-```text
-error: [Dagger/MissingBinding] com.example.data.ArticleApi cannot be provided
-       without an @Provides-annotated method.
-
-    com.example.data.ArticleApi is injected at
-        com.example.data.OfflineFirstArticleRepository(api, …)
-    com.example.data.ArticleRepository is injected at
-        com.example.feed.FeedViewModel(repository, …)
-    com.example.feed.FeedViewModel is injected at
-        com.example.feed.FeedViewModel_HiltModules.BindsModule.binds(vm)
-```
-
-| Line | What it tells you |
-|---|---|
-| Line 1 | **The root cause**: key `ArticleApi` has no binding. Note the phrase "without an `@Provides`-annotated method" — Dagger is saying it found no `@Inject` constructor either. |
-| "is injected at `OfflineFirstArticleRepository(api, …)`" | The immediate consumer, and the *parameter name* — `api` — so you can find it instantly. |
-| Each line upward | One more step toward the entry point. |
-| Last line | The entry point: a Hilt ViewModel binding, so this graph is `ViewModelComponent` and its ancestors. |
-
-**Cause:** `ArticleApi` is a Retrofit interface — no constructor to inject. **Fix:** add `@Provides fun articleApi(retrofit: Retrofit): ArticleApi = retrofit.create(ArticleApi::class.java)` to a module installed in `SingletonComponent` (an ancestor of `ViewModelComponent`, so it is visible). If the binding already exists, the real cause is one of: the module is `@InstallIn`ed in a component that is *not* an ancestor of the requesting one, the qualifier does not match, or the module lives in a Gradle module that `:app` does not depend on.
-
----
-
-**Error 2 — `[Dagger/DuplicateBindings]`.**
-
-```text
-error: [Dagger/DuplicateBindings] com.example.data.ArticleRepository is bound
-       multiple times:
-    @Binds com.example.data.ArticleRepository
-        com.example.data.RepositoryModule.bindRepository(OfflineFirstArticleRepository)
-    @Provides com.example.data.ArticleRepository
-        com.example.debug.DebugRepositoryModule.fakeRepository()
-```
-
-**Cause:** two modules bind the same key into the same component — typically a debug/flavour module installed alongside the production one, or two teams binding an unqualified common type. **Fix (pick one):** qualify one of them (`@DebugOnly`); make the debug module a `@TestInstallIn(replaces = [RepositoryModule::class])` for tests; or move the debug binding into a `debug` source set so the two never compile together. Never "fix" it by deleting the binding a colleague needed.
-
----
-
-**Error 3 — `[Dagger/IncompatiblyScopedBindings]`.**
-
-```text
-error: [Dagger/IncompatiblyScopedBindings] @Singleton component
-       com.example.App_HiltComponents.SingletonC may not reference bindings
-       with different scopes:
-    @dagger.hilt.android.scopes.ActivityScoped
-        com.example.checkout.CheckoutDraft
-```
-
-**Cause:** a module installed in `SingletonComponent` declares an `@ActivityScoped` binding, or a `@Singleton` class depends on an Activity-scoped one. The rule is one-directional — long-lived may not reference short-lived — because that reference is the definition of a leak. **Fix:** decide which lifetime is correct. If the object really is per-Activity, move the module to `@InstallIn(ActivityComponent::class)` and make its consumers Activity-scoped too. If it really is app-wide, remove the `@ActivityScoped` annotation and any `Activity` dependency it has.
-
----
-
-**Error 4 — `[Dagger/DependencyCycle]`.**
-
-```text
-error: [Dagger/DependencyCycle] Found a dependency cycle:
-    com.example.auth.TokenRefresher is injected at
-        com.example.net.AuthInterceptor(refresher)
-    com.example.net.AuthInterceptor is injected at
-        com.example.net.NetworkModule.okHttp(…, interceptor)
-    okhttp3.OkHttpClient is injected at
-        com.example.auth.TokenRefresher(client)
-    …
-```
-
-**Cause:** A needs B needs A. Here the refresher needs an HTTP client and the client needs the refresher's interceptor. **Fix, in order of preference:** (1) break the ownership — give `TokenRefresher` a separate, interceptor-free `OkHttpClient` (this is also correct behaviour: refresh calls must not recurse through the auth interceptor); (2) defer one edge with `Provider<T>` or `Lazy<T>`, which Dagger accepts as breaking the cycle; (3) extract the shared state into a third object both depend on. Option 2 alone leaves the cycle in your design.
-
----
-
-**Error 5 — `@Binds` signature error.**
-
-```text
-error: @Binds methods must have only one parameter whose type is assignable
-       to the return type
-    @Binds abstract fun repository(
-        impl: OfflineFirstArticleRepository, cache: MemoryCache): ArticleRepository
-```
-
-**Cause:** almost always an attempt to put *logic* in a `@Binds` method — extra parameters, or a return type the parameter does not implement (a forgotten `: ArticleRepository` on the implementation class). Related messages: "@Binds methods must be abstract" (you gave it a body, or the module is a `class`), and "@Module … has non-static, non-abstract method" (mixing `@Binds` with instance `@Provides`). **Fix:** if you need logic, it is a `@Provides` in an `object` module. If you do not, make the method abstract, single-parameter, and check that the parameter type actually implements the return type.
-
-### 5 · Example
-
-```kotlin
-// 🔴 Compiles in isolation; fails the graph with MissingBinding, because
-// @InstallIn puts this binding in a component the requester cannot see.
-@Module
-@InstallIn(ActivityComponent::class)          // visible only to Activities and below
-object AnalyticsModule {
-    @Provides fun tracker(): AnalyticsTracker = FirebaseAnalyticsTracker()
-}
-
-class SyncWorker @AssistedInject constructor(
-    @Assisted ctx: Context,
-    @Assisted params: WorkerParameters,
-    private val tracker: AnalyticsTracker,    // Workers live in SingletonComponent
-) : CoroutineWorker(ctx, params)
-```
-
-```kotlin
-// 🟢 Install at the lifetime that covers every consumer. Descendants can always
-// see ancestors' bindings; the reverse is never true.
-@Module
-@InstallIn(SingletonComponent::class)
-object AnalyticsModule {
-    @Provides @Singleton fun tracker(): AnalyticsTracker = FirebaseAnalyticsTracker()
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **The first error is the only one worth reading.** One missing key can produce dozens of downstream errors; fix the top one and rebuild.
-- **Qualifiers are printed but easy to skim past.** `@IoDispatcher CoroutineDispatcher cannot be provided` means the qualified key is missing — an unqualified binding does not satisfy it.
-- **Under Hilt, the failing component name is generated** (`App_HiltComponents.SingletonC`, `…ViewModelC`). That suffix tells you which lifetime the request came from, which is usually the fastest way to spot a wrong `@InstallIn`.
-- **`kotlinc` may report the KSP failure without the Dagger message body in some Gradle configurations.** Re-run with `--info`, or look in `build/reports/`, before concluding the error is unhelpful.
-- **A missing binding after adding a Gradle module is usually a classpath problem, not a graph problem.** `implementation` hides the module's bindings from `:app`'s aggregation in some setups; check with `./gradlew :app:dependencies`.
-- **KAPT and KSP disagree about types generated by the other.** If a binding depends on a type generated by a KAPT-only processor, Dagger KSP may report it missing. Keep a module's processors on one backend.
-
-### 7 · 🧠 Misconceptions
-
-- **"The error is at the bottom."** In the `MissingBinding` format the *root cause is the first line*; the chain below it is context. In `DependencyCycle` the whole chain matters.
-- **"Adding `@Inject` to the interface will fix it."** You cannot construct an interface. The fix is `@Binds`, `@Provides`, or an `@Inject` constructor on the concrete class.
-- **"A duplicate binding means someone made a mistake."** Often both bindings are intentional and the mistake is the missing qualifier or the missing `replaces =` in a test module.
-- **"Dagger errors are unreadable."** They are long, and they are mechanical. Every one of the five above is fixable from the message alone once you know which line is the cause.
-
-### 8 · ✅❌ Pros & cons
-
-| Aspect | Reality |
-|---|---|
-| Error content | ✅ Full request chain with parameter names — strictly more than any runtime DI failure gives you |
-| Error timing | ✅ Build, not runtime, so it never reaches a user |
-| Signal-to-noise | ❌ One root cause can print pages; multi-module builds print generated component names |
-| Learnability | 🟠 Five error shapes cover the overwhelming majority; after that it is pattern matching |
-| IDE support | 🟠 Android Studio navigates Dagger bindings; the gutter icons help, generated names still leak into messages |
-| Cost of the guarantee | ❌ You pay for it on every build, including the ones with no DI changes |
-
-### 9 · 🎯 When to use / avoid
-
-| Symptom | Do this | Not this |
-|---|---|---|
-| `MissingBinding` on your own class | Add `@Inject constructor` | `@Provides` returning `Foo()` |
-| `MissingBinding` on an interface | `@Binds` in a module installed at the right lifetime | Making the class concrete |
-| `MissingBinding` on a third-party type | `@Provides` in an `object` module | Wrapping it in a class you can annotate, just to avoid a module |
-| `DuplicateBindings` in tests | `@TestInstallIn(replaces = …)` or `@UninstallModules` | Deleting the production binding |
-| `IncompatiblyScopedBindings` | Move the binding to the correct component | Removing the scope annotation to make it compile |
-| `DependencyCycle` | Redesign ownership | `Provider` as a first resort |
-| Error mentions a generated `Hilt_*`/`*_HiltComponents` name | Read it as "which lifetime asked" | Searching your source for that class |
-
-### 10 · 🔍 How to observe it
-
-- `./gradlew :app:kspDebugKotlin --info 2>&1 | Select-String -Pattern "Dagger/" -Context 0,12` prints each tagged error with its chain.
-- Add `-PkspVerbose=true`-style processor logging only when stuck; the default output is usually complete.
-- When a binding "should" exist, search generated sources: `rg -l "ArticleApi" app/build/generated/ksp/` shows whether the processor ever saw a factory for it.
-- `./gradlew :app:dependencies --configuration debugCompileClasspath` confirms the module carrying the binding is actually on the compile classpath.
-
-### 11 · 📚 References
-
-- Dagger users guide — <https://dagger.dev/dev-guide/>
-- Dagger KSP, and the KAPT→KSP migration note — <https://dagger.dev/dev-guide/ksp>
-
----
-
-## Hilt's component hierarchy
-
-### 1 · In one line
-
-✅ Hilt replaces hand-written components with a fixed tree — `SingletonComponent` → `ActivityRetainedComponent` → (`ViewModelComponent` | `ActivityComponent` → `FragmentComponent` → `ViewWithFragmentComponent`, plus `ViewComponent`), with `ServiceComponent` as a second child of the root — each with a matching scope and an Android lifetime it is created and destroyed with.
-
-### 2 · The problem it solves
-
-Every plain-Dagger Android app wrote the same components: an app component, an Activity subcomponent, a Fragment subcomponent, plus the plumbing to create and destroy them at the right lifecycle callbacks and to survive configuration changes. It was mechanical, subtly wrong in most apps (retained scope was frequently missing or leaked), and made every codebase's DI setup different. Hilt standardises the tree so the interesting question becomes "which lifetime does this object belong to", not "how do I build a component".
-
-### 3 · Why it was designed this way
-
-The tree mirrors *Android's* object lifetimes, not an abstract DI hierarchy. `ActivityRetainedComponent` exists because `ViewModel`s survive configuration changes while `Activity` instances do not — it is the graph's representation of the retained-instance concept. `ViewModelComponent` is a child of the retained component rather than of `ActivityComponent` for exactly that reason: a ViewModel must not be able to reach an `Activity`.
-
-### 4 · 🏗️ How it works internally
-
-```mermaid
-flowchart TD
-  S["SingletonComponent · @Singleton<br/>Application.onCreate → process death"]
-  AR["ActivityRetainedComponent · @ActivityRetainedScoped<br/>survives configuration change"]
-  SV["ServiceComponent · @ServiceScoped<br/>Service.onCreate → onDestroy"]
-  VM["ViewModelComponent · @ViewModelScoped<br/>ViewModel created → cleared"]
-  A["ActivityComponent · @ActivityScoped<br/>Activity.onCreate → onDestroy"]
-  F["FragmentComponent · @FragmentScoped<br/>Fragment.onAttach → onDestroy"]
-  V["ViewComponent · @ViewScoped"]
-  VWF["ViewWithFragmentComponent · @ViewScoped<br/>needs @WithFragmentBindings"]
-  S --> AR
-  S --> SV
-  AR --> VM
-  AR --> A
-  A --> F
-  A --> V
-  F --> VWF
-```
-
-| Component | Scope | Created at | Destroyed at | Default bindings it adds |
-|---|---|---|---|---|
-| `SingletonComponent` | `@Singleton` | `Application#onCreate()` | process destroyed | `Application`, `@ApplicationContext Context` |
-| `ActivityRetainedComponent` | `@ActivityRetainedScoped` | `Activity#onCreate()` | `Activity#onDestroy()` — but **survives configuration changes** | `Application` |
-| `ViewModelComponent` | `@ViewModelScoped` | `ViewModel` created | `ViewModel` destroyed | `SavedStateHandle` |
-| `ActivityComponent` | `@ActivityScoped` | `Activity#onCreate()` | `Activity#onDestroy()` | `Activity`, `@ActivityContext Context` |
-| `FragmentComponent` | `@FragmentScoped` | `Fragment#onAttach()` | `Fragment#onDestroy()` | `Fragment` |
-| `ViewComponent` | `@ViewScoped` | `View#super()` | `View` destroyed | `View` |
-| `ViewWithFragmentComponent` | `@ViewScoped` | `View#super()` | `View` destroyed | `View`, `Fragment` |
-| `ServiceComponent` | `@ServiceScoped` | `Service#onCreate()` | `Service#onDestroy()` | `Service` |
-
-The visibility rule follows from the tree: a binding in a child may depend on anything in an ancestor; nothing may depend on a descendant. So a `@Singleton` repository cannot take an `Activity`, and a `@ViewModelScoped` object cannot take a `Fragment` — the compiler enforces it.
-
-> `ActivityRetainedComponent` is created at `Activity#onCreate()` and destroyed at `Activity#onDestroy()` as Dagger's table states, with the crucial qualifier that it is *retained across configuration changes* — it is backed by the same retained-instance mechanism as `ViewModel`, so a rotation does not recreate it.
-
-### 5 · Example
-
-```kotlin
-// 🔴 Wrong lifetime three times over.
-@Module
-@InstallIn(SingletonComponent::class)
-object BadModule {
-    @Provides @ActivityScoped                        // scope ≠ component: build error
-    fun formatter(@ActivityContext ctx: Context) = Formatter(ctx)  // and it would leak
-}
-
-@Singleton
-class NavigationTracker @Inject constructor(
-    private val activity: Activity,                  // app-scoped object holding an Activity
-)
-```
-
-```kotlin
-// 🟢 Each object at the lifetime its state actually has.
-
-// Process-wide: no Android lifecycle references at all.
-@Module
-@InstallIn(SingletonComponent::class)
-object DataModule {
-    @Provides @Singleton
-    fun database(@ApplicationContext context: Context): AppDatabase =
-        Room.databaseBuilder(context, AppDatabase::class.java, "articles.db").build()
-}
-
-// Shared by every ViewModel of one Activity task, surviving rotation:
-// the checkout basket the user is filling in.
-@ActivityRetainedScoped
-class CheckoutSession @Inject constructor()
-
-// Per-ViewModel state: dies when the ViewModel is cleared.
-@ViewModelScoped
-class FeedPagingCache @Inject constructor()
-
-// Per-Activity, and legitimately holds an Activity Context.
-@Module
-@InstallIn(ActivityComponent::class)
-object ActivityModule {
-    @Provides @ActivityScoped
-    fun snackbarHost(@ActivityContext context: Context): SnackbarHost = SnackbarHost(context)
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **`@ActivityRetainedScoped` is the one people forget.** State that must survive rotation but die with the screen has no other correct home; using `@Singleton` instead is the single most common source of "stale state after leaving and re-entering a flow".
-- **A new `Activity` instance means a new `ActivityComponent`** — but the *same* `ActivityRetainedComponent` across a configuration change. Objects in the two components have visibly different behaviour after a rotation.
-- **Every Fragment instance gets its own `FragmentComponent`.** `@FragmentScoped` does not mean "shared by all fragments".
-- **`ViewWithFragmentComponent` requires `@WithFragmentBindings` on the `@AndroidEntryPoint` View**; without it, a custom View inside a Fragment gets `ViewComponent` and cannot see `Fragment` bindings.
-- **`ServiceComponent` is a direct child of `SingletonComponent`.** A Service cannot see Activity or ViewModel bindings — relevant for foreground services that "just need the same object the screen uses". That object belongs in `SingletonComponent`.
-- **Custom components are possible (`@DefineComponent`) but rarely worth it.** They cannot be inserted arbitrarily into the tree and they lose the automatic lifecycle management that is Hilt's entire value.
-
-### 7 · 🧠 Misconceptions
-
-- **"`ViewModelComponent` is a child of `ActivityComponent`."** It is a child of `ActivityRetainedComponent`. If it were a child of `ActivityComponent`, a ViewModel could depend on an `Activity` — the exact leak ViewModels exist to prevent.
-- **"`ActivityRetainedComponent` and `ViewModelComponent` are the same thing."** The retained component is shared by *all* ViewModels of that Activity; each ViewModel gets its own `ViewModelComponent`. Sharing state between two ViewModels of one screen is `@ActivityRetainedScoped`, not `@ViewModelScoped`.
-- **"`@Singleton` means it exists for the app."** It exists for the `SingletonComponent` instance. In an instrumented test suite each test creates one, which is what makes Hilt tests isolated.
-- **"Hilt hides Dagger."** It generates Dagger components. Every Dagger concept — keys, scopes, multibindings, subcomponents — applies unchanged; you just do not write the component classes.
-
-### 8 · ✅❌ Pros & cons
-
-| Axis | Hilt's fixed hierarchy |
-|---|---|
-| Correctness | ✅ Retained scope, ViewModel isolation and context qualifiers are right by construction |
-| Consistency | ✅ Every Hilt codebase has the same shape; onboarding cost drops sharply |
-| Flexibility | ❌ You cannot restructure the tree; custom components attach only at defined points |
-| Non-Android graphs | ❌ Pure-JVM or KMP modules get nothing from it |
-| Build time | ❌ Aggregation across modules; see [Multi-module Hilt at scale](#multi-module-hilt-at-scale) |
-| Memory discipline | 🟠 Makes the right thing easy, but `@Singleton` is still one keystroke away |
-
-### 9 · 🎯 When to use / avoid
-
-| State you are placing | Component | Not |
-|---|---|---|
-| Database, HTTP client, settings store | `SingletonComponent` | Activity-scoped, recreated per screen |
-| Multi-step flow state surviving rotation | `ActivityRetainedComponent` | `SingletonComponent` cleared by hand |
-| One ViewModel's paging/scroll cache | `ViewModelComponent` | `ActivityRetainedComponent` |
-| Snackbar host, dialog manager, `Activity`-context objects | `ActivityComponent` | Anything above it |
-| Fragment-specific presenter | `FragmentComponent` | `ActivityComponent`, which outlives the Fragment |
-| Foreground-service state | `ServiceComponent` | `ActivityComponent` — not an ancestor |
-| A lifetime Android does not have | 🟠 `@DefineComponent`, reluctantly | Inventing a scope with no component |
-
-### 10 · 🔍 How to observe it
-
-- Read the generated tree: `app/build/generated/ksp/debug/java/**/App_HiltComponents.java` contains one nested interface per component, and the nesting *is* the hierarchy.
-- Log identity across a rotation: inject the same `@ActivityRetainedScoped` object in two ViewModels and print `System.identityHashCode(it)` — identical before and after rotation, different after finishing the Activity.
-- LeakCanary after rotation: a retained `Activity` almost always means a binding scoped above `ActivityComponent` captured it.
-- `adb shell dumpsys meminfo <package>` before and after repeatedly entering/leaving a flow shows whether component-scoped objects are actually being released.
-
-### 11 · 📚 References
-
-- Hilt component hierarchy, lifetimes and default bindings — <https://dagger.dev/hilt/components>
-- Dependency injection with Hilt (Android guide) — <https://developer.android.com/training/dependency-injection/hilt-android>
-
----
-
 ## Hilt's bytecode transform
 
 ### 1 · In one line
-
-✅ `@AndroidEntryPoint` generates a `Hilt_MainActivity` superclass containing the injection logic, and the **Hilt Gradle plugin rewrites your compiled class to extend it** — which is why your source can still say `class MainActivity : ComponentActivity()` while the runtime hierarchy is `MainActivity → Hilt_MainActivity → ComponentActivity`.
+✅ Your source says `class MainActivity : ComponentActivity()`. In the finished app, `MainActivity` extends a class called `Hilt_MainActivity`, which Hilt generated and which fills in your `@Inject` fields. A Gradle plugin makes the swap after compilation.
 
 ### 2 · The problem it solves
+You write `@Inject lateinit var analytics` in an Activity and never assign it. When `onCreate` runs, it has a value. Who put it there?
 
-Member injection into Android classes has to happen at a precise moment: after the framework constructs the object, before your code uses the injected fields — `Activity#onCreate` after `super.onCreate()`, `Fragment#onAttach`, `Service#onCreate`, `View`'s constructor chain. Plain Dagger made you write that plumbing by hand in every entry point (`(application as MyApp).component.inject(this)`), and get the ordering right in every one. Hilt generates it. But generated code can only run if it is in the inheritance chain, and *you* wrote the class declaration — so early Hilt required you to type `: Hilt_MainActivity()` in source, which broke IDE completion before the first successful build and made the generated name part of your API.
+Somebody has to do it after Android has created the object and before your code uses the field. With plain Dagger you wrote that line in every Activity, and in the right place. Hilt generates a class that does it. But a class only runs if it is part of the inheritance chain, and *you* decided what your Activity extends.
 
-### 3 · Why it was designed this way
+Without the plugin you would write `class MainActivity : Hilt_MainActivity()`, naming a class that does not exist until the first successful build. So the editor shows errors in a new project, and a generated name becomes part of your code.
 
-The Gradle plugin performs the transformation on compiled bytecode, so source stays clean and refactorable while the generated superclass still executes. The trade-off is honest: a build-plugin dependency, and a class hierarchy at runtime that does not match the source. Google chose that because the alternative — an unreadable `Hilt_` prefix in every Android class declaration — hurt every day, while the plugin hurts only when it is missing.
-
-### 4 · 🏗️ How it works internally
-
-For an `@AndroidEntryPoint class MainActivity : ComponentActivity()`:
-
-1. The Hilt processor generates `Hilt_MainActivity extends ComponentActivity`. It holds a `ActivityComponentManager`, overrides the relevant lifecycle callback, obtains the `ActivityComponent` from the parent (`ActivityRetainedComponent`, itself obtained from the `Application`), and calls the generated `MainActivity_MembersInjector` — guarded so it runs exactly once.
-2. It also generates `MainActivity_GeneratedInjector`, an `@EntryPoint`-style interface installed in `ActivityComponent`, which is how the component knows how to inject this class.
-3. The Gradle plugin's ASM transform rewrites `MainActivity`'s compiled superclass reference from `ComponentActivity` to `Hilt_MainActivity`, and rewrites `super.…()` call sites accordingly.
-4. `@HiltAndroidApp` does the same for `Application`, and additionally triggers generation of the root: `App_HiltComponents` (all component interfaces) and `Hilt_App`, which creates `SingletonComponent` lazily on first access and injects the `Application` in `onCreate()`.
-
-```text
-Source you write                Runtime hierarchy after the transform
-────────────────────            ──────────────────────────────────────
-MainActivity                    MainActivity
-  : ComponentActivity             : Hilt_MainActivity        (generated)
-                                    : ComponentActivity
-
-Lifecycle:
-  Activity#onCreate()
-    → Hilt_MainActivity.onCreate()
-        → componentManager().generatedComponent()   // build/obtain ActivityComponent
-        → MainActivity_MembersInjector.injectMembers(this)   // @Inject fields set
-    → your onCreate() body runs with fields populated
-```
-
-### 5 · Example
+### 3 · Example
 
 ```kotlin
 // 🔴 Fields used before injection has happened.
@@ -1720,14 +2474,42 @@ plugins {
 }
 
 dependencies {
-    implementation("com.google.dagger:hilt-android:2.57.1")
-    ksp("com.google.dagger:hilt-android-compiler:2.57.1")
+    implementation("com.google.dagger:hilt-android:2.61")
+    ksp("com.google.dagger:hilt-compiler:2.61")
 }
+```
+
+### 4 · Why it was designed this way
+
+The plugin changes the *compiled* class and leaves your source alone. In exchange you depend on a build plugin, and what runs is not quite what you wrote. Google judged that a strange name in every Activity would annoy people daily, while a missing plugin is one clear error.
+
+### 5 · 🏗️ How it works internally
+
+For an `@AndroidEntryPoint class MainActivity : ComponentActivity()`:
+
+1. The Hilt processor generates `Hilt_MainActivity extends ComponentActivity`. Its constructor registers a listener that Android's `ComponentActivity` calls at the beginning of its `onCreate`. The listener gets the `ActivityComponent` (from the retained component, which comes from the `Application`) and injects your fields, once.
+2. It also generates `MainActivity_GeneratedInjector`, an `@EntryPoint`-style interface installed in `ActivityComponent`, which is how the component knows how to inject this class.
+3. The Gradle plugin's ASM transform (ASM is a library for editing compiled classes) rewrites `MainActivity`'s superclass from `ComponentActivity` to `Hilt_MainActivity`, and rewrites `super.…()` call sites accordingly.
+4. `@HiltAndroidApp` does the same for `Application`, and additionally triggers generation of the root: `App_HiltComponents` (all component interfaces) and `Hilt_App`, which creates `SingletonComponent` lazily on first access and injects the `Application` in `onCreate()`.
+
+```text
+Source you write                Runtime hierarchy after the transform
+────────────────────            ──────────────────────────────────────
+MainActivity                    MainActivity
+  : ComponentActivity             : Hilt_MainActivity        (generated)
+                                    : ComponentActivity
+
+Lifecycle:
+  your onCreate() starts               // fields not set yet
+    → super.onCreate()                  // Hilt_MainActivity, then ComponentActivity
+        → "context available" listener
+            → inject()                  // @Inject fields set
+    → the rest of your onCreate()       // fields ready
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
 
-- **Missing plugin in a module that has `@AndroidEntryPoint` classes** produces errors that name a generated class — "cannot find symbol `Hilt_MainActivity`" or a complaint that the class does not extend the expected base. The fix is always "apply the Hilt Gradle plugin in *that* module", never "write the generated name in source".
+- **A module with `@AndroidEntryPoint` classes but without the plugin does not build.** The message is: "Expected @AndroidEntryPoint to have a value. Did you forget to apply the Gradle Plugin? (com.google.dagger.hilt.android)". Apply the plugin in *that* module; do not follow the hint about a value.
 - **The plugin must be applied to every Android module with entry points**, not just `:app`. A `:feature:*` module with `@AndroidEntryPoint` Fragments needs it too.
 - **The transform runs on your bytecode**, so other bytecode-rewriting plugins (coverage, tracing, some obfuscators) can interact with it. When a stack trace shows a `Hilt_*` frame you did not write, that is expected, not corruption.
 - **Constructor and field initialisers run before injection.** Any use of an `@Inject lateinit var` outside a lifecycle callback is a crash waiting for a slow device.
@@ -1750,7 +2532,7 @@ dependencies {
 | Refactoring | ✅ Rename/move works normally | ❌ Generated names are part of your source |
 | Build pipeline | ❌ An extra bytecode transform per module | ✅ One less moving part |
 | Debuggability | 🟠 Stack traces contain `Hilt_*` frames | 🟠 Same frames, but you wrote them |
-| Failure mode when misconfigured | ❌ Errors mention classes you never wrote | ✅ Obvious missing-class error |
+| If it is set up wrongly | 🟠 A clear message, if you read to its end | ✅ Obvious missing-class error |
 
 ### 9 · 🎯 When to use / avoid
 
@@ -1767,7 +2549,7 @@ dependencies {
 - Prove the rewrite at runtime: `Log.d("Hilt", javaClass.superclass.name)` in `onCreate` prints `…Hilt_MainActivity`, not `androidx.activity.ComponentActivity`.
 - Read `app/build/generated/ksp/debug/java/**/Hilt_MainActivity.java` — the injection call site is a handful of lines.
 - Inspect the transformed class: APK Analyzer → `classes.dex` → your Activity → the superclass shown is the generated one.
-- Remove the plugin in a scratch branch and read the error once; recognising it later saves an hour.
+- Remove the plugin once on purpose and read the error, so that you recognise it later.
 
 ### 11 · 📚 References
 
@@ -1776,214 +2558,183 @@ dependencies {
 
 ---
 
-## Hilt entry points & integrations
+## Multibindings
 
 ### 1 · In one line
-
-✅ `@EntryPoint` + `EntryPointAccessors` is the sanctioned escape hatch for classes Hilt cannot inject (`ContentProvider`s, `androidx.startup` initialisers, legacy code); `@HiltViewModel` and `@HiltWorker` are the Jetpack integrations — and `@HiltWorker` only works if the `Application` provides the factory **and** the manifest's default WorkManager initialiser is removed.
+✅ Several modules can each add an element to one `Set` or `Map`, and whoever needs the collection receives all of them. So a feature can register itself, and nobody keeps a central list.
 
 ### 2 · The problem it solves
+When the user signs out, several features must clean up: the profile clears its cache, the checkout empties its basket, downloads stop. The obvious code is a function in `:app` that calls each one. It has to know every feature, every team edits it, and the feature somebody forgets keeps the last user's data.
 
-Some objects are constructed by the platform before, or outside, anything Hilt controls: a `ContentProvider` runs before `Application.onCreate()`, an `androidx.startup.Initializer` runs inside `InitializationProvider`, a `BroadcastReceiver` registered in the manifest may be instantiated in a fresh process, and third-party SDK callbacks hand you objects you never construct. Without an escape hatch, teams reintroduce a global singleton and lose everything DI gave them. `@EntryPoint` gives them a typed, component-scoped, compile-checked door instead.
+Turn it round. Each feature says, "here is something to run on sign-out". The sign-out code receives the whole set and runs it.
 
-### 3 · Why it was designed this way
+With ordinary bindings that is impossible, because two instructions for one key are an error. A **multibinding** is the exception: `@IntoSet` means "add this to the collection".
 
-An entry point is deliberately shaped like a service locator, because that is the only thing that works when you cannot control construction — but it is a *typed* locator: the interface declares exactly what may be pulled out, it is installed in a specific component so the lifetime is explicit, and a missing binding is still a compile error. The restriction is social, not technical: keep entry points at the edges.
+### 3 · Example
 
-### 4 · 🏗️ How it works internally
-
-- `@EntryPoint interface Foo` + `@InstallIn(SingletonComponent::class)` makes the processor add `Foo`'s methods to the generated component interface.
-- `EntryPointAccessors.fromApplication(context, Foo::class.java)` casts the `Application` to `GeneratedComponentManager`, obtains the `SingletonComponent`, and casts it to `Foo`. Siblings: `fromActivity`, `fromFragment`, `fromView` — each reaching the corresponding component.
-- `@HiltViewModel` generates a `@Binds @IntoMap @StringKey("…")` contribution into `ViewModelComponent`'s map, which `HiltViewModelFactory` reads. That is the multibinding pattern from [Multibindings](#multibindings), generated for you. `SavedStateHandle` is a default binding of `ViewModelComponent`, sourced from the ViewModel creation extras.
-- `@HiltWorker` generates a `@Binds @IntoMap @StringKey("com.example.SyncWorker")` entry mapping the worker class name to its `@AssistedFactory`. `HiltWorkerFactory` looks the worker up by class name at runtime and calls the assisted factory. WorkManager only consults that factory if your `Configuration` supplies it.
-
-### 5 · Example
+**Use case 1: a map that creates ViewModels.** With Hilt you do not need this, because `@HiltViewModel` does it for you. It is shown because it is how that works, and because plain Dagger projects contain it. Use it only in a project without Hilt, and with ViewModels that have a plain `@Inject` constructor: Hilt refuses to inject a `@HiltViewModel` class in any other way than its own.
 
 ```kotlin
-// 🔴 The common WorkManager failure: @HiltWorker with the default initializer
-// still in the manifest. WorkManager initializes itself with its default
-// factory before your Configuration is ever consulted, then throws when it
-// cannot construct a worker whose constructor has extra parameters.
-@HiltWorker
-class SyncWorker @AssistedInject constructor(/* … */) : CoroutineWorker(ctx, params)
-// Symptom: "Could not instantiate com.example.SyncWorker" / WorkerFactory
-// returned null, on a device, only for scheduled work.
-```
+@MapKey
+@Retention(AnnotationRetention.RUNTIME)
+annotation class ViewModelKey(val value: KClass<out ViewModel>)
 
-```kotlin
-// 🟢 All three pieces. Miss any one and workers fail at runtime, not at build.
-
-// 1. The worker, with runtime args assisted and graph deps injected.
-@HiltWorker
-class SyncWorker @AssistedInject constructor(
-    @Assisted appContext: Context,
-    @Assisted params: WorkerParameters,
-    private val repository: ArticleRepository,
-) : CoroutineWorker(appContext, params) {
-    override suspend fun doWork(): Result =
-        runCatching { repository.sync() }
-            .fold(onSuccess = { Result.success() }, onFailure = { Result.retry() })
+// Each feature module contributes its own ViewModels. :app never edits.
+@Module                                   // listed in your @Component
+interface FeedViewModelModule {
+    @Binds @IntoMap @ViewModelKey(FeedViewModel::class)
+    fun feedViewModel(viewModel: FeedViewModel): ViewModel
 }
 
-// 2. The Application supplies Hilt's WorkerFactory.
-//    WorkManager 2.9+ exposes this as a Kotlin property; older versions
-//    override fun getWorkManagerConfiguration().
-@HiltAndroidApp
-class NewsApp : Application(), Configuration.Provider {
-    @Inject lateinit var workerFactory: HiltWorkerFactory
+class AppViewModelFactory @Inject constructor(
+    // Provider<ViewModel>, not ViewModel: only the requested one is constructed.
+    private val creators: Map<Class<out ViewModel>, @JvmSuppressWildcards Provider<ViewModel>>,
+) : ViewModelProvider.Factory {
 
-    override val workManagerConfiguration: Configuration
-        get() = Configuration.Builder()
-            .setWorkerFactory(workerFactory)
-            .setMinimumLoggingLevel(if (BuildConfig.DEBUG) Log.DEBUG else Log.INFO)
-            .build()
-}
-```
-
-```xml
-<!-- 3. Remove WorkManager's default initializer so on-demand initialization
-     uses YOUR Configuration. Keep androidx.startup itself if other libraries
-     use it: merge the provider and remove only the WorkManager node. -->
-<provider
-    android:name="androidx.startup.InitializationProvider"
-    android:authorities="${applicationId}.androidx-startup"
-    android:exported="false"
-    tools:node="merge">
-    <meta-data
-        android:name="androidx.work.WorkManagerInitializer"
-        android:value="androidx.startup"
-        tools:node="remove" />
-</provider>
-```
-
-```kotlin
-// @EntryPoint: for a class the platform constructs and Hilt does not manage.
-@EntryPoint
-@InstallIn(SingletonComponent::class)
-interface ImageLoaderEntryPoint {
-    fun imageLoader(): ImageLoader
-}
-
-// A ContentProvider runs before Application.onCreate(), so it cannot use
-// @AndroidEntryPoint — the graph may not exist yet. Resolve lazily, on use.
-class ThumbnailProvider : ContentProvider() {
-    private val imageLoader: ImageLoader by lazy {
-        EntryPointAccessors
-            .fromApplication(requireContext(), ImageLoaderEntryPoint::class.java)
-            .imageLoader()
+    override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
+        val creator = creators[modelClass]
+            ?: creators.entries.firstOrNull { (key, _) -> modelClass.isAssignableFrom(key) }?.value
+            ?: throw IllegalArgumentException("No binding for $modelClass — missing @IntoMap?")
+        @Suppress("UNCHECKED_CAST")
+        return creator.get() as T
     }
+}
+```
 
-    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? =
-        imageLoader.openThumbnail(uri, mode)
+**Use case 2: features that register themselves.** `:feature:profile` and `:feature:checkout` must appear in the app's navigation and in its logout cleanup, without any feature depending on another:
 
-    private fun requireContext(): Context = checkNotNull(context)
-    // … remaining ContentProvider overrides
+```kotlin
+// :core:navigation — owns the contract. Both features depend on this, not on each other.
+interface FeatureEntry {
+    fun register(builder: NavGraphBuilder)
+}
+
+interface LogoutHook {
+    suspend fun onLogout()
 }
 ```
 
 ```kotlin
-// @HiltViewModel + SavedStateHandle: the everyday integration.
-@HiltViewModel
-class FeedViewModel @Inject constructor(
-    private val repository: ArticleRepository,
-    savedStateHandle: SavedStateHandle,   // default binding of ViewModelComponent
-) : ViewModel() {
-    private val filter = savedStateHandle.getStateFlow(KEY_FILTER, Filter.All)
+// :feature:profile — contributes upward. Knows nothing about :app or :feature:checkout.
+class ProfileFeatureEntry @Inject constructor() : FeatureEntry {
+    override fun register(builder: NavGraphBuilder) { /* destinations */ }
+}
 
-    val uiState = filter
-        .flatMapLatest { repository.articles(it) }
-        .map(FeedUiState::Content)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FeedUiState.Loading)
+class ProfileLogoutHook @Inject constructor(
+    private val cache: ProfileCache,
+) : LogoutHook {
+    override suspend fun onLogout() = cache.clear()
+}
 
-    private companion object { const val KEY_FILTER = "filter" }
+@Module
+@InstallIn(SingletonComponent::class)
+interface ProfileContributions {
+    @Binds @IntoSet fun entry(impl: ProfileFeatureEntry): FeatureEntry
+    @Binds @IntoSet fun logoutHook(impl: ProfileLogoutHook): LogoutHook
 }
 ```
+
+```kotlin
+// :core:navigation or :app — consumes the whole set, still with zero knowledge
+// of which features exist. Adding :feature:settings requires no edit here.
+class FeatureRegistry @Inject constructor(
+    private val entries: Set<@JvmSuppressWildcards FeatureEntry>,
+    private val logoutHooks: Set<@JvmSuppressWildcards LogoutHook>,
+) {
+    fun installAll(builder: NavGraphBuilder) = entries.forEach { it.register(builder) }
+
+    // Every hook gets its turn, even if another one fails.
+    suspend fun runLogoutHooks() {
+        for (hook in logoutHooks) {
+            try {
+                hook.onLogout()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("Logout", "${hook::class.simpleName} failed", e)
+            }
+        }
+    }
+}
+```
+
+The Gradle dependency arrows now all point at `:core:navigation`. Neither feature can reach the other, and `:app` does not enumerate features — which is the modularisation property described in [09 · Architecture & Modularization](09-architecture-and-modularization.md).
+
+### 4 · Why it was designed this way
+
+The collection is assembled by the *graph*, not by a class, so contribution is possible from any module on the compile classpath without the consumer knowing the contributors. This is the idea of a plug-in system, checked during the build: a duplicate map key is a build error, and a contributed element whose dependencies are missing is a build error, whereas a hand-rolled `ServiceLoader` registry would fail at runtime.
+
+### 5 · 🏗️ How it works internally
+
+- `@IntoSet` — the processor collects every contribution to the key `Set<T>` and generates a `SetFactory` that builds an immutable set from the individual providers. `@ElementsIntoSet` contributes a whole `Set<T>` at once. Elements that are `equals` appear once, without an error.
+- `@IntoMap` + a `@MapKey` annotation — the processor generates a `MapFactory` (or `MapProviderFactory`) whose entries are the annotation values. **The same key twice is a build error** (`[Dagger/MapKeys] The same map key is bound more than once`), unlike an equal element in a set. Since 2.61 this is also checked between a component and its children.
+- Injecting `Map<K, Provider<V>>` instead of `Map<K, V>` means the values are *not* constructed until you call `get()` on the one you need — essential for a ViewModel factory, where constructing all ViewModels to build the map would be absurd.
+- A trap for Kotlin users: in a constructor parameter, Kotlin turns `Set<Foo>` into what Java calls `Set<? extends Foo>`, "a set of some kind of Foo". For Dagger that is a different key. Writing `Set<@JvmSuppressWildcards Foo>` prevents it.
 
 ### 6 · ⚠️ Caveats & gotchas
 
-- **`EntryPointAccessors.fromApplication` requires the graph to exist.** Calling it from a `ContentProvider#onCreate` — which runs *before* `Application#onCreate` — is the classic ordering bug. Resolve lazily at first use, as above.
-- **`@HiltWorker` supports only `@Singleton` and unscoped bindings.** WorkManager creates workers outside any Activity lifetime, so there is no narrower component available.
-- **Removing `androidx.startup`'s provider entirely breaks other libraries that use App Startup.** Merge and remove only the `androidx.work.WorkManagerInitializer` meta-data node unless you are certain nothing else uses it.
-- **`Configuration.Provider` changed shape.** WorkManager 2.9 and later expose a `workManagerConfiguration` property in Kotlin; older code overrides `getWorkManagerConfiguration()`. Google's own sample pages still show the older form in places — follow your dependency version, not the snippet.
-- **An entry point installed in the wrong component fails at runtime with a `ClassCastException`**, not a compile error: `fromApplication` with an `@InstallIn(ActivityComponent::class)` entry point cannot work, because the application's component is not that interface.
-- **`@HiltViewModel` classes must be obtained through the ViewModel APIs** (`by viewModels()`, `hiltViewModel()`). Constructing one directly bypasses the factory and gives you an unmanaged instance with no `SavedStateHandle`.
-- **Entry points are invisible to "find usages" on the binding.** A binding used only through an entry point looks unused; do not delete it on that evidence.
+- **Forget `@JvmSuppressWildcards` and you get a baffling error**: `java.util.Set<? extends FeatureEntry> cannot be provided…`, although you did contribute to it. Newer versions add a hint that mentions `@JvmSuppressWildcards`.
+- **An empty multibinding is only available if something declares it.** If no module contributes and none declares `@Multibinds`, `Set<FeatureEntry>` is a missing binding rather than an empty set. Declare `@Multibinds fun entries(): Set<FeatureEntry>` in a module to guarantee the empty case compiles.
+- **Set order is unspecified.** If your plugins must run in order, contribute to a `Map<Int, T>` and sort by key, or give the elements an explicit priority field — never rely on iteration order.
+- **Every contributed element is a class R8 can no longer see as unused**, because the set factory references it. Contributing a feature keeps its whole implementation graph alive in the APK.
+- **Contributions are eager to *construct* when you inject `Set<T>`** — the entire set is built at injection time. Inject `Provider<Set<T>>` or `Lazy<Set<T>>` to put that off. `Set<Provider<T>>` is not supported; if you want to create elements one by one, use a `Map<K, Provider<T>>`.
+- **Duplicate map keys fail the build; duplicate set elements do not.** A feature accidentally contributing twice to a set silently gets deduplicated by `equals`, or silently runs twice if instances differ.
 
 ### 7 · 🧠 Misconceptions
 
-- **"`@EntryPoint` is a code smell."** It is the documented mechanism for classes outside Hilt's control. The smell is using it *inside* code you do control.
-- **"`@HiltViewModel` needs `@Inject` on the class."** It needs `@Inject` on the **constructor**; the annotation on the class is `@HiltViewModel`, and both are required.
-- **"`SavedStateHandle` is a Hilt feature."** It is an AndroidX ViewModel feature. Hilt merely makes it an injectable default binding in `ViewModelComponent`.
-- **"If `HiltWorkerFactory` is injected, workers will be injected."** Only if WorkManager actually uses your `Configuration` — which requires removing the default initialiser. This is the single most common Hilt+WorkManager bug.
-- **"Entry points bypass scoping."** They respect it exactly: `fromActivity` reaches `ActivityComponent`, so an `@ActivityScoped` binding pulled through it is the same instance the Activity's own injections get.
+- **"Multibindings are a Hilt feature."** They are core Dagger. Hilt only makes them convenient across Gradle modules by aggregating `@InstallIn` modules.
+- **"A ViewModel map is needed with Hilt."** It is not — `@HiltViewModel` generates the equivalent. The map is still the right tool for *non*-ViewModel registries: initialisers, logout hooks, deep-link handlers, workers, feature toggles.
+- **"`@IntoMap` needs a `String` key."** Any `@MapKey` annotation works: `@ClassKey`, `@StringKey`, `@IntKey` ship with Dagger, and a custom `@MapKey` with a `KClass` or enum value is usually better because typos become compile errors.
+- **"This is just a `ServiceLoader`."** `ServiceLoader` resolves at runtime from `META-INF/services`, cannot inject dependencies into the contributed instances, and fails at runtime. Multibindings resolve at compile time with full DI on each element.
 
 ### 8 · ✅❌ Pros & cons
 
-| Mechanism | ✅ | ❌ |
-|---|---|---|
-| `@EntryPoint` | Typed, component-scoped, compile-checked access from unmanaged classes | It *is* a locator; easy to abuse; wrong component = runtime `ClassCastException` |
-| `@HiltViewModel` | Removes the ViewModel factory boilerplate entirely; `SavedStateHandle` for free | Ties the ViewModel to Hilt; direct construction in tests loses the handle unless you pass one |
-| `@HiltWorker` | Full DI in Workers with assisted framework parameters | Three-part setup (annotation + `Configuration.Provider` + manifest) with runtime-only failure |
-| Compose `hiltViewModel()` | Scopes the ViewModel to the navigation entry automatically | Needs the `androidx.hilt` Compose artifact; assisted overloads vary by version |
+| Axis | Multibindings |
+|---|---|
+| Module coupling | ✅ Contributors depend only on the contract module; consumers know no contributors |
+| Error timing | ✅ Duplicate map keys and missing element dependencies fail the build |
+| Merge conflicts | ✅ Adding a feature touches only that feature's module |
+| Build time | ❌ Every contributing module's bindings must be aggregated into the root component |
+| APK size | ❌ Contributed classes are reachable, so R8 keeps them and their transitive graph |
+| Construction cost | 🟠 `Set<T>` constructs all elements; `Map<K, Provider<V>>` constructs none |
+| Discoverability | ❌ "Find Usages" on the implementation shows only the `@Binds`; the wiring is invisible in source |
 
 ### 9 · 🎯 When to use / avoid
 
-| Class | Use | Not |
+| Need | Use | Instead of |
 |---|---|---|
-| Activity, Fragment, View, Service, BroadcastReceiver | `@AndroidEntryPoint` | `@EntryPoint` |
-| `ContentProvider` | `@EntryPoint`, resolved lazily | `@AndroidEntryPoint` (unsupported; runs too early) |
-| `androidx.startup.Initializer` | `@EntryPoint` | A static holder populated in `Application` |
-| `ViewModel` | `@HiltViewModel` (+ assisted factory for runtime args) | A hand-written map factory |
-| `ListenableWorker` | `@HiltWorker` + factory + manifest edit | `Worker` reading a global |
-| A repository in your own code | Constructor injection | `@EntryPoint` — this is the abuse case |
-| Java/legacy module you cannot annotate | `@EntryPoint` at the boundary | Rewriting it just to inject it |
+| Feature modules contributing navigation destinations | `@IntoSet` of a contract interface | `:app` depending on every feature |
+| Cross-cutting hooks (logout, cache clear, app startup) | `@IntoSet` | A hand-maintained list in `:app` |
+| Key → handler dispatch (deep links, push types, workers) | `@IntoMap` with a typed `@MapKey` | `when (type)` in a god object |
+| ViewModel construction under Hilt | `@HiltViewModel` | A hand-rolled map factory |
+| Two or three implementations you own, in one module | Direct injection of each | A registry that hides the wiring |
+| Ordered pipeline (interceptors) | Explicit ordered list in a `@Provides` | `@IntoSet` — order is unspecified |
 
 ### 10 · 🔍 How to observe it
 
-- Verify the WorkManager wiring on-device: `adb shell dumpsys jobscheduler | Select-String <package>` shows scheduled work; a worker that never runs and logs "Could not instantiate" is the manifest/factory bug.
-- Confirm your `Configuration` is used: put a log line in the `workManagerConfiguration` getter. If it never prints, WorkManager initialised itself first.
-- Merged manifest check: Android Studio → `AndroidManifest.xml` → *Merged Manifest* tab → confirm `androidx.work.WorkManagerInitializer` is absent.
-- Count entry points as a health metric: `rg -c "EntryPointAccessors" --type kotlin` — a number that grows means DI is leaking into code you control.
+- Log the registry at startup in debug builds: `entries.forEach { Log.d("Features", it::class.java.name) }`. With plain Dagger, a module you forgot to list contributes nothing, and nothing tells you. With Hilt, the same happens if `:app` does not depend on the feature.
+- Read the generated `SetFactory.builder(n, m)` call in the component — `n` is the exact number of contributions Dagger found.
+- Assert it in a test: inject the `Set<FeatureEntry>` and compare its size with the number you expect. This catches a feature that stopped contributing after a module refactor.
+- `./gradlew :app:dependencies --configuration debugRuntimeClasspath` proves which feature modules are actually on the classpath.
 
 ### 11 · 📚 References
 
-- Hilt in other Jetpack libraries — `@HiltViewModel`, `@HiltWorker`, Compose/Navigation — <https://developer.android.com/training/dependency-injection/hilt-jetpack>
-- WorkManager custom configuration and on-demand initialization (the manifest `tools:node="remove"` recipe) — <https://developer.android.com/develop/background-work/background-tasks/persistent/configuration/custom-configuration>
-- Dagger assisted injection (used by `@HiltWorker`) — <https://dagger.dev/dev-guide/assisted-injection>
+- Dagger multibindings, including the `@JvmSuppressWildcards` requirement — <https://dagger.dev/dev-guide/multibindings>
+- Modularisation strategy — [09 · Architecture & Modularization](09-architecture-and-modularization.md)
 
 ---
 
 ## Multi-module Hilt at scale
 
 ### 1 · In one line
-
-✅ Hilt's cross-module magic is **aggregation**: every `@InstallIn` module in every Gradle module emits metadata that the root component task collects — which is what lets a feature contribute bindings without `:app` knowing it exists, and what puts `:app`'s Hilt task on the build's critical path.
+✅ In an app of many Gradle modules, each module declares its own bindings with `@InstallIn`, and Hilt collects them when it builds `:app`. Nobody keeps a list. The collecting costs time in every build.
 
 ### 2 · The problem it solves
+With plain Dagger, the component names its modules: `@Component(modules = [Network, Data, Feed, Profile, …])`. In an app with thirty Gradle modules that line is edited by every team and has to see everything.
 
-In plain Dagger, a component must list its modules, so `:app` needs a compile dependency on every module that contributes bindings — the exact coupling modularisation exists to remove, and a guaranteed merge conflict on one file. Hilt inverts it: modules declare *where they install themselves*, and the root discovers them.
+With Hilt, a module says where it belongs, and that is all. A new feature needs one line in the build file of `:app`, so that it is part of the app, and no other change there.
 
-### 3 · Why it was designed this way
-
-The trade-off is explicit and worth stating in a design review: you buy decoupled contribution with a build-time cost. Because the root component cannot be generated until every contributing module has been processed, `:app`'s Hilt task depends on all of them, and a binding change anywhere invalidates it. Hilt mitigates this with a separate aggregating task so that adding a binding in a leaf module does not force `:app`'s *Kotlin* compilation to rerun from scratch.
-
-### 4 · 🏗️ How it works internally
-
-1. Processing a module annotated `@InstallIn(SingletonComponent::class)` emits a small metadata class into a well-known package (`hilt_aggregated_deps`), recording "this module belongs in this component".
-2. The same happens for `@EntryPoint`s, `@AndroidEntryPoint` generated injectors and `@HiltViewModel`/`@HiltWorker` contributions.
-3. In the module carrying `@HiltAndroidApp`, the processor scans the compile classpath for all of that metadata and generates `App_HiltComponents` plus the real Dagger components with every discovered module installed.
-4. `enableAggregatingTask` moves step 3 into a dedicated Gradle task that consumes only the aggregated metadata, so a leaf-module binding change re-runs the aggregation and component generation but not the whole of `:app`'s Kotlin compilation.
-
-```mermaid
-flowchart BT
-  N[":core:network<br/>@InstallIn(SingletonComponent)"] --> AGG["aggregated metadata<br/>on the compile classpath"]
-  D[":core:database<br/>@InstallIn(SingletonComponent)"] --> AGG
-  F1[":feature:feed<br/>@HiltViewModel + @IntoSet"] --> AGG
-  F2[":feature:profile<br/>@HiltViewModel + @IntoSet"] --> AGG
-  AGG --> ROOT[":app<br/>@HiltAndroidApp → generates the components"]
-```
-
-### 5 · Example
+### 3 · Example
 
 Where bindings live in a typical multi-module app:
 
@@ -2042,7 +2793,28 @@ What actually changes when you add `:feature:settings`:
 
 1. `settings/build.gradle.kts` — apply the Hilt plugin and the KSP compiler.
 2. `:app/build.gradle.kts` — one `implementation(project(":feature:settings"))` line, needed only so the module is on the runtime/compile classpath.
-3. Nothing else. No component edit, no module list, no `:app` source change — the `@IntoSet` contribution puts the feature into navigation.
+3. `settings.gradle.kts` — `include(":feature:settings")`, as for any new module.
+4. Nothing else. No component edit, no module list, no `:app` source change — the `@IntoSet` contribution puts the feature into navigation.
+
+### 4 · Why it was designed this way
+
+You gain independence for the features and pay with build time. The app-wide component can be written only when all modules are known, so that step waits for all of them, and a changed binding anywhere makes it run again. Hilt therefore does it in tasks of its own, so that `:app`'s *Kotlin* code need not be compiled again each time.
+
+### 5 · 🏗️ How it works internally
+
+1. Processing a module annotated `@InstallIn(SingletonComponent::class)` emits a small metadata class into a well-known package (`hilt_aggregated_deps`), recording "this module belongs in this component".
+2. The same happens for `@EntryPoint`s, `@AndroidEntryPoint` generated injectors and `@HiltViewModel`/`@HiltWorker` contributions.
+3. For the module with `@HiltAndroidApp`, the plugin's task `hiltAggregateDepsDebug` collects all of that metadata and writes `App_HiltComponents`.
+4. `hiltJavaCompileDebug` then runs Dagger on it and compiles the real components. This is where errors about the graph appear. The arrangement is called the aggregating task and is on by default.
+
+```mermaid
+flowchart BT
+  N[":core:network<br/>@InstallIn(SingletonComponent)"] --> AGG["aggregated metadata<br/>on the compile classpath"]
+  D[":core:database<br/>@InstallIn(SingletonComponent)"] --> AGG
+  F1[":feature:feed<br/>@HiltViewModel + @IntoSet"] --> AGG
+  F2[":feature:profile<br/>@HiltViewModel + @IntoSet"] --> AGG
+  AGG --> ROOT[":app<br/>@HiltAndroidApp → generates the components"]
+```
 
 ### 6 · ⚠️ Caveats & gotchas
 
@@ -2051,7 +2823,7 @@ What actually changes when you add `:feature:settings`:
 - **Bindings must be visible to the component that needs them.** A module `@InstallIn(SingletonComponent::class)` in a module `:app` does not depend on is simply not there — the classic "it works in my feature's test but not in the app" failure.
 - **`api` vs `implementation` matters for annotations and contracts.** The interface a feature contributes to must be on the consumer's compile classpath; keep contract interfaces in a small `:core:*` module exposed with `api`.
 - **Two features binding the same unqualified key is a build failure that neither team can fix alone.** Keep shared keys typed and qualified, and own them in `:core`.
-- **Test builds aggregate too.** Every `@HiltAndroidTest` class generates its own component; a large instrumentation suite multiplies Hilt processing, which is why Hilt test builds are noticeably slower.
+- **Test builds collect too.** Tests share one generated component by default. Each test class with `@BindValue`, `@UninstallModules` or modules of its own gets another, and many of these make test builds slow.
 
 ### 7 · 🧠 Misconceptions
 
@@ -2068,7 +2840,7 @@ What actually changes when you add `:feature:settings`:
 | Team scaling | ✅ Feature teams own their bindings; no shared component file to conflict on |
 | Build time | ❌ Aggregation + root generation on `:app`'s critical path, growing with module count |
 | Incrementality | 🟠 `enableAggregatingTask` limits the blast radius of a binding change |
-| Test build time | ❌ One generated component per `@HiltAndroidTest` class |
+| Test build time | 🟠 One shared component, plus one for each test class with its own bindings |
 | Discoverability | ❌ "Where does this binding come from?" requires a graph search, not a file jump |
 | Correctness | ✅ Cross-module wiring errors are still compile errors |
 
@@ -2080,12 +2852,12 @@ What actually changes when you add `:feature:settings`:
 | Feature must appear in navigation/registries | `@IntoSet` contribution from the feature | `:app` importing the feature's concrete types |
 | Pure Kotlin `:domain` module | No Hilt; plain constructors | Adding the Hilt plugin to a module with no Android classes |
 | KMP `:shared` module | Koin / kotlin-inject / Metro | Hilt (JVM+Android only) |
-| Build time dominated by `:app` Hilt tasks | Verify `enableAggregatingTask`; reduce modules that contribute to the root; consider fewer Hilt-processed modules | Removing DI entirely |
+| Build time dominated by `:app` Hilt tasks | Check that nobody turned `enableAggregatingTask` off; reduce modules that contribute to the root; consider fewer Hilt-processed modules | Removing DI entirely |
 | Two features need the same object | Bind it once in `:core:*` | Duplicating the binding in both features |
 
 ### 10 · 🔍 How to observe it
 
-- `./gradlew :app:assembleDebug --scan` → *Timeline* → look for `:app:kspDebugKotlin` and the Hilt aggregating task; that is your DI build cost, quantified.
+- `./gradlew :app:assembleDebug --scan` → *Timeline* → look for `kspDebugKotlin`, `hiltAggregateDepsDebug` and `hiltJavaCompileDebug`. Together they are what DI costs in your build.
 - Compare incremental costs: touch a binding in `:core:network`, rebuild, and record which tasks re-ran. Then do the same for a comment in a feature ViewModel.
 - `rg -n "@InstallIn" --type kotlin -c` per module shows where bindings actually live versus where you think they live.
 - `ls app/build/generated/ksp/debug/java/hilt_aggregated_deps/` lists the aggregated metadata classes — one per contributing module element.
@@ -2098,31 +2870,198 @@ What actually changes when you add `:feature:settings`:
 
 ---
 
-## Koin
+## DI's cost
 
 ### 1 · In one line
-
-🟠 Koin resolves dependencies **at runtime** from a registry built by a Kotlin DSL — no codegen, no build-time cost, excellent KMP support, readable modules — at the price that a missing or mistyped definition is a crash on the screen that needs it, unless you add verification.
+✅ The generated container costs almost nothing at start. What costs is what your providers build, and when. The rest of the bill is build time.
 
 ### 2 · The problem it solves
+The release that introduced Hilt starts 180 ms slower. The team blames Hilt.
 
-Dagger's guarantees cost build time and a learning curve that a small team, a KMP codebase or a fast-iterating product may not want to pay. Koin's proposition is that a DI *container* does not need a compiler: definitions are lambdas in a `module {}` block, the container is a map, and setup is one `startKoin` call. On Kotlin Multiplatform this is decisive — Dagger and Hilt do not run outside JVM/Android at all.
+A recording of the start shows something else. `Application` now has the line `@Inject lateinit var analytics: AnalyticsSdk`. Before, that SDK was created on a background thread after the first screen. Now it is created while Android waits for the `Application`.
 
-### 3 · Why it was designed this way
+That is the typical story. Injection makes creating an object invisible: a parameter in a constructor looks the same whether it stands for a date formatter or for loading a 30 MB model.
 
-Koin optimises for the opposite end of the trade-off from Dagger: **iteration speed and readability over compile-time proof**. A definition is `single { ArticleRepository(get(), get()) }` — no annotations, no processor, no generated sources to read, and the module file reads like documentation. The design consequence is unavoidable: since resolution happens at runtime, so does failure. Koin's answer has evolved from `checkModules()`/`verify()` tests, to Koin Annotations with KSP, to a compiler plugin that performs compile-time validation — steadily buying back the guarantee, at the cost of the build time it was avoiding.
+### 3 · Example
 
-### 4 · 🏗️ How it works internally
+```kotlin
+// 🔴 Everything on the critical path. The graph is blamed; the providers are guilty.
+@HiltAndroidApp
+class NewsApp : Application() {
+    @Inject lateinit var database: AppDatabase      // creates Room's classes; opens on first query
+    @Inject lateinit var analytics: AnalyticsSdk    // network + disk
+    @Inject lateinit var recommender: MlRecommender // loads a model
 
-1. `module { … }` builds a list of *definitions*, each carrying a type, an optional qualifier, a kind (`single`/`factory`/`scoped`) and a creation lambda.
-2. `startKoin { modules(…) }` creates the `Koin` instance and indexes definitions by key (type + qualifier) in an instance registry.
-3. `get<T>()` looks the key up and runs the lambda. Nested `get()` calls resolve recursively — so a missing transitive dependency throws when the *outer* lambda executes.
-4. Kind determines caching: `single` memoises one instance in the root scope, `factory` creates every time, `scoped` memoises within a `Scope` object you create and close.
-5. Android integrations layer on top: `androidContext()` binds `Context`, `viewModel { }` bridges into `ViewModelProvider.Factory`, `koinViewModel()`/`koinInject()` are the Compose entry points.
+    override fun onCreate() {
+        super.onCreate()          // field injection => all three constructed here
+        analytics.start()
+        recommender.warmUp()
+    }
+}
+```
 
-Compared with Dagger, resolution cost is a hash lookup plus a lambda call rather than a field read plus a constructor call — measurable in a microbenchmark, rarely measurable in an app, and mostly paid once per `single`.
+```kotlin
+// 🟢 Nothing constructed until something needs it; the one thing that must be
+// early is explicitly early, and everything else is deferred and traced.
+@HiltAndroidApp
+class NewsApp : Application() {
+    // Lazy: the wrapper is created now, the object on first get().
+    @Inject lateinit var analytics: dagger.Lazy<AnalyticsSdk>
+    @Inject lateinit var recommender: Provider<MlRecommender>
+    @Inject lateinit var crashReporter: CrashReporter   // must be first, so not lazy
+    @Inject @ApplicationScope lateinit var appScope: CoroutineScope
 
-### 5 · Example
+    override fun onCreate() {
+        trace("NewsApp.onCreate") {
+            super.onCreate()
+            // Crash reporting genuinely must be first — everything else waits.
+            crashReporter.install()
+        }
+        // Prepare the expensive objects in the background. This starts right away and
+        // competes for the processor; to wait for the first frame, start it from the first
+        // screen instead. Check that an SDK may be started on a background thread.
+        appScope.launch {
+            withContext(Dispatchers.Default) {
+                trace("warmup") { analytics.get().start(); recommender.get().warmUp() }
+            }
+        }
+    }
+}
+```
+
+```kotlin
+// Providers should build, not do work. This one is cheap to call:
+// Room opens the database file on first query, not at build().
+@Provides @Singleton
+fun database(@ApplicationContext context: Context): AppDatabase =
+    Room.databaseBuilder(context, AppDatabase::class.java, "articles.db")
+        .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
+        .build()
+```
+
+**Build-time cost — KAPT vs KSP.** KAPT generates Java *stubs* for every Kotlin source file before any annotation processor runs; stub generation frequently dominates and scales with total source size, not with the number of annotations. KSP reads Kotlin declarations directly, skips stubs, and supports incremental processing. Dagger has supported KSP since 2.48 (2023), and Google's Hilt instructions use it. KAPT is in maintenance.
+
+```kotlin
+// build.gradle.kts — KSP, not KAPT.
+plugins {
+    id("com.google.devtools.ksp")
+    id("com.google.dagger.hilt.android")
+}
+dependencies {
+    implementation("com.google.dagger:hilt-android:2.61")
+    ksp("com.google.dagger:hilt-compiler:2.61")
+}
+```
+
+**R8.** Dagger and Hilt ship their own consumer rules and generate code that references constructors directly, so no broad keep rule is needed. The reflection-era rule
+
+```proguard
+# 🔴 Legacy: from the days when libraries found @Inject constructors by reflection.
+# Dagger never looks for them by name.
+-keepclasseswithmembernames class * { @javax.inject.Inject <init>(...); }
+```
+
+does nothing useful with Dagger. Because of `names` in the option, R8 may still remove unused classes, but it may not rename the ones it keeps. The variant without it, `-keepclasseswithmembers`, is worse: it keeps every injectable class, used or not. See [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md) for the AGP 9.x `optimization {}` DSL and `analyzeReleaseR8Config`.
+
+### 4 · Why it was designed this way
+
+Dagger's design deliberately front-loads cost to build time so runtime is cheap: generated field reads and constructor calls, no reflection, no scanning. Scoped instances are created *lazily*, so a well-built graph adds very little to `Application.onCreate` — the component object plus its provider fields. The pathology is architectural: eager singletons and SDK initialisation dragged onto the startup path.
+
+### 5 · 🏗️ How it works internally
+
+| Cost | What actually happens | Typical magnitude |
+|---|---|---|
+| Creating the component | A handful of small objects; Hilt's `fastInit` mode keeps the number of classes low | 🟡 Usually far below the cost of the objects themselves; measure yours |
+| Class loading | Each generated `*_Factory` is a class the runtime must load when first touched | Small per class, real in aggregate on cold start |
+| What is created early | Analytics and crash SDKs, a loaded model, a database if something queries it | 🟡 **From a few to hundreds of ms. This is where the time goes** |
+| KSP processing | One processing round per module with bindings | Seconds per clean build, module-dependent |
+| Hilt aggregation | Root component generation, dependent on every contributing module | Often the longest single task in `:app` |
+| Dex/method refs | ~1 factory class per injectable type + the Dagger runtime | Matters near the 64K method-ref limit **before** R8 |
+
+The startup rule that follows: **the graph is cheap, the objects are not.** Deferring with `Lazy`/`Provider` moves the object cost; it does not remove it, and moving it to the first tap converts a startup metric into a jank metric.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **Measure a *cold* start, on a real mid-tier device, on a release build.** Debug builds have different class-loading behaviour and no R8; a warm start measures nothing about DI.
+- **`Lazy` can turn a startup regression into a jank regression.** Deferring a 200 ms initialiser to the first tap moves it into the frame budget, where 8.3–16.6 ms is the whole allowance.
+- **`@Singleton` retains for the process.** A DI-driven memory regression usually looks like "steady-state RSS grew" rather than "startup got slower".
+- **Test builds can pay more.** Each test class with its own bindings has a component generated for it. Hundreds of them make CI slow; `@TestInstallIn` avoids that.
+- **Do not mix KAPT and KSP for interdependent processors.** If Dagger (KSP) must resolve a type generated by a KAPT-only processor, it cannot see it, and you get a missing-binding error that looks like a graph bug.
+- **Class count is not method count is not size.** Measure the one you care about with APK Analyzer rather than reasoning from binding counts.
+
+### 7 · 🧠 Misconceptions
+
+- **"Dagger slows down app startup."** Creating the component is cheap. Creating expensive objects early is not, and that would cost the same without DI; you would only see it more easily.
+- **"Koin is faster at startup because it has no codegen."** Codegen affects *build* time. At runtime Koin builds a registry and runs `single` lambdas; Dagger reads fields. In most apps the difference is small beside the time that SDKs take to start.
+- **"Fewer bindings means a faster app."** Fewer *eagerly requested expensive* bindings means a faster app. A thousand unused bindings cost build time and dex size, not runtime.
+- **"R8 needs keep rules for DI."** Dagger's generated code is direct and shrinkable. Old `@Inject` keep rules only stand in R8's way.
+
+### 8 · ✅❌ Pros & cons
+
+| Cost centre | Hilt/Dagger | Koin | Manual |
+|---|---|---|---|
+| Cold start (the tool itself) | ✅ Small | ✅ Small; the registry is built at start | ✅ None |
+| Cold start (your objects) | 🟠 Identical — it is your providers | 🟠 Identical | 🟠 Identical |
+| Build time | ❌ KSP + aggregation | ✅ ~none classic; ❌ KSP with annotations | ✅ None |
+| Dex/class count | ❌ ~1 factory per injectable type | ✅ Minimal | ✅ None |
+| R8 friendliness | ✅ Direct references; consumer rules provided | 🟠 Reflection-free but registry-driven; keep rules for reflected types | ✅ Best |
+| Test build time | 🟠 Extra component for each test class with its own bindings | ✅ Cheap | ✅ Cheapest |
+
+### 9 · 🎯 When to use / avoid
+
+| Symptom | Do | Not |
+|---|---|---|
+| Cold start regressed after adding a feature | Trace `Application.onCreate` in Perfetto; find the constructor | Assume the DI framework |
+| An expensive object used on one rare screen | `Lazy<T>`, then warm it off the critical path | Eager injection "for simplicity" |
+| First tap after launch janks | Move warm-up into a background coroutine after first frame | Revert to eager startup init |
+| Build times growing with module count | Check Hilt aggregation in a build scan; verify KSP not KAPT | Delete DI |
+| Approaching the 64K method-ref limit pre-R8 | Confirm R8 is on for the measured build | Remove bindings blindly |
+| Instrumented test suite is slow | Prefer JVM tests with constructor fakes | More `@HiltAndroidTest` classes |
+
+### 10 · 🔍 How to observe it
+
+- Macrobenchmark `StartupTimingMetric` with `CompilationMode.None()` and `StartupMode.COLD`, on a release build — the only number worth arguing about.
+- Perfetto: wrap `Application.onCreate` and suspicious constructors in `trace("…") { }` and look at where the time actually goes.
+- `./gradlew :app:assembleDebug --scan` for KSP and Hilt task durations; compare a clean build against an incremental one after touching a single binding.
+- APK Analyzer on the release APK: class count and method references, before and after a DI change.
+- `analyzeReleaseR8Config` (AGP 9.3 and newer) to see which keep rules are actually in effect.
+
+### 11 · 📚 References
+
+- Dagger KSP (setup and requirements) — <https://dagger.dev/dev-guide/ksp>
+- Migrate from KAPT to KSP — <https://developer.android.com/build/migrate-to-ksp>
+- Hilt setup with KSP — <https://developer.android.com/training/dependency-injection/hilt-android>
+- Build, shrinking and startup — [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md), [14 · Performance & Memory](14-performance-and-memory.md)
+
+---
+
+## Koin
+
+**Part 4: choosing a tool.** Read it when the choice is yours, or when you join a project that chose differently.
+
+### 1 · In one line
+🟠 Koin is a container that you describe in Kotlin and that looks things up while the app runs. It needs no code generation and works on every Kotlin platform. A mistake can wait until somebody opens the screen, unless you add a check.
+
+### 2 · The problem it solves
+You are writing code that an Android and an iPhone app will share. Hilt and Dagger produce Java classes, and there is no Java on an iPhone.
+
+Or your app is small, builds are slow, and you would like the wiring to be a file you can read.
+
+In Koin, that file looks much like the container from the opening:
+
+```kotlin
+val appModule = module {
+    single { Session() }                                    // one, shared
+    single { HttpClient(get()) }
+    single { SavedArticles() }
+    single<ArticlesApi> { ServerApi(get()) }                // get() = "whatever this needs"
+    factory { ArticlesRepository(get(), get()) }            // a new one each time
+}
+```
+
+No tool runs during the build. The question is what happens when a line is missing.
+
+### 3 · Example
 
 ```kotlin
 // 🔴 Two habits that turn Koin into a service locator and defer every error.
@@ -2151,6 +3090,8 @@ val dataModule = module {
             .create(ArticleApi::class.java)
     }
     single { OkHttpClient.Builder().build() }
+    single<CoroutineDispatcher> { Dispatchers.IO }          // the repository asks for one
+    single<AnalyticsTracker> { LogcatAnalyticsTracker() }
 
     // singleOf/factoryOf reference the constructor directly: fewer get() calls
     // to keep in sync when a constructor changes.
@@ -2190,31 +3131,47 @@ fun FeedRoute() {
 ```
 
 ```kotlin
-// The mitigation, and it is not optional in a real app: a JVM test that
-// fails the build when a definition is missing. verify() checks every
-// definition's constructor against the configuration.
+// Without the compiler plugin, this test is what stands between you and a crash.
 class KoinConfigurationTest {
-    @Test fun `every definition can be resolved`() {
-        dataModule.verify()
-        featureModule.verify()
+    @Test fun `every constructor parameter has a definition`() {
+        val whole = module { includes(dataModule, featureModule) }
+        whole.androidVerify()      // koin-android-test; knows Context, SavedStateHandle, …
     }
 }
 ```
 
+Check the modules *together*. `featureModule.verify()` alone would fail, because its `ArticleRepository` is defined in `dataModule`.
+
+### 4 · Why it was designed this way
+
+Koin optimises for the opposite end of the trade-off from Dagger: **iteration speed and readability over compile-time proof**. A definition is `single { ArticleRepository(get(), get()) }` — no annotations, no processor, no generated sources to read, and the module file reads like documentation. Since things are looked up while the app runs, that is also when a missing one is noticed.
+
+Koin has been closing this gap. First came a test that checks the modules (`checkModules()`, now deprecated, then `verify()`). Today there is the **Koin Compiler Plugin**, which checks the whole graph during the build, including calls to `get()`, and reports a missing definition with file and line. Its documentation says a project it covers no longer needs a `verify()` test. The older KSP processor for Koin annotations is deprecated in its favour. (Checked December 2026: Koin 4.2.2, plugin 1.2.1.)
+
+### 5 · 🏗️ How it works internally
+
+1. `module { … }` builds a list of *definitions*, each carrying a type, an optional qualifier, a kind (`single`/`factory`/`scoped`) and a creation lambda.
+2. `startKoin { modules(…) }` creates the `Koin` instance and indexes definitions by key (type + qualifier) in an instance registry.
+3. `get<T>()` looks the key up and runs the lambda. Nested `get()` calls resolve recursively — so a missing transitive dependency throws when the *outer* lambda executes.
+4. Kind determines caching: `single` memoises one instance in the root scope, `factory` creates every time, `scoped` memoises within a `Scope` object you create and close.
+5. Android integrations layer on top: `androidContext()` binds `Context`, `viewModel { }` bridges into `ViewModelProvider.Factory`, `koinViewModel()`/`koinInject()` are the Compose entry points.
+
+Compared with Dagger, resolution cost is a hash lookup plus a lambda call rather than a field read plus a constructor call — visible in a small benchmark and seldom in an app.
+
 ### 6 · ⚠️ Caveats & gotchas
 
 - **`by inject()` inside a class is a service locator**, with all the consequences from the first section. Reserve it for Android classes you do not construct; use constructors everywhere else.
-- **`verify()` is JVM-only and checks constructor resolvability.** It is a strong smoke test, not a proof: it cannot see a definition that is only registered on a code path you did not exercise, and injected parameters (`parametersOf`) need explicit declaration.
+- **`verify()` reads constructors and nothing else.** It does not look at qualifiers, or at `get()` calls inside a definition's braces. Values passed with `parametersOf` have to be declared for it. It runs on the JVM only.
 - **`startKoin` runs on the main thread in `Application.onCreate()`.** Building the registry is cheap, but every `single { }` body that does real work will run on first request — often during the first frame.
 - **Calling `startKoin` twice throws.** Tests must use `stopKoin()` between cases or Koin's test rules; a stray `startKoin` in a test base class is a common flake.
-- **Duplicate definitions are a runtime override, not an error, by default.** Two modules defining the same type silently resolve to whichever was loaded last unless you enable strict checks.
-- **Qualifiers are string- or type-based** (`named("io")`). A typo produces a runtime "no definition found" rather than a compile error.
+- **Duplicate definitions are a runtime override, not an error, by default.** Two modules defining the same type silently resolve to whichever was loaded last unless you call `allowOverride(false)` in `startKoin`.
+- **Qualifiers are string- or type-based** (`named("io")`). Without the compiler plugin, a typo is noticed only when the definition is needed.
 - **Koin's API has moved across major versions** (Koin 3 → 4, annotations, the compiler plugin). Pin versions and read the migration notes rather than copying a blog snippet.
 
 ### 7 · 🧠 Misconceptions
 
 - **"Koin is a service locator, therefore bad."** Koin is a *container* that can be used as either. Written with constructor injection and `singleOf(::Type)`, the dependency graph is as explicit as Dagger's; written with `by inject()` everywhere, it is a global.
-- **"Koin has no compile-time checking at all."** Koin Annotations (KSP) and the Koin compiler plugin add compile-time validation — at which point you are paying a build cost again, deliberately, for a subset of Dagger's guarantee.
+- **"Koin has no compile-time checking at all."** With the compiler plugin it has, and most of what is said against Koin was written before it existed. It cannot check modules that are chosen by an `if` while the app runs; it then says that it skipped the check.
 - **"Koin is slower at runtime."** Resolution is a map lookup and a lambda call. For a graph of a few hundred definitions this is not what makes an app slow; what the `single` lambdas *do* is.
 - **"Koin cannot scope."** It has `scoped` definitions with explicit `Scope` objects, plus Android scope helpers. The difference is that lifetimes are managed by you at runtime rather than proven by a compiler.
 
@@ -2222,12 +3179,12 @@ class KoinConfigurationTest {
 
 | Axis | Koin |
 |---|---|
-| Build time | ✅ Classic DSL adds none; annotations/compiler plugin add a KSP round |
-| Error timing | ❌ Runtime, unless `verify()`/annotations/compiler plugin are used |
+| Build time | ✅ None by itself; a little with the compiler plugin |
+| When you learn of a mistake | ❌ At run time by default; ✅ in the build with the compiler plugin |
 | Readability | ✅ A module file reads like a wiring diagram; nothing generated to read |
 | KMP | ✅ First-class across targets |
 | Startup | 🟠 Registry construction is cheap; eager `single` bodies are not |
-| Refactor safety | ❌ `get()` calls are typed but definitions are not checked against consumers |
+| Refactor safety | 🟠 As good as the check you run |
 | Android integration | ✅ ViewModel, Compose, Navigation, WorkManager integrations exist |
 | Test story | ✅ Module overrides are trivial | 
 | Discipline required | ❌ High — nothing stops `by inject()` spreading |
@@ -2254,37 +3211,22 @@ class KoinConfigurationTest {
 ### 11 · 📚 References
 
 - Koin modules and definitions — <https://insert-koin.io/docs/reference/koin-core/modules>
-- Koin `verify()` and the compile-time-safety compiler plugin — <https://insert-koin.io/docs/reference/koin-test/verify>
+- Koin `verify()` — <https://insert-koin.io/docs/reference/koin-test/verify>
+- Koin Compiler Plugin, what it checks — <https://insert-koin.io/docs/reference/koin-compiler/compile-safety>
 
 ---
 
 ## Other DI options
 
 ### 1 · In one line
-
-🟠 Beyond Hilt and Koin: **kotlin-inject** (KSP, KMP, Kotlin-native API), **Metro** 🧪 (Kotlin compiler plugin, KMP, Dagger+Anvil+kotlin-inject ideas in one), **Anvil** 🔵 (deprecated — K1 only), **Toothpick** 🔵, and plain factory functions, which remain correct more often than anyone admits.
+🟠 Besides Hilt and Koin you may meet kotlin-inject and Metro, which both check at build time and work on all Kotlin platforms; Anvil and Toothpick, in older code; and plain functions, which are enough more often than people admit.
 
 ### 2 · The problem it solves
+Two wishes are not met by Hilt or by Koin alone. One is Dagger's certainty in code shared with iOS. The other is less ceremony: Dagger was designed for Java, and in Kotlin much of it could be shorter.
 
-Two gaps. **KMP**: Dagger and Hilt are JVM/Android-only, so a shared module targeting iOS/JS/Native cannot use them. **Ceremony**: Dagger's Java heritage shows in its API — modules, components, `@Binds`, `Provider` — and Kotlin-native designs express the same graph with constructors, properties and top-level functions. Anvil solved a third, historical gap (module/component boilerplate in huge Dagger codebases) before Dagger's own KSP support and Hilt's aggregation made it less necessary.
+You will also inherit projects. If a build file mentions Anvil, you should know what it was for and why it has to go.
 
-### 3 · Why it was designed this way
-
-Each option picks a different code-generation backend, and the backend determines everything else. KSP sees Kotlin declarations and runs as a separate compilation step (kotlin-inject, Koin Annotations, Dagger today). A **Kotlin compiler plugin** (Anvil, Metro) generates during compilation via FIR/IR, avoiding a separate processing round entirely — faster, but coupled to compiler internals, which is precisely why Anvil could not survive the K1→K2 transition.
-
-### 4 · 🏗️ How it works internally
-
-| Tool | Mechanism | Targets | Status (Aug 2026) |
-|---|---|---|---|
-| **Dagger / Hilt** ✅ | KSP (KAPT legacy) → generated Java | JVM, Android | The standard for Android |
-| **Koin** 🟠 | Runtime registry; optional KSP annotations + compiler plugin | KMP | Widely used |
-| **kotlin-inject** ✅ | KSP → generated Kotlin; `@Component` abstract class, `Component::class.create()` | KMP | Actively developed; `kotlin-inject-anvil` adds Anvil-style contribution |
-| **Metro** 🧪 | Kotlin compiler plugin (FIR/IR) — no KAPT or KSP round | JVM, Android, JS, Wasm, Native | Young; combines Dagger's runtime shape, Anvil's aggregation and kotlin-inject's API |
-| **Anvil** 🔵 | Kotlin compiler plugin merging Dagger modules/components | JVM, Android | **Deprecated** — K1 only; development ends when K2 becomes a requirement |
-| **Toothpick** 🔵 | Reflection-free runtime graph with generated factories | JVM, Android | Legacy; rarely chosen for new work |
-| **Factory functions** ✅ | None — `fun createX(…) = X(…)` | Everything | Always available |
-
-### 5 · Example
+### 3 · Example
 
 ```kotlin
 // 🔴 Adopting a DI framework for a graph that does not need one.
@@ -2326,13 +3268,29 @@ val repository = component.repository
 
 > 🟡 kotlin-inject's exact annotation placement and generated `create()` entry point vary by version — check its README for the version you depend on before copying this shape.
 
+### 4 · Why it was designed this way
+
+The tools differ in where they do their work. **KSP** is a separate step that reads your declarations and writes source files; Dagger and kotlin-inject use it. A **compiler plugin** works inside the Kotlin compiler while it compiles, so there is no extra step and no source files to read. That is faster, and it ties the tool to the compiler's inner parts. When Kotlin 2.0 replaced the old compiler front end (K1) with a new one (K2), Anvil stopped working with it.
+
+### 5 · 🏗️ How it works internally
+
+| Tool | Mechanism | Targets | Status (December 2026) |
+|---|---|---|---|
+| **Dagger / Hilt** ✅ | KSP (KAPT legacy) → generated Java | JVM, Android | The standard for Android |
+| **Koin** 🟠 | Lookup at run time; optional compiler plugin that checks the graph | KMP | Widely used; 4.2.2 |
+| **kotlin-inject** ✅ | KSP → generated Kotlin; `@Component` abstract class, `Component::class.create()` | KMP | 0.9.0; `kotlin-inject-anvil` adds Anvil-style contribution |
+| **Metro** 🟠 | Kotlin compiler plugin, no KSP step | JVM, Android, JS, Wasm, Native | 1.6.1, past its 1.0 and moving quickly; combines ideas of Dagger, Anvil and kotlin-inject, and can read their annotations during a migration |
+| **Anvil** 🔵 | Kotlin compiler plugin merging Dagger modules/components | JVM, Android | **Deprecated** — K1 only; development ends when K2 becomes a requirement |
+| **Toothpick** 🔵 | Reflection-free runtime graph with generated factories | JVM, Android | Legacy; rarely chosen for new work |
+| **Factory functions** ✅ | None — `fun createX(…) = X(…)` | Everything | Always available |
+
 ### 6 · ⚠️ Caveats & gotchas
 
-- **Compiler plugins are coupled to compiler internals.** Anvil's deprecation is the cautionary tale: a plugin that generates via K1 APIs does not survive K2. Metro is designed for K2, but the same class of risk applies to any compiler-plugin dependency — check its supported Kotlin range before adopting.
+- **Compiler plugins are coupled to compiler internals.** Anvil's deprecation is the cautionary tale: a plugin that generates via K1 APIs does not survive K2. Metro is made for K2 and each release names the Kotlin versions it supports. A new Kotlin release may have to wait for it.
 - **"KMP-capable" is not the same as "Android-integrated".** kotlin-inject and Metro give you a graph; neither gives you `SingletonComponent`/`ActivityRetainedComponent`/`ViewModelComponent` with Android lifetimes attached. You build that yourself.
 - **Two DI frameworks in one app is a maintenance tax**, but it is a legitimate architecture: Hilt on the Android side, kotlin-inject/Koin in `:shared`, bridged by a single `@Provides` that pulls the shared component's exposed types into the Android graph.
 - **Migration cost is dominated by entry points and tests**, not by bindings. Constructor-injected classes port unchanged; Android entry points, ViewModel factories and test infrastructure are the work.
-- **Do not adopt an experimental DI framework for a product you must ship and staff.** DI sits under every class in the app; a stalled dependency is a rewrite, not a swap.
+- **Think about who maintains it.** DI touches every class of the app. Ask what you would do if the project stopped, and how many people you can hire who know it.
 
 ### 7 · 🧠 Misconceptions
 
@@ -2346,7 +3304,7 @@ val repository = component.repository
 | Option | ✅ | ❌ |
 |---|---|---|
 | kotlin-inject | Compile-time safety on KMP; idiomatic Kotlin API | No Android component hierarchy; smaller ecosystem than Dagger |
-| Metro 🧪 | No KSP/KAPT round; KMP; Anvil-style contribution built in | Young; compiler-plugin coupling; small community |
+| Metro 🟠 | No KSP step; KMP; features can contribute bindings | Tied to compiler versions; smaller community than Dagger or Koin |
 | Anvil 🔵 | Removed Dagger module/component boilerplate at scale | Deprecated, K1 only — do not start new work on it |
 | Toothpick 🔵 | Simple runtime model | Legacy; little reason to choose it today |
 | Factory functions | Zero deps, zero build cost, works everywhere | No scoping, no contribution mechanism, O(depth) plumbing |
@@ -2355,12 +3313,12 @@ val repository = component.repository
 
 | Situation | Choose | Not |
 |---|---|---|
-| Android app, standard lifetimes | Hilt | An experimental framework |
-| KMP shared module needing compile-time safety | kotlin-inject | Hilt |
+| Android app, standard lifetimes | Hilt | Something nobody on the team knows |
+| KMP shared module needing compile-time safety | kotlin-inject or Metro | Hilt |
 | KMP shared module, runtime DI acceptable | Koin | Hilt |
 | Published library | Factory functions / constructors | Any framework |
 | Existing Anvil codebase | Plan migration (Dagger KSP + Hilt, or kotlin-inject-anvil / Metro) | Adding more Anvil |
-| Curious about Metro | 🧪 Prototype in a non-critical module | Migrating a shipping app |
+| Curious about Metro | Try it in one small module first, including ViewModels and tests | Moving the whole app at once |
 
 ### 10 · 🔍 How to observe it
 
@@ -2372,518 +3330,23 @@ val repository = component.repository
 ### 11 · 📚 References
 
 - kotlin-inject — <https://github.com/evant/kotlin-inject>
-- Metro 🧪 — <https://github.com/ZacSweers/metro>
+- Metro — <https://github.com/ZacSweers/metro>
 - Anvil (deprecation notice in the README) — <https://github.com/square/anvil>
 - KMP considerations — [22 · KMP & Beyond](22-kmp-and-beyond.md)
-
----
-
-## Cross-cutting concerns
-
-### 1 · In one line
-
-✅ DI is where the app's invisible policies become explicit and testable: which `CoroutineDispatcher` a repository uses, which `Context` an object may hold, where "now" comes from, and how a dependency cycle is broken.
-
-### 2 · The problem it solves
-
-Four hardcoded things account for a large share of flaky tests and leaks in Android codebases: `Dispatchers.IO` written inside a repository (the test cannot control it, so the test sleeps and then flakes), `System.currentTimeMillis()` inside business logic (the test cannot make it midnight, or the last day of February), an `Activity` `Context` captured by something long-lived (a leak that only reproduces after rotation), and two classes that need each other (a cycle nobody notices until the graph is compiled). All four are wiring decisions masquerading as implementation details.
-
-### 3 · Why it was designed this way
-
-The Android guidance to inject dispatchers exists precisely because `Dispatchers.IO` is a *global* — hardcoding it makes the class untestable without real concurrency, and prevents the caller from imposing a different threading policy. Hilt ships `@ApplicationContext` and `@ActivityContext` as distinct qualifiers for the same reason: `Context` is one type with two radically different lifetimes, so the type system cannot protect you but a qualifier can.
-
-### 4 · 🏗️ How it works internally
-
-- **Dispatchers** — a `CoroutineDispatcher` binding is an ordinary graph node; tests replace it with `StandardTestDispatcher`/`UnconfinedTestDispatcher` from `kotlinx-coroutines-test`, which makes `runTest` control virtual time. This works only if nothing calls `Dispatchers.IO` directly.
-- **Contexts** — Hilt binds `Application` under `@ApplicationContext` in `SingletonComponent` and the `Activity` under `@ActivityContext` in `ActivityComponent`. Because scope validation forbids a `@Singleton` binding depending on an `ActivityComponent` binding, using the wrong qualifier in a long-lived object is a *compile* error rather than a leak — the qualifier turns a memory bug into a build failure.
-- **Time** — `Clock` (`java.time`) and `TimeSource` (`kotlin.time`) are injectable objects with test implementations: `Clock.fixed(…)`, `Clock.offset(…)`, and `TestTimeSource` which you advance manually.
-- **Cycles** — Dagger detects them during graph validation. `Provider`/`Lazy` breaks the compile-time cycle by deferring one edge; ownership redesign breaks the actual cycle.
-
-### 5 · Example
-
-```kotlin
-// 🔴 Four hardcoded policies, four missing test seams, one leak.
-@Singleton
-class ReportRepository @Inject constructor(
-    private val context: Context,          // which Context? If Activity: leaked for the process
-    private val dao: ReportDao,
-) {
-    suspend fun exportDaily(): File = withContext(Dispatchers.IO) {   // untestable threading
-        val today = LocalDate.now()                                   // untestable date boundary
-        val enabled = FeatureFlags.NEW_EXPORT                          // static global
-        dao.reportsFor(today).writeTo(File(context.cacheDir, "daily.csv"), enabled)
-    }
-}
-```
-
-```kotlin
-// 🟢 Every policy injected; every one replaceable in a plain JVM test.
-@Singleton
-class ReportRepository @Inject constructor(
-    @ApplicationContext private val context: Context,   // compile-checked lifetime
-    @IoDispatcher private val io: CoroutineDispatcher,
-    private val clock: Clock,
-    private val featureFlags: FeatureFlags,             // an interface, not an object
-    private val dao: ReportDao,
-) {
-    suspend fun exportDaily(): File = withContext(io) {
-        val today = LocalDate.ofInstant(clock.instant(), clock.zone)
-        dao.reportsFor(today)
-            .writeTo(File(context.cacheDir, "daily.csv"), featureFlags.newExportEnabled())
-    }
-}
-
-@Module
-@InstallIn(SingletonComponent::class)
-object TimeModule {
-    @Provides @Singleton fun clock(): Clock = Clock.systemDefaultZone()
-}
-```
-
-```kotlin
-// The payoff: a deterministic test of a date-boundary bug, with no sleeping,
-// no Robolectric, and no real I/O thread.
-@Test fun `daily export uses the local date at the configured zone`() = runTest {
-    val clock = Clock.fixed(Instant.parse("2026-03-01T00:30:00Z"), ZoneId.of("America/New_York"))
-    val repository = ReportRepository(
-        context = tempContext,
-        io = StandardTestDispatcher(testScheduler),
-        clock = clock,                          // 00:30 UTC == 19:30 previous day in NY
-        featureFlags = FakeFeatureFlags(newExport = true),
-        dao = FakeReportDao(),
-    )
-
-    repository.exportDaily()
-
-    assertEquals(LocalDate.of(2026, 2, 28), dao.lastQueriedDate)   // the bug this catches
-}
-```
-
-```kotlin
-// Breaking a real cycle by redesigning ownership rather than deferring an edge.
-// 🔴 SessionManager -> ApiClient -> AuthInterceptor -> SessionManager
-// 🟢 Extract the shared state; both depend on it, neither on the other.
-@Singleton
-class TokenStore @Inject constructor(private val dataStore: DataStore<Preferences>) {
-    private val mutex = Mutex()
-    suspend fun current(): AccessToken = /* … */
-    suspend fun refreshOnce(refresh: suspend () -> AccessToken): AccessToken =
-        mutex.withLock { /* single-flight refresh: concurrent 401s collapse into one call */ }
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **Injecting a dispatcher does not help if the class also calls `Dispatchers.Main` internally**, e.g. via `viewModelScope` assumptions. Keep threading decisions at one level.
-- **`@ApplicationContext` is still a `Context`.** It cannot inflate themed views, show dialogs, or provide correct configuration-dependent resources. Using it for UI work is the mirror-image mistake of leaking an `Activity`.
-- **`Clock` is `java.time`, available on all supported API levels via desugaring or API 26+.** Confirm core library desugaring is enabled if you support API < 26; otherwise use `kotlin.time.TimeSource` or your own abstraction.
-- **`Provider` breaks a compile-time cycle without fixing a design cycle.** After adding it, ask which of the two classes actually owns the state — usually neither, and it belongs in a third.
-- **Injecting a `CoroutineScope` is powerful and dangerous.** An `@ApplicationScope CoroutineScope` with a `SupervisorJob` is right for fire-and-forget work that must outlive a screen; using it for work that should be cancelled with the screen leaks coroutines.
-- **Feature flags injected as `Boolean` are a duplicate-binding hazard** and cannot change at runtime. Inject a flag *reader* interface returning values or `Flow`s.
-
-### 7 · 🧠 Misconceptions
-
-- **"Injecting `Dispatchers.IO` is pointless because it is a singleton anyway."** The point is *substitutability* in tests, not instance count. `runTest` + a test dispatcher removes real concurrency from the test, which is where flakiness comes from.
-- **"`@ApplicationContext` prevents all leaks."** It prevents *Activity* leaks. An app-scoped object holding a growing list of listeners still leaks — DI does not manage your data structures.
-- **"A cycle means the design is wrong."** Sometimes it means the *graph* is wrong: two collaborators that both need shared state, which should be a third object. Genuine mutual recursion between services is rare.
-- **"Injecting `Clock` is over-engineering."** It costs one constructor parameter and buys deterministic tests of every date-boundary, expiry and timeout bug — the class of bug that otherwise reproduces once a month in one timezone.
-
-### 8 · ✅❌ Pros & cons
-
-| Injected policy | ✅ | ❌ |
-|---|---|---|
-| `CoroutineDispatcher` | Deterministic tests; caller controls threading | One qualifier annotation per dispatcher; one more parameter |
-| `@ApplicationContext` / `@ActivityContext` | Wrong lifetime becomes a compile error | Two qualifiers to remember; app context cannot do UI |
-| `Clock` / `TimeSource` | Date/expiry logic becomes testable | Every time-reading class gains a parameter |
-| Feature-flag reader | Flags become observable and fakeable | Indirection over a `Boolean` |
-| `@ApplicationScope CoroutineScope` | Work that must outlive a screen has an owner | Easy to abuse into uncancellable work |
-
-### 9 · 🎯 When to use / avoid
-
-| Concern | Inject | Do not |
-|---|---|---|
-| Background threading in repositories/use cases | `@IoDispatcher`/`@DefaultDispatcher CoroutineDispatcher` | Hardcode `Dispatchers.IO` |
-| Main-thread work in a ViewModel | Nothing — use `viewModelScope` | Inject `Dispatchers.Main` for its own sake |
-| `Context` in app-scoped objects | `@ApplicationContext` | Unqualified `Context` |
-| `Context` for dialogs, inflation, themed resources | `@ActivityContext`, at `ActivityComponent` or below | `@ApplicationContext` |
-| Current time / elapsed time | `Clock` / `TimeSource` | `System.currentTimeMillis()` in business logic |
-| Randomness, UUIDs | A seedable abstraction | `Random.nextInt()`/`UUID.randomUUID()` inline |
-| A true dependency cycle | Redesign; `Provider` as a last resort | `lateinit var` wiring after construction |
-
-### 10 · 🔍 How to observe it
-
-- Lint the hardcodes: `rg -n "Dispatchers\.(IO|Default)" --type kotlin -g '!**/di/**' -g '!**/test/**'` should return almost nothing outside DI modules.
-- `rg -n "System.currentTimeMillis|LocalDate.now\(\)|Instant.now\(\)" --type kotlin -g '!**/test/**'` finds untestable time reads.
-- LeakCanary plus a rotation loop (`adb shell settings put system accelerometer_rotation 0` and toggling `user_rotation`) reliably surfaces context-qualifier mistakes.
-- A test that runs the whole suite with `Dispatchers.setMain(StandardTestDispatcher())` will hang or flake on any class that escaped to a real dispatcher.
-
-### 11 · 📚 References
-
-- Hilt `@ApplicationContext` / `@ActivityContext` and predefined bindings — <https://dagger.dev/hilt/components>
-- Hilt on Android — <https://developer.android.com/training/dependency-injection/hilt-android>
-- Coroutine testing and dispatcher injection — [03 · Coroutines & Flow](03-coroutines-and-flow.md), [17 · Testing](17-testing.md)
-
----
-
-## DI's cost
-
-### 1 · In one line
-
-✅ DI costs you in four measurable places — **cold start** (component construction plus whatever it eagerly builds), **class/method count** (one factory per injectable type, before R8), **build time** (a KSP round plus Hilt aggregation), and **R8 configuration** — and three of the four are dominated by what your providers *do*, not by DI itself.
-
-### 2 · The problem it solves
-
-DI makes it trivially easy to hide expensive initialisation. `@Provides @Singleton fun database(...) = Room.databaseBuilder(...).build()` looks free; requesting it from `Application.onCreate()` opens a SQLite connection on the critical path. Before frameworks, that cost was visible at the call site; afterwards it is one `@Inject` parameter away. Making the cost measurable again is the job.
-
-### 3 · Why it was designed this way
-
-Dagger's design deliberately front-loads cost to build time so runtime is cheap: generated field reads and constructor calls, no reflection, no scanning. Scoped instances are created *lazily*, so a well-built graph adds very little to `Application.onCreate` — the component object plus its provider fields. The pathology is architectural: eager singletons and SDK initialisation dragged onto the startup path.
-
-### 4 · 🏗️ How it works internally
-
-| Cost | What actually happens | Typical magnitude |
-|---|---|---|
-| Component construction | `initialize()` allocates one provider object per binding (fewer in `fastInit` mode, which uses a shared `SwitchingProvider`) | Sub-millisecond for hundreds of bindings |
-| Class loading | Each generated `*_Factory` is a class the runtime must load when first touched | Small per class, real in aggregate on cold start |
-| Eager singleton contents | `Room.databaseBuilder().build()`, `OkHttpClient()`, analytics/crash SDK init | **Tens to hundreds of ms — this is the actual cold-start cost** |
-| KSP processing | One processing round per module with bindings | Seconds per clean build, module-dependent |
-| Hilt aggregation | Root component generation, dependent on every contributing module | Often the longest single task in `:app` |
-| Dex/method refs | ~1 factory class per injectable type + the Dagger runtime | Matters near the 64K method-ref limit **before** R8 |
-
-The startup rule that follows: **the graph is cheap, the objects are not.** Deferring with `Lazy`/`Provider` moves the object cost; it does not remove it, and moving it to the first tap converts a startup metric into a jank metric.
-
-### 5 · Example
-
-```kotlin
-// 🔴 Everything on the critical path. The graph is blamed; the providers are guilty.
-@HiltAndroidApp
-class NewsApp : Application() {
-    @Inject lateinit var database: AppDatabase      // opens SQLite
-    @Inject lateinit var analytics: AnalyticsSdk    // network + disk
-    @Inject lateinit var recommender: MlRecommender // loads a model
-
-    override fun onCreate() {
-        super.onCreate()          // field injection => all three constructed here
-        analytics.start()
-        recommender.warmUp()
-    }
-}
-```
-
-```kotlin
-// 🟢 Nothing constructed until something needs it; the one thing that must be
-// early is explicitly early, and everything else is deferred and traced.
-@HiltAndroidApp
-class NewsApp : Application() {
-    // Lazy: the wrapper is created now, the object on first get().
-    @Inject lateinit var analytics: dagger.Lazy<AnalyticsSdk>
-    @Inject lateinit var recommender: Provider<MlRecommender>
-    @Inject @ApplicationScope lateinit var appScope: CoroutineScope
-
-    override fun onCreate() {
-        trace("NewsApp.onCreate") {
-            super.onCreate()
-            // Crash reporting genuinely must be first — everything else waits.
-            crashReporter.install()
-        }
-        // Warm the expensive objects off the critical path, after first frame.
-        appScope.launch {
-            withContext(Dispatchers.Default) {
-                trace("warmup") { analytics.get().start(); recommender.get().warmUp() }
-            }
-        }
-    }
-}
-```
-
-```kotlin
-// Providers should build, not do work. This one is cheap to call:
-// Room opens the database file on first query, not at build().
-@Provides @Singleton
-fun database(@ApplicationContext context: Context): AppDatabase =
-    Room.databaseBuilder(context, AppDatabase::class.java, "articles.db")
-        .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
-        .build()
-```
-
-**Build-time cost — KAPT vs KSP.** KAPT generates Java *stubs* for every Kotlin source file before any annotation processor runs; stub generation frequently dominates and scales with total source size, not with the number of annotations. KSP reads Kotlin declarations directly, skips stubs, and supports incremental processing. Dagger's KSP processor has been the standard path since **2.50 (late 2023)**, and Google's current Hilt setup instructions use `ksp(…)` for the Hilt compiler.
-
-```kotlin
-// build.gradle.kts — KSP, not KAPT.
-plugins {
-    id("com.google.devtools.ksp")
-    id("com.google.dagger.hilt.android")
-}
-dependencies {
-    implementation("com.google.dagger:hilt-android:2.57.1")
-    ksp("com.google.dagger:hilt-android-compiler:2.57.1")
-}
-```
-
-**R8.** Dagger and Hilt ship their own consumer rules and generate code that references constructors directly, so no broad keep rule is needed. The reflection-era rule
-
-```proguard
-# 🔴 Legacy: needed by reflection-based DI (Guice/RoboGuice). With Dagger it
-# only defeats shrinking — it keeps every @Inject-annotated member alive.
--keepclasseswithmembernames class * { @javax.inject.Inject <init>(...); }
-```
-
-is unnecessary with Dagger 2 and actively harmful: it prevents R8 from removing injectable classes that nothing reaches. See [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md) for the AGP 9.x `optimization {}` DSL and `analyzeReleaseR8Config`.
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **Measure a *cold* start, on a real mid-tier device, on a release build.** Debug builds have different class-loading behaviour and no R8; a warm start measures nothing about DI.
-- **`Lazy` can turn a startup regression into a jank regression.** Deferring a 200 ms initialiser to the first tap moves it into the frame budget, where 8.3–16.6 ms is the whole allowance.
-- **`@Singleton` retains for the process.** A DI-driven memory regression usually looks like "steady-state RSS grew" rather than "startup got slower".
-- **Test builds pay much more.** Every `@HiltAndroidTest` class generates a component; a suite of hundreds multiplies Hilt processing and is often the real reason CI is slow.
-- **Do not mix KAPT and KSP for interdependent processors.** If Dagger (KSP) must resolve a type generated by a KAPT-only processor, it cannot see it, and you get a missing-binding error that looks like a graph bug.
-- **Class count is not method count is not size.** Measure the one you care about with APK Analyzer rather than reasoning from binding counts.
-
-### 7 · 🧠 Misconceptions
-
-- **"Dagger slows down app startup."** Component construction is sub-millisecond for realistic graphs. What costs is eager construction of expensive objects — which you would have paid without DI, just more visibly.
-- **"Koin is faster at startup because it has no codegen."** Codegen affects *build* time. At runtime Koin builds a registry and runs `single` lambdas; Dagger reads fields. If anything the runtime comparison favours Dagger, and both are dwarfed by SDK initialisation.
-- **"Fewer bindings means a faster app."** Fewer *eagerly requested expensive* bindings means a faster app. A thousand unused bindings cost build time and dex size, not runtime.
-- **"R8 needs keep rules for DI."** Dagger's generated code is direct and shrinkable. Adding the legacy `@Inject`-keep rule makes your APK bigger for no benefit.
-
-### 8 · ✅❌ Pros & cons
-
-| Cost centre | Hilt/Dagger | Koin | Manual |
-|---|---|---|---|
-| Cold start (framework itself) | ✅ Provider field init, sub-ms | ✅ Registry build, sub-ms to low ms | ✅ None |
-| Cold start (your objects) | 🟠 Identical — it is your providers | 🟠 Identical | 🟠 Identical |
-| Build time | ❌ KSP + aggregation | ✅ ~none classic; ❌ KSP with annotations | ✅ None |
-| Dex/class count | ❌ ~1 factory per injectable type | ✅ Minimal | ✅ None |
-| R8 friendliness | ✅ Direct references; consumer rules provided | 🟠 Reflection-free but registry-driven; keep rules for reflected types | ✅ Best |
-| Test build time | ❌ One component per Hilt test class | ✅ Cheap | ✅ Cheapest |
-
-### 9 · 🎯 When to use / avoid
-
-| Symptom | Do | Not |
-|---|---|---|
-| Cold start regressed after adding a feature | Trace `Application.onCreate` in Perfetto; find the constructor | Assume the DI framework |
-| An expensive object used on one rare screen | `Lazy<T>`, then warm it off the critical path | Eager injection "for simplicity" |
-| First tap after launch janks | Move warm-up into a background coroutine after first frame | Revert to eager startup init |
-| Build times growing with module count | Check Hilt aggregation in a build scan; verify KSP not KAPT | Delete DI |
-| Approaching the 64K method-ref limit pre-R8 | Confirm R8 is on for the measured build | Remove bindings blindly |
-| Instrumented test suite is slow | Prefer JVM tests with constructor fakes | More `@HiltAndroidTest` classes |
-
-### 10 · 🔍 How to observe it
-
-- Macrobenchmark `StartupTimingMetric` with `CompilationMode.None()` and `StartupMode.COLD`, on a release build — the only number worth arguing about.
-- Perfetto: wrap `Application.onCreate` and suspicious constructors in `trace("…") { }` and look at where the time actually goes.
-- `./gradlew :app:assembleDebug --scan` for KSP and Hilt task durations; compare a clean build against an incremental one after touching a single binding.
-- APK Analyzer on the release APK: class count and method references, before and after a DI change.
-- `analyzeReleaseR8Config` (AGP 9.x) to see which keep rules are actually in effect.
-
-### 11 · 📚 References
-
-- Dagger KSP (setup and requirements) — <https://dagger.dev/dev-guide/ksp>
-- Migrate from KAPT to KSP — <https://developer.android.com/build/migrate-to-ksp>
-- Hilt setup with KSP — <https://developer.android.com/training/dependency-injection/hilt-android>
-- Build, shrinking and startup — [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md), [14 · Performance & Memory](14-performance-and-memory.md)
-
----
-
-## Testing DI
-
-### 1 · In one line
-
-✅ Most tests should need no DI at all — construct the class with fakes. When you do need the graph, `@HiltAndroidTest` + `HiltTestApplication` + a custom runner gives each test its own component, and `@BindValue`/`@TestInstallIn`/`@UninstallModules` replace bindings; `HiltAndroidRule` must have the lowest rule order so injection happens before the Activity launches.
-
-### 2 · The problem it solves
-
-Before Hilt's test support, replacing a production binding in an instrumentation test meant building a parallel test component, a test `Application`, and a mechanism to choose between them — per test variant. Teams either gave up and tested against production dependencies (slow, flaky, network-dependent) or built elaborate bespoke infrastructure. Hilt makes per-test graphs a first-class, annotation-driven feature.
-
-### 3 · Why it was designed this way
-
-Each test class gets **its own component instance**, which is why `@Singleton` state does not leak between tests — a direct consequence of the "scope = per component instance" rule. Injection is explicit (`hiltRule.inject()`) rather than automatic, because a test must be able to configure `@BindValue` fields before injection happens.
-
-### 4 · 🏗️ How it works internally
-
-1. `@HiltAndroidTest` generates a test component and an `@EntryPoint`-style injector for the test class.
-2. `HiltTestApplication` implements the component manager interfaces; an `AndroidJUnitRunner` subclass installs it instead of your real `Application`, because the real one is `@HiltAndroidApp` and would build the production graph.
-3. `HiltAndroidRule.inject()` builds the component and injects the test's `@Inject` fields. `@BindValue` fields are read *by the component* at build time, so they must be assigned before `inject()` runs — hence the rule ordering requirement.
-4. `@UninstallModules(X::class)` removes a production module from *this test's* component. `@TestInstallIn(components = …, replaces = [X::class])` does the same globally for all tests that see the test module, which is the better default for a shared fake.
-
-### 5 · Example
-
-```kotlin
-// 🟢 Level 1: no DI framework at all. This should be ~90% of your tests.
-@Test fun `sync marks articles read after a successful fetch`() = runTest {
-    val repository = OfflineFirstArticleRepository(
-        dao = FakeArticleDao(),
-        api = FakeArticleApi(returns = listOf(article("a1"))),
-        io = StandardTestDispatcher(testScheduler),
-    )
-
-    repository.sync()
-
-    assertEquals(listOf("a1"), repository.cachedIds())
-}
-```
-
-```kotlin
-// Level 2: the graph is genuinely under test — Activity launch, navigation,
-// real Compose UI, fake data layer.
-
-// runner: build.gradle.kts -> testInstrumentationRunner = "com.example.HiltTestRunner"
-class HiltTestRunner : AndroidJUnitRunner() {
-    override fun newApplication(cl: ClassLoader?, name: String?, context: Context?): Application =
-        super.newApplication(cl, HiltTestApplication::class.java.name, context)
-}
-
-// A shared fake for every test: installed once, replaces the production module.
-@Module
-@TestInstallIn(
-    components = [SingletonComponent::class],
-    replaces = [DataBindings::class],
-)
-interface TestDataBindings {
-    @Binds fun articleRepository(fake: FakeArticleRepository): ArticleRepository
-}
-
-@HiltAndroidTest
-class FeedScreenTest {
-
-    // order = 0 is mandatory: injection must complete before the Activity
-    // is created, because the Activity's own injection pulls from this graph.
-    @get:Rule(order = 0) val hiltRule = HiltAndroidRule(this)
-    @get:Rule(order = 1) val composeRule = createAndroidComposeRule<MainActivity>()
-
-    // A per-test binding. Assigned at construction => visible when the
-    // component is built by hiltRule.inject().
-    @BindValue @JvmField
-    val clock: Clock = Clock.fixed(Instant.parse("2026-08-02T09:00:00Z"), ZoneOffset.UTC)
-
-    @Inject lateinit var repository: ArticleRepository
-
-    @Before fun setUp() {
-        hiltRule.inject()
-        (repository as FakeArticleRepository).seed(listOf(article("Compose internals")))
-    }
-
-    @Test fun `feed renders seeded articles`() {
-        composeRule.onNodeWithText("Compose internals").assertIsDisplayed()
-    }
-}
-```
-
-```kotlin
-// 🔴 The two failures that cost an afternoon each.
-
-@HiltAndroidTest
-class BrokenTest {
-    @get:Rule(order = 1) val hiltRule = HiltAndroidRule(this)          // too late
-    @get:Rule(order = 0) val composeRule = createAndroidComposeRule<MainActivity>()
-    // Activity launches first, is injected from a component that does not exist yet
-    // -> IllegalStateException about the test component / missing injection.
-
-    @BindValue lateinit var clock: Clock                               // not @JvmField
-    // Kotlin generates a private field + accessors; Hilt needs the field,
-    // and assigning it in @Before is already after component construction.
-}
-```
-
-```kotlin
-// One-off replacement for a single test class, when a shared @TestInstallIn
-// module would be wrong for everyone else.
-@HiltAndroidTest
-@UninstallModules(NetworkModule::class)
-class OfflineBehaviourTest {
-    @get:Rule(order = 0) val hiltRule = HiltAndroidRule(this)
-
-    @BindValue @JvmField val api: ArticleApi = AlwaysFailingArticleApi()
-    // …
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **Rule order is not a style preference.** `HiltAndroidRule` must run before any rule that launches an Android component. Hilt's own documentation has a section on rule ordering precisely because this is the most common setup failure.
-- **`@BindValue` in Kotlin needs `@JvmField`** (or a non-private field) so the generated component can read it, and it must be initialised at construction time.
-- **A custom runner is mandatory for instrumentation tests.** Without it the real `@HiltAndroidApp` application runs and the test component is never installed.
-- **`@UninstallModules` forces a separate component for that test class**, which slows the build. Prefer `@TestInstallIn` for fakes shared across many tests.
-- **Robolectric and instrumentation set the test application differently** — `@Config(application = HiltTestApplication::class)` for Robolectric, the runner for instrumentation. Copying one recipe into the other environment silently does nothing.
-- **Each `@HiltAndroidTest` class costs a generated component.** A large suite pays for this in build time; it is a genuine argument for pushing logic into JVM-testable classes.
-- **`@Singleton` state does not leak between test classes but does leak between tests in one class**, because the component is per class. Reset fakes in `@Before`.
-
-### 7 · 🧠 Misconceptions
-
-- **"Using Hilt means testing with Hilt."** The opposite: DI's main benefit is that most classes become constructible with fakes in a plain JVM test. Reach for `@HiltAndroidTest` only when the Android graph is what you are testing.
-- **"`@BindValue` and `@TestInstallIn` are interchangeable."** `@BindValue` binds an *instance from this test class*; `@TestInstallIn` replaces a *module* for every test that sees it. Different granularity, different cost.
-- **"Mock everything at the DI boundary."** Fakes that implement the real interface with real (simplified) behaviour catch contract violations that mocks configured to return canned values cannot. Swap at module boundaries, but with fakes.
-- **"Hilt tests are unit tests."** They are integration tests running on a device or Robolectric, with the cost that implies. Budget them.
-
-### 8 · ✅❌ Pros & cons
-
-| Approach | ✅ | ❌ |
-|---|---|---|
-| Constructor + fakes (JVM) | Milliseconds; no Android; no graph; trivially debuggable | Cannot test entry points, navigation or real UI |
-| `@BindValue` | Per-test instance, defined next to the assertions | Must be `@JvmField` and assigned early; per-class scope |
-| `@TestInstallIn` | One fake shared by the whole suite; no per-test boilerplate | Global — a fake that is wrong for one test is wrong everywhere |
-| `@UninstallModules` | Precise per-class removal | Forces an extra generated component; slows the suite |
-| Full Hilt UI test | Exercises the real wiring end to end | Slowest; flakiest; one component generated per test class |
-
-### 9 · 🎯 When to use / avoid
-
-| Test target | Use | Not |
-|---|---|---|
-| Use case, mapper, repository logic | Constructor + fakes, JVM | `@HiltAndroidTest` |
-| ViewModel | Constructor + fakes + `TestDispatcher` | Hilt + Activity launch |
-| Compose screen with real navigation | `@HiltAndroidTest` + `createAndroidComposeRule` | Constructing the Activity by hand |
-| One test needs a fixed clock | `@BindValue` | Editing the production module |
-| Whole suite needs a fake API | `@TestInstallIn(replaces = …)` | `@UninstallModules` in every class |
-| Worker with injected dependencies | `TestListenableWorkerBuilder` + `HiltWorkerFactory` | Constructing the Worker directly |
-| Verifying the graph itself compiles | The build already did it | A test that resolves every binding |
-
-### 10 · 🔍 How to observe it
-
-- Assert the fake is in play rather than assuming: `assertTrue(repository is FakeArticleRepository)` after `inject()` catches a `@TestInstallIn` that did not apply.
-- A rule-order bug shows as an exception naming the test component or a null injected field — check `@get:Rule(order = …)` first, always.
-- Count the cost: compare `./gradlew :app:testDebugUnitTest` and `connectedDebugAndroidTest` durations; if the second dominates, logic is in the wrong place.
-- `rg -c "@HiltAndroidTest" --type kotlin` versus the total test count is a decent proxy for how testable your architecture actually is.
-
-### 11 · 📚 References
-
-- Hilt testing — setup, rule order, `@BindValue`, `@UninstallModules`, `@TestInstallIn` — <https://dagger.dev/hilt/testing>
-- Hilt on Android (test dependencies and runner) — <https://developer.android.com/training/dependency-injection/hilt-android>
-- Testing strategy — [17 · Testing](17-testing.md)
 
 ---
 
 ## Decision & migration
 
 ### 1 · In one line
-
-🟠 Choose by **error timing, build cost, platform reach and team size** — Hilt for Android apps of any real size, Koin for KMP or iteration speed with verification in CI, manual DI for small or published code — and migrate only when a measured problem, not a preference, justifies touching every constructor in the app.
+🟠 Choose by four questions: when do you want to learn of a mistake, how long may a build take, which platforms do you need, and how many people work on it. Change tools only for a problem you have measured.
 
 ### 2 · The problem it solves
+A new lead joins and says, "Everybody uses Hilt, we should move." The app uses Koin and has 400 classes. Moving means touching constructors, modules, every screen's entry point and most tests, for weeks, and at the end the user sees the same app.
 
-DI choice is one of the few decisions that is genuinely expensive to reverse: it appears in every constructor, every test, every module's build file. Teams therefore either agonise over it or migrate on fashion. Both are avoidable with an explicit scoring of what the app actually needs.
+It may still be right. If missing definitions have crashed the app three times this year, it probably is, or else a check in the build is. You can only tell if you know which problem you want to be rid of.
 
-### 3 · Why it was designed this way
-
-There is no winner because the options optimise different axes. Dagger/Hilt buys compile-time proof with build time. Koin buys build speed and KMP reach with runtime failure. Manual DI buys total simplicity with O(depth) plumbing. A scoring table is the honest way to present it, and the weights are yours.
-
-### 4 · 🏗️ How it works internally
-
-| Axis | Hilt | Plain Dagger | Koin | Manual |
-|---|---|---|---|---|
-| Error timing | ✅ Compile time, with dependency path | ✅ Compile time | ❌ Runtime (🟠 compile-time with the compiler plugin / annotations) | ✅ Compile time |
-| Build time cost | ❌ KSP + aggregation | ❌ KSP | ✅ ~none classic; ❌ KSP with annotations | ✅ None |
-| Android lifetimes | ✅ Standard component tree | ❌ You build it | 🟠 Integrations, managed by you | ❌ You build it |
-| KMP | ❌ JVM/Android only | ❌ JVM only | ✅ First-class | ✅ Trivially |
-| Learning curve | 🟠 Moderate; Dagger concepts still apply | ❌ Steep | ✅ Shallow | ✅ None |
-| Refactor safety | ✅ Broken wiring fails the build | ✅ Same | 🟠 Only as good as your verification | ✅ Compiler-enforced, but noisy |
-| Runtime cost | ✅ Field read + constructor | ✅ Same | 🟠 Map lookup + lambda | ✅ Direct call |
-| Cross-module contribution | ✅ `@InstallIn` + multibindings | 🟠 Manual module lists | 🟠 Module lists | ❌ None |
-| Test infrastructure | ✅ First-class | 🟠 Hand-built | ✅ Module override | ✅ Constructors |
-| Ecosystem/hiring | ✅ Google-maintained, ubiquitous on Android | ✅ Google-maintained | ✅ Large community | ✅ n/a |
-
-**Reading it:** the only axes where Hilt loses are build time, KMP, and learning curve. If none of those is your top-three problem, Hilt is the default for an Android app. If KMP is a requirement, Hilt is disqualified for the shared module regardless of everything else.
-
-### 5 · Example
+### 3 · Example
 
 **Dagger → Hilt.** The bindings port unchanged; the work is entry points and components.
 
@@ -2899,7 +3362,7 @@ interface AppComponent {
 class MainActivity : AppCompatActivity() {
     @Inject lateinit var repository: ArticleRepository
     override fun onCreate(savedInstanceState: Bundle?) {
-        (application as NewsApp).component.inject(this)   // manual, easy to forget
+        (application as NewsApp).component.inject(this)   // by hand, and easy to forget
         super.onCreate(savedInstanceState)
     }
 }
@@ -2907,7 +3370,7 @@ class MainActivity : AppCompatActivity() {
 
 ```kotlin
 // After, step by step:
-// 1. Add the Hilt plugin + ksp(hilt-android-compiler); annotate Application.
+// 1. Add the Hilt plugin and ksp(hilt-compiler); annotate Application.
 // 2. Add @InstallIn to each existing module — usually the ONLY module edit.
 // 3. Replace manual inject() calls with @AndroidEntryPoint, one entry point at a time.
 // 4. Delete the hand-written component when the last inject() call is gone.
@@ -2950,7 +3413,7 @@ class ArticleSyncer(private val repository: ArticleRepository)
 @Module
 @InstallIn(SingletonComponent::class)
 internal interface DataBindings {
-    @Binds fun articleRepository(impl: OfflineFirstArticleRepository): ArticleRepository
+    @Binds @Singleton fun articleRepository(impl: OfflineFirstArticleRepository): ArticleRepository
 }
 
 // Step 3 — run both containers during the transition. Hilt owns migrated
@@ -2970,11 +3433,32 @@ internal interface DataBindings {
 | Anvil is in the codebase | ✅ Plan it — Anvil is deprecated and K1-only | Dagger KSP + Hilt aggregation covers most of it |
 | "Hilt is the standard" | ❌ Not a reason on its own | Score the axes above against your real constraints |
 
+### 4 · Why it was designed this way
+
+No tool wins everywhere, because each pays with something else. Hilt pays with build time for certainty. Koin pays with later discovery of mistakes for quick builds and all platforms. Doing it by hand pays with edits for having nothing to learn. The table compares them; how much each row weighs is for you to say.
+
+### 5 · 🏗️ How it works internally
+
+| Axis | Hilt | Plain Dagger | Koin | Manual |
+|---|---|---|---|---|
+| Error timing | ✅ Compile time, with dependency path | ✅ Compile time | ❌ Runtime (✅ compile time with the compiler plugin) | ✅ Compile time |
+| Build time cost | ❌ KSP + aggregation | ❌ KSP | ✅ Almost none; some with the plugin | ✅ None |
+| Android lifetimes | ✅ Standard component tree | ❌ You build it | 🟠 Integrations, managed by you | ❌ You build it |
+| KMP | ❌ JVM/Android only | ❌ JVM only | ✅ First-class | ✅ Trivially |
+| Learning curve | 🟠 Moderate; Dagger concepts still apply | ❌ Steep | ✅ Shallow | ✅ None |
+| Refactor safety | ✅ Broken wiring fails the build | ✅ Same | 🟠 Only as good as your verification | ✅ Compiler-enforced, but noisy |
+| Runtime cost | ✅ Field read + constructor | ✅ Same | 🟠 Map lookup + lambda | ✅ Direct call |
+| Cross-module contribution | ✅ `@InstallIn` + multibindings | 🟠 Manual module lists | 🟠 Module lists | ❌ None |
+| Test infrastructure | ✅ First-class | 🟠 Hand-built | ✅ Module override | ✅ Constructors |
+| Ecosystem/hiring | ✅ Google-maintained, ubiquitous on Android | ✅ Google-maintained | ✅ Large community | ✅ n/a |
+
+**Reading it:** the only axes where Hilt loses are build time, KMP, and learning curve. If none of those is your top-three problem, Hilt is the default for an Android app. If KMP is a requirement, Hilt is disqualified for the shared module regardless of everything else.
+
 ### 6 · ⚠️ Caveats & gotchas
 
 - **Big-bang DI migrations fail.** They touch every constructor and every test, so the branch cannot be kept green. Migrate one entry point or one feature slice per PR, with both mechanisms coexisting.
 - **Do not migrate and refactor in the same commit.** "While I was moving this to Hilt I also fixed the scope" makes the diff unreviewable and the regression unbisectable.
-- **Behaviour changes hide in scope translation.** A Koin `single` is per-`Koin`-instance; `@Singleton` is per-`SingletonComponent`. A Koin `factory` is a new instance per resolution; an unscoped Dagger binding is a new instance per *request*, including per `Provider.get()`. Audit anything stateful.
+- **Behaviour changes hide in scope translation.** A Koin `single` is per-`Koin`-instance; `@Singleton` is per-`SingletonComponent`. A Koin `factory` is a new instance per resolution; an unscoped Dagger binding is a new instance per *request*, including per `Provider.get()`. Check everything that holds state.
 - **Tests are usually more work than production code.** Budget for the test-infrastructure rewrite explicitly, or it becomes the reason the migration stalls half-finished.
 - **A half-finished migration is worse than either end state** — two mechanisms, two mental models, two failure modes. Set a deadline and a rollback plan.
 - **Measure before and after**: cold start, build time (clean and incremental), and crash rate. Without numbers the migration cannot be judged, only defended.
@@ -2984,7 +3468,7 @@ internal interface DataBindings {
 - **"Hilt is always the right choice."** Not for KMP shared modules, not for published libraries, and not always for a small single-module app where the whole graph is fifteen objects.
 - **"Migrating to Hilt will speed up the app."** It will not measurably change runtime performance. It changes *error timing* and *lifetime correctness*. Sell it on that.
 - **"You must pick one framework for the whole repo."** Hilt on Android plus Koin or kotlin-inject in `:shared` is a normal, working arrangement.
-- **"Koin means you will ship DI crashes."** Only without verification. Koin's compiler plugin and `verify()` exist precisely to close that gap; the failure is skipping them, not choosing Koin.
+- **"Koin means you will ship DI crashes."** Much less so with its checks switched on. Know their limits: `verify()` does not see qualifiers or `get()` calls inside a definition, and neither check covers modules chosen while the app runs. Test those by hand.
 
 ### 8 · ✅❌ Pros & cons
 
@@ -3025,24 +3509,119 @@ internal interface DataBindings {
 
 ---
 
+## Precise definitions
+
+For looking things up. Everything here was introduced in the sections above.
+
+Three terms are often used as if they meant the same:
+
+**Dependency injection**: A class receives its collaborators from outside — via constructor, field, or method — instead of constructing or locating them. *Test:* Can you read the constructor and know everything the class needs?
+
+**Service locator**: A registry object that a consumer *queries* by key for a dependency. *Test:* Does the class reach out to something to get a dependency? Then it is a locator, whatever the library calls itself.
+
+**Dependency inversion (DIP)**: A SOLID *design* principle: high-level policy and low-level detail both depend on an abstraction owned by the high-level module. *Test:* Which module owns the interface? If `:domain` declares `ArticleRepository` and `:data` implements it, you have inversion.
+
+They are orthogonal. You can inject a concrete class (DI, no inversion). You can depend on an interface you fetch from a global (inversion, no DI). Dagger and Koin give you DI mechanics; only your module layout gives you inversion.
+
+**Binding key**: Type **plus qualifier** — `@IoDispatcher CoroutineDispatcher` is a different key from `CoroutineDispatcher`. *Often misused:* Forgetting the qualifier is part of the key when reading an error.
+
+**Component**: A runtime object that owns providers and scoped caches for one region of the graph. *Often misused:* Treating it as a process-global static.
+
+**Scope**: A *cache policy*: at most one instance per component **instance**. *Often misused:* Reading `@Singleton` as "one per process, forever".
+
+**Lifetime**: How long the component instance holding that cache actually lives. *Often misused:* Conflating scope (the annotation) with lifetime (the runtime fact).
+
+**Qualifier**: An annotation that disambiguates two bindings of the same type. *Often misused:* Using `@Named("io")` for policy that deserves a typed annotation.
+
+**`Provider<T>`**: An object with `get()` returning a `T` on demand. Whether it memoises depends on the underlying binding's scope, not on `Provider`. *Often misused:* Assuming `Provider` caches.
+
+**`Lazy<T>`**: A deferred dependency that memoises the first value **for that injection site**. *Often misused:* Assuming `Lazy` is shared between two classes.
+
+**Member injection**: Populating `@Inject` fields of an already-constructed object — Activities, Services, Views the framework created. *Often misused:* Using it where a constructor would work.
+
+**Composition root**: The one place that knows concrete types and wires them: `Application`, a `@Component`, a Koin `module {}`. *Often misused:* Letting every class touch the root.
+
+**Eager vs lazy**: Whether an instance is created during graph construction or on first request. Dagger creates scoped instances lazily; the *contents* of a provider decide the real cost. *Often misused:* Blaming "DI" for a slow start caused by `Room.databaseBuilder(…).build()` inside a provider.
+
+**Assisted injection**: Generated factory where some constructor parameters come from the graph and the rest are passed by the caller at runtime. *Often misused:* Binding a route ID globally to avoid writing a factory.
+
+---
+
 ## 🧩 Design patterns in play
 
-DI frameworks are almost entirely creational patterns plus lifetime-aware graph ownership. The label matters less than the participant mapping and the direction of the dependency arrows.
+This section is for readers who know the classic design patterns or are asked about them. DI tools are made mostly of patterns for creating objects. (🟡 marks a loose fit.)
 
-| Component | Pattern | Why it qualifies | Participants & wiring |
-|---|---|---|---|
-| Constructor injection | **Dependency Inversion (SOLID)** ✅ — *not* a GoF pattern | The consumer declares an abstraction it needs; something else decides the implementation. This is a principle, not a GoF pattern, and calling it "the DI pattern" muddles both. | High-level = use case/ViewModel · abstraction = interface owned by the consumer's module · low-level = repository/API impl · composition root wires them; arrows point from both sides at the abstraction. |
-| `@Component` / `Dagger*Component` | **Abstract Factory** ✅ | Declares a family of related products (repositories, use cases, ViewModels) with consistent bindings and lifetimes; the concrete factory is generated. | AbstractFactory = the `@Component` interface · ConcreteFactory = `DaggerAppComponent` · Products = injected types · Client = entry points. Owns: the component owns the providers; consumers never own it. |
-| `Foo_Factory` | **Factory Method** 🟡 | Encapsulates creation of exactly one product — but the "method" is generated and never overridden by a subclass, so the GoF inheritance mechanism is absent. | Creator = `Foo_Factory` · Product = `Foo` · Collaborators = `Provider` fields · Owner = the component. |
-| `Provider<T>` | **Factory** 🟡 (not the GoF *Factory Method*) | `get()` produces or retrieves on demand; whether it allocates depends on the binding's scope. | Factory = `Provider<T>` · Product = `T` · Client = the injected class · Owner = component or registry. |
-| `Lazy<T>` / `DoubleCheck` | **Proxy (virtual proxy)** 🟡 | Stands in for a not-yet-created object and materialises it on first access — the classic virtual-proxy role, though there is no shared interface with the subject. | Proxy = `DoubleCheck` · RealSubject = the dependency · Client = injected class · Also implements **double-checked locking** as an idiom. |
-| Scoped binding | **Singleton** 🟡 — "**not** the GoF Singleton" | One instance shared per component instance, enforced by the component's field, *not* by a private constructor and a static accessor. The GoF Singleton controls its own instantiation; a scoped binding does not. | Instance = the scoped object · Owner = component instance · Access = memoising provider · Caveat = a second component means a second instance. |
-| Koin's `Koin` context | **Service Locator** ✅ | A registry consumers query by key. This is the canonical implementation, not an approximation. | Locator = `Koin` instance · Registry = module definitions · Client = `get()`/`by inject()` · Dependency arrow points client → locator, which is why it is used at edges only. |
-| `@IntoSet` / `@IntoMap` | **Registry / plugin architecture** 🟡 (an architectural idiom, not GoF) | Independent modules contribute implementations into a collection assembled by the framework and consumed by a host that knows none of them. | Registry = generated `SetFactory`/`MapFactory` · Plugins = contributed bindings · Host = router/factory/registry consumer · Wiring = compile-time aggregation. |
-| `@AssistedFactory` | **Abstract Factory** 🟡 / **Builder-free partial application** | Combines graph-owned dependencies with caller-supplied arguments behind one interface; the implementation is generated. | Factory interface = `@AssistedFactory` · Assisted args = ID/`WorkerParameters` · Graph deps = providers · Product = the `@AssistedInject` type. |
-| Hilt `@EntryPoint` | **Adapter** 🟡 | Adapts the generated component to an interface a non-Hilt class can consume. | Target = the `@EntryPoint` interface · Adaptee = generated component · Client = `ContentProvider`/initialiser/legacy class · Caveat: it is a locator by nature — keep it at edges. |
-| `@Module` with `@Provides` for `Retrofit`/`OkHttp` | **Builder** 🟡 (the *product* uses Builder; the module does not) | The module method calls a real `*.Builder` — the Builder pattern belongs to Retrofit/OkHttp, not to Dagger. Calling `@Provides` "the Builder pattern" is wrong. | Builder = `Retrofit.Builder` · Director-ish = the `@Provides` method · Product = `Retrofit` · Owner = the component. |
-| Interceptor lists assembled by multibindings | **Chain of Responsibility** ✅ (in OkHttp, not in Dagger) | The pattern lives in OkHttp's interceptor chain; DI only supplies the list — and note that set order is unspecified, so an ordered chain needs an explicit list. | Handlers = interceptors · Chain = `Interceptor.Chain` · DI role = assembling participants only. |
+**Constructor injection** · **Dependency Inversion (SOLID)** ✅ — *not* a GoF pattern
+
+The consumer declares an abstraction it needs; something else decides the implementation. This is a principle, not a GoF pattern, and calling it "the DI pattern" muddles both.
+
+Roles: High-level = use case/ViewModel · abstraction = interface owned by the consumer's module · low-level = repository/API impl · composition root wires them; arrows point from both sides at the abstraction.
+
+**`@Component` / `Dagger*Component`** · **Abstract Factory** ✅
+
+Declares a family of related products (repositories, use cases, ViewModels) with consistent bindings and lifetimes; the concrete factory is generated.
+
+Roles: AbstractFactory = the `@Component` interface · ConcreteFactory = `DaggerAppComponent` · Products = injected types · Client = entry points. Owns: the component owns the providers; consumers never own it.
+
+**`Foo_Factory`** · **Factory Method** 🟡
+
+Encapsulates creation of exactly one product — but the "method" is generated and never overridden by a subclass, so the GoF inheritance mechanism is absent.
+
+Roles: Creator = `Foo_Factory` · Product = `Foo` · Collaborators = `Provider` fields · Owner = the component.
+
+**`Provider<T>`** · **Factory** 🟡 (not the GoF *Factory Method*)
+
+`get()` produces or retrieves on demand; whether it allocates depends on the binding's scope.
+
+Roles: Factory = `Provider<T>` · Product = `T` · Client = the injected class · Owner = component or registry.
+
+**`Lazy<T>` / `DoubleCheck`** · **Proxy (virtual proxy)** 🟡
+
+Stands in for a not-yet-created object and materialises it on first access — the classic virtual-proxy role, though there is no shared interface with the subject.
+
+Roles: Proxy = `DoubleCheck` · RealSubject = the dependency · Client = injected class · Also implements **double-checked locking** as an idiom.
+
+**Scoped binding** · **Singleton** 🟡 — "**not** the GoF Singleton"
+
+One instance shared per component instance, enforced by the component's field, *not* by a private constructor and a static accessor. The GoF Singleton controls its own instantiation; a scoped binding does not.
+
+Roles: Instance = the scoped object · Owner = component instance · Access = memoising provider · Caveat = a second component means a second instance.
+
+**Koin's `Koin` context** · **Service Locator** ✅
+
+A registry consumers query by key. This is the canonical implementation, not an approximation.
+
+Roles: Locator = `Koin` instance · Registry = module definitions · Client = `get()`/`by inject()` · Dependency arrow points client → locator, which is why it is used at edges only.
+
+**`@IntoSet` / `@IntoMap`** · **Registry / plugin architecture** 🟡 (an architectural idiom, not GoF)
+
+Independent modules contribute implementations into a collection assembled by the framework and consumed by a host that knows none of them.
+
+Roles: Registry = generated `SetFactory`/`MapFactory` · Plugins = contributed bindings · Host = router/factory/registry consumer · Wiring = compile-time aggregation.
+
+**`@AssistedFactory`** · **Abstract Factory** 🟡 / **Builder-free partial application**
+
+Combines graph-owned dependencies with caller-supplied arguments behind one interface; the implementation is generated.
+
+Roles: Factory interface = `@AssistedFactory` · Assisted args = ID/`WorkerParameters` · Graph deps = providers · Product = the `@AssistedInject` type.
+
+**Hilt `@EntryPoint`** · **Adapter** 🟡
+
+Adapts the generated component to an interface a non-Hilt class can consume.
+
+Roles: Target = the `@EntryPoint` interface · Adaptee = generated component · Client = `ContentProvider`/initialiser/legacy class · Caveat: it is a locator by nature — keep it at edges.
+
+**`@Module` with `@Provides` for `Retrofit`/`OkHttp`** · **Builder** 🟡 (the *product* uses Builder; the module does not)
+
+The module method calls a real `*.Builder` — the Builder pattern belongs to Retrofit/OkHttp, not to Dagger. Calling `@Provides` "the Builder pattern" is wrong.
+
+Roles: Builder = `Retrofit.Builder` · Director-ish = the `@Provides` method · Product = `Retrofit` · Owner = the component.
+
+**Interceptor lists assembled by multibindings** · **Chain of Responsibility** ✅ (in OkHttp, not in Dagger)
+
+The pattern lives in OkHttp's interceptor chain; DI only supplies the list — and note that set order is unspecified, so an ordered chain needs an explicit list.
+
+Roles: Handlers = interceptors · Chain = `Interceptor.Chain` · DI role = assembling participants only.
 
 ```mermaid
 flowchart TD
@@ -3061,7 +3640,7 @@ Cross-references in the sibling guide: [creational patterns](https://github.com/
 
 ## 🎤 Senior-level questions
 
-> 💡 **Interview & Architecture Review Framing:** Senior DI questions rarely ask for annotation syntax; they test whether you understand **what code is generated**, **which component owns the reference**, and **when a failure surfaces** (compile time, process start, or screen navigation).
+Such questions seldom ask for annotations. They ask what code is generated, which component holds an object, and when a mistake becomes visible.
 
 1. **Why did Dagger 2 choose compile-time code generation over runtime reflection, and what did that cost?**
    - **Core thesis:** Generate the exact code a careful engineer would write by hand so runtime resolution is plain field reads and constructor calls.
@@ -3070,34 +3649,34 @@ Cross-references in the sibling guide: [creational patterns](https://github.com/
 
 2. **A scope annotation is just an annotation. What actually makes `@Singleton` produce one instance?**
    - **Core thesis:** The component instance owns the cache via `DoubleCheck.provider(…)`.
-   - **Mechanism:** During validation Dagger checks that the scope annotation on the binding matches the component it is installed in; then in the generated component the binding's factory is wrapped in `DoubleCheck.provider(…)` and stored in a **field of that component instance**. `DoubleCheck.get()` uses double-checked locking over a `volatile` field: the first call constructs under a lock and publishes; subsequent calls take one volatile read. Because "one instance" is scoped to the component object's lifetime, two component instances yield two instances — which is why each Hilt test gets a clean graph.
+   - **Mechanism:** During validation Dagger checks that the scope annotation on the binding matches the component it is installed in; then in the generated component the binding's factory is wrapped in `DoubleCheck.provider(…)` and stored in a **field of that component instance**. `DoubleCheck.get()` uses double-checked locking over a `volatile` field: the first call constructs under a lock and publishes; subsequent calls take one volatile read. Because "one instance" is scoped to the component object's lifetime, two component instances yield two instances — which is why each Hilt test function gets a clean graph.
 
 3. **Why is `ViewModelComponent` a child of `ActivityRetainedComponent` rather than of `ActivityComponent`?**
    - **Core thesis:** ViewModels survive configuration changes and Activities do not, so the component hierarchy must forbid `ViewModel → Activity` edges at compile time.
    - **Mechanism:** If `ViewModelComponent` were a child of `ActivityComponent`, a ViewModel could legally depend on `Activity` bindings, and Dagger's scope rules would permit holding an Activity reference across a rotation — the exact leak ViewModels exist to prevent. Parenting it to `ActivityRetainedComponent` makes that dependency unrepresentable in the graph.
 
 4. **Production bug: after rotating a screen a few times, LeakCanary reports a retained `Activity` with `DaggerSingletonComponent` in the path. Diagnose and fix.**
-   - **Diagnosis:** Something app-scoped captured an Activity-lifetime object: an unqualified `Context` bound to the Activity, an `@ActivityContext` injected into a `@Singleton`, a listener registered on a `@Singleton` and never removed, or a `@Singleton` holding a `View`/`Fragment`.
-   - **Fix:** Read the LeakCanary path to find the retaining field, then match lifetimes: if the object is genuinely per-screen, move it to `ActivityComponent` or `ActivityRetainedComponent`; if it is app-wide, require `@ApplicationContext` and expose a `Flow` instead of retaining a callback. Dagger rejects `@ActivityScoped`-into-`@Singleton` at compile time, so a runtime leak is almost always an unqualified `Context` or a manual listener registration.
+   - **Diagnosis:** Something app-scoped captured an Activity-lifetime object: a `@Provides` function that passes an Activity off as a plain `Context`, an Activity handed to a `@Singleton` in an ordinary call, a listener registered on a `@Singleton` and never removed, or a `@Singleton` holding a `View`/`Fragment`.
+   - **Fix:** Read the LeakCanary path to find the retaining field, then match lifetimes: if the object is genuinely per-screen, move it to `ActivityComponent` (nothing above it may hold an Activity); if it is app-wide, require `@ApplicationContext` and expose a `Flow` instead of retaining a callback. Dagger rejects `@ActivityScoped`-into-`@Singleton` at compile time, so a runtime leak is almost always an unqualified `Context` or a manual listener registration.
 
 5. **Production bug: cold start regressed 180 ms in the release that adopted Hilt. Is Hilt responsible?**
-   - **Diagnosis:** Almost certainly not directly. Measure first with Macrobenchmark (`StartupTimingMetric`, `StartupMode.COLD`, release build, mid-tier device) and a Perfetto trace around `Application.onCreate`. Component construction only allocates provider objects and is sub-millisecond; what shows up in the trace is the *contents* — `Room.databaseBuilder().build()`, an analytics SDK, or a model load — pulled onto the startup path because `@Inject lateinit var` fields on `Application` are populated inside `super.onCreate()`.
+   - **Diagnosis:** Almost certainly not directly. Measure first with Macrobenchmark (`StartupTimingMetric`, `StartupMode.COLD`, release build, mid-tier device) and a Perfetto trace around `Application.onCreate`. Creating the component only makes a few small objects; what shows up in the trace is the *contents*, such as an analytics SDK or a model being loaded, pulled onto the startup path because `@Inject lateinit var` fields on `Application` are populated inside `super.onCreate()`.
    - **Fix:** Inject `Lazy<T>` or `Provider<T>` for anything not needed before the first frame, warm it in a background coroutine afterwards, and verify you did not simply shift the cost into the first frame's draw budget.
 
 6. **Walk through `[Dagger/MissingBinding]` for `@IoDispatcher CoroutineDispatcher`, given that `CoroutineDispatcher` is bound.**
    - **Diagnosis:** A binding key is **type plus qualifier**, so `@IoDispatcher CoroutineDispatcher` and `CoroutineDispatcher` are distinct keys; an unqualified binding never satisfies a qualified request.
-   - **Triage steps:** Read the first line for the exact missing key and qualifier, then read the dependency chain upward to see which entry point needed it and which component was being built (`…SingletonC`, `…ViewModelC`). Common causes: `SOURCE` retention on the qualifier annotation (invisible across compiled modules), a `@Module` installed in a component that is not an ancestor of the requester, or a missing Gradle module dependency on `:app`'s classpath.
+   - **Triage steps:** Read the first line for the exact missing key and qualifier, then read the path downwards to see which entry point needed it and which component was being built (`…SingletonC`, `…ViewModelC`). Common causes: `SOURCE` retention on the qualifier annotation (invisible across compiled modules), a `@Module` installed in a component that is not an ancestor of the requester, or a missing Gradle module dependency on `:app`'s classpath.
 
 7. **When is `Provider<T>` the right answer, and when is it hiding a design bug?**
-   - **Right use:** Deferring an expensive dependency off a hot path, obtaining a fresh instance per operation from an unscoped binding, or legally crossing into a shorter-lived scope.
+   - **Right use:** Deferring an expensive dependency off a hot path, or obtaining a fresh instance per operation from an unscoped binding. It does not let an object reach into a shorter-lived component.
    - **Hiding a bug:** Using `Provider<T>` merely to silence `[Dagger/DependencyCycle]`. A cycle means two objects claim ownership of each other; deferring one edge makes the build pass while leaving the coupled design intact. Extract the shared state into a third object both depend on (for example, a `TokenStore` shared by `AuthInterceptor` and `TokenAuthenticator`, with refresh calls routed over a base `OkHttpClient`).
 
 8. **Why is `@Binds` preferable to a pass-through `@Provides`, concretely?**
-   - **Generated code difference:** `@Provides fun repo(impl: RealRepo): Repo = impl` generates a `Module_RepoFactory` class, may force the component to hold a module instance, and costs a method call plus null check per request. `@Binds` is an abstract compile-time alias: the interface key resolves straight to the implementation's provider and **generates zero runtime classes**.
+   - **Generated code difference:** `@Provides fun repo(impl: RealRepo): Repo = impl` generates a `Module_RepoFactory` class and costs a function call and a null check per request; if the module is a `class`, the component must also keep an instance of it. `@Binds` is an abstract compile-time alias: the interface key resolves straight to the implementation's provider and **generates zero runtime classes**.
 
 9. **You have `Set<FeatureEntry>` contributed by eight feature modules. What does that cost, and what breaks?**
-   - **Cost:** Every contributed class is reachable from the generated `SetFactory` (preventing R8 removal), injecting `Set<T>` eagerly constructs all elements at injection time (inject `Set<Provider<T>>` if construction is heavy), and each module participates in Hilt aggregation.
-   - **Common pitfalls:** Forgetting `@JvmSuppressWildcards` (Kotlin generates `Set<? extends T>`, a different binding key), relying on `Set` iteration order (use `Map<Int, T>` when order matters), or forgetting to add the feature module to `:app`'s dependencies.
+   - **Cost:** Every contributed class is reachable from the generated `SetFactory` (preventing R8 removal), injecting `Set<T>` eagerly constructs all elements at injection time (inject `Provider<Set<T>>` or `Lazy<Set<T>>` to delay that), and each module participates in Hilt aggregation.
+   - **Common pitfalls:** Forgetting `@JvmSuppressWildcards` (Kotlin generates `Set<? extends T>`, a different key; the build fails with a missing binding), relying on `Set` iteration order (use `Map<Int, T>` when order matters), or forgetting to add the feature module to `:app`'s dependencies.
 
 10. **How does `@HiltWorker` actually get its dependencies, and why does it fail on device but compile fine?**
     - **Mechanism:** `@HiltWorker` generates an `@AssistedFactory` for the worker (`Context` and `WorkerParameters` from WorkManager, remaining deps from Hilt) and binds it into a multibound map consumed by `HiltWorkerFactory`.
@@ -3105,17 +3684,18 @@ Cross-references in the sibling guide: [creational patterns](https://github.com/
 
 11. **Your Koin app crashes only when a rarely used screen opens. What happened and what is the systemic fix?**
     - **Diagnosis:** Koin resolves keys at runtime, so a missing definition, typoed qualifier, unloaded module, or mismatched `parametersOf` call throws only when that screen's lambda executes.
-    - **Systemic fix:** Run `Module.verify()` (or Koin's compiler plugin / KSP annotations) in CI to fail the build on missing definitions, and enforce constructor injection so `by inject()` does not hide dependencies inside domain/data classes.
+    - **Systemic fix:** Use Koin's compiler plugin, or run `verify()` on the complete set of modules in CI, so that a missing definition fails the build, and enforce constructor injection so `by inject()` does not hide dependencies inside domain/data classes.
 
 12. **Why can mixing KAPT and KSP break a Dagger build, and how do you fix it?**
     - **Mechanism:** KSP analyses Kotlin symbols directly and runs before KAPT's Java stub generation, so a KSP processor cannot resolve types generated later by a KAPT processor. If an `@Inject` constructor references a KAPT-generated type, Dagger's KSP processor fails with an unresolved symbol that looks like a missing binding.
     - **Fix:** Migrate the remaining processor in that module to KSP (Dagger and Hilt support KSP natively via `ksp(...)`).
 
 13. **What actually breaks if the Hilt Gradle plugin is missing from a feature module?**
-    - **Mechanism:** KSP still generates `Hilt_MyFragment` and the members injector, but without `com.google.dagger.hilt.android` applied in that module, the ASM bytecode transform never rewrites `MyFragment`'s superclass from `Fragment` to `Hilt_MyFragment`. Injection never runs, leaving `@Inject lateinit var` fields uninitialised at runtime.
+    - **What you see:** the build fails with "Expected @AndroidEntryPoint to have a value. Did you forget to apply the Gradle Plugin?".
+    - **Mechanism:** the plugin does two things. It changes `MyFragment`'s superclass from `Fragment` to the generated `Hilt_MyFragment`, and it tells Hilt's processor that it will do so. Without that message, the processor insists that you name the base class in the annotation and extend `Hilt_MyFragment` yourself. The check exists because otherwise the app would build, injection would never run, and every `@Inject lateinit var` would crash on first use.
 
 14. **How would you decide between Hilt and Koin for a new product with an iOS target?**
-    - **Split by boundary:** Dagger and Hilt are JVM/Android-only and cannot compile in KMP `commonMain`, so `:shared` requires Koin, `kotlin-inject`, or Metro. The Android `:app` module can either use Hilt (bridging `:shared` exposures via `@Provides`) for compile-time Android lifecycle safety, or use Koin end-to-end with `verify()` enforced in CI.
+    - **Split by boundary:** Dagger and Hilt are JVM/Android-only and cannot compile in KMP `commonMain`, so `:shared` requires Koin, `kotlin-inject`, or Metro. The Android `:app` module can either use Hilt (bridging `:shared` exposures via `@Provides`) for compile-time Android lifecycle safety, or use Koin throughout, with its compiler plugin switched on.
 
 15. **When is the correct answer "do not use a DI framework"?**
     - **Three clear cases:** (1) Any published library or SDK — never force a DI framework on consumers when constructors and factory functions suffice; (2) a single-module app with ~15 objects where a 40-line `AppContainer` is simpler than build plugins; and (3) pure stateless utilities or domain models with no lifecycle or transitive wiring pain.
@@ -3133,23 +3713,32 @@ Cross-references in the sibling guide: [creational patterns](https://github.com/
 - [ ] 🔴 Inject `Clock`/`TimeSource` rather than calling `System.currentTimeMillis()`, `Instant.now()` or `LocalDate.now()` in business logic.
 - [ ] 🔴 Use `@ApplicationContext` for anything at `SingletonComponent`; never let an app-scoped object hold an `Activity`, `Fragment` or `View`.
 - [ ] 🔴 Scope for **identity**, not for speed: scope a binding when consumers must observe the same instance, and choose the shortest lifetime that satisfies that.
-- [ ] 🔴 Use `@ActivityRetainedScoped` for flow state that must survive rotation and die with the screen — not `@Singleton` plus manual clearing.
+- [ ] 🔴 Do not keep the state of a flow in a `@Singleton` and clear it by hand. Use `@ActivityRetainedScoped` if the flow has its own Activity, and a ViewModel scoped to the flow if the app has one Activity.
 - [ ] 🔴 Apply the Hilt Gradle plugin in **every** Android module containing `@AndroidEntryPoint` classes, not just `:app`.
 - [ ] 🔴 For `@HiltWorker`, verify all three parts: the annotation, `Application : Configuration.Provider` supplying `HiltWorkerFactory`, and removal of `androidx.work.WorkManagerInitializer` from the manifest's `InitializationProvider`.
-- [ ] 🔴 In Hilt tests, give `HiltAndroidRule` `order = 0` and mark `@BindValue` properties `@JvmField`, assigned at construction.
+- [ ] 🔴 In Hilt tests, give `HiltAndroidRule` `order = 0`, and give `@BindValue` properties their value where they are declared.
 - [ ] 🔴 Use Dagger **KSP**, not KAPT, and keep a module's interdependent processors on one backend.
-- [ ] 🔴 Do not add `-keepclasseswithmembernames class * { @javax.inject.Inject <init>(...); }` — it is a reflection-era rule that only blocks shrinking.
+- [ ] 🔴 Do not add `-keepclasseswithmembernames class * { @javax.inject.Inject <init>(...); }` — it is left over from reflection-based libraries and only stops R8 from renaming classes.
 - [ ] 🔴 Read a Dagger error from its first line (the missing/duplicate key, including qualifier) and fix the graph at the ownership boundary, not at the nearest file that compiles.
-- [ ] 🔴 Annotate multibound collection injection sites with `@JvmSuppressWildcards`.
+- [ ] 🔴 Write `Set<@JvmSuppressWildcards T>` where you inject a multibound collection.
+- [ ] 🔴 If objects must share state, give them a scope and a test. A missing scope builds without a warning.
 - [ ] 🟠 Keep bindings next to the implementation they bind, in the owning module; keep `:app` to the entry point and app-level overrides.
 - [ ] 🟠 Mark cross-module `@Module`s `internal` so features cannot couple to each other's bindings.
 - [ ] 🟠 Use `@IntoSet`/`@IntoMap` for cross-module contribution instead of letting `:app` enumerate features — and use a `Map<Int, T>` when order matters.
 - [ ] 🟠 Use `Lazy`/`Provider` for expensive objects off the first-frame path, then warm them deliberately in a background coroutine — and re-measure so startup cost has not simply become jank.
 - [ ] 🟠 Break dependency cycles by redesigning ownership; use `Provider` to defer an edge only after that has been considered and rejected.
-- [ ] 🟠 On Koin, run `Module.verify()` or the compiler plugin in CI, and treat any `by inject()` outside an Android entry point as a review finding.
+- [ ] 🟠 On Koin, use the compiler plugin, or run `verify()` on all modules together in CI, and treat any `by inject()` outside an Android entry point as a review finding.
 - [ ] 🟠 Write most tests with constructors and fakes; reach for `@HiltAndroidTest` only when the Android graph itself is under test, and prefer `@TestInstallIn` over per-class `@UninstallModules`.
 - [ ] 🟠 Before any DI migration, record cold start, clean and incremental build times, and DI-attributable crash rate — then migrate one feature slice per PR and re-measure.
 
 ---
+
+## Where you are now
+
+You can hand a class what it needs, build the parts by hand, and say when that stops being pleasant. You know that a scope decides who shares an object and for how long, you can find the two useful lines in a Dagger error, and you have seen that the generated container is ordinary code.
+
+If you stopped at the exercises, come back to part 3 when a build is slow, or when you want several features to register themselves, and to part 4 when the choice of tool is yours.
+
+The reading app still keeps its data in a pretend database. [Chapter 11](11-data-and-persistence.md) replaces it with a real one, and it is the next step on the route in the [README](README.md). [Chapter 12](12-networking-serialization-images.md) does the same for the server, and [chapter 17](17-testing.md) returns to testing with fakes.
 
 **Previous:** [← 09 · App Architecture & Modularization](09-architecture-and-modularization.md) · **Index:** [README](README.md) · **Next:** [11 · Data & Persistence →](11-data-and-persistence.md)
