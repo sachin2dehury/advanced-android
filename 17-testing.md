@@ -419,7 +419,7 @@ See https://developer.android.com/r/studio-ui/build/not-mocked for details.
 MockK's `slot<T>()` is a mutable capture cell; `capture(slot)` registers a matcher that writes the argument into the cell when the call happens, which is why you read `slot.captured` *after* the call, not before.
 
 ### 6 · ⚠️ Caveats & gotchas
-- **ICU drift between host JVM and device is a real, recurring bug class.** `NumberFormat`, `DateTimeFormatter`, and collation use the *host JDK's* ICU on the JVM and the *device's* ICU on Android. Currency symbols, spacing (`₹1,299.00` vs `₹ 1,299.00`), and era names have all changed across API levels. Assert on your own formatting contract, or run locale-sensitive formatting tests on Robolectric/device, not just the JVM.
+- **Locale data differs between your computer and a phone, and that is a real, recurring bug class.** `NumberFormat`, `DateTimeFormatter`, and collation use the tables that ship with the *JDK* on the JVM, and the *device's* ICU library on Android. Currency symbols, spacing (`₹1,299.00` vs `₹ 1,299.00`), and era names have all changed across API levels. Assert on your own formatting contract, or run locale-sensitive formatting tests on Robolectric/device, not just the JVM.
 - **Default locale and time zone leak from the machine.** Pin them in `testOptions` ([shown in the strategy section](#testing-strategy-on-android)) or in a `@Before`.
 - **`mockkStatic`/`mockkObject` without `unmockkAll()`** contaminate every later test in the same fork. `forkEvery = 1` hides the symptom at a large time cost; unmocking fixes the cause.
 - **`Dispatchers.Main` does not exist on the JVM.** Using it directly fails with `Dispatchers.Main was accessed when the platform dispatcher was absent and the test dispatcher was unset`. `viewModelScope` is more dangerous, because it does *not* fail: since Lifecycle 2.8 it falls back to a background thread. A test without `MainDispatcherRule` then runs on two threads at once and may check the result too early. [Testing coroutines](#testing-coroutines--flow) shows the rule.
@@ -436,7 +436,7 @@ MockK's `slot<T>()` is a mutable capture cell; `capture(slot)` registers a match
 | ✅ Pros | ❌ Cons |
 |---|---|
 | Milliseconds per test; whole suites finish before a device finishes booting | Zero framework fidelity — no resources, no `Looper`, no SQLite |
-| Debuggable in-process with normal breakpoints | Locale/time-zone/ICU differences from the device |
+| Debuggable in-process with normal breakpoints | Locale and time-zone data differ from the device |
 | No flake surface: no UI, no timing, no I/O | Encourages over-mocking if the architecture lacks seams |
 | Trivially parallelisable (`maxParallelForks`) | Test classes in the same process share static state, so leftovers become order-dependent flakes. (Separate processes share nothing, but which class runs in which can change.) |
 | Small memory footprint; runs on any CI runner | Cannot see anything Android-specific, including the bugs that reach users |
@@ -447,11 +447,11 @@ MockK's `slot<T>()` is a mutable capture cell; `capture(slot)` registers a match
 | Use a JVM unit test | Use something else | Why |
 |---|---|---|
 | Mappers, validators, reducers, error classification | — | Nothing else is cheaper |
-| Coroutine/Flow ordering with injected dispatchers | — | Virtual time is JVM-only |
+| Coroutine/Flow ordering with injected dispatchers | — | Virtual time needs nothing from Android, so a device adds only cost |
 | Anything needing `Context`, resources, `Looper` | Robolectric | Framework required |
 | SQL, migrations, `WorkManager` constraints | Instrumented / Robolectric + library harness | Generated code and real SQLite matter |
 | Rendering, permission dialogs, IPC | Instrumented test | The JVM cannot model them |
-| Locale-formatted user-facing strings | Robolectric or device test | Host ICU ≠ device ICU |
+| Locale-formatted user-facing strings | Robolectric or device test | The JDK's locale data ≠ the device's |
 
 ### 10 · 🔍 How to observe it
 - `./gradlew :feature:bookmarks:testDebugUnitTest --tests "*TruncationTest*"` for a single class.
@@ -480,8 +480,6 @@ So you hand in a replacement. There are two main kinds, and they check different
 
 ### 3 · Example
 Here is the same behaviour tested both ways. A user follows a topic, and it should appear in the list of followed topics. First with a mock, made by the library MockK. `coVerify(exactly = 1)` means "this suspend function must have been called once":
-
-The same collaborator, twice. First the brittle mock:
 
 🔴 **Brittle — asserts implementation**
 ```kotlin
@@ -877,7 +875,7 @@ The entry is never used in English. "Zero", "one" and "other" are not numbers bu
 ```kotlin
 @RunWith(AndroidJUnit4::class)
 // Pin everything that affects output: SDK, locale, layout direction, night mode, density.
-@Config(sdk = [36], qualifiers = "en-rGB-w411dp-h891dp-notnight-xhdpi")
+@Config(sdk = [36], qualifiers = "en-rGB-ldltr-w411dp-h891dp-notnight-xhdpi")
 class BookmarkSummaryFormatterTest {
 
     private val context: Context = ApplicationProvider.getApplicationContext()
@@ -934,7 +932,7 @@ Because the sandbox is keyed by configuration, `@Config(sdk = [30, 34, 36])` bui
 | **Binder / `Parcel`** | JVM-side `Parcel` implementation with no 1 MB transaction buffer | `TransactionTooLargeException` when passing a large `Bundle`/list across process boundaries — literally impossible to reproduce in Robolectric |
 | **Runtime permissions** | `shadowOf(application).grantPermissions(...)` flips a flag | The real dialog, "don't ask again", OEM permission managers, and `shouldShowRequestPermissionRationale` transitions |
 | **Graphics** (legacy mode) | `Bitmap`/`Canvas` record dimensions, draw nothing | Anything about actual pixels: `getPixel()` returns 0, a broken gradient or tint is invisible |
-| **`SharedPreferences`** | In-memory map | XML parse failures, `apply()` fsync latency, `QueuedWork` blocking a lifecycle transition |
+| **`SharedPreferences`** | Android's own code, writing to a temporary folder on your computer's disk | The wait for slow phone storage: `apply()` finishing late, `QueuedWork` blocking a lifecycle transition |
 | **`Build.VERSION.SDK_INT`** | Whatever `@Config(sdk=…)` says | A branch guarded by `SDK_INT >= 33` is simply never executed on the other side unless you configure both |
 | **System services** | Shadow objects with local state | `system_server` behaviour: throttling, background restrictions, OEM battery managers |
 | **WebView, media, camera** | Minimal or no-op shadows | Practically all real behaviour |
@@ -948,7 +946,7 @@ Other operational gotchas:
 ### 7 · 🧠 Misconceptions
 - *"Robolectric mocks Android."* It instruments and runs a real platform jar; shadows fill in only what a JVM cannot do.
 - *"Robolectric is an emulator on the JVM."* No `system_server`, no Binder, no SELinux, no OEM framework, no GPU compositor.
-- *"It's slow."* Compared with a JVM test, yes; compared with an emulator, it is 50–100× faster and needs no hardware.
+- *"It's slow."* Compared with a JVM test, yes; compared with an emulator it is far quicker, because nothing has to boot or be installed.
 - *"`@Config(sdk = [36])` proves the code works on Android 16."* It proves it works against that jar's Java implementation under shadows.
 - *"Robolectric replaces instrumented tests."* It replaces the *cheap majority* of them and increases the value of the few that remain.
 
@@ -971,13 +969,13 @@ Other operational gotchas:
 | Compose/View screenshot tests on the JVM | Device screenshots for final fidelity | Speed at slightly lower rendering fidelity |
 | Permission dialogs, real rendering, IPC, process death | Instrumented test | Shadows do not model them |
 | Anything OEM-specific | Test Lab / real devices | AOSP-only fidelity |
-| Pure Kotlin logic | JVM unit test | Robolectric would be 100× slower for zero benefit |
+| Pure Kotlin logic | JVM unit test | Robolectric would add seconds of start-up for no benefit |
 
 ### 10 · 🔍 How to observe it
 - `ShadowLog.stream = System.out` in `@Before` prints `Log.*` output that is otherwise swallowed.
-- System property `robolectric.logging=stdout` (or `-Drobolectric.logging.enabled=true`) surfaces sandbox and SDK-resolution details.
+- The system property `robolectric.logging.enabled=true` turns on Robolectric's own debug messages. Set it on the test process (`it.systemProperty(...)` in `unitTests.all`); a `-D` on the Gradle command line does not reach that process.
 - Gradle `--info` shows `android-all` jar resolution and sandbox creation — the first place to look when a suite is mysteriously slow.
-- `shadowOf(Looper.getMainLooper()).isIdle` / `.scheduler` tells you exactly what is still queued when an assertion fires too early.
+- `shadowOf(Looper.getMainLooper()).isIdle` tells you whether something is still due when an assertion fires too early, and `.nextScheduledTaskTime` when the next task runs. (`.scheduler` belongs to the old `LEGACY` looper mode and throws in `PAUSED`.)
 - `robolectric.properties` in `src/test/resources` centralises `sdk=` and `qualifiers=` so they are reviewable in one file.
 
 ### 11 · 📚 References
@@ -1718,8 +1716,8 @@ class AppDatabaseMigrationTest {
     )
 
     @Test fun migrate2To3AddsAuthorColumnAndPreservesExistingRows() {
-        // Create the *old* schema and put representative data in it, including a NULL
-        // in the column the migration will backfill — empty-database migrations pass far too easily.
+        // Create the *old* schema and put representative data in it, including an awkward row
+        // without a title. A migration of an empty database passes far too easily.
         helper.createDatabase(TEST_DB, 2).use { db ->
             db.execSQL("INSERT INTO bookmarks (id, title, updatedAtMillis) VALUES ('r8', 'R8 analyzer', 20)")
             db.execSQL("INSERT INTO bookmarks (id, title, updatedAtMillis) VALUES ('nul', NULL, 21)")
@@ -1731,6 +1729,10 @@ class AppDatabaseMigrationTest {
             assertThat(cursor.moveToFirst()).isTrue()
             assertThat(cursor.getString(0)).isEqualTo("R8 analyzer")
             assertThat(cursor.getString(1)).isEqualTo("unknown") // NOT NULL DEFAULT applied
+        }
+        migrated.query("SELECT COUNT(*) FROM bookmarks").use { cursor ->
+            cursor.moveToFirst()
+            assertThat(cursor.getInt(0)).isEqualTo(2)            // the row without a title survived too
         }
     }
 
@@ -1938,7 +1940,7 @@ Each of these tools replaces as little as possible:
 - **Nav3's back stack is a plain list you own**, so navigation assertions become ordinary state assertions on that list; `TestNavHostController` belongs to Nav2. See [07 · Lifecycle, ViewModel & Navigation](07-lifecycle-viewmodel-navigation.md).
 
 ### 7 · 🧠 Misconceptions
-- *"Mocking the DAO is faster and equivalent."* It removes the generated SQL from the test — which is the only part you did not write and therefore the only part that can surprise you.
+- *"Mocking the DAO is faster and equivalent."* It removes the SQL and the code Room generates around it from the test, and those are what a DAO consists of. Nothing that could be wrong is left.
 - *"Room's `@Query` is compile-time verified, so DAO tests are redundant."* Compilation verifies syntax and column names against the schema, not semantics: `ORDER BY` direction, `LIMIT`, join cardinality, and conflict strategies are all runtime behaviour.
 - *"Auto-migrations do not need tests."* They need them more: a generated migration plus an `@AutoMigrationSpec` with a wrong `@DeleteColumn` compiles and destroys data.
 - *"`MockWebServer` is a mock."* It is a real server — a fake, in the taxonomy above.
@@ -2351,7 +2353,7 @@ Its list of variants covers what usually breaks:
 | `dm` (dark mode) | `+night` qualifier | Contrast failures, hard-coded light-only colours |
 | `rtl` | `+ldrtl` qualifier + Arabic locale | Un-mirrored padding, `left`/`right` instead of `start`/`end` |
 
-Goldens are written to a per-variant directory (`screenshots/oss/debug/<variant>`) so the four runs never overwrite each other . That matters once the variants run at the same time on a build server.
+Goldens are written to a per-variant directory (`screenshots/oss/debug/<variant>`) so the four runs never overwrite each other. That matters once the variants run at the same time on a build server.
 
 ### 4 · Why it was designed this way
 All these tools draw on your computer or on a device, and the differences follow from *what draws*:
@@ -2521,7 +2523,7 @@ For local tests, AGP's `testOptions.unitTests` controls the harness: `isReturnDe
 The "device matrix" that instrumented tests are supposed to cover has more axes than teams usually enumerate: API level, form factor and `smallestScreenWidthDp`, density, font scale, locale and layout direction, memory class, GMS presence, and OEM framework modifications. You cannot cover the product of those; you choose a handful of representative points and accept the rest as monitored risk (see [15 · Crash, ANR & Observability](15-crash-anr-and-observability.md)).
 
 ### 6 · ⚠️ Caveats & gotchas
-- **`isReturnDefaultValues = true` is a confidence destroyer.** `TextUtils.isEmpty("x")` returns `false`, `Log.d` returns `0`, and a test asserting "no error was logged" passes forever. Prefer Robolectric for code that genuinely touches the framework.
+- **`isReturnDefaultValues = true` is a confidence destroyer.** `TextUtils.isEmpty("")` returns `false`, which is wrong, and `getString()` returns `null`. A test then passes or fails because of these invented answers. Prefer Robolectric for code that genuinely touches the framework.
 - **Emulator resource starvation is the #1 cause of CI-only failures.** Each AVD wants roughly two cores and 1.5–2 GB. Four shards on a 4-core runner produce input-dispatch timeouts, `NoMatchingViewException`, and Compose idling timeouts that never reproduce on a developer machine with 10 cores.
 - **`targetSdk` 36 changed back handling.** With predictive back enabled, `onBackPressed()` is no longer called; a legacy test that pressed back and asserted a dialog closed can stay green while real back navigation breaks. Test through `OnBackPressedDispatcher` callbacks or `Espresso.pressBack()` against the real behaviour.
 - **Orientation and resize locks are ignored at `sw ≥ 600dp` on API 36+.** "We lock portrait" is no longer a reason to skip configuration-change tests — the system will recreate your Activity anyway.
@@ -2728,7 +2730,7 @@ The retry mechanism is what makes step 3 possible, which is why "retries are alw
 
 ### 10 · 🔍 How to observe it
 - JUnit XML from every CI run, aggregated by test id — the flake rate is the only number that matters.
-- Gradle's `--rerun-tasks` loop above catches ~1-in-20 flakes locally in a few minutes.
+- The `--rerun` loop above catches ~1-in-20 flakes locally in a few minutes.
 - Randomised test ordering surfaces order dependence deterministically.
 - `./gradlew :app:testDebugUnitTest --tests 'com.example.SessionTest'` in isolation vs in the full suite is the fastest discriminator for shared state.
 - Test Lab videos and logcat identify emulator-level causes (ANRs, low memory kills) that no local run reproduces.
@@ -2754,9 +2756,10 @@ The opposite does not hold. The first exercise at the end of this chapter has a 
 This function calculates a price after a discount, in the smallest unit of money (paise or cents). The test below runs every line of it, so coverage is 100 %:
 ```kotlin
 // :domain
-fun discountedPrice(priceMinor: Int, discountPercent: Int): Int =
+fun discountedPrice(priceMinor: Long, discountPercent: Int): Long =
     priceMinor - (priceMinor * discountPercent / 100)
 ```
+The price is a `Long` for a reason. With `Int`, the multiplication by up to 100 overflows for prices above 21,474,836 paise, which is about ₹2.15 lakh, and the result is a wrong amount without any error.
 ```kotlin
 // ❌ 100% coverage, and almost nothing is checked.
 @Test fun discountedPrice_isCovered() {
@@ -3269,6 +3272,9 @@ The file below is for GitHub's build service; [chapter 27](27-cicd-github-action
 # .github/workflows/ci.yml — tiers, not one monolithic job.
 name: CI
 on: [pull_request, merge_group]
+
+permissions:
+  contents: read                          # the jobs may read the code and change nothing
 
 jobs:
   fast:                                   # every push
