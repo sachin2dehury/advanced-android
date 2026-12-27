@@ -521,7 +521,7 @@ So Firebase initialisation happens **after** `attachBaseContext` and **before** 
 
 ### 10 · 🔍 How to observe it
 - Merged manifest (Android Studio → `AndroidManifest.xml` → *Merged Manifest* tab): find `FirebaseInitProvider` and every registrar `<meta-data>`.
-- Generated config: `app/build/generated/res/google-services/<variant>/values/values.xml`.
+- Generated config: a `values.xml` under `app/build/generated/res/`. The folder's name depends on the plugin version (newer ones name it after the task, such as `processReleaseGoogleServices`), so search for `google_app_id` there.
 - `adb logcat -s FirebaseApp FirebaseInitProvider` during a cold start.
 - Perfetto / `Debug.startMethodTracing` from process start — provider `onCreate` appears before `Application.onCreate` in the trace.
 
@@ -695,7 +695,7 @@ sequenceDiagram
 - Aggressive OEM battery managers (several large Chinese and Korean vendors) kill background services regardless of FCM priority. High priority helps; it does not win.
 - An address is per app installation. Signing out must remove the user from it on the server, or the next user of that device receives the previous user's notifications.
 - Non-GMS devices get nothing. If push is core to the product, that is a second push provider, not a fallback.
-- `FirebaseMessagingService` must be `android:exported="false"` with the `MESSAGING_EVENT` intent filter, or messages silently never arrive.
+- Your `FirebaseMessagingService` needs the `MESSAGING_EVENT` intent filter, or your code silently never gets a message. Keep it `android:exported="false"`: nothing outside your app has to start it.
 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
@@ -1108,7 +1108,7 @@ GA4 unified web and app under one event model — everything is an event with up
 ### 10 · 🔍 How to observe it
 - `adb shell setprop debug.firebase.analytics.app <package>` then watch DebugView; `.none.` to disable.
 - `adb shell setprop log.tag.FA VERBOSE` and `adb shell setprop log.tag.FA-SVC VERBOSE`, then `adb logcat -v time -s FA FA-SVC` for local SDK-level event logging.
-- BigQuery: `SELECT event_name, COUNT(*) FROM events_* GROUP BY 1 ORDER BY 2 DESC` to find taxonomy drift and near-duplicate names.
+- BigQuery: ``SELECT event_name, COUNT(*) FROM `<project>.analytics_<property id>.events_*` WHERE _TABLE_SUFFIX >= '20261201' GROUP BY 1 ORDER BY 2 DESC`` (the date limits how many days are read, and billed) to find taxonomy drift and near-duplicate names.
 - A unit test over your `AppEvent` taxonomy that asserts every name matches `^[a-z][a-z0-9_]{0,39}$` and is unique.
 
 ### 11 · 📚 References
@@ -1201,7 +1201,7 @@ A crash reporter has one hard constraint: **the process is dying while it works.
 ### 5 · 🏗️ How it works internally
 On initialisation the SDK installs its own `Thread.UncaughtExceptionHandler`, **chaining** to whatever handler was already installed — which is why Crashlytics coexists with a second reporter, and why installing your own handler *after* Crashlytics can swallow reports if you fail to delegate.
 
-At crash time it writes the stack, thread dump, custom keys, the rolling log buffer and device state to a session file. Nothing is uploaded. On the next process start the SDK finds unsent sessions and uploads them — so a device that crashes and is never opened again reports nothing, and your first-launch crash rate is systematically slightly under-reported.
+At crash time it writes the stack, thread dump, custom keys, the rolling log buffer and device state to a session file. A dying process cannot count on sending it. On the next process start the SDK finds unsent sessions and uploads them — so a device that crashes and is never opened again may report nothing, and your first-launch crash rate is systematically slightly under-reported.
 
 Adding `firebase-crashlytics-ndk` installs native signal handlers (SIGSEGV, SIGABRT, SIGBUS…) that capture native stack state to disk from a constrained signal context; the base `firebase-crashlytics` artifact alone does not capture NDK crashes.
 
@@ -1444,14 +1444,19 @@ class SessionRepository(
         val guestIdToken = anonymous.getIdToken(false).await().token ?: throw NotSignedIn()
         val credential = GoogleAuthProvider.getCredential(googleIdToken, null)
         return try {
-            Result.success(anonymous.linkWithCredential(credential).await().user!!)
-        } catch (e: FirebaseAuthUserCollisionException) {
-            // The Google account already has a Firebase user. We kept proof of the guest
-            // session above. The request is sent as the new user (authorisedHeader()), so the
-            // server reads both UIDs from tokens and trusts neither from a parameter.
-            val existing = auth.signInWithCredential(credential).await().user!!
-            pendingMerges.enqueue(guestIdToken)      // stored; retried by WorkManager if it fails
-            Result.success(existing)
+            val user = try {
+                anonymous.linkWithCredential(credential).await().user!!
+            } catch (e: FirebaseAuthUserCollisionException) {
+                // The Google account already has a Firebase user. We kept proof of the guest
+                // session above. The request is sent as the new user (authorisedHeader()), so the
+                // server reads both UIDs from tokens and trusts neither from a parameter.
+                val existing = auth.signInWithCredential(e.updatedCredential ?: credential).await().user!!
+                // Retried by WorkManager if it fails. The guest token is a credential: store it
+                // encrypted and outside backup (chapter 18), never in WorkManager's input data.
+                pendingMerges.enqueue(guestIdToken)
+                existing
+            }
+            Result.success(user)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1543,7 +1548,7 @@ A conventional mobile backend is an API server, a database, an auth layer, a web
 The cost of removing the API server is that the *only* place left to enforce authorisation is a declarative rules layer, evaluated by Google on every request.
 
 ### 3 · Example
-Two ways of reading: once, for a list of recent orders, and continuously, for one order that is on the screen. Below them are the rules that belong to it. Look at `ownerId`: it appears in the query *and* in the rule, and both are necessary.
+Two ways of reading: once, for a list of recent orders, and continuously, for one order that is on the screen. Below them are the rules that belong to it. Look at `ownerId`: it appears in the query *and* in the rule, and both are necessary. A create rule must also limit *which fields* a client may write, because a modified app sends whatever it likes; the price of the order is worked out by the server.
 
 ```kotlin
 // One-shot read where a listener would be wasteful, with the query constrained so
@@ -1586,7 +1591,10 @@ service cloud.firestore {
                   && resource.data.ownerId == request.auth.uid;
       allow create: if request.auth != null
                     && request.resource.data.ownerId == request.auth.uid
-                    && request.resource.data.status == 'pending';   // clients cannot forge status
+                    && request.resource.data.status == 'pending'    // clients cannot forge status
+                    // … nor add fields of their own, such as "paid" or a total they chose:
+                    && request.resource.data.keys().hasOnly(['ownerId', 'status', 'items', 'createdAt'])
+                    && request.resource.data.createdAt == request.time;   // FieldValue.serverTimestamp()
       allow update, delete: if false;                                // server/Functions only
     }
   }
@@ -1715,7 +1723,7 @@ The runbook this supports, in order: watch Crashlytics velocity and Play Vitals 
 
 | Track | Audience | Availability | Typical use |
 |---|---|---|---|
-| Internal testing | Up to 100 testers by email | Minutes; minimal review | CI builds, Billing/Integrity testing |
+| Internal testing | Up to 100 testers by email | Minutes; updates do not wait for review | CI builds, Billing/Integrity testing |
 | Closed testing | Email lists or Google Groups | Hours | Alpha, dogfood, partner previews |
 | Open testing | Anyone who opts in from the listing | Hours | Public beta |
 | Production | Everyone, subject to rollout % | Hours to days | Release |
@@ -1724,7 +1732,7 @@ The runbook this supports, in order: watch Crashlytics velocity and Play Vitals 
 
 **Pre-launch report** runs the Robo crawler across a set of real devices for every build uploaded to a track, and reports crashes, screenshots per device, accessibility findings and security scan results — before a single user sees the build.
 
-**Play App Signing.** You sign the AAB with an *upload key*; Play verifies it, strips it, and re-signs the artifact with the *app signing key* it holds. Consequences that matter: a lost upload key is a support request rather than an extinction event, and production integrations must use the **app signing** certificate, not the upload certificate. The required fingerprint is API-specific: Maps Android restrictions use SHA-1; App Check's Play Integrity provider uses SHA-256; Firebase Auth provider requirements vary. Play Integrity itself links the Play app to a Cloud project.
+**Play App Signing.** You sign the AAB with an *upload key*; Play verifies it, strips it, and re-signs the artifact with the *app signing key* it holds. Consequences that matter: a lost upload key is a support request rather than an extinction event, and production integrations must use the **app signing** certificate, not the upload certificate. New apps are enrolled in hybrid signing and have *three* app signing keys: one for phones up to Android 16, and a new classical one plus a post-quantum one for Android 17 ([chapter 16](16-gradle-build-r8-delivery.md)). Google says to register the fingerprints of all three. The required fingerprint is API-specific: Maps Android restrictions use SHA-1; App Check's Play Integrity provider uses SHA-256; Firebase Auth provider requirements vary. Play Integrity itself links the Play app to a Cloud project.
 
 **Baseline (August 2026):** starting **31 August 2026**, new apps and updates must target API 36+; Wear/Automotive require API 35+, and TV/XR require API 34+. Android App Bundles have been mandatory for new apps since 2021.
 
@@ -1743,7 +1751,7 @@ The runbook this supports, in order: watch Crashlytics velocity and Play Vitals 
 | "Halting a release downgrades affected devices." | It changes what Play serves next; devices already on the halted version stay there until a higher-version fix is installed. |
 | "Halting a rollout fixes the incident." | It stops the bleeding for new users only. Existing users need a server-side switch or a forward fix. |
 | "My upload key is my app's identity." | Under Play App Signing, the app signing key is. Everything that pins a certificate pins that one. |
-| "Internal testing skips review." | It has minimal review, not none, and policy-sensitive changes can still be held. |
+| "Internal testing never meets a reviewer." | Updates on that track go out without waiting for review, but Google may review them afterwards, and an app whose very first release is on the internal track is reviewed before it is published. |
 | "Pre-launch reports are just Robo noise." | The crash and security findings are real, free, and run on hardware you do not have. |
 
 ### 8 · ✅❌ Pros & cons
@@ -1765,9 +1773,9 @@ The runbook this supports, in order: watch Crashlytics velocity and Play Vitals 
 | Pre-launch report as a free gate | Treating it as sufficient QA | Instrumentation tests — see [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md) |
 
 ### 10 · 🔍 How to observe it
-- Play Console → Release → Overview: rollout percentage, adoption curve and any halt state.
-- Play Console → Quality → Android vitals: crash rate and ANR rate per version, against the 1.09% / 0.47% per-DAU bad-behaviour thresholds.
-- Play Console → Setup → App integrity: copy the app-signing SHA-1 or SHA-256 required by the specific integration, never the upload-key fingerprint.
+- Play Console → Test and release → Production → Releases: rollout percentage and any halt state. (Menu names as of December 2026.)
+- Play Console → Monitor and improve → Android vitals: crash rate and ANR rate per version, against the 1.09% / 0.47% per-DAU bad-behaviour thresholds.
+- Play Console → Protected with Play → Play Store protection → Manage Play app signing: copy the app-signing SHA-1 or SHA-256 required by the specific integration, never the upload-key fingerprint. If three keys are listed, register all three.
 - Crashlytics velocity alerts scoped to the new version code — the fastest signal that a staged rollout is going wrong.
 
 ### 11 · 📚 References
@@ -1813,7 +1821,7 @@ android {
             firebaseAppDistribution {
                 groups = "qa,product"                      // groups defined in the console
                 releaseNotesFile = "build/release-notes.txt"
-                artifactType = "AAB"
+                artifactType = "APK"                       // "AAB" needs a linked Play app and bundleBeta
             }
         }
     }
@@ -1886,7 +1894,7 @@ The Play Console's **pre-launch report** is the same crawler run automatically a
 ### 10 · 🔍 How to observe it
 - Test Lab results page: per-device video and logcat, plus the crash clustering view.
 - `./gradlew appDistributionUploadBeta --info` to confirm which artifact, groups and notes were actually sent.
-- Play Console → Release → Pre-launch report for crawler findings, accessibility issues and screenshots across the automatic matrix.
+- Play Console → Test and release → Testing → Pre-launch report for crawler findings, accessibility issues and screenshots across the automatic matrix.
 - Robo's generated screen graph tells you which parts of your UI the crawler never reached — usually everything behind sign-in.
 
 ### 11 · 📚 References
@@ -2020,7 +2028,7 @@ class BillingRepository(
 
 🔴 The version of this class that gets shipped by teams under deadline stores `isPremium = true` in `SharedPreferences` inside `onPurchasesUpdated`. It passes QA, survives launch, and fails the first refund, the first reinstall, and the first person with a rooted device — silently, and in the direction of lost revenue.
 
-**License testers.** Play Console → Setup → License testing. Test accounts purchase for free, test subscriptions renew in minutes rather than months, and test purchases are cancelled automatically after a number of renewals. Useful for exercising renewal and cancellation logic in an afternoon; misleading if you forget the timings are unrealistic.
+**License testers.** Play Console → Manage account → Play apps settings → Monetization settings → License testing. Test accounts purchase for free, an unacknowledged test purchase is refunded after three *minutes* instead of three days, test subscriptions renew in minutes rather than months, and test purchases are cancelled automatically after a number of renewals. Useful for exercising renewal and cancellation logic in an afternoon; misleading if you forget the timings are unrealistic.
 
 ### 4 · Why it was designed this way
 | Constraint | Design response | Consequence |
@@ -2062,13 +2070,13 @@ sequenceDiagram
   B->>B: update ledger, app reflects it on next read
 ```
 
-Two things in that diagram matter more than the rest. First, **step "app renders entitlement" reads from your backend**, not from the local `Purchase` — that is what makes reinstall, multi-device and refund all work with no extra code. Second, **acknowledgement is a server call**, so it retries independently of whether the app is still running.
+Two things in that diagram matter more than the rest. First, **step "app renders entitlement" reads from your backend**, not from the local `Purchase` — that is what makes reinstall, multi-device and refund all work with no extra code. Second, **acknowledgement is a server call**, so it retries independently of whether the app is still running. The diagram shows a one-time product. A new subscription is confirmed with `purchases.subscriptions.acknowledge`, and a consumable with `purchases.products.consume`, which also counts as the acknowledgement.
 
 #### Step-by-Step State Trace: Play Billing Purchase, Process Death & Server Acknowledgement
 
 | Step | Event / Failure Scenario | Play Store State (`Purchase`) | Backend Entitlement Ledger (`purchaseToken = "tok_88a"`) | App UI State | Why This Transition Is Safe |
 |---:|---|---|---|---|---|
-| **1** | User starts cash / slow payment in Play sheet | `purchaseState = PENDING`, `isAcknowledged = false` | `status = PENDING_PAYMENT` (no access granted) | Shows *"Payment pending confirmation"* | Prevents granting free access before funds settle |
+| **1** | User starts cash / slow payment in Play sheet | `purchaseState = PENDING`, `isAcknowledged = false` | No row yet: the app sends nothing for a `PENDING` purchase | Shows *"Payment pending confirmation"* | Prevents granting free access before funds settle |
 | **2** | Payment clears while app is killed in background | `purchaseState = PURCHASED`, `isAcknowledged = false` | RTDN arrives via Pub/Sub → Backend verifies via Play Developer API | App is not running yet | RTDN + server verification progresses state even when client process is dead |
 | **3** | User relaunches app (or `onPurchasesUpdated` fires) | `queryPurchasesAsync()` returns `Purchase(PURCHASED, isAcknowledged = false)` | Backend upserts `tok_88a` (idempotent primary key) → grants entitlement | Shows *"Verifying purchase…"* | Startup reconciliation catches any purchase whose live callback was lost |
 | **4** | Backend calls `purchases.products.acknowledge` | `purchaseState = PURCHASED`, `isAcknowledged = true` | `status = ACTIVE`, `acknowledgedAt = t0` | App fetches `GET /entitlements` → unlocks Pro feature | Stops Play's 72-hour automatic refund timer |
@@ -2127,7 +2135,7 @@ Two things in that diagram matter more than the rest. First, **step "app renders
 
 ### 10 · 🔍 How to observe it
 - `adb logcat -s BillingClient` for connection, response codes and flow launches.
-- Play Console → Monetise → Subscriptions/Products, and the Order Management page for the real state of any `orderId`.
+- Play Console → Monetize with Play → Products (Subscriptions and One-time products), and the *Order management* page for the real state of any `orderId`.
 - Call `purchases.subscriptionsv2.get` or `purchases.productsv2.getproductpurchasev2` manually with a token from a test purchase — it is the ground truth your backend sees.
 - Log every RTDN message type and count them; a notification type you have never seen in the logs is one you have never handled.
 - A debug screen that renders `Purchase.purchaseState`, `isAcknowledged`, `orderId` and the backend's entitlement side by side makes divergence obvious in seconds.
@@ -2184,6 +2192,7 @@ class IntegrityTokens(context: Context, private val cloudProjectNumber: Long) {
     }
 
     // requestHash binds the verdict to this payload; the server recomputes and compares it.
+    // A provider expires after some time. IntegrityGate in chapter 18 shows how to renew it.
     suspend fun tokenFor(requestBody: String): String {
         val hash = sha256Base64Url(requestBody)
         val ready = provider ?: error("warmUp() not called")
@@ -2203,10 +2212,16 @@ suspend fun redeemPromo(
     api: PromoApi,
     integrityTokens: IntegrityTokens,
     requestBody: String,
-): PromoResponse = api.redeemPromo(
-        body = requestBody,
-        integrityToken = integrityTokens.tokenFor(requestBody),
-    )
+): PromoResponse {
+    val token = try {
+        integrityTokens.tokenFor(requestBody)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null        // no Play services, offline, quota used up: say so, and let the server decide
+    }
+    return api.redeemPromo(body = requestBody, integrityToken = token)
+}
 ```
 
 Server-side policy should be **graduated**, not binary: log-only at first, then step up friction (extra verification, delayed reward, reduced limits) for weak verdicts, and hard-block only the combinations you have measured. A hard block on `UNLICENSED` alone will lock out users of legitimate enterprise-managed and pre-installed distributions.
@@ -2275,7 +2290,7 @@ The verdict is JSON decoded server-side. Google-hosted decryption works for both
 | Alongside auth and rate limits | As a replacement for authentication | Firebase Auth / your IdP — see [18 · Security & Privacy](18-security-and-privacy.md) |
 
 ### 10 · 🔍 How to observe it
-- Play Console → Release → App integrity: request volume, verdict distribution and error rates. Look at the distribution *before* enforcing anything.
+- Play Console → Protected with Play → Play Integrity API: request volume, verdict distribution and error rates. Look at the distribution *before* enforcing anything.
 - Log the decoded verdict fields server-side (not the raw token) with the action name, and build the distribution per app version.
 - Test a Play-installed build (expect `PLAY_RECOGNIZED` + `LICENSED`), a re-signed sideload (`UNRECOGNIZED_VERSION` + `UNLICENSED`), an exact Play-signed sideload (which can still be recognised but is unlicensed), and an ordinary emulator (usually no device label). `MEETS_VIRTUAL_INTEGRITY` is specifically for Google Play Games for PC.
 - Alert on a sudden shift in verdict distribution after a release — it usually means a signing or upload-key change, not an attack.
@@ -2446,7 +2461,7 @@ Neither flow can be tested from a debug build sideloaded over adb: the app must 
 ### 10 · 🔍 How to observe it
 - Internal app sharing gives a Play-installed build you can genuinely test both flows against.
 - `adb logcat -s PlayCore` for review/update flow lifecycle and error codes.
-- Play Console → Ratings for the review-rate effect over time (there is no per-call telemetry).
+- Play Console → Ratings and reviews → Ratings for the review-rate effect over time (there is no per-call telemetry).
 - Log which branch your update policy picked (immediate/flexible/none) plus `clientVersionStalenessDays`; this telemetry is needed to tune the thresholds.
 
 ### 11 · 📚 References
@@ -2687,7 +2702,7 @@ The measurable benefit is not hypothetical portability — it is that `Recording
 ### 10 · 🔍 How to observe it
 - Google Cloud → Billing → budget alerts on the Firebase project, plus per-service cost breakdown reviewed monthly.
 - A CI check (a Konsist/ArchUnit-style rule or a plain `grep` in a build step) failing the build if `com.google.firebase.*` or `com.android.billingclient.*` types appear outside your adapter modules.
-- Play Console → Data safety, cross-checked against the merged manifest's permissions and the SDKs listed in your dependency report.
+- Play Console → Monitor and improve → Policy and programs → App content → Data safety, cross-checked against the merged manifest's permissions and the SDKs listed in your dependency report.
 - <https://status.firebase.google.com/> subscribed in the on-call channel, with a runbook entry per Firebase dependency.
 - Count how many feature tests need Robolectric or an emulator; that number is a direct measure of how leaky your boundary is.
 
