@@ -1630,7 +1630,7 @@ Both can be settled on a calm afternoon. A table says where to look for each kin
 
 Take the first ten minutes of the shop app's 3.4.0:
 
-1. **Is it real, and is it new?** Filter the dashboard by version. 3.4.0 has 0.9 % of users with a crash, 3.3.2 has 0.3 %. Three times the old rate, and 40,000 users have the new version, so it is not chance. (People who update first are not typical users, so a *small* difference between versions could come from the audience. A threefold rise does not.)
+1. **Is it real, and is it new?** Filter the dashboard by version. 3.4.0 has 0.9 % of users with a crash, 3.3.2 has 0.3 %. Three times the old rate, and 40,000 users have the new version, so it is not chance. It is reason enough to act. It is not yet proof that the *version* is guilty: people who update first are not typical, and may, for example, use a phone model that crashes more often. Step 3 looks at that.
 2. **Is it one problem?** The first entry in the list makes up most of the increase: `ProfileMapper.toUi`.
 3. **Does it hit everybody?** All phone models, all Android versions. So it is our code and not a device.
 4. **Decide by the rule.** "Halt if the rate is more than 20 % above the stable version." 0.9 against 0.3 is 200 % above. Halt now, and discuss afterwards.
@@ -1667,7 +1667,7 @@ The percentage of a running rollout cannot be *decreased* on Play, and users who
 
 | Halt criterion | Threshold |
 |---|---|
-| Crash rate vs the previous stable release | Any statistically significant increase |
+| Crash rate vs the previous stable release | Any statistically significant increase, with a limit strict enough for looking every day ([31](31-ab-testing-and-experimentation.md#do-not-stop-when-it-looks-good)) |
 | Absolute user-perceived crash rate | > **1.09 %** of daily active users (Play's bad-behaviour line) |
 | Absolute user-perceived ANR rate | > **0.47 %** of daily active users |
 | Any single new crash signature | > 0.1 % of sessions in the stage |

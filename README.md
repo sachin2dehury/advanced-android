@@ -114,7 +114,7 @@ Grouped by subject, for looking things up. The names in the last column are topi
 | 17 | [Testing Strategy](17-testing.md) | Fakes over mocks · coroutine/Flow testing & Turbine · **Robolectric shadows** · Espresso's idling model · Compose semantics testing · Hilt tests · MockWebServer · Room migration tests · **screenshot testing** · Maestro · managed devices |
 | 24 | [Library & API Design, AAR & Maven Publishing](24-library-design-and-publishing.md) | Binary vs source compatibility · `explicitApi` · **the built-in ABI check (`abiValidation`)** · **AAR anatomy & consumer ProGuard rules** · **`maven-publish`, POM, signing, Sonatype Central Portal** · KMP publishing · shipping lint rules |
 | 25 | [Best Practices & Design Process](25-best-practices-and-design-process.md) | The master checklist · **designing an app / a feature / a library** · design-doc & ADR templates · Android-specific code-review checklist · quality gates · staged rollout · team conventions |
-| 31 | [A/B Testing & Experimentation](31-ab-testing-and-experimentation.md) | One checkout test from idea to written decision · hypothesis, guardrails and the decision rule · **deterministic bucketing in Kotlin** · **statistics from zero**: confidence intervals, p-values, sample size · exposure logging, first launch and process death · Firebase A/B Testing · sample ratio mismatch and peeking · CUPED, consent and dark patterns |
+| 31 | [A/B Testing & Experimentation](31-ab-testing-and-experimentation.md) | One checkout test from idea to written decision · one decision rule, with guardrails that are sized · **deterministic bucketing in Kotlin** · **statistics from zero**: confidence intervals, p-values, sample size · exposure logging, first launch and process death · Firebase A/B Testing · sample ratio mismatch and peeking · CUPED, consent and dark patterns |
 
 ### Security, identity & services
 | # | Chapter | What's inside |
@@ -246,7 +246,7 @@ Each link opens the section about that topic.
 ### Quality, CI/CD & tooling
 [A/B testing](31-ab-testing-and-experimentation.md) ·
 [A/B testing: sample size](31-ab-testing-and-experimentation.md#how-many-people-derive-it-once) ·
-[A/B testing: exposure logging](31-ab-testing-and-experimentation.md#exposure-once-at-the-fork-the-same-in-both-arms) ·
+[A/B testing: exposure logging](31-ab-testing-and-experimentation.md#one-gate-at-the-tap) ·
 [ANRs](15-crash-anr-and-observability.md#anrs) ·
 [Baseline Profiles](14-performance-and-memory.md#baseline-profiles--startup-profiles) ·
 [Benchmarking](14-performance-and-memory.md#benchmarking) ·
