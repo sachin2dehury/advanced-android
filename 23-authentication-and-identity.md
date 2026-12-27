@@ -381,7 +381,7 @@ The first version everybody writes is one line: `prefs.edit().putString("refresh
 `EncryptedSharedPreferences` was Jetpack's answer in 2019. It used Tink, Google's cryptography library, to encrypt each value with a data key, and kept that data key encrypted under a second key in the Keystore. (Encrypting a key with another key is called **envelope encryption**.) It worked, but it kept the old `SharedPreferences` behaviour of loading and writing a whole file, and it had problems with several threads and processes.
 
 ### 3 · Example
-This is the whole of the encrypted store. **Compiled**, not run on a device.
+This is the whole of the encrypted store. It was not run on a device. The serializer was run on a desktop JVM with DataStore 1.3.0 and an ordinary key in place of the Keystore: a changed byte gave an empty session, and a Keystore error gave an `IOException` and left the file alone.
 
 ```kotlin
 @Serializable
@@ -396,7 +396,7 @@ class KeystoreCipher(private val alias: String) {
     }
 
     fun decrypt(blob: ByteArray): ByteArray {
-        if (blob.size < IV_BYTES + TAG_BITS / 8) throw GeneralSecurityException("blob too short")
+        if (blob.size < IV_BYTES + TAG_BITS / 8) throw BadPaddingException("blob too short")
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, blob, 0, IV_BYTES))
         cipher.updateAAD(alias.encodeToByteArray())
@@ -427,34 +427,53 @@ class KeystoreCipher(private val alias: String) {
 }
 
 class SessionSerializer(private val cipher: KeystoreCipher) : Serializer<SavedSession> {
+    // Otherwise a field added by a newer build would sign the user out after a rollback.
+    private val json = Json { ignoreUnknownKeys = true }
+
     override val defaultValue = SavedSession()
 
     override suspend fun readFrom(input: InputStream): SavedSession {
         val blob = input.readBytes()
         if (blob.isEmpty()) return defaultValue
         return try {
-            Json.decodeFromString<SavedSession>(cipher.decrypt(blob).decodeToString())
-        } catch (e: GeneralSecurityException) {
-            // The key is gone or the file was changed. Nothing can be recovered,
-            // so report "no session" and let the user sign in again.
-            defaultValue
+            json.decodeFromString<SavedSession>(cipher.decrypt(blob).decodeToString())
+        } catch (e: BadPaddingException) {
+            // Includes AEADBadTagException: the key is gone or the file was changed.
+            throw CorruptionException("session cannot be decrypted", e)
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            throw CorruptionException("the session key no longer exists", e)
         } catch (e: SerializationException) {
-            throw CorruptionException("session store corrupt", e)
+            throw CorruptionException("session is not valid JSON", e)
+        } catch (e: GeneralSecurityException) {
+            throw IOException("Keystore did not answer", e)      // may work next time: keep the file
+        } catch (e: ProviderException) {
+            throw IOException("Keystore did not answer", e)      // the unchecked form of the same
         }
     }
 
     override suspend fun writeTo(t: SavedSession, output: OutputStream) {
-        output.write(cipher.encrypt(Json.encodeToString(t).encodeToByteArray()))
+        val blob = try {
+            cipher.encrypt(json.encodeToString(t).encodeToByteArray())
+        } catch (e: GeneralSecurityException) {
+            throw IOException("session could not be encrypted", e)
+        } catch (e: ProviderException) {
+            throw IOException("session could not be encrypted", e)
+        }
+        output.write(blob)
     }
 }
 
 val Context.sessionStore: DataStore<SavedSession> by dataStore(
     fileName = "session.bin",
     serializer = SessionSerializer(KeystoreCipher("session.v1")),
+    // Nothing can be recovered, so start with "no session" and let the user sign in again.
+    corruptionHandler = ReplaceFileCorruptionHandler { SavedSession() },
 )
 ```
 
-`DataStore` calls the serializer on a background thread, writes to a temporary file and then renames it, so a crash in the middle leaves the old session and not half of a new one. JSON is used here to keep the example small. Protocol Buffers ("Proto DataStore") work the same way and are a good choice when the stored data has many versions.
+Two kinds of failure are kept apart here. A `CorruptionException` means that these bytes can never be read again, and the handler replaces them with an empty session. An `IOException` means that the Keystore or the disk did not answer *this time*. The file stays, and the caller tries again later. If both ended in "no session", a busy Keystore would sign the user out.
+
+`DataStore` calls the serializer on a background thread, writes to a temporary file and then renames it, so a crash in the middle leaves the old session and not half of a new one. JSON is used here to keep the example small. Protocol Buffers ("Proto DataStore") work the same way and are a good choice when the stored data has many versions. If you would rather not own the encryption code, DataStore 1.3.0 added `androidx.datastore:datastore-tink`, which does the same job with Tink; [chapter 11](11-data-and-persistence.md#encrypted-storage-) shows it.
 
 Backup exclusion, both eras:
 
@@ -545,7 +564,7 @@ An alternative that sidesteps the question entirely: write the file under `Conte
 - 🔴 Plain `SharedPreferences` for a refresh token is inadequate, and 🔵 `EncryptedSharedPreferences` is now a deprecated API — new code should not adopt it, and existing code should have a migration plan even though it still works.
 - Keystore keys can become permanently unusable: a factory reset, a screen-lock removal on some devices, or biometric re-enrolment (if you opted into invalidation). Your read path must handle "cannot decrypt" as *forced sign-in*, never as a crash.
 - The DataStore file path in `data_extraction_rules.xml` is relative to the app's files dir and includes the `datastore/` segment. A wrong path fails silently — the file is backed up and nothing warns you.
-- `allowBackup="false"` is a blunt instrument: it disables backup for the whole app, degrading the restore experience for everything else. Exclude the file instead.
+- `allowBackup="false"` is a blunt instrument: it disables cloud backup for the whole app, degrading the restore experience for everything else. It is also not enough: for apps that target API 31 or higher, phones of some manufacturers still copy the data directly to a new phone. Exclude the file instead.
 - Multi-process access to a single DataStore is not supported by the default implementation. If a second process of your app needs the session, ask the main process for it, or use `MultiProcessDataStoreFactory`.
 - Do not log the store's contents in debug builds "just while developing". Debug logging of tokens is how tokens end up in bug-report attachments. The usual accident is `Log.d(TAG, "result=$result")`: a `data class` prints every field, so `SavedSession`, `RefreshResult.Success` or `OAuthOutcome.Code` would put a secret into the log. Log only the kind of result, or override `toString()` in classes that carry one.
 
@@ -664,21 +683,27 @@ class TokenAuthenticator(
     override fun authenticate(route: Route?, response: Response): Request? {
         // Never send our token to another server that happens to answer 401.
         if (!response.request.url.sameServerAs(api)) return null
-        if (responseCount(response) >= MAX_ATTEMPTS) return null
+        // The third 401 in one call: two newer tokens were refused as well.
+        if (challengeCount(response) > 2) return null
 
         // The token this request carried. It is null when the process has just started
         // and no access token was in memory yet; that request needs a refresh too.
         val staleToken = response.request.header("Authorization")?.removePrefix("Bearer ")
 
-        val fresh = runBlocking { refresher.freshToken(staleToken) } ?: return null
+        val fresh = try {
+            runBlocking { refresher.freshToken(staleToken) }
+        } catch (e: IOException) {
+            throw e
+        } catch (e: Exception) {
+            // OkHttp treats only IOException as a failed call. Anything else crashes the app.
+            throw IOException("token refresh failed", e)
+        } ?: return null
         return response.request.newBuilder().header("Authorization", "Bearer $fresh").build()
     }
 
-    /** OkHttp links each retry to the response before it. */
-    private fun responseCount(response: Response): Int =
-        generateSequence(response) { it.priorResponse }.count()
-
-    private companion object { const val MAX_ATTEMPTS = 2 }
+    /** OkHttp links each retry to the response before it. Redirects are linked too, so count 401s. */
+    private fun challengeCount(response: Response): Int =
+        generateSequence(response) { it.priorResponse }.count { it.code == 401 }
 }
 
 internal fun HttpUrl.sameServerAs(other: HttpUrl) =
@@ -709,6 +734,14 @@ sealed interface RefreshResult {
 
 fun interface RefreshApi { suspend fun refresh(refreshToken: String): RefreshResult }
 ```
+
+Your `RefreshApi` has to turn **every** answer into one of the three results, and three cases go wrong in practice:
+
+- Only a reply whose error is `invalid_grant` becomes `InvalidGrant`. A 500, a 429 or a wrong `client_id` is not the user's fault, so it becomes `Transient(IOException("refresh: HTTP 503"))`.
+- Retrofit reports a refused request as `HttpException`, which is not an `IOException`. If it escapes from an interceptor or an `Authenticator`, the app crashes at the moment when the server refuses a refresh. Read the `Response` yourself or catch the exception.
+- A server that does not rotate may leave `refresh_token` out of its answer. Then keep the old one.
+
+[Chapter 12](12-networking-serialization-images.md#authentication--token-refresh) has the complete mapping with Retrofit.
 
 The two "only if" functions close gaps that are easy to miss. The user can sign out while a refresh is on its way. If the answer were saved without looking, the app would be signed in again a second after it was signed out. And a late "this token is dead" must not end a session that began after it.
 
@@ -762,7 +795,7 @@ You could try to refresh in an interceptor whenever the token looks old. But onl
 | Returns | A `Response` | A new `Request`, or `null` to give up |
 | Right job | Attaching the current token | Obtaining a *new* token and retrying |
 
-In OkHttp's source, `Authenticator` is a `fun interface` whose single method is `@Throws(IOException::class) fun authenticate(route: Route?, response: Response): Request?`. It is **not** a suspending function, and OkHttp's own KDoc documents both the "give up if we already tried" check and the `responseCount` walk over `priorResponse` for retry limiting.
+In OkHttp's source, `Authenticator` is a `fun interface` whose single method is `@Throws(IOException::class) fun authenticate(route: Route?, response: Response): Request?`. It is **not** a suspending function, and OkHttp's own KDoc documents both the "give up if we already tried" check and a walk over `priorResponse` (there called `responseCount`) for retry limiting.
 
 Because it is not a suspending function, calling suspending refresh code from it needs `runBlocking`, which holds the current thread until the result is there. That is normally something to avoid. Here it is acceptable, for a reason worth being exact about: OkHttp calls `authenticate` on the thread that is running the call. With `enqueue`, which is what Retrofit uses for `suspend` functions, that is one of OkHttp's own background threads. With `execute()` it is *your* thread. So never call `execute()` on the main thread, which Android forbids for network work anyway.
 
@@ -807,12 +840,12 @@ This arrangement, where many callers share one piece of work, is called **single
 | What happens | What the code does | What the user sees |
 |---|---|---|
 | Three calls, one expired token | One refresh; the other two find `T2` at the second look | Nothing |
-| The new token also gets a 401, for example because the account was suspended | `responseCount` is 2, so `authenticate` returns `null` | An error, and no endless loop |
+| The new token also gets a 401, for example because the account was suspended | One more refresh; at the third 401 `authenticate` returns `null` | An error, and no endless loop |
 | No network during the refresh | `IOException`; the session stays | "You are offline" |
 | `invalid_grant` | `endSession`, if that session is still the current one | The sign-in screen |
 | The user signed out while the refresh was on its way | `replaceTokens` returns `false`; the new tokens are dropped | Still signed out |
 
-**Loop breaking.** ✅ OkHttp's documented `responseCount` idiom walks `response.priorResponse` to count how many times this call has already been retried. Returning `null` past a threshold is what stops an infinite 401→refresh→401 loop when the server rejects even a freshly-minted token (revoked account, changed password, clock disagreement).
+**Loop breaking.** ✅ `challengeCount` walks `response.priorResponse` and counts how often this call was refused. OkHttp's documented version counts every earlier response, which includes redirects, so a redirected call could give up before its first refresh. One refusal of a new token is allowed, because the token borrowed at the second look may have been about to expire. Returning `null` past a threshold is what stops an infinite 401→refresh→401 loop when the server rejects even a freshly-minted token (revoked account, changed password, clock disagreement).
 
 **`invalid_grant` vs `IOException`.** These must not share a branch. `invalid_grant` from the token endpoint is the server saying the refresh token is dead — wipe and sign out. An `IOException` is the network saying nothing at all: throw it, so that the caller sees a network error and not a 401, and keep the session. Conflating them is the "logged out on the train" bug from [Why mobile auth is hard](#why-mobile-auth-is-hard).
 
@@ -824,8 +857,8 @@ This arrangement, where many callers share one piece of work, is called **single
 - Everything that refreshes, including the code that restores the session at start-up, must go through the same `TokenRefresher`.
 - `runBlocking` here is acceptable only because the call already runs on a background thread. All the waiting requests hold a thread each, so give the refresh a short timeout.
 - Only a *successful* refresh is shared. If the network is down, the stored token does not change, and each waiting request makes its own attempt, one after another. That signs nobody out, but five requests can wait for five timeouts. If this matters to you, let the waiting requests share the failure too, for example by remembering the last failed attempt for a few seconds.
-- The server may rotate the token and the answer may then be lost on the way. The app still holds `R1`, which is now spent, and the next refresh looks like theft. Some authorization servers accept a spent token for a few seconds for this reason. Ask yours what it does; you cannot repair it from the app.
-- `MAX_ATTEMPTS` counts the whole chain including the original response, so `>= 2` means "we already retried once".
+- The server may rotate the token and the answer may then be lost on the way. The app still holds `R1`, which is now spent, and the next refresh looks like theft. Some authorization servers accept a spent token for a few seconds for this reason. Ask yours for such a grace period; you cannot repair this from the app, and without it the user has to sign in again.
+- `challengeCount` includes the 401 that is being handled now, so `> 2` means "two retries with newer tokens were refused too".
 - WorkManager parallelism multiplies the concurrency. Workers must use the login's one client, so that they share its `TokenRefresher` and its `Mutex`; a client per worker defeats single-flight entirely.
 - On refresh failure inside a Worker, return `Result.retry()` for transient errors and let the forced-sign-out path handle `invalid_grant`. Returning `Result.failure()` for a network blip surfaces an error to a user who isn't there.
 
@@ -866,7 +899,7 @@ This arrangement, where many callers share one piece of work, is called **single
 - OkHttp's `EventListener` gives per-call timing without touching the token; see [12 · Networking](12-networking-serialization-images.md).
 
 ### 11 · 📚 References
-- OkHttp `Authenticator` source, including the `responseCount` idiom: <https://github.com/square/okhttp/blob/master/okhttp/src/commonJvmAndroid/kotlin/okhttp3/Authenticator.kt>
+- OkHttp `Authenticator` source, including its own `responseCount` idiom: <https://github.com/square/okhttp/blob/master/okhttp/src/commonJvmAndroid/kotlin/okhttp3/Authenticator.kt>
 - OAuth 2.0 Security BCP on refresh-token rotation and reuse detection (RFC 9700): <https://datatracker.ietf.org/doc/html/rfc9700>
 - OAuth 2.0 (RFC 6749) §6, refreshing an access token: <https://datatracker.ietf.org/doc/html/rfc6749>
 - Related: [12 · Networking, Serialization & Images](12-networking-serialization-images.md) · [13 · Concurrency & Background Work](13-concurrency-and-background-work.md)
@@ -1096,7 +1129,7 @@ data class IdTokenClaims(
     @SerialName("email_verified") val emailVerified: Boolean = false,
     val name: String? = null,
     val exp: Long,
-    val aud: String,
+    val aud: String,       // the standard also allows a list here; check what your provider sends
     val iss: String
 )
 
@@ -1315,7 +1348,7 @@ sealed interface OAuthOutcome {
 }
 ```
 
-Here the app exchanges the code itself, as a public client. So it keeps the `nonce` and checks, after the exchange, that the ID token contains it. If your backend does the exchange, let the backend make and check the nonce, as in the diagram in [Auth concepts](#auth-concepts).
+Here the app exchanges the code itself, as a public client. So it keeps the `nonce` and checks, after the exchange, that the ID token contains it and that `iss`, `aud` and `exp` are right. That is enough to talk to the *provider's* API. It does not sign anybody in to *your* server: send the ID token there and let the server verify it, and never send just a user id. If your backend does the exchange, let the backend make and check the nonce, as in the diagram in [Auth concepts](#auth-concepts).
 
 The manifest entry that sends the link to this activity:
 
@@ -1434,6 +1467,8 @@ AppAuth's `AuthState` is the serialisable aggregate of "the last authorization r
 ### 6 · ⚠️ Caveats & gotchas
 - Persist `code_verifier`, `state` and `nonce` to disk before launching the browser, and treat them as single-use. Encrypt them if your threat model includes a rooted device; delete them on completion either way.
 - `AuthState` must be re-persisted after every token response, not only after the first. Rotation means the copy on disk goes stale in seconds.
+- **With more than one provider, check which one answered.** A dishonest or hacked provider can make your app send it a code that another provider issued (a *mix-up attack*). Store the chosen provider beside `state`. If the answer has an `iss` parameter ([RFC 9207](https://datatracker.ietf.org/doc/html/rfc9207)), compare it with that provider's issuer before the exchange; if a provider does not send one, give each its own redirect address.
+- `launchUrl` throws `ActivityNotFoundException` on a phone without a browser. Catch it and say so.
 - Prefer the discovery document (`/.well-known/openid-configuration`) over hard-coded endpoints — IdPs move them, and hard-coding turns a server-side migration into an app release.
 - Set `launchMode="singleTask"` on the redirect Activity, and handle both `onCreate` and `onNewIntent`. Missing `onNewIntent` produces "the callback only works on a cold start".
 - If you must use a custom scheme, make it your package name (`com.example.app:/…`) and rely on PKCE + `state`. Do not use a generic scheme like `myapp://`.
@@ -2557,7 +2592,16 @@ class LogoutUseCase @Inject constructor(
 
         // 7. Evict account-scoped caches. Each cache registers itself; a new cache added
         //    later is wiped automatically instead of being forgotten in this method.
-        accountCaches.forEach { it.evict(accountId) }
+        //    One that fails must not keep the others, or the sign-out itself, from finishing.
+        for (cache in accountCaches) {
+            try {
+                cache.evict(accountId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "a cache was not cleared: ${cache::class.simpleName}", e)
+            }
+        }
 
         // 8. Only now is the state consistent enough to publish.
         sessionState.value = AuthState.SignedOut(reason)
@@ -2801,6 +2845,8 @@ The same care applies to **changing** a credential. Replacing the email address,
 ### 6 · ⚠️ Caveats & gotchas
 - Ask for a second method while the user is happily signed in. On the day it is needed it is too late.
 - A reset link that appears in a log, an analytics event or the address sent to another site (the `Referer` header) is a password in the open. Keep the page free of other people's scripts, and exchange the token for a session at once.
+- Build the link from a fixed address in the server's configuration. A server that takes the domain from the request's `Host` header can be made to mail Asha a genuine token inside a link to the attacker's site.
+- Check the new password against your rules *before* `takeToken`. Otherwise a password that is too short uses up the link.
 - Some mail programs open links in advance to check them. If merely opening the link used it up, honest users would find it spent. Use it up when the form is submitted.
 - Do not let support staff turn off a second factor because the caller is upset. Give them a procedure with a delay, and record who did it.
 - Closing an account is part of the same subject. Google Play requires apps in which users can create an account to let them [ask for its deletion](https://support.google.com/googleplay/android-developer/answer/13327111) both in the app and on the web.
@@ -2862,7 +2908,9 @@ suspend fun authorizedHeader(): String? {
 
 // --- SMS Retriever: OTP with no SMS permission -----------------------------------------
 class OtpRetriever(private val context: Context) {
-    private val received = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    // replay = 1: a code that arrives before the screen collects is not lost.
+    private val received = MutableSharedFlow<String>(replay = 1)
+    val codes: SharedFlow<String> = received.asSharedFlow()
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
@@ -2875,8 +2923,6 @@ class OtpRetriever(private val context: Context) {
     }
 
     fun start() {
-        // Times out after ~5 minutes; the SDK stops listening on its own.
-        SmsRetriever.getClient(context).startSmsRetriever()
         ContextCompat.registerReceiver(
             context, receiver,
             IntentFilter(SmsRetriever.SMS_RETRIEVED_ACTION),
@@ -2884,6 +2930,9 @@ class OtpRetriever(private val context: Context) {
             null,
             ContextCompat.RECEIVER_EXPORTED   // the broadcast comes from Play services
         )
+        // Times out after ~5 minutes; the SDK stops listening on its own.
+        // Ask your server for the SMS only when this Task has succeeded.
+        SmsRetriever.getClient(context).startSmsRetriever()
     }
 
     fun stop() = runCatching { context.unregisterReceiver(receiver) }
@@ -2977,8 +3026,8 @@ sequenceDiagram
     participant Carrier
 
     App->>SmsRetriever: startSmsRetriever
-    App->>Backend: requestOtp with phone and appHash
-    Backend->>Carrier: send SMS with code and appHash
+    App->>Backend: requestOtp with phone
+    Backend->>Carrier: send SMS with code and the hash from its own configuration
     Carrier-->>SmsRetriever: message arrives, hash matches
     SmsRetriever-->>App: broadcast with message body
     App->>App: find the six digits
@@ -2992,6 +3041,8 @@ sequenceDiagram
 
 ### 6 · ⚠️ Caveats & gotchas
 - 🔴 The SMS Retriever app hash is derived from the **signing certificate**. A backend that hard-codes the debug hash sends messages the production app can never receive — and there is no error, just silence.
+- 🔴 **The server must not take the hash from the app.** Google's guide forbids putting a hash that the client calculated into the message. Another app could send Asha's number with *its own* hash, and Play services would hand it her code. Keep a short list of permitted hashes on the server.
+- **Six digits are only a million possibilities.** The server must let a code live for a few minutes, accept it once, cancel it after about five wrong tries, and limit how many messages one number, address or network can request. Without the last limit, criminals also make your server send thousands of paid messages to numbers they profit from (*SMS pumping*).
 - SMS OTP is the weakest common factor: SIM swaps happen, messages can be intercepted in the telephone network, and NIST calls it a restricted method. Acceptable as a *primary* sign-in in markets that demand it; poor as a second factor for high-value accounts.
 - Magic links open in whichever browser handles the URL, which may not be the one holding a session. Verify the link server-side and require the request to originate from the same device where practical.
 - Firebase ID tokens are ~1 hour. `getIdToken(false)` may return a cached token close to expiry; pass `true` only when you have just changed claims — force-refreshing per request is a self-inflicted rate limit.
@@ -3102,7 +3153,8 @@ class ManagedConfig(private val context: Context) {
 }
 
 // --- Step-up: sign a SERVER-issued challenge, not a local one ----------------------------
-suspend fun stepUp(activity: FragmentActivity, challenge: ByteArray): ByteArray? =
+// Call it on the main thread. [summary] is what the server will do, for example "Pay £5,000 to R. Sen".
+suspend fun stepUp(activity: FragmentActivity, challenge: ByteArray, summary: String): ByteArray? =
     suspendCancellableCoroutine { cont ->
         val signature = Signature.getInstance("SHA256withECDSA").apply {
             // The key was made with setUserAuthenticationRequired(true) and duration 0. initSign
@@ -3115,8 +3167,10 @@ suspend fun stepUp(activity: FragmentActivity, challenge: ByteArray): ByteArray?
             ContextCompat.getMainExecutor(activity),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    val signed = result.cryptoObject?.signature?.run {
-                        update(challenge); sign()
+                    val signed = try {
+                        result.cryptoObject?.signature?.run { update(challenge); sign() }
+                    } catch (e: GeneralSecurityException) {
+                        null
                     }
                     cont.resume(signed)
                 }
@@ -3127,7 +3181,7 @@ suspend fun stepUp(activity: FragmentActivity, challenge: ByteArray): ByteArray?
         prompt.authenticate(
             BiometricPrompt.PromptInfo.Builder()
                 .setTitle("Confirm transfer")
-                .setSubtitle("Authenticate to authorise this payment")
+                .setSubtitle(summary)          // people must see what they approve
                 .setNegativeButtonText("Cancel")
                 .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
                 .setConfirmationRequired(true)
@@ -3193,7 +3247,7 @@ Signing a **server-issued challenge** rather than a local nonce is what turns a 
 - Managed configuration can arrive **after** first launch and can change mid-session. Code that reads it once in `Application.onCreate` will serve a stale tenant ID for the life of the process.
 - `KeyChain` calls are blocking and must not run on the main thread.
 - A client certificate has an expiry. Renewal is an operations problem you must design for, and expired-certificate failures present as generic TLS handshake errors that are hard to diagnose from a crash report.
-- An app-level PIN that is merely compared in Kotlin is theatre. Bind it to a Keystore key — derive a key from the PIN or gate a Keystore key on it — so that a wrong PIN yields no plaintext.
+- An app-level PIN that is merely compared in Kotlin is theatre. Encrypt the data so that a wrong PIN yields no plaintext, and let the Keystore take part: a key derived from the PIN *alone* is not enough, because a four-digit PIN has 10,000 values and a program tries them all on a copied file. Mix the PIN with the result of a Keystore key (an HMAC, for example), so that guessing is possible only on this phone, and slow down after wrong attempts.
 - Step-up that only flips a local boolean is bypassable by anyone who can attach a debugger. The server must see evidence: a signature over its challenge, or a token with a stronger `acr`.
 - A work profile means two instances of your app with entirely separate storage. Do not assume a single account store per device.
 - On managed devices, biometric enrolment may be prohibited by policy; `canAuthenticate()` can return `BIOMETRIC_ERROR_NONE_ENROLLED` permanently and your fallback must be usable, not a dead end.
@@ -3511,12 +3565,12 @@ Each answer rules out most of the table, which is why they come before reading a
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Sign-in works in debug, fails in release | The OAuth/Firebase client has the debug or upload SHA registered, but Play App Signing re-signed the build with a different key | Register the SHA-1 of the Play app-signing certificate, from the App integrity page of the Play Console |
+| Sign-in works in debug, fails in release | The OAuth/Firebase client has the debug or upload SHA registered, but Play App Signing re-signed the build with a different key | Register the SHA-1 of the Play app-signing certificate, from the Play app signing page of the Play Console (*Protected with Play*) |
 | Passkey works on one device, fails on another | `assetlinks.json` missing the app-signing SHA-256, an RP ID mismatch, or the second device has no screen lock | Publish the Play App Signing SHA-256 in `assetlinks.json`; confirm the server's `rp.id` is the exact domain; require a screen lock before offering passkeys |
 | Passkey registration fails only in the app, works on web | `assetlinks.json` not reachable, wrong `relation`, or served with a redirect/wrong content type | It must be at `https://<domain>/.well-known/assetlinks.json`, HTTPS, no redirect, `application/json`, with `delegate_permission/common.get_login_creds` |
 | `BiometricPrompt` returns `ERROR_HW_UNAVAILABLE` | Sensor busy, disabled by policy, or unavailable during a lockout window | Call `canAuthenticate()` before prompting; treat it as transient; fall back to `DEVICE_CREDENTIAL` or password |
 | Repeated logouts roughly every token lifetime | Concurrent 401s each refresh; rotation invalidates the family; reuse detection kills the session | Single-flight `Mutex` **with the double-check inside the lock**; see [Token refresh](#token-refresh) |
-| Infinite 401 → refresh → 401 loop | Retrying with a token the server will never accept | Cap retries via `responseCount(response)`; return `null` past the threshold |
+| Infinite 401 → refresh → 401 loop | Retrying with a token the server will never accept | Count the 401s in the `priorResponse` chain; return `null` past the threshold |
 | Users signed out when the train enters a tunnel | Network `IOException` treated as `invalid_grant` | Branch on the error: transient ⇒ keep the session and surface `Offline` |
 | OAuth callback opens a different app | Another app registered the same custom scheme | Prefer App Links (`https` + verified `assetlinks.json`); always validate `state`; never rely on the scheme alone |
 | IdP shows "this browser is not secure" | The flow runs in a `WebView` | Use Custom Tabs / AppAuth — see [Custom OAuth](#custom-oauth-and-oidc-providers) |
@@ -3526,7 +3580,7 @@ Each answer rules out most of the table, which is why they come before reading a
 | Key invalidated after enrolling a new fingerprint | `setInvalidatedByBiometricEnrollment(true)` did its job | Catch `KeyPermanentlyInvalidatedException` at `Cipher.init()`, delete the alias, regenerate, re-enrol the secret |
 | Session lost after device restore | Keystore-wrapped data is device-bound; backup exclusion is working as designed | Decide the policy explicitly: a restore key ([Account recovery](#account-recovery)) that signs the user in on the new phone, or a clean sign-in |
 | Login screen flashes on every cold start | Two-state auth model; `Unknown` collapsed into `SignedOut` | Add the `Unknown` state — see [Session restoration](#session-restoration-across-process-death) |
-| OTP never arrives in production only | The SMS Retriever app hash is derived from the signing certificate and differs per build variant | Compute the hash per variant; have the backend select it by build |
+| OTP never arrives in production only | The SMS Retriever app hash is derived from the signing certificate and differs per build variant | Compute the hash per variant; keep the permitted ones on the backend and never accept one that the app calculated |
 | Autofill never offers to fill | No content-type semantics / `autofillHints` on the fields | Add `ContentType.Username` / `NewPassword` or `android:autofillHints` |
 | Crash reports contain JWTs | Header or exception-body logging | Redact `Authorization`, `Cookie`, `Set-Cookie` and token bodies in the logging interceptor |
 | Clock-skew expiry errors on a handful of devices | Device clock wrong; local `exp` comparison disagrees with the server | Refresh with a ~60 s buffer; treat 401 as authoritative regardless of local time |
@@ -3574,7 +3628,7 @@ Each answer rules out most of the table, which is why they come before reading a
 ### 10 · 🔍 How to observe it
 - Dashboard `auth_failure` by `code` × `build` × app version. A spike confined to one build type is a signing problem, full stop.
 - `adb shell dumpsys package <package> | Select-String -Context 0,10 "Domain verification"` shows App Links verification state on-device.
-- `keytool -list -v -keystore <store>` and Play Console → Setup → App integrity give you the fingerprints to compare against what is registered.
+- `keytool -list -v -keystore <store>` and the Play app signing page of the Play Console (under *Protected with Play*) give you the fingerprints to compare against what is registered.
 - `curl -sSI https://<domain>/.well-known/assetlinks.json` — check for `200`, `application/json`, and no redirect.
 - Log `canAuthenticate()` status codes as a distribution; a large `BIOMETRIC_ERROR_NONE_ENROLLED` share means your biometric-only flow has no viable path for a big slice of users.
 - Correlate a client request ID into server logs so both halves of a failure are one search.
@@ -3630,7 +3684,7 @@ Ignore it, and do not exchange the code. Keep the stored verifier and `state` un
 <details>
 <summary>Answer</summary>
 
-`https://<your domain>/.well-known/assetlinks.json`, in `sha256_cert_fingerprints`. The Play Store signs the app again with its own key (Play App Signing), so the installed app has a different certificate from your upload. Copy the SHA-256 fingerprint of the **app signing key** from the App integrity page in the Play Console and add it. The same difference breaks Sign in with Google and SMS Retriever.
+`https://<your domain>/.well-known/assetlinks.json`, in `sha256_cert_fingerprints`. The Play Store signs the app again with its own key (Play App Signing), so the installed app has a different certificate from your upload. Copy the SHA-256 fingerprint of the **app signing key** from the Play app signing page in the Play Console (under *Protected with Play* in December 2026) and add it. The same difference breaks Sign in with Google and SMS Retriever.
 
 </details>
 
@@ -3709,7 +3763,7 @@ flowchart LR
    - **Answer:** Those four APIs had four call shapes, four result types and four failure modes, and an app that wanted "password or passkey or Google" had to orchestrate all of them and invent its own precedence rules. Worse, passwords, passkeys and federated identity were competing for the same moment in the UI. Credential Manager collapses them into one request carrying several *options*, one bottom sheet, and one typed result — which also lets third-party password managers participate on equal footing with Google, something the old surface could not do. The costs are a broader exception matrix, a hard dependency on an Activity context, and provider capability that varies by device.
 
 3. **A user says sign-in works when your QA team tests it, but fails for everyone on the Play Store. Diagnose it.**
-   - **Answer:** Almost certainly a signing-certificate mismatch. Google identity flows bind the OAuth client to `package name + signing certificate fingerprint`. QA sideloads a build signed with the debug or upload key, which is registered; Play App Signing re-signs the uploaded artifact with a *different* key whose fingerprint was never added. The fix is to take the app-signing certificate fingerprint from Play Console → Setup → App integrity and register it — and, if you use passkeys, add it to `assetlinks.json` too, and for SMS Retriever recompute the app hash. Confirm with an internal-testing-track release, never a debug build.
+   - **Answer:** Almost certainly a signing-certificate mismatch. Google identity flows bind the OAuth client to `package name + signing certificate fingerprint`. QA sideloads a build signed with the debug or upload key, which is registered; Play App Signing re-signs the uploaded artifact with a *different* key whose fingerprint was never added. The fix is to take the app-signing certificate fingerprint from the Play app signing page of the Play Console and register it — and, if you use passkeys, add it to `assetlinks.json` too, and for SMS Retriever recompute the app hash. Confirm with an internal-testing-track release, never a debug build.
 
 4. **Twenty concurrent API calls after token expiry cause a logout. Walk through exactly what happens and how you fix it.**
    - **Answer:** All twenty requests carry `T1` and all twenty get a 401. Each enters `authenticate()` and captures `staleToken = T1`. Without a lock, twenty refresh calls go out with `R1`. (In the run at the start of this chapter it was three calls, and one of them succeeded before the session was cancelled.) The first succeeds and — under rotation — the server invalidates `R1` and issues `R2`. The remaining nineteen present the now-dead `R1`; a server with reuse detection concludes the token family is compromised and revokes everything, so even `R2` dies and the app force-logs-out. The fix has two parts, and only having the first is the common half-fix: a `Mutex` so refreshes serialise, **and** a re-read inside the lock comparing the store's current token to `staleToken`, so the nineteen waiters recognise that a refresh already happened and reuse `T2` instead of refreshing again.
@@ -3760,7 +3814,7 @@ Use this before a release. 🔴 marks what must not be missing, 🟠 what usuall
 - 🔴 Register the fingerprint of the **Play App Signing** certificate everywhere (SHA-1 for Google sign-in, SHA-256 in `assetlinks.json`), keep debug keys to a test project and domain, and try sign-in on a Play test track before each launch.
 - 🔴 Use the browser (Auth Tab or Custom Tab) for third-party IdP flows; never a `WebView`.
 - 🔴 Bind sensitive operations to a Keystore `CryptoObject`; a biometric callback alone is a UI gate, not security.
-- 🔴 Put refresh in an OkHttp `Authenticator` guarded by a `Mutex` **with a re-read inside the lock**, and cap retries with `responseCount`.
+- 🔴 Put refresh in an OkHttp `Authenticator` guarded by a `Mutex` **with a re-read inside the lock**, cap retries by counting the 401s, and let nothing but an `IOException` escape from it.
 - 🔴 Force sign-out only on `invalid_grant`-shaped failures; never on an `IOException`.
 - 🟠 Store the refresh token in an encrypted, backup-excluded file; keep access tokens in memory only.
 - 🟠 Do not adopt `EncryptedSharedPreferences` in new code — its APIs are deprecated in favour of platform APIs and direct Keystore use.
