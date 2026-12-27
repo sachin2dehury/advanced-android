@@ -3939,6 +3939,6 @@ You can work out why an element has its size, show long lists, keep content clea
 
 If you stopped after part 2, come back to part 3 the first time a screen stutters. Bring a release build and a real phone.
 
-From here the guide leaves the UI toolkit and turns to the app around it: chapter 06 covers activities, the manifest and resources, and chapter 07 covers lifecycles, ViewModels and navigation. Performance continues in [chapter 14](14-performance-and-memory.md), testing in [chapter 17](17-testing.md), and custom drawing in [chapter 30](30-graphics-shaders-camera-and-connectivity.md).
+**Next on the [README's route](README.md): [chapter 09](09-architecture-and-modularization.md)**, which leaves the screen and asks how the code behind it should be divided. If your app has XML layouts, read [chapter 08](08-view-system-and-recyclerview.md) first. If you came here straight from 04, chapters [06](06-app-components-manifest-resources.md) and [07](07-lifecycle-viewmodel-navigation.md) explain the Activity and the ViewModel that this one took for granted. The link below follows the file numbers. Performance continues in [chapter 14](14-performance-and-memory.md), testing in [chapter 17](17-testing.md), and custom drawing in [chapter 30](30-graphics-shaders-camera-and-connectivity.md).
 
 **Previous:** [← 04 · Compose Internals & State](04-compose-internals-and-state.md) · **Index:** [README](README.md) · **Next:** [06 · App Components, Manifest & Resources →](06-app-components-manifest-resources.md)

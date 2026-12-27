@@ -12,7 +12,7 @@ It covers how Android itself works. Its companion, [Design Patterns for Android 
 
 **New to Android or Kotlin? Open [00 · Introduction](00-introduction.md)** and then follow this route.
 
-The guide has 31 chapters and roughly 900,000 words. At 200 words a minute, that is about 75 hours of reading alone. So do not aim to finish it. Work through a stage, use it in an app of your own, and come back for the next one.
+The guide has 31 chapters and about a million words, code included. At 200 words a minute, that is some 85 hours of reading alone. So do not aim to finish it. Work through a stage, use it in an app of your own, and come back for the next one.
 
 | Stage | Read, in this order | Afterwards you can | Leave for later |
 |---|---|---|---|
@@ -81,7 +81,7 @@ Grouped by subject, for looking things up. The names in the last column are topi
 |---|---------|---------------|
 | 04 | [Compose Internals & State](04-compose-internals-and-state.md) | The `Composer` & `$changed` bitmasks · the **gap-buffer `SlotTable`** · the snapshot MVCC system · `derivedStateOf` · side effects · stability & strong skipping · the three phases · `Modifier.Node` |
 | 05 | [Compose UI, Performance & Adaptive](05-compose-ui-performance-and-adaptive.md) | Recomposition debugging · compiler metrics · lazy layouts · animation · gestures · Material 3 · **edge-to-edge** · **predictive back** · window size classes · foldables · accessibility |
-| 08 | [The Classic View System & RecyclerView](08-view-system-and-recyclerview.md) | `MeasureSpec` & double-taxation · touch dispatch · custom views · ViewBinding/DataBinding · **RecyclerView's 4-level cache** · `DiffUtil` · Epoxy · Lottie · Compose interop |
+| 08 | [The Classic View System & RecyclerView](08-view-system-and-recyclerview.md) | A width of zero and a star that will not go away, explained · **measure, layout, draw** · custom views · touch dispatch · View Binding · **RecyclerView and its four-level cache** · `DiffUtil` · mixing Views and Compose · then Data Binding, Epoxy and Lottie, for code you inherit |
 
 ### Platform & app model
 | # | Chapter | What's inside |
@@ -95,8 +95,8 @@ Grouped by subject, for looking things up. The names in the last column are topi
 |---|---------|---------------|
 | 09 | [Architecture & Modularization](09-architecture-and-modularization.md) | UDF · state modelling · events debate · repository & offline-first · use cases · **module topologies** · `api` vs `implementation` · dynamic features · architecture anti-patterns |
 | 10 | [Dependency Injection at Scale](10-dependency-injection.md) | **Dagger's generated graph** · scopes & `DoubleCheck` · multibindings · assisted injection · **Hilt components & bytecode transform** · Koin trade-offs · DI's cold-start cost |
-| 11 | [Data & Persistence](11-data-and-persistence.md) | SharedPreferences ANRs · **DataStore** · **Room internals & `InvalidationTracker` triggers** · migrations & `MigrationTestHelper` · WAL · Paging 3 · scoped storage · Firestore modelling · sync |
-| 12 | [Networking, Serialization & Images](12-networking-serialization-images.md) | **OkHttp interceptor chain & connection pool** · Retrofit's dynamic proxy · Ktor · kotlinx.serialization vs Moshi vs **Gson's null hole** · **Coil vs Glide** · bitmap memory · Chucker · connectivity |
+| 11 | [Data & Persistence](11-data-and-persistence.md) | A note that disappears, repaired until it survives · choosing storage · **DataStore** · **Room**: tables, queries, how a `Flow` learns of changes, migrations · files and scoped storage · **offline-first & sync** · then Paging 3, encrypted storage, `SharedPreferences`, Firestore, SQLDelight |
+| 12 | [Networking, Serialization & Images](12-networking-serialization-images.md) | One request from the tap to the screen, and its failures · Retrofit · kotlinx.serialization · **OkHttp**: timeouts, connections, interceptors, caching · **login & token refresh** · TLS and pinning · connectivity · bitmap memory and Coil · then Glide, Ktor, Moshi, Gson, Protobuf and gRPC |
 
 ### Runtime quality
 | # | Chapter | What's inside |
@@ -111,14 +111,14 @@ Grouped by subject, for looking things up. The names in the last column are topi
 | 16 | [Gradle, Build, R8 & App Delivery](16-gradle-build-r8-delivery.md) | The 3 phases · task inputs/outputs · **build cache, configuration cache & every other cache** · **writing Gradle plugins & convention plugins** · version catalogs · **KAPT vs KSP** · variants · **R8 & keep rules** · AAB & splits · lint/ktlint/detekt · CI |
 | 27 | [CI/CD, GitHub Actions, Jenkins & Release Automation](27-cicd-github-actions-jenkins-release.md) | Ephemeral vs stateful runners & OOM math · read-only PR vs read-write `main` remote cache · **GitHub Actions (`setup-gradle`, Merge Queues, keyless OIDC, sharded GMD)** · **Enterprise Jenkins (`Jenkinsfile`, secret hygiene, Shared Libraries)** · **Fastlane vs Gradle Play Publisher** · Play App Signing · **Play Vitals auto-halt** |
 | 17 | [Testing Strategy](17-testing.md) | Fakes over mocks · coroutine/Flow testing & Turbine · **Robolectric shadows** · Espresso's idling model · Compose semantics testing · Hilt tests · MockWebServer · Room migration tests · **screenshot testing** · Maestro · managed devices |
-| 24 | [Library & API Design, AAR & Maven Publishing](24-library-design-and-publishing.md) | Binary vs source compatibility · `explicitApi` · **`binary-compatibility-validator`** · **AAR anatomy & consumer ProGuard rules** · **`maven-publish`, POM, signing, Sonatype Central Portal** · KMP publishing · shipping lint rules |
+| 24 | [Library & API Design, AAR & Maven Publishing](24-library-design-and-publishing.md) | Binary vs source compatibility · `explicitApi` · **the built-in ABI check (`abiValidation`)** · **AAR anatomy & consumer ProGuard rules** · **`maven-publish`, POM, signing, Sonatype Central Portal** · KMP publishing · shipping lint rules |
 | 25 | [Best Practices & Design Process](25-best-practices-and-design-process.md) | The master checklist · **designing an app / a feature / a library** · design-doc & ADR templates · Android-specific code-review checklist · quality gates · staged rollout · team conventions |
 
 ### Security, identity & services
 | # | Chapter | What's inside |
 |---|---------|---------------|
-| 18 | [Security & Privacy](18-security-and-privacy.md) | UID/SELinux sandbox · **runtime permissions & the rationale truth table** · location & background-location policy · Keystore & StrongBox · network security config & pinning · **the vulnerability catalogue** · Play Integrity · Privacy Sandbox · data safety |
-| 23 | [Authentication & Identity](23-authentication-and-identity.md) | OAuth2 + **PKCE** · **Credential Manager** · **passkeys/WebAuthn** · Sign in with Google · **BiometricPrompt + `CryptoObject`** · token storage · **the concurrent-401 refresh stampede** · logout & revocation |
+| 18 | [Security & Privacy](18-security-and-privacy.md) | UID/SELinux sandbox · **runtime permissions & the rationale truth table** · location & background-location policy · Keystore & StrongBox · network security config & pinning · **the vulnerability catalogue** · Play Integrity · privacy rules & data safety |
+| 23 | [Authentication & Identity](23-authentication-and-identity.md) | One user followed from sign-in to sign-out · OAuth2 + **PKCE** · **Credential Manager** · **passkeys/WebAuthn** · Sign in with Google · **BiometricPrompt + `CryptoObject`** · token storage · **the concurrent-401 refresh stampede** · logout & revocation · **account recovery** |
 | 20 | [Firebase & Google Play Services](20-firebase-and-play-services.md) | GMS as the fragmentation answer · BOM & init cost · Analytics/GA4 · Crashlytics · Performance · **Remote Config** · **FCM notification vs data messages** · Firestore rules · **Play Billing & server verification** · In-App Review/Updates |
 
 ### Media, native, graphics & breadth
@@ -127,8 +127,8 @@ Grouped by subject, for looking things up. The names in the last column are topi
 | 28 | [Media Playback, ExoPlayer (Media3) & MediaPlayer](28-media-exoplayer-mediaplayer-pipeline.md) | **`MediaPlayer` state-machine hazards vs `SoundPool` vs Jetpack `Media3` (`ExoPlayer`)** · Main-Looper invariant & `PlaybackThread` · **`LoadControl` watermarks & Reels/TikTok `SimpleCache` preloading** · **`SurfaceView` vs `TextureView` & Compose `PlayerSurface`** · **`MediaSessionService` & `AudioFocus`** · HLS/DASH ABR · **Widevine `L1`/`L3` DRM** · Media3 `Transformer` |
 | 29 | [NDK, JNI, Native C++ & 16 KB Memory Pages](29-ndk-jni-native-and-16kb-pages.md) | JNI cost model & zero-copy `DirectByteBuffer` · **`JavaVM*` vs thread-local `JNIEnv*`** · the common JNI traps (local references, `FindClass`, pending exceptions, R8 `@Keep`) · **16 KB page support, which Play requires of 64-bit apps targeting API 35+** · CMake, Prefab, ABI splits & Rust (`jni-rs`/`UniFFI`) · **symbolizing `SIGSEGV` tombstones, HWASan & GWP-ASan** |
 | 30 | [Custom Graphics, AGSL Shaders, CameraX & Device Hardware (BLE · NFC)](30-graphics-shaders-camera-and-connectivity.md) | **`RenderNode` display lists, `graphicsLayer` & `drawWithCache`** · **AGSL `RuntimeShader` at 120 Hz** · **CameraX `ImageProxy` ring-buffer starvation & `YUV_420_888` strides** · **BLE GATT single-in-flight queue, `CompanionDeviceManager` & `status = 133`** · **NFC `NDEF` & `HostApduService` (HCE)** · sensor FIFO batching |
-| 21 | [The Library Ecosystem](21-library-ecosystem.md) | **How to evaluate a library** · category decision tables · **CameraX** · **Media3/ExoPlayer** · Apollo GraphQL · Accompanist's graduation · RxJava migration · Arrow · supply-chain hygiene · starter stacks |
-| 22 | [KMP, Form Factors & On-Device AI](22-kmp-and-beyond.md) | **Kotlin Multiplatform** & `expect`/`actual` · Compose Multiplatform · large screens & foldables · Wear/TV/Auto/XR · **Glance widgets & the RemoteViews process boundary** · Gemini Nano · ML Kit · LiteRT |
+| 21 | [The Library Ecosystem](21-library-ecosystem.md) | One library from idea to removal · **how to evaluate a library** · category decision tables · **CameraX** · **Media3/ExoPlayer** · Apollo GraphQL · Accompanist's graduation · RxJava migration · Arrow · supply-chain hygiene · starter stacks |
+| 22 | [KMP, Form Factors & On-Device AI](22-kmp-and-beyond.md) | One feature on two phones · **Kotlin Multiplatform** & `expect`/`actual` · Compose Multiplatform · large screens & foldables · Wear/TV/Auto/XR · **Glance widgets & the RemoteViews process boundary** · Gemini Nano · ML Kit · LiteRT |
 | 26 | [Cheatsheet & Interview Bank](26-cheatsheet-and-interview.md) | One-line summaries · decision tables · commonly-confused pairs · a graded question bank with model answers |
 
 ---
@@ -285,6 +285,7 @@ Each link opens the section about that topic.
 [Widevine DRM (`L1` / `L3`)](28-media-exoplayer-mediaplayer-pipeline.md#adaptive-streaming-hls--dash-widevine-drm-l1-vs-l3--media3-transformer)
 
 ### Security, identity & delivery
+[Account recovery](23-authentication-and-identity.md#account-recovery) ·
 [App Bundles & splits](16-gradle-build-r8-delivery.md#app-bundles--split-delivery) ·
 [Biometrics](23-authentication-and-identity.md#biometricprompt) ·
 [Credential Manager](23-authentication-and-identity.md#credential-manager) ·

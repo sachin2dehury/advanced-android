@@ -2740,16 +2740,21 @@ class AppMessagingService : FirebaseMessagingService() {
         }
     }
 
-    // Fires when the token rotates (reinstall, restore, data clear).
-    // Not uploading it here is the single most common "push stopped working" bug.
-    override fun onNewToken(token: String) {
+    // The address of this installation. Called at start-up from time to time, and when the address
+    // changes (reinstall, restore, data clear). A server that never hears of it cannot reach the app.
+    override fun onRegistered(installationId: String) {
         WorkManager.getInstance(this).enqueueUniqueWork(
-            "upload-fcm-token",
+            "upload-push-address",
             ExistingWorkPolicy.REPLACE,
-            OneTimeWorkRequestBuilder<TokenUploadWorker>()
-                .setInputData(workDataOf("token" to token))
+            OneTimeWorkRequestBuilder<RegistrationWorker>()
+                .setInputData(workDataOf("installation_id" to installationId))
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build()
+                )
                 .build(),
-        )
+        ).result.get()   // saved before we return, as above
     }
 }
 
@@ -2758,17 +2763,19 @@ class AppMessagingService : FirebaseMessagingService() {
 // override fun onMessageReceived(m: RemoteMessage) = runBlocking { repository.fullSync() }
 ```
 
+Like every service, `AppMessagingService` must be declared in the manifest, here with the intent filter `com.google.firebase.MESSAGING_EVENT` and `android:exported="false"`. `onRegistered` needs `firebase-messaging` 25.1.0 or newer and one more line: `<meta-data android:name="firebase_messaging_installation_id_enabled" android:value="true" />` inside `<application>`. The address it delivers is the **Firebase installation ID**. In older code you will find `onNewToken` and a **registration token** instead. That way is deprecated but still works, and an installation uses one of the two. [Chapter 20](20-firebase-and-play-services.md#-beginner-mental-model--60-second-intuition) builds the whole path, from the first address to the first message.
+
 ### 4 · Why it was designed this way
-FCM distinguishes **notification messages** (the `notification` payload — Play services displays them itself when your app is backgrounded, and your code does not run at receipt time) from **data messages** (`data` only — delivered to `onMessageReceived` when delivery succeeds). This split exists so that the common case (show a message) costs zero app execution, while the case that needs logic (sync, decrypt, deduplicate) is explicit. Message **priority** is the second lever: `normal` messages are held during Doze; `high` priority can wake the device and is metered — if they often lead to no notification, FCM lowers their priority. (Google now recommends `AndroidConfigV2` on the server, where you pick the *kind* of message, `RemoteNotification` or `BackgroundSync`, and the urgency follows from it.)
+FCM distinguishes **notification messages** (the `notification` payload — Google's code displays them when your app is in the background, and your `onMessageReceived` is not called) from **data messages** (`data` only — delivered to `onMessageReceived` when delivery succeeds). This split exists so that the common case (show a message) needs no code of yours, while the case that needs logic (sync, decrypt, deduplicate) is explicit. Message **priority** is the second lever: `normal` messages are held during Doze; `high` priority can wake the device and is metered — if they often lead to no notification, FCM lowers their priority. (🧪 A new request format, `AndroidConfigV2`, was a preview in December 2026. There you name the *kind* of message, and the urgency follows from it. [Chapter 20](20-firebase-and-play-services.md#cloud-messaging-fcm) describes it; use the format above until it is stable.)
 
 ### 5 · 🏗️ How it works internally
-Play services holds a persistent connection, receives the message, and dispatches it to your app's `FirebaseMessagingService` via an intent, starting your process if necessary.
+Play services holds a persistent connection, receives the message, and passes it to your app via an intent, starting your process if necessary. There the FCM library, which is part of your app, either calls your `onMessageReceived` or shows the notification itself. (For some urgent notification messages Play services does the showing, without starting your app. FCM calls that *delegation*.)
 
 | Payload | App in foreground | App backgrounded / not running |
 |---|---|---|
-| `notification` only | `onMessageReceived` | **Play services posts the notification; your code does not run** |
+| `notification` only | `onMessageReceived` | **The FCM library or Play services posts the notification; your function is not called** |
 | `data` only | `onMessageReceived` | `onMessageReceived` (process started if needed) |
-| both | `onMessageReceived` (full message) | Notification is posted **and** `data` is available in the launch intent's extras |
+| both | `onMessageReceived` (full message) | Posted in the same way. `data` reaches you only if the user taps, in the launch intent's extras |
 
 `onMessageReceived` runs on a **background thread** (not the main thread) with only a short processing window. Firebase documents enough time for immediate handling, not a stable 10- or 20-second contract; the process may be stopped afterward. Enqueue durable work and return.
 
@@ -2791,7 +2798,7 @@ For genuinely urgent payloads, use **expedited work** (`setExpedited(OutOfQuotaP
 - **A `notification` payload does not run your code** when the app is backgrounded — so any "sync on push" logic attached to it never executes. Use `data`-only messages for logic.
 - **Delivery is best-effort.** FCM is not a transport with guarantees; design for missed and duplicated messages, and dedupe on `RemoteMessage.getMessageId()`.
 - **`normal` priority + Doze = arbitrary delay.** If the payload is user-visible and time-critical, it must be `high`.
-- **Token rotation is silent.** Handle `onNewToken` and re-upload; also re-upload on login and periodically, because a failed upload leaves you permanently unreachable.
+- **The address can change without anybody noticing.** Upload it whenever `onRegistered` reports it, even if it is the same as before, and again when a user signs in. If one upload failed and you never repeat it, that phone gets no messages any more.
 - **Devices without Play services** (some regions, some OEMs, AOSP builds) never receive FCM at all — a periodic WorkManager sync is the fallback, not an optimisation.
 - **Force-stopped apps receive nothing** until the user launches the app again.
 - On API 33+, posting the resulting notification still requires `POST_NOTIFICATIONS`.
@@ -2802,7 +2809,7 @@ For genuinely urgent payloads, use **expedited work** (`setExpedited(OutOfQuotaP
 | "FCM guarantees delivery." | It is best-effort, with TTL and collapse keys. Build for loss and duplication. |
 | "`onMessageReceived` runs on the main thread." | It runs on a background thread — but with a short window, so it still must not block on real work. |
 | "High priority means fast for everyone." | High priority is metered against user-visible outcomes; abuse degrades your app's delivery. |
-| "Notification messages are just data messages with a UI." | With a `notification` payload and the app backgrounded, **your code never runs**. |
+| "Notification messages are just data messages with a UI." | With a `notification` payload and the app in the background, **`onMessageReceived` is not called**. |
 | "One FCM message equals one unit of work." | A burst of messages should coalesce; `ExistingWorkPolicy.KEEP` on a unique name does that for free. |
 
 ### 8 · ✅❌ Pros & cons

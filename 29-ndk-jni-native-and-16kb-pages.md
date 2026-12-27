@@ -1748,6 +1748,8 @@ Run the native tests, and the suspicious feature by hand, in an HWASan build, wh
 
 </details>
 
+You can now call native code without leaking or crashing, decide whether it is worth the trouble, build it for phones with 16 KB pages, and read the report when it fails. [Chapter 30](30-graphics-shaders-camera-and-connectivity.md) meets the same buffers from the camera's side. If you do not need it, go back to the [README's route](README.md).
+
 ---
 
 ## Precise definitions

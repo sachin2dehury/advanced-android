@@ -2722,6 +2722,6 @@ You can start slow work without freezing the screen, run tasks side by side, sto
 
 Come back later for three things: the "Under the hood" boxes when a stack trace or a race makes you curious, [Channels and locks](#backpressure-channels-select-mutex-and-semaphore) when you first share state between coroutines, and the [senior questions](#-senior-level-questions) before an interview. [Chapter 13](13-concurrency-and-background-work.md) continues with threads, services and WorkManager.
 
-Next is chapter 04, where a `StateFlow` meets the screen. It answers the question this chapter left open: when the state changes, how does the right piece of the UI change with it?
+**Next on the [README's route](README.md): [chapter 06](06-app-components-manifest-resources.md)** and then [07](07-lifecycle-viewmodel-navigation.md), about the screen that your coroutines work for: what an Activity is, and how long it lives. After them, chapter 04 lets a `StateFlow` meet Compose and answers the question this chapter left open: when the state changes, how does the right piece of the UI change with it? The link below follows the file numbers.
 
 **Previous:** [02 · Kotlin Standard Library & Everyday APIs ←](02-kotlin-stdlib-and-apis.md) · **Index:** [README](README.md) · **Next:** [04 · Jetpack Compose Internals & State →](04-compose-internals-and-state.md)

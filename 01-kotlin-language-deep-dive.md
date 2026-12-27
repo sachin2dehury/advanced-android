@@ -1008,8 +1008,9 @@ still a warning, which says it will become an error in a future release.
 ### 10 · 🔍 How to observe it
 - *Show Kotlin Bytecode ▸ Decompile* lists every generated member with its exact signature —
   this is the fastest way to see what you just committed to your ABI.
-- `./gradlew apiDump` with the **binary-compatibility-validator** plugin turns the generated
-  surface into a checked-in `.api` file; a diff on that file is your ABI review.
+- `./gradlew updateKotlinAbi`, a check built into the Kotlin Gradle plugin, writes the generated
+  surface into an `.api` file that you commit; a diff on that file is your ABI review. The
+  section on [explicit API mode](#explicit-api-mode) shows how to turn it on.
 - APK Analyzer's *dex ▸ method count* by package shows the aggregate cost of many small data
   classes.
 - In Compose, Layout Inspector's recomposition counts plus "state changed but no recomposition"
@@ -4524,7 +4525,7 @@ not compose with generics or lambdas. But Java *requires* the `throws` clause to
   Kotlin as Java, which is exactly the Java-caller view.
 - `javap -p -s` on the compiled class lists generated overloads, statics, `DefaultImpls`, and
   `$default` shims with their descriptors.
-- Binary-compatibility-validator's `apiDump` output is the reviewable record of the surface you
+- The `.api` file written by `./gradlew updateKotlinAbi` is the reviewable record of the surface you
   have committed to.
 
 ### 11 · 📚 References
@@ -4820,7 +4821,8 @@ public class DiskCache : Cache {
 // Step 1: kotlin { explicitApiWarning() }   → see the size of the problem
 // Step 2: mark helpers `internal`, name the return types
 // Step 3: kotlin { explicitApi() }          → lock it in
-// Step 4: add binary-compatibility-validator; commit api/<module>.api
+// Step 4: kotlin { abiValidation() }        → ./gradlew updateKotlinAbi; commit the .api file
+//         (needs an @OptIn in the build file; chapter 24 shows it)
 ```
 
 ### 4 · Why it was designed this way
@@ -4852,11 +4854,13 @@ the type *is* the contract, so it must be written down where a reviewer can see 
 - **`internal` is not a bytecode guarantee** — it compiles to `public` with a mangled name, so
   Java can still reach it (see [Java interop](#java-interop)). Explicit API mode documents
   intent; module boundaries enforce it.
-- **Pair it with the binary-compatibility validator** (`apiDump` / `apiCheck`), which writes a
-  `.api` file into version control. Explicit API mode makes the *source* honest; the validator
-  makes *changes to the surface* visible in code review. The Kotlin Gradle plugin now has the
-  same check built in: an `abiValidation {}` block, with the tasks `updateKotlinAbi` and
-  `checkKotlinAbi`.
+- **Pair it with an ABI check**, which writes the public surface into an `.api` file under version
+  control. Explicit API mode makes the *source* honest; the check makes *changes to the surface*
+  visible in code review. It is built into the Kotlin Gradle plugin: `abiValidation()` inside the
+  `kotlin {}` block, still behind an opt-in, with the tasks `updateKotlinAbi` and `checkKotlinAbi`.
+  Older projects use the separate **binary-compatibility-validator** plugin with `apiDump` and
+  `apiCheck`. On AGP 9 that plugin creates no tasks for an Android library, so it checks nothing
+  there. [Chapter 24](24-library-design-and-publishing.md) sets up the built-in check step by step.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **It is verbose in app modules for no benefit.** Nothing compiles against your `:app` module,
@@ -4880,7 +4884,7 @@ the type *is* the contract, so it must be written down where a reviewer can see 
 - *"It has a runtime cost."* None whatsoever; it emits identical bytecode.
 - *"`internal` means Java can't touch it."* It becomes `public` with a mangled name.
 - *"It guarantees binary compatibility."* It makes the surface explicit. Preventing breaking
-  changes needs the binary-compatibility validator plus review.
+  changes needs an ABI check plus review.
 - *"Every module should enable it."* App modules gain nothing; the noise is a real cost.
 
 ### 8 · ✅❌ Pros & cons
@@ -4890,7 +4894,7 @@ the type *is* the contract, so it must be written down where a reviewer can see 
 | Return types are written down, so ABI changes appear in the diff | Retrofitting to an existing module is a large mechanical change |
 | Forces the "is this really API?" conversation at authoring time | Often surfaces real design problems that need more than annotations |
 | Zero runtime cost; pure compile-time discipline | `internal` is still not a bytecode-level guarantee |
-| Composes perfectly with binary-compatibility-validator | Doesn't cover generated members (`copy()`, `componentN`) or `const val` inlining |
+| Works well together with an ABI check | Doesn't cover generated members (`copy()`, `componentN`) or `const val` inlining |
 
 ### 9 · 🎯 When to use / avoid
 | Use | Avoid / use instead |
@@ -4898,15 +4902,15 @@ the type *is* the contract, so it must be written down where a reviewer can see 
 | Published libraries and SDKs | `:app` and feature modules nothing compiles against |
 | Shared `:core`/`:data`/`:domain` modules in a large multi-module app | Prototypes and spike branches |
 | Any module whose consumers you cannot atomically recompile | Sample/demo modules |
-| Alongside `apiDump`/`apiCheck` in CI | As a *replacement* for a binary-compatibility check |
+| Alongside `checkKotlinAbi` in CI | As a *replacement* for a binary-compatibility check |
 | `explicitApiWarning()` as the first migration step | Jumping straight to strict mode on a large legacy module |
 
 ### 10 · 🔍 How to observe it
 - Turn on `explicitApiWarning()` and count the warnings — that number *is* your accidental API
   surface.
-- `./gradlew :core:apiDump` then read `api/core.api`: every entry is a promise. Diffing this file
+- `./gradlew :core:updateKotlinAbi` then read `api/core.api`: every entry is a promise. Diffing this file
   in review is the highest-signal API check available.
-- `./gradlew :core:apiCheck` in CI fails the build on an unreviewed surface change.
+- `./gradlew :core:checkKotlinAbi` in CI fails the build on an unreviewed surface change.
 - `javap -p` on a release class shows which `internal` members survived and under what mangled
   names.
 
@@ -5409,7 +5413,7 @@ flowchart TD
 - [ ] 🟠 Model expected domain failures (404, offline, invalid input) as a sealed outcome, not as exceptions and not as an untyped `Result<T>` the caller must re-inspect.
 - [ ] 🟠 Choose between `lateinit`, `by lazy`, and a nullable `var` deliberately: `lateinit` for framework-injected non-null state, `lazy` for expensive derived values, nullable when absence is genuinely part of the model.
 - [ ] 🟠 Add `@JvmOverloads`, `@JvmStatic`, `@JvmField`, and `@Throws` only where a real Java caller needs that shape — each one is extra dex and a permanent ABI commitment. (A `View` used from XML needs a `(Context, AttributeSet)` constructor, which `@JvmOverloads` can generate.)
-- [ ] 🟠 Enable `explicitApi()` on library and shared `:core`/`:data` modules — and pair it with `apiDump`/`apiCheck` in CI, since explicit API mode shows what is public but not when it changed.
+- [ ] 🟠 Enable `explicitApi()` on library and shared `:core`/`:data` modules — and pair it with `checkKotlinAbi` in CI, since explicit API mode shows what is public but not when it changed.
 - [ ] 🟠 Prefer compile-time code generation (kotlinx.serialization, Moshi codegen, Room, Hilt) over anything reflective, on every Android surface.
 - [ ] 🟠 Keep contexts and receivers scarce: one or two context parameters is a design, six is global state with extra steps.
 - [ ] 🟠 Create listeners once per ViewHolder, not on every `onBindViewHolder` — a capturing lambda allocates each time its line runs, and a captured `position` goes stale.

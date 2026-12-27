@@ -2695,10 +2695,10 @@ EOF
 
 gpg --list-secret-keys --keyid-format=long        # note the long KEY_ID
 gpg --keyserver keyserver.ubuntu.com --send-keys <KEY_ID>   # Central must be able to fetch it
-gpg --armor --export-secret-keys <KEY_ID> | gh secret set SIGNING_KEY   # straight into the repository's secrets
+gpg --armor --export-secret-keys <KEY_ID> | gh secret set SIGNING_KEY --env maven-central   # never into a file
 ```
 
-Store the complete ASCII-armored output as `SIGNING_KEY`, plus `SIGNING_PASSWORD`, in repository secrets. The vanniktech plugin expects the armored key, not an undecoded base64 string. Never commit it.
+Create the **environment** `maven-central` in the repository settings first, and allow only tags that begin with `v` to use it. Add a tag rule that says who may create such tags, and, where your plan offers it, a person who must approve. A secret stored for the whole repository can be read by anybody who may push a branch, because they can change a workflow; one in an environment follows its rules ([chapter 27](27-cicd-github-actions-jenkins-release.md) explains this). Put `SIGNING_KEY`, the complete ASCII-armored output, `SIGNING_PASSWORD` and the two values of the Portal token there. The vanniktech plugin expects the armored key, not an undecoded base64 string. Never commit it.
 
 **Step 3 — `library/build.gradle.kts`.** Apply vanniktech **0.37.0** alongside `com.android.library`. Its main plugin detects the Android publication, adds sources and javadoc artifacts (using Dokka when applied), configures signing, and owns the Portal tasks:
 
@@ -2822,6 +2822,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    environment: maven-central   # holds the secrets; only v* tags may use it
     steps:
       # In a real workflow, write the full commit hash instead of @v7, with the version in a comment.
       - uses: actions/checkout@v7
@@ -3647,6 +3648,7 @@ mavenPublishing {
 jobs:
   publish:
     runs-on: macos-latest          # must be an Apple-chip runner
+    environment: maven-central     # holds the secrets; only v* tags may use it
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6

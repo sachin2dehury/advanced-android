@@ -1878,6 +1878,8 @@ Only 480p: *which security level does the phone report?* Read `securityLevel` fr
 
 </details>
 
+You can now play a video, follow it from its address to the pixels, tell a slow network from a slow phone, keep sound playing when the screen is off, and say what protected films need. That covers most apps with sound or pictures. The other chapters of stage 6 stand on their own: [30](30-graphics-shaders-camera-and-connectivity.md) if you *record* pictures, [29](29-ndk-jni-native-and-16kb-pages.md) if a codec of your own is written in C++. If you need neither, go back to the [README's route](README.md).
+
 ---
 
 ## Precise definitions

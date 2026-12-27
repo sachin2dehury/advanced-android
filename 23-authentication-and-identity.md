@@ -255,8 +255,11 @@ sealed interface AuthState {
     /** Cold start: durable store not yet read. UI shows a splash/skeleton, not a login screen. */
     data object Unknown : AuthState
 
-    /** We hold credentials we believe are usable. Not a claim that the server agrees. */
-    data class Authenticated(val accountId: String, val accessToken: String?) : AuthState
+    /**
+     * We hold credentials we believe are usable. Not a claim that the server agrees.
+     * The token itself is not in here: a data class prints all its fields, and states get logged.
+     */
+    data class Authenticated(val accountId: String) : AuthState
 
     /** Server explicitly rejected our refresh token (invalid_grant / revoked). Terminal. */
     data class SignedOut(val reason: SignOutReason) : AuthState
@@ -532,7 +535,7 @@ flowchart LR
 
 The key itself never enters your process. On most phones it stays in a separate secure area of the processor, called the **TEE** (trusted execution environment), or in a separate chip (**StrongBox**). A small session file can be encrypted by the Keystore directly, as here. For large files or many values, use envelope encryption, because each Keystore operation has to travel to that secure area and back and is slow; Tink does this for you.
 
-Add `setUserAuthenticationRequired(true)` to the key and you have combined this with [BiometricPrompt](#biometricprompt): the refresh token cannot be decrypted without a fresh fingerprint. Do not do that if background jobs need the token.
+A key can also demand a fingerprint before each use. Do not simply add `setUserAuthenticationRequired(true)` to the key above: the serializer shows no prompt, so every read would fail, and this code would take that for a lost session. The token then has to be decrypted *after* a prompt, with the `Cipher` that the prompt unlocked, as [BiometricPrompt](#biometricprompt) shows, and "locked" needs an answer of its own beside "no session". It is also the wrong choice if background jobs need the token.
 
 **Backup exclusion** is not optional and has two eras. API 31+ uses `data_extraction_rules.xml`, split into `cloud-backup` and `device-transfer` because they are genuinely different decisions — you may want a token to survive a same-device restore but never a transfer to new hardware. Pre-31 uses `fullBackupContent`. Ship both; the manifest names them independently.
 
@@ -544,7 +547,7 @@ An alternative that sidesteps the question entirely: write the file under `Conte
 - The DataStore file path in `data_extraction_rules.xml` is relative to the app's files dir and includes the `datastore/` segment. A wrong path fails silently — the file is backed up and nothing warns you.
 - `allowBackup="false"` is a blunt instrument: it disables backup for the whole app, degrading the restore experience for everything else. Exclude the file instead.
 - Multi-process access to a single DataStore is not supported by the default implementation. If a second process of your app needs the session, ask the main process for it, or use `MultiProcessDataStoreFactory`.
-- Do not log the store's contents in debug builds "just while developing". Debug logging of tokens is how tokens end up in bug-report attachments.
+- Do not log the store's contents in debug builds "just while developing". Debug logging of tokens is how tokens end up in bug-report attachments. The usual accident is `Log.d(TAG, "result=$result")`: a `data class` prints every field, so `SavedSession`, `RefreshResult.Success` or `OAuthOutcome.Code` would put a secret into the log. Log only the kind of result, or override `toString()` in classes that carry one.
 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
@@ -578,7 +581,7 @@ An alternative that sidesteps the question entirely: write the file under `Conte
 ### 10 · 🔍 How to observe it
 - `adb shell run-as <package> xxd files/datastore/session.bin` on a debuggable build prints the file's bytes. If you can read your token on the right-hand side, encryption is not wired up.
 - Test the exclusion by doing a real restore: `adb shell bmgr backupnow <package>`, uninstall, install again, and look. The session file must not be there while an ordinary preference file is. A wrong path in the XML gives no warning.
-- To test the "key is gone" branch, delete the key's alias (`KeyStore.deleteEntry`) in a debug build and read the store again. It should report "no session" and not crash. Removing the screen lock is not a test for this key: it does not require user authentication, so it normally survives.
+- To test the "key is gone" branch, delete the key's alias (`KeyStore.deleteEntry`) in a debug build, stop the app and start it again. (Without the restart `DataStore` answers from memory and decrypts nothing.) It should report "no session" and not crash. Removing the screen lock is not a test for this key: it does not require user authentication, so it normally survives.
 - Assert in an instrumentation test that `sessionStore.data.first()` is empty after `clearAccount()` **and** that the file's ciphertext changed on disk.
 
 ### 11 · 📚 References
@@ -820,6 +823,7 @@ This arrangement, where many callers share one piece of work, is called **single
 - Save the access/refresh pair atomically. A crash between the two writes leaves a store that can never refresh again — which looks exactly like a server bug.
 - Everything that refreshes, including the code that restores the session at start-up, must go through the same `TokenRefresher`.
 - `runBlocking` here is acceptable only because the call already runs on a background thread. All the waiting requests hold a thread each, so give the refresh a short timeout.
+- Only a *successful* refresh is shared. If the network is down, the stored token does not change, and each waiting request makes its own attempt, one after another. That signs nobody out, but five requests can wait for five timeouts. If this matters to you, let the waiting requests share the failure too, for example by remembering the last failed attempt for a few seconds.
 - The server may rotate the token and the answer may then be lost on the way. The app still holds `R1`, which is now spent, and the next refresh looks like theft. Some authorization servers accept a spent token for a few seconds for this reason. Ask yours what it does; you cannot repair it from the app.
 - `MAX_ATTEMPTS` counts the whole chain including the original response, so `>= 2` means "we already retried once".
 - WorkManager parallelism multiplies the concurrency. Workers must use the login's one client, so that they share its `TokenRefresher` and its `Mutex`; a client per worker defeats single-flight entirely.
@@ -908,7 +912,7 @@ class SessionViewModel @Inject constructor(
         }
         _state.value = try {
             val token = refresher.freshToken(staleToken = null)
-            if (token != null) AuthState.Authenticated(account, token)
+            if (token != null) AuthState.Authenticated(account)
             else AuthState.SignedOut(SignOutReason.RefreshRejected)
         } catch (e: IOException) {
             // No answer is NOT signed out. Show cached content and try again later.
@@ -1270,7 +1274,7 @@ class OAuthRedirectActivity : AppCompatActivity() {
     private fun handleCallback(intent: Intent) {
         // Other apps can start this activity too, with any link they like.
         val data = intent.data
-        if (data == null || data.scheme != "https" || data.host != "app.shelf.example" ||
+        if (data == null || data.scheme != "https" || data.authority != "app.shelf.example" ||
             data.path != "/oauth/callback"
         ) {
             finish()
@@ -1313,7 +1317,24 @@ sealed interface OAuthOutcome {
 
 Here the app exchanges the code itself, as a public client. So it keeps the `nonce` and checks, after the exchange, that the ID token contains it. If your backend does the exchange, let the backend make and check the nonce, as in the diagram in [Auth concepts](#auth-concepts).
 
-`PendingAuthStore` is a small file like the session store above, holding the three values until the answer comes. `AuthResultBus` stands for however your app hands a result to its repository.
+The manifest entry that sends the link to this activity:
+
+```xml
+<activity
+    android:name=".OAuthRedirectActivity"
+    android:exported="true"
+    android:launchMode="singleTask">
+    <!-- autoVerify: Android checks assetlinks.json on the website before it trusts the claim -->
+    <intent-filter android:autoVerify="true">
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="https" android:host="app.shelf.example" android:path="/oauth/callback" />
+    </intent-filter>
+</activity>
+```
+
+`PendingAuthStore` is a small file like the session store above, holding the three values until the answer comes. Here its `save` and `load` are plain blocking calls on a few bytes: `save` must be finished before the browser opens, because the process may be stopped right after. (StrictMode will point them out in a debug build. If you would rather not see that, make both `suspend` functions that do their work in `withContext(Dispatchers.IO)`, and open the browser only after `save` has returned.) `AuthResultBus` stands for however your app hands a result to its repository.
 
 Starting the sign-in. The order matters: save, then leave.
 
@@ -1325,11 +1346,11 @@ fun startAuthorization(activity: Activity, pending: PendingAuthStore) {
 
     pending.save(verifier = verifier, state = state, nonce = nonce)  // BEFORE launching
 
-    val authUri = Uri.parse("https://idp.example.com/oauth2/authorize").buildUpon()
+    val authUri = Uri.parse("https://login.library.example/authorize").buildUpon()
         .appendQueryParameter("response_type", "code")
         .appendQueryParameter("client_id", BuildConfig.OAUTH_CLIENT_ID)
         // A verified App Link, not a custom scheme: another app cannot claim it.
-        .appendQueryParameter("redirect_uri", "https://app.example.com/oauth/callback")
+        .appendQueryParameter("redirect_uri", "https://app.shelf.example/oauth/callback")
         .appendQueryParameter("scope", "openid profile email offline_access")
         .appendQueryParameter("state", state)
         .appendQueryParameter("nonce", nonce)
@@ -1358,7 +1379,7 @@ class SignInActivity : ComponentActivity() {
 
     fun open(authorizeUrl: Uri) {
         AuthTabIntent.Builder().build()
-            .launch(authTab, authorizeUrl, "app.example.com", "/oauth/callback")
+            .launch(authTab, authorizeUrl, "app.shelf.example", "/oauth/callback")
     }
 }
 ```
@@ -1387,7 +1408,7 @@ The redirect is the interesting part. There are two ways the authorization respo
 
 | Redirect scheme | How it's claimed | Interception risk |
 |---|---|---|
-| Verified App Link (`https://app.example.com/callback`) | 🟢 Platform verifies your `assetlinks.json` before routing | Another app cannot claim it |
+| Verified App Link (`https://app.shelf.example/oauth/callback`) | 🟢 Platform verifies your `assetlinks.json` before routing | Another app cannot claim it |
 | Custom scheme (`com.example.app:/oauth2redirect`) | Any app declaring the same scheme is a candidate | 🟠 A malicious app can register the same scheme and receive the code |
 | Loopback (`http://127.0.0.1:<port>`) | Local listener | Desktop pattern; not idiomatic on Android |
 
@@ -1424,7 +1445,7 @@ AppAuth's `AuthState` is the serialisable aggregate of "the last authorization r
 | "WebView gives more control, so it's the better engineering choice." | It removes every browser security property and is blocked by major IdPs. It is the one place where less control is the feature. |
 | "Custom Tabs are just a WebView with a URL bar." | They are a system-browser instance with the browser's cookie jar, Safe Browsing and certificate handling. Your process cannot read their DOM. |
 | "PKCE makes custom schemes safe." | It makes the intercepted *code* useless. The attacker still learns that a login happened and can mount UX attacks. Verified App Links avoid the interception entirely. |
-| "`state` is optional now." | `state` is CSRF protection for the response; PKCE is proof-of-possession for the code. Neither substitutes for the other. |
+| "`state` is optional now." | Only if you are certain that the server enforces PKCE ([Auth concepts](#auth-concepts)). The app cannot see that, and checking `state` costs one comparison. Send it. |
 | "AppAuth is only for OIDC." | It implements plain OAuth 2.0 too; OIDC discovery and `id_token` handling are additions on top. |
 | "I can do the token exchange on the UI thread since it's just one call." | It is network I/O in an Activity that may be finishing. Hand the code to a scoped background component. |
 
@@ -1448,7 +1469,7 @@ AppAuth's `AuthState` is the serialisable aggregate of "the last authorization r
 | The provider's own library, or AppAuth | Writing the protocol again without a reason | Your own code only if you test every failure in this section |
 
 ### 10 · 🔍 How to observe it
-- `adb shell am start -W -a android.intent.action.VIEW -d "https://app.example.com/oauth/callback?code=x&state=y"` — proves the redirect routes to your Activity without running the whole flow.
+- `adb shell am start -W -a android.intent.action.VIEW -d "https://app.shelf.example/oauth/callback?code=x&state=y"` — proves the redirect routes to your Activity without running the whole flow.
 - `adb shell pm get-app-links <package>` reports the verification state for each declared host. `verified` is the only acceptable value.
 - Enable "Don't keep activities" in developer options and run the full flow. If it breaks, your verifier/state persistence is in memory.
 - `chrome://inspect` attaches devtools to the Custom Tab, which is how you diagnose IdP-side errors you otherwise only see as a generic redirect failure.
@@ -1592,7 +1613,7 @@ sequenceDiagram
 | Myth | Reality |
 |---|---|
 | "PKCE replaces the client secret." | It replaces the *purpose* the secret served for public clients. Confidential clients should use both — RFC 9700 recommends PKCE for all clients. |
-| "PKCE and `state` are redundant." | PKCE binds the code to the requesting instance. `state` binds the response to the request. Different attacks; both required. |
+| "PKCE and `state` are redundant." | PKCE binds the code to the requesting instance. `state` binds the response to the request. An enforced PKCE happens to stop both attacks, but the app cannot tell whether it is enforced. Use both. |
 | "PKCE encrypts the authorization code." | Nothing is encrypted. The code is still a bearer value in the redirect; PKCE makes it non-redeemable without the verifier. |
 | "The verifier can be derived from the challenge." | Only by inverting SHA-256. That is the security argument. |
 | "A 43-character verifier is fine because the spec allows it." | The spec's minimum is a length, not an entropy floor. 43 characters of low entropy is guessable; use 32+ random bytes. |
@@ -1618,7 +1639,7 @@ sequenceDiagram
 
 ### 10 · 🔍 How to observe it
 - Unit-test against the RFC 7636 Appendix B vector, as above. It catches every encoding mistake in one assertion.
-- `adb shell setprop log.tag.OkHttp VERBOSE` with a debug-only logging interceptor shows the outbound `/token` body — verify `code_verifier` and `code_challenge_method` are present, then delete the interceptor from release builds.
+- Check the messages in a test, not in the log. Let MockWebServer play the token endpoint, and assert that the recorded `/token` body contains `code_verifier`. Assert separately that the `/authorize` address contains `code_challenge` and `code_challenge_method=S256`. A logging interceptor that prints bodies would write the code, the verifier and then the new tokens to the log.
 - Deliberately corrupt one character of the verifier in a staging test; the server must return `invalid_grant`. If it returns tokens, PKCE is not enforced server-side and you have a much bigger finding.
 - Enable "Don't keep activities" and complete the flow — the only reliable way to catch in-memory verifier storage.
 
@@ -2196,8 +2217,8 @@ The idiomatic sequence: on cold start try filtered + auto-select for a silent re
 
 ### 10 · 🔍 How to observe it
 - Backend logs must name the failing claim (`aud`, `iss`, `exp`, `nonce`, `sig`). One field, most of your triage.
-- Compare the SHA-256 in the Play Console's App Signing page against every fingerprint registered in the Google Cloud/Firebase console. Automate the comparison.
-- Install the exact production artifact via internal app sharing (which is signed with the app-signing key) rather than a locally built APK — a locally built release APK does not reproduce the production signing identity.
+- Compare the SHA-1 of the app signing key in the Play Console with every fingerprint registered in the Google Cloud or Firebase console. Automate the comparison.
+- Install the build from the **internal test track**, which Google signs with the app signing key. A release APK from your own computer has another signature. So has a build from *internal app sharing*: Google re-signs those with [a separate key made for that purpose](https://support.google.com/googleplay/android-developer/answer/9844679), so sign-in can fail there although production is fine.
 - Log the credential type string returned for the federated option so a provider-side rename shows up as a metric, not a crash.
 
 ### 11 · 📚 References
@@ -2252,8 +2273,12 @@ fun createBiometricKey() {
                 setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
             }
         }
-        // The default, written out because the recovery path depends on it.
-        .setInvalidatedByBiometricEnrollment(true)
+        .apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                // The default, written out because the recovery path depends on it.
+                setInvalidatedByBiometricEnrollment(true)
+            }
+        }
         .build()
 
     KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
@@ -2492,7 +2517,15 @@ class LogoutUseCase @Inject constructor(
 
         // 3. Cancel account-scoped background work. By tag, not unique name: unique-name
         //    cancellation misses duplicates enqueued by earlier app versions.
-        workManager.cancelAllWorkByTag("account:$accountId")
+        //    await() waits until the cancelling is recorded. A job that is already running may go on
+        //    for a while, so jobs must also check the login before they write anything.
+        try {
+            workManager.cancelAllWorkByTag("account:$accountId").await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "background work not cancelled; continuing with local logout", e)
+        }
 
         // 4. Remove notifications that could reveal the previous account's data.
         accountNotificationIds(accountId).forEach(notificationManager::cancel)
@@ -2632,9 +2665,9 @@ Note that revocation is not required to be synchronous with local logout. RFC 70
 | Forced logout on `invalid_grant` | Forced logout on any network failure | The `Offline` state |
 
 ### 10 · 🔍 How to observe it
-- An instrumentation test that signs in, signs out, then asserts: session file empty, `WorkManager.getWorkInfosByTag` returns only cancelled work, no notifications posted, and a subsequent API call gets 401 with no refresh attempt.
+- An instrumentation test that signs in, signs out, then asserts: the session store reads back as empty, `WorkManager.getWorkInfosByTag` returns only finished work (`state.isFinished`), no notifications posted, and a subsequent API call gets 401 with no refresh attempt.
 - `adb shell dumpsys jobscheduler | Select-String <package>` after logout — surviving jobs are visible there.
-- `adb shell run-as <package> ls files/datastore` and confirm the session file is gone or empty.
+- Do not judge by the size of the session file. An empty session is encrypted too, so the file still has some bytes.
 - Server-side: assert the revocation endpoint saw the request and that the token family is marked revoked. Client-side success is not evidence.
 - Add a debug-only "assert signed out" action that walks every `AccountScopedCache` and fails loudly if any still holds data.
 
@@ -2703,6 +2736,9 @@ Each detail on the server is there for a reason. This part is ordinary Kotlin:
 ```kotlin
 class PasswordResets(private val db: ResetTable, private val mail: Mail, private val clock: Clock) {
 
+    // Run this from a queue. The web request only puts the address into the queue and answers 202,
+    // for known and unknown addresses alike. Done directly, the extra work for a known address
+    // would make the answer slower and give it away. Limit how often one address or network may ask.
     fun request(email: String) {
         val user = db.findUser(email)
         if (user != null) {
@@ -2712,7 +2748,7 @@ class PasswordResets(private val db: ResetTable, private val mail: Mail, private
             db.replaceToken(user.id, sha256(token), expiresAt = clock.instant().plusSeconds(15 * 60))
             mail.sendResetLink(email, token)
         }
-        // The caller always gets the same answer, so nobody can test which addresses exist.
+        // No "unknown address" error: nobody may test which addresses exist.
     }
 
     fun confirm(token: String, newPassword: String): Boolean {
@@ -3031,25 +3067,31 @@ class ManagedConfig(private val context: Context) {
         context.getSystemService(Context.RESTRICTIONS_SERVICE) as RestrictionsManager
 
     fun read(): EnterpriseSettings {
-        val b: Bundle = restrictions.applicationRestrictions
+        val b: Bundle = restrictions.applicationRestrictions ?: Bundle.EMPTY   // null: not managed
         return EnterpriseSettings(
             authServerUrl = b.getString(KEY_AUTH_URL),
             tenantId = b.getString(KEY_TENANT),
-            // Defaults matter: an unmanaged install gets no bundle at all.
+            // Defaults matter: an unmanaged install has none of these keys.
             requireBiometric = b.getBoolean(KEY_REQUIRE_BIOMETRIC, false)
         )
     }
 
-    /** IT can change policy at any time; re-read rather than caching at startup. */
-    fun observe(scope: CoroutineScope, onChange: (EnterpriseSettings) -> Unit) {
+    /** IT can change policy at any time. Emits the current settings, then every change. */
+    fun changes(): Flow<EnterpriseSettings> = callbackFlow {
         val receiver = object : BroadcastReceiver() {
-            override fun onReceive(c: Context, i: Intent) = onChange(read())
+            override fun onReceive(c: Context, i: Intent) { trySend(read()) }
         }
         ContextCompat.registerReceiver(
             context, receiver,
             IntentFilter(Intent.ACTION_APPLICATION_RESTRICTIONS_CHANGED),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
+        try {
+            trySend(read())      // after registering, so that no change is missed
+            awaitClose()         // waits here until the collector stops
+        } finally {
+            context.unregisterReceiver(receiver)
+        }
     }
 
     private companion object {
@@ -3145,7 +3187,7 @@ flowchart TD
   D -- failed/cancelled --> G["Abort — no partial state"]
 ```
 
-Signing a **server-issued challenge** rather than a local nonce is what turns a UI gate into evidence: the server chose the bytes, so a replayed signature is detectable.
+Signing a **server-issued challenge** rather than a local nonce is what turns a UI gate into evidence: the server chose the bytes, so a replayed signature is detectable. The server must also store *what* the challenge was for, here the amount and the account that receives it, accept it once, and carry out exactly that. Otherwise a signature given for £5 could approve £5,000.
 
 ### 6 · ⚠️ Caveats & gotchas
 - Managed configuration can arrive **after** first launch and can change mid-session. Code that reads it once in `Application.onCreate` will serve a stale tenant ID for the life of the process.
@@ -3482,7 +3524,7 @@ Each answer rules out most of the table, which is why they come before reading a
 | Token survives logout | One storage layer was missed — DataStore, in-memory cache, cookies, a widget, a cached OkHttp client | One `LogoutUseCase` that wipes every layer, with DI-collected caches — see [Logout and revocation](#logout-and-revocation) |
 | `NoCredentialException` on first launch | No saved credential matched the request; the user has nothing yet | Normal control flow, not an error. Show sign-up / explicit sign-in |
 | Key invalidated after enrolling a new fingerprint | `setInvalidatedByBiometricEnrollment(true)` did its job | Catch `KeyPermanentlyInvalidatedException` at `Cipher.init()`, delete the alias, regenerate, re-enrol the secret |
-| Session lost after device restore | Keystore-wrapped data is device-bound; backup exclusion is working as designed | Decide the policy explicitly: Block Store for an opaque, server-revalidated handle, or a clean re-auth path |
+| Session lost after device restore | Keystore-wrapped data is device-bound; backup exclusion is working as designed | Decide the policy explicitly: a restore key ([Account recovery](#account-recovery)) that signs the user in on the new phone, or a clean sign-in |
 | Login screen flashes on every cold start | Two-state auth model; `Unknown` collapsed into `SignedOut` | Add the `Unknown` state — see [Session restoration](#session-restoration-across-process-death) |
 | OTP never arrives in production only | The SMS Retriever app hash is derived from the signing certificate and differs per build variant | Compute the hash per variant; have the backend select it by build |
 | Autofill never offers to fill | No content-type semantics / `autofillHints` on the fields | Add `ContentType.Username` / `NewPassword` or `android:autofillHints` |
@@ -3739,6 +3781,8 @@ Use this before a release. 🔴 marks what must not be missing, 🟠 what usuall
 - 🟠 Test 401 → refresh → retry with MockWebServer, including a genuinely **concurrent** test asserting exactly one refresh.
 - 🟠 Redact `Authorization`, `Cookie` and token bodies from logs, analytics and crash reports; keep test accounts out of production analytics.
 
-You can now follow a sign-in from the first tap to the last sign-out, say what each message protects, and find the fault when one is missing. The next chapter turns to code that other people will build on.
+You can now follow a sign-in from the first tap to the last sign-out, say what each message protects, and find the fault when one is missing.
+
+**Next on the [README's route](README.md): [chapter 27](27-cicd-github-actions-jenkins-release.md)**, where a server builds, signs and publishes the app without anybody carrying the keys around. The link below follows the file numbers.
 
 **Previous:** [← 22 · KMP, Form Factors & On-Device AI](22-kmp-and-beyond.md) · **Index:** [README](README.md) · **Next:** [24 · Library & API Design, AAR & Maven Publishing →](24-library-design-and-publishing.md)

@@ -269,7 +269,7 @@ There are **two separate locks** here, and it helps to keep them apart.
 
 *The first is the signature on the file.* The secret becomes a file again in `$RUNNER_TEMP`, a folder outside your project, so that no later step can pack it into an artifact by accident. `umask 077` makes it readable for this user only. The passwords reach Gradle as **environment variables**, named values that a process receives from its parent. Notice that the secrets are listed under `env` and not written into the command. GitHub would paste them into the script text, where a special character could break it, or do worse. The last step has `if: always()`, so the key is removed after a failure too. `test -s` ends the job if a file is missing or empty. The files are kept *before* the upload, so there can be no version in the Play Store whose `mapping.txt` you do not have. GitHub deletes artifacts after the 90 days, so copy both files to a permanent place as well, for as long as anybody uses that version. `--artifact-dir` tells the plugin to upload the finished file and not to build another.
 
-*The second is permission to use your Play account.* The old way is a file with a password for a Google robot account (a **service account**), which works until somebody remembers to change it. The new way needs no password. GitHub gives the job a signed statement, "this is a job of repository X, for tag Y, in environment Z". That is what `id-token: write` allows. Google checks the signature and compares the statement with conditions that you wrote down once. If they are met, it gives out an access key that expires within the hour. This is called **OIDC**, or Workload Identity Federation at Google. In Google Cloud you set up the conditions, and in Play Console you invite the service account with only the rights it needs. Write the condition for this repository *and* for the environments you use here. A condition that accepts only tags would refuse the workflow of step 9, which is started by hand on `main`. The two names are not secret, so they are stored as variables (`vars`).
+*The second is permission to use your Play account.* The old way is a file with a password for a Google robot account (a **service account**), which works until somebody remembers to change it. The new way needs no password. GitHub gives the job a signed statement, "this is a job of repository X, for tag Y, in environment Z". That is what `id-token: write` allows. Google checks the signature and compares the statement with conditions that you wrote down once. If they are met, it gives out an access key that expires within the hour. This is called **OIDC**, or Workload Identity Federation at Google. In Google Cloud you set up the conditions, and in Play Console you invite the service account with only the rights it needs. Write the condition for this repository *and* for the environments you use here. A condition that accepts only tags would refuse the workflow of step 9, which is started by hand on `main`. The two names are not secret, so they are stored as variables (`vars`). The sign-in step leaves a file named `gha-creds-….json` in the project folder until the job ends. It holds no lasting password, but it does hold a token that works during the job. So add `gha-creds-*.json` to `.gitignore`, and name the files you keep as an artifact one by one, as above, never the whole folder.
 
 Both workflows that talk to Google Play use the same `concurrency` group, because Google accepts one set of changes to an app at a time. GitHub keeps one run waiting in a group; a third would replace the second. So push one release tag at a time.
 
@@ -363,6 +363,8 @@ jobs:
 Nothing is compiled here. The bundle that the testers used is **promoted**, so users get exactly the file that was tested. For *start*, the number says which one: a newer bundle may have arrived on the internal track since then, and without the number the plugin would choose for you. *Increase* and *finish* change the newest release that is already in production. So look in Play Console first, and check that this is the one you mean and that nobody has halted it. No signing key is needed either, which is why this job uses another environment.
 
 Wait a day, and look at the crash rate for the new version in Play Console under *Android vitals*. If it is good, choose *increase* with 0.05, then 0.2 and 0.5, and at last *finish*. This is a **staged rollout**. If it is bad, press **Halt rollout** in Play Console. Nobody else receives the version.
+
+The same button works later, when the version is already at 100 %: Play then offers the previous one again to people who have not updated.
 
 Halting does not repair the phones that have it. Android refuses to replace an app by an older version, because the older code might not understand data the newer one has written. The only way is forward: repair the mistake, raise `versionCode`, and release again.
 
@@ -721,9 +723,6 @@ jobs:
       name: play-production-signing # Protected GitHub Environment (restricts secrets to v* tags + optional reviewer gate)
     env:
       CI: "true"
-      UPLOAD_STORE_PASSWORD: ${{ secrets.UPLOAD_STORE_PASSWORD }}
-      UPLOAD_KEY_ALIAS: ${{ secrets.UPLOAD_KEY_ALIAS }}
-      UPLOAD_KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v7
 
@@ -756,6 +755,11 @@ jobs:
 
       - name: Assemble Signed AAB, R8 Mapping & Native Debug Symbols
         # android.buildTypes.release.ndk.debugSymbolLevel = "FULL" bundles native-debug-symbols.zip automatically
+        # The passwords belong to this step only. In the env of the job, every action could read them.
+        env:
+          UPLOAD_STORE_PASSWORD: ${{ secrets.UPLOAD_STORE_PASSWORD }}
+          UPLOAD_KEY_ALIAS: ${{ secrets.UPLOAD_KEY_ALIAS }}
+          UPLOAD_KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
         run: |
           ./gradlew :app:bundleRelease --console=plain --stacktrace
           test -s app/build/outputs/bundle/release/app-release.aab
@@ -839,7 +843,7 @@ A separate action, `gradle/actions/dependency-submission@v6`, sends GitHub the l
 **3. Keyless OIDC + `$RUNNER_TEMP` Ephemeral Secret Hygiene.**
 Instead of pasting a permanent Google Cloud Service Account `.json` into GitHub Secrets:
 1. In Google Cloud, create a **Workload Identity Pool and Provider** that trusts `https://token.actions.githubusercontent.com`, and give each job only what it needs. For signing and uploading, require the repository and the environment, for example `assertion.repository == 'acme/shop-android' && assertion.environment == 'play-production-signing'`. The rollout job and a scheduled watchdog run on `main` and not on a tag, so they need conditions of their own, best with separate service accounts: one that may promote, and one that may read the figures and halt. (Do not compare the text of the `sub` claim with an old guide: for repositories created after 15 July 2026 it also contains numeric ids.)
-2. In the `release` job, ask for `permissions: { id-token: write, contents: read }` and run `google-github-actions/auth@v3`. It writes a small credentials file that contains no password and sets `GOOGLE_APPLICATION_CREDENTIALS` to its path. Gradle Play Publisher reads it with `useApplicationDefaultCredentials.set(true)`. A script that calls Google directly, such as the watchdog below, needs a token with named rights instead: set `token_format: access_token` and `access_token_scopes` (`https://www.googleapis.com/auth/androidpublisher`, and `https://www.googleapis.com/auth/playdeveloperreporting` for the crash figures).
+2. In the `release` job, ask for `permissions: { id-token: write, contents: read }` and run `google-github-actions/auth@v3`. It writes a small credentials file, which contains no lasting password but a token that is valid during the job, and sets `GOOGLE_APPLICATION_CREDENTIALS` to its path. Gradle Play Publisher reads it with `useApplicationDefaultCredentials.set(true)`. A script that calls Google directly, such as the watchdog below, needs a token with named rights instead: set `token_format: access_token` and `access_token_scopes` (`https://www.googleapis.com/auth/androidpublisher`, and `https://www.googleapis.com/auth/playdeveloperreporting` for the crash figures).
 3. `${{ runner.temp }}` works in the `env:` of a step but not in that of a whole job, because the job has no runner yet when that part is read. So decode your Base64 Upload Keystore inside a `run:` step directly to `"${RUNNER_TEMP}/play-upload.jks"`, export `echo "UPLOAD_STORE_FILE=${RUNNER_TEMP}/play-upload.jks" >> "${GITHUB_ENV}"` (strictly outside `${{ github.workspace }}` so `actions/upload-artifact` can never bundle it), and shred/delete it inside an **`if: always()`** teardown step.
 
 ### 6 · ⚠️ Caveats & gotchas
@@ -1290,12 +1294,13 @@ platform :android do
 end
 ```
 
-**A guard that stops a bad rollout by itself.** This script asks Google for the crash and freeze rates of the version that is being rolled out and halts it if they are too high. It is long, because it must change one release without touching the others. It has not been run against a real Play account for this edition, so try it on a test app first. It has three answers, and the second matters: `ok` (exit code 0), *not enough data* (2), and halted (1). Too little data is not good news, so nothing should increase the rollout after a 2. Google's hourly figures arrive some hours late, so it complements a crash reporter such as Crashlytics and does not replace it.
+**A guard that stops a bad rollout by itself.** This script asks Google for the crash and freeze rates of the version that is being rolled out and halts it if they are too high. It is long, because it must change one release without touching the others. It has not been run against a real Play account for this edition, so try it on a test app first. It has three answers, and the second matters: `ok` (exit code 0), *not enough data* (2), and halted (3). Too little data is not good news, so nothing should increase the rollout after a 2. A 1 means that the script itself failed, for example because Google did not answer or the version is not being rolled out. Then a person has to look in Play Console, because even the answer to a successful halt can get lost on the way. Google's hourly figures arrive some hours late, so it complements a crash reporter such as Crashlytics and does not replace it.
 
 ```bash
 #!/usr/bin/env bash
 # 🟢 scripts/play-vitals-watchdog.sh — Queries Play Developer Reporting API & Safely Auto-Halts Staged Rollouts!
 set -euo pipefail
+trap 'exit 1' ERR   # any failed command ends the script with 1, so that 2 and 3 keep their meaning
 
 PACKAGE_NAME="com.example.shop"
 ROLLING_VERSION_CODE="${1:?Usage: play-vitals-watchdog.sh <versionCode>}"
@@ -1305,6 +1310,12 @@ MIN_USERS_SAMPLE=500     # Require >= 500 distinct devices before halting to pre
 
 ACCESS_TOKEN="$(gcloud auth application-default print-access-token \
   --scopes=https://www.googleapis.com/auth/playdeveloperreporting,https://www.googleapis.com/auth/androidpublisher)"
+
+# Calls Google with the token. curl reads the header from a pipe, so the token is not part of the
+# command line, which other programs on the machine could see. Do not add `set -x` to this script.
+google() {
+  printf 'Authorization: Bearer %s\n' "${ACCESS_TOKEN}" | curl -fsSL -H @- "$@"
+}
 
 # Build 24-hour HOURLY UTC timelineSpec (offset by 4h for Play Vitals aggregation freshness)
 TIMELINE_SPEC_JSON="$(python3 -c '
@@ -1318,9 +1329,8 @@ print(json.dumps({"aggregationPeriod": "HOURLY", "startTime": to_google_dt(start
 ')"
 
 # 1. Query Crash & ANR Metric Sets (identical timelineSpec + filter shape) from Reporting API v1beta1
-CRASH_JSON="$(curl -fsSL -X POST \
+CRASH_JSON="$(google -X POST \
   "https://playdeveloperreporting.googleapis.com/v1beta1/apps/${PACKAGE_NAME}/crashRateMetricSet:query" \
-  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
   -H "Content-Type: application/json" \
   -d "{
     \"timelineSpec\": ${TIMELINE_SPEC_JSON},
@@ -1329,9 +1339,8 @@ CRASH_JSON="$(curl -fsSL -X POST \
     \"filter\": \"versionCode = ${ROLLING_VERSION_CODE}\"
   }")"
 
-ANR_JSON="$(curl -fsSL -X POST \
+ANR_JSON="$(google -X POST \
   "https://playdeveloperreporting.googleapis.com/v1beta1/apps/${PACKAGE_NAME}/anrRateMetricSet:query" \
-  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
   -H "Content-Type: application/json" \
   -d "{
     \"timelineSpec\": ${TIMELINE_SPEC_JSON},
@@ -1381,14 +1390,12 @@ echo "A limit was exceeded. Halting the rollout of ${ROLLING_VERSION_CODE}..."
 
 # 2. Open an Edit, GET existing production track (preserving the 'completed' fallback release!),
 #    mutate ONLY target release -> 'halted', then PUT and commit!
-EDIT_ID="$(curl -fsSL -X POST \
+EDIT_ID="$(google -X POST \
   "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PACKAGE_NAME}/edits" \
-  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
   -H "Content-Type: application/json" -d '{}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')"
 
-CURRENT_TRACK_JSON="$(curl -fsSL -X GET \
-  "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PACKAGE_NAME}/edits/${EDIT_ID}/tracks/production" \
-  -H "Authorization: Bearer ${ACCESS_TOKEN}")"
+CURRENT_TRACK_JSON="$(google -X GET \
+  "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PACKAGE_NAME}/edits/${EDIT_ID}/tracks/production")"
 
 UPDATED_TRACK_JSON="$(python3 -c '
 import json, sys
@@ -1406,18 +1413,16 @@ if not matched:
 print(json.dumps(track_payload))
 ' "${CURRENT_TRACK_JSON}" "${ROLLING_VERSION_CODE}")"
 
-curl -fsSL -X PUT \
+google -X PUT \
   "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PACKAGE_NAME}/edits/${EDIT_ID}/tracks/production" \
-  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
   -H "Content-Type: application/json" \
   -d "${UPDATED_TRACK_JSON}" > /dev/null
 
-curl -fsSL -X POST \
-  "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PACKAGE_NAME}/edits/${EDIT_ID}:commit" \
-  -H "Authorization: Bearer ${ACCESS_TOKEN}" > /dev/null
+google -X POST \
+  "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PACKAGE_NAME}/edits/${EDIT_ID}:commit" > /dev/null
 
 echo "🛑 Production rollout HALTED for ${ROLLING_VERSION_CODE} (fallback completed release preserved). Ship hotfix > ${ROLLING_VERSION_CODE}!"
-exit 1
+exit 3
 ```
 
 ### 4 · Why it was designed this way

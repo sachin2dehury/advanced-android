@@ -1962,6 +1962,8 @@ This is not a wake-up sensor. When the processor sleeps, it is not woken for the
 
 </details>
 
+You can now draw something of your own without running your composables on every frame, take pictures without running out of buffers, and talk to a device over Bluetooth one question at a time. In all of them you give an order, wait for the answer, and hand back what you borrowed. This is the last chapter by number. The [README's route](README.md) shows what remains; if you have read the rest, that is [25](25-best-practices-and-design-process.md) and [26](26-cheatsheet-and-interview.md).
+
 ---
 
 ## Precise definitions
