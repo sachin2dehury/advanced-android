@@ -145,10 +145,12 @@ suspend fun <T> load(block: suspend () -> T): LoadResult<T> = try {
     LoadResult.Offline
 } catch (e: HttpException) {
     LoadResult.Refused(e.code())
-} catch (e: SerializationException) {
+} catch (e: IllegalArgumentException) {      // SerializationException is one of these
     LoadResult.Unreadable
 }
 ```
+
+The last branch catches the parent class on purpose. A date such as `"tomorrow"` in a field of type `Instant` arrives as a plain `IllegalArgumentException`, and so does a `require(…)` that fails in your class. With `SerializationException` alone, one bad date from the server would crash the app.
 
 It does not catch `Exception`. That would also catch `CancellationException`, and the coroutine could no longer be stopped when the user leaves (chapter 03).
 
@@ -241,7 +243,8 @@ interface PaymentsApi {
 
     // @Streaming + @Url: any address, here on a CDN (a network of file servers near the
     // users). A successful body is streamed; error bodies are still read into memory.
-    // NoAuth tag so AuthHeaderInterceptor does not leak our bearer token to the CDN.
+    // NoAuth: this request carries no login. AuthHeaderInterceptor (see The interceptor
+    // chain) also checks the address, so our token never reaches the CDN.
     @Streaming
     @GET
     suspend fun downloadReceipt(@Url url: String, @Tag tag: NoAuth = NoAuth): Response<ResponseBody>
@@ -428,10 +431,16 @@ sealed interface FeedEvent {
 }
 
 // Your own conversion, for a type the library does not know.
+// Report bad input as a SerializationException. LocalDate's own DateTimeParseException is not
+// an IllegalArgumentException, so error handling for JSON would miss it and the app would crash.
 object LocalDateSerializer : KSerializer<LocalDate> {              // java.time.LocalDate
     override val descriptor = PrimitiveSerialDescriptor("LocalDate", PrimitiveKind.STRING)
     override fun serialize(encoder: Encoder, value: LocalDate) = encoder.encodeString(value.toString())
-    override fun deserialize(decoder: Decoder): LocalDate = LocalDate.parse(decoder.decodeString())
+    override fun deserialize(decoder: Decoder): LocalDate = try {
+        LocalDate.parse(decoder.decodeString())
+    } catch (e: DateTimeParseException) {
+        throw SerializationException("Not a date", e)
+    }
 }
 
 @Serializable
@@ -565,7 +574,7 @@ The `Encoder`/`Decoder` interfaces are format-agnostic — `Json`, `ProtoBuf`, `
 
 ## OkHttp architecture
 
-🟢 **Canonical:** Retrofit, Coil's OkHttp fetcher, Ktor's OkHttp engine, gRPC's `grpc-okhttp` transport and Firebase all terminate here. Learning OkHttp is learning Android networking.
+🟢 **Canonical:** Retrofit, Coil's OkHttp fetcher and Ktor's OkHttp engine all end here. Learning OkHttp is learning Android networking.
 
 ### 1 · In one line
 OkHttp keeps connections to servers open and sends your requests over them. The whole app should share one `OkHttpClient`, because that object *is* the set of open connections.
@@ -716,6 +725,7 @@ val client = OkHttpClient.Builder()
 // process death — carries the same key. Generating it inside the retry loop is the bug.
 suspend fun submitPayment(draft: PaymentDraft): PaymentResult {
     val key = draft.idempotencyKey                       // stored with the draft in Room
+    var mayHaveHappened = false                          // an earlier attempt could have worked
     repeat(MAX_ATTEMPTS) { attempt ->
         try {
             val response = api.createPayment(idempotencyKey = key, request = draft.toRequest())
@@ -725,11 +735,15 @@ suspend fun submitPayment(draft: PaymentDraft): PaymentResult {
                     ?: PaymentResult.Unknown             // accepted, but no receipt: ask later
                 // The server's problem, or "too many requests": try again.
                 // (For 429 and 503, wait at least as long as its Retry-After header says.)
-                response.code() == 429 || response.code() in 500..599 -> Unit
-                else -> return PaymentResult.Rejected(response.code())   // 4xx: repeating is useless
+                response.code() == 429 -> Unit
+                response.code() in 500..599 -> mayHaveHappened = true
+                // Another 4xx: repeating is useless. But a 401 now says nothing about the attempt
+                // before it. "Rejected" would invite the user to pay a second time.
+                mayHaveHappened -> return PaymentResult.Unknown
+                else -> return PaymentResult.Rejected(response.code())
             }
         } catch (e: IOException) {
-            // No answer. With the same key it is safe to ask again.
+            mayHaveHappened = true    // no answer; with the same key it is safe to ask again
         }
         if (attempt < MAX_ATTEMPTS - 1) {
             // Wait up to 1 s, then up to 2 s, 4 s, …, at most 30 s. The random part
@@ -1146,12 +1160,15 @@ Order matters. Something that measures time must be outside something that retri
 ### 3 · Example
 ```kotlin
 // APPLICATION interceptor: runs once, sees the app's intent, survives redirects.
-class AuthHeaderInterceptor(private val tokens: TokenStore) : Interceptor {
+class AuthHeaderInterceptor(private val api: HttpUrl, private val tokens: TokenStore) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
-        // Do not attach the bearer token to the refresh endpoint or to @Url downloads
-        // that point at a CDN — that is how tokens end up in third-party access logs.
-        if (original.tag(NoAuth::class.java) != null) return chain.proceed(original)
+        // The token goes to our own server and nowhere else. An @Url download from a CDN would
+        // put it into somebody else's access log. Checking the address is safer than relying on
+        // everyone to remember the NoAuth tag, which is for public endpoints on our own server.
+        val url = original.url
+        val ours = url.scheme == api.scheme && url.host == api.host && url.port == api.port
+        if (!ours || original.tag(NoAuth::class.java) != null) return chain.proceed(original)
 
         val session = tokens.current() ?: return chain.proceed(original)     // not logged in
         val request = original.newBuilder()
@@ -1257,6 +1274,7 @@ The two registration sites produce genuinely different views:
 The gzip detail is worth internalising: `BridgeInterceptor` adds `Accept-Encoding: gzip` **only if you did not set it yourself**, and only then does it transparently wrap the response body in a `GzipSource`. A network interceptor therefore sees compressed bytes. And if you set `Accept-Encoding: gzip` manually in an application interceptor, OkHttp hands you the compressed body and you must decompress it — a classic "why is my JSON binary garbage" bug.
 
 ### 6 · ⚠️ Caveats & gotchas
+- **Throw only `IOException` from an interceptor or an `Authenticator`.** Any other exception, such as an `IllegalStateException` or Retrofit's `HttpException`, is reported to the caller as an `IOException` *and* thrown again on OkHttp's own thread, which crashes the app. No `try` around your suspending call can catch that.
 - To retry in an application interceptor, close the previous response first. Otherwise OkHttp throws `cannot make a new request because the previous response is still open`.
 - An application interceptor that waits for *another* request, such as a token refresh, can block the whole app. See [Authentication & token refresh](#authentication--token-refresh).
 - Interceptor order within your own list matters: the first added is the outermost. A retry interceptor added after a logging interceptor will not have its retries logged.
@@ -1334,7 +1352,9 @@ val client = OkHttpClient.Builder()
     // application interceptor sees the response.
     .addNetworkInterceptor { chain ->
         val response = chain.proceed(chain.request())
-        if (chain.request().url.encodedPath == "/v1/config" &&
+        // Only a real answer. Otherwise a 404 or a redirect would also be kept for 10 minutes.
+        if (response.code == 200 &&
+            chain.request().url.encodedPath == "/v1/config" &&
             response.header("Cache-Control") == null
         ) {
             response.newBuilder()
@@ -1402,6 +1422,7 @@ Because `CacheInterceptor` sits *below* application interceptors and *above* net
 ### 6 · ⚠️ Caveats & gotchas
 - **Two `Cache` instances on one directory corrupt it.** One `Cache` per directory per process, and never across processes (`:remote` service processes included).
 - Personal data is often marked `no-store`, and then OkHttp does not keep it. `private` only forbids *shared* caches such as a CDN; OkHttp's own cache may keep it.
+- **The cache knows the URL and not the user.** If `/me` was stored for Asha and is still fresh, the next person who logs in on this phone gets Asha's answer. A different `Authorization` header does not prevent it. Call `cache.evictAll()` at logout, on a background thread, and ask the server team for `no-store` on personal data. Image loaders have caches of their own, so clear those too.
 - The cache is **not encrypted**. Cached response bodies sit in `cacheDir` in plaintext. Anything sensitive needs `Cache-Control: no-store` from the server, or a `CacheControl` on the request, or encrypted app-level storage.
 - Rewriting `Cache-Control` to cache something the server said not to cache is a correctness *and* privacy decision, not an optimisation. Do it for `/config`, never for `/me`.
 - `cacheDir` is reclaimable by the system at any time. A cache-only design can be empty at the worst moment.
@@ -1480,6 +1501,48 @@ It needs two requests that fail within the same moment. On your phone the token 
 data class SessionId(val value: String)          // a new one at every login
 class Session(val id: String, val accessToken: String, val refreshToken: String)
 
+sealed interface RefreshResult {
+    class Success(val access: String, val refresh: String) : RefreshResult
+    data object Invalid : RefreshResult          // the server says: this session is over
+    data object Transient : RefreshResult        // no usable answer; says nothing about the session
+}
+
+@Serializable
+class TokenDto(
+    @SerialName("access_token") val access: String,
+    @SerialName("refresh_token") val refresh: String? = null,     // missing: keep the old one
+)
+
+@Serializable class OAuthError(val error: String)
+
+interface TokenEndpoint {
+    @FormUrlEncoded
+    @POST("oauth/token")
+    suspend fun refresh(
+        @Field("refresh_token") refreshToken: String,
+        @Field("client_id") clientId: String,
+        @Field("grant_type") grantType: String = "refresh_token",
+    ): Response<TokenDto>
+}
+
+/** Turns every possible answer into one of the three results, so that nothing is thrown. */
+class RefreshApi(private val endpoint: TokenEndpoint, private val clientId: String, private val json: Json) {
+    suspend fun refresh(refreshToken: String): RefreshResult = try {
+        val response = endpoint.refresh(refreshToken, clientId)
+        val tokens = response.body()
+        val error = response.errorBody()?.use { json.decodeFromString<OAuthError>(it.string()).error }
+        when {
+            tokens != null -> RefreshResult.Success(tokens.access, tokens.refresh ?: refreshToken)
+            error == "invalid_grant" -> RefreshResult.Invalid
+            else -> RefreshResult.Transient      // 5xx, 429, a wrong client_id: not the user's fault
+        }
+    } catch (e: IOException) {
+        RefreshResult.Transient
+    } catch (e: IllegalArgumentException) {      // an answer that is not the JSON we expect
+        RefreshResult.Transient
+    }
+}
+
 interface TokenStore {
     fun current(): Session?                      // from memory; loaded from storage at start
     /** Saves only if this session is still the current one. */
@@ -1510,8 +1573,9 @@ class TokenAuthenticator(
         val sessionId = response.request.tag(SessionId::class.java)?.value ?: return null
         val failedToken = response.request.header("Authorization")?.removePrefix("Bearer ") ?: return null
 
-        // 2. A fresh token was refused as well. Give up on this call. The caller gets the 401;
-        //    that alone does not prove that the session is over.
+        // 2. This is the third 401 in one call: two newer tokens were refused as well. (One
+        //    refusal can be bad luck, when the token we borrowed in step 3 had just expired.)
+        //    The caller gets the 401; that alone does not prove that the session is over.
         if (challengeCount(response) > 2) return null
 
         val newToken = runBlocking {
@@ -1530,12 +1594,12 @@ class TokenAuthenticator(
                         } else {
                             null
                         }
-                    is RefreshResult.Invalid -> {          // invalid_grant: the session is over
+                    RefreshResult.Invalid -> {             // invalid_grant: the session is over
                         tokenStore.clear(sessionId)
                         onSessionExpired()
                         null
                     }
-                    is RefreshResult.Transient -> null     // 5xx or network failure: fail this call, keep the session
+                    RefreshResult.Transient -> null        // 5xx or network failure: fail this call, keep the session
                 }
             }
         } ?: return null
@@ -1557,16 +1621,17 @@ fun authenticatedClient(
     tokenStore: TokenStore,
     onSessionExpired: SessionExpiredHandler,
 ): OkHttpClient {
-    val refreshApi = Retrofit.Builder()
+    val tokenEndpoint = Retrofit.Builder()
         .baseUrl(AUTH_BASE_URL)
         // `base` has no authenticator and no auth interceptor.
-        .client(base.newBuilder().dispatcher(Dispatcher()).build())
+        .client(base.newBuilder().dispatcher(Dispatcher()).callTimeout(15.seconds).build())
         .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
         .build()
-        .create(RefreshApi::class.java)
+        .create(TokenEndpoint::class.java)
+    val refreshApi = RefreshApi(tokenEndpoint, CLIENT_ID, json)
 
     return base.newBuilder()
-        .addInterceptor(AuthHeaderInterceptor(tokenStore))   // proactive: attach current token
+        .addInterceptor(AuthHeaderInterceptor(API_BASE_URL.toHttpUrl(), tokenStore))   // proactive: attach current token
         .authenticator(TokenAuthenticator(tokenStore, refreshApi, onSessionExpired::invoke))
         .build()
 }
@@ -1603,7 +1668,7 @@ Key mechanics:
 - `Authenticator.authenticate(route: Route?, response: Response): Request?` — return `null` to give up (OkHttp then returns the `401` to the caller).
 - It is an ordinary function on one of OkHttp's threads and not a `suspend` one, so `runBlocking` is acceptable here. While it waits, its call keeps one of the five places for that host.
 - **Only one refresh.** A `Mutex` (a lock for coroutines, chapter 03) lets one through at a time. The important part is the question asked *inside* the lock: is the stored token still the one that failed? If not, somebody has refreshed while you waited, so use theirs.
-- **No endless loop.** If the server refuses even the fresh token, you would refresh again and again, up to OkHttp's limit of 20 follow-ups. `response.priorResponse` leads to the earlier answers of the same call; count them and give up after two.
+- **No endless loop.** If the server refuses even the fresh token, you would refresh again and again, up to OkHttp's limit of 20 follow-ups. `response.priorResponse` leads to the earlier answers of the same call; count the 401s and give up at the third.
 - **The refresh request needs a client without this authenticator.** Otherwise a failing refresh would start a refresh.
 - **It also needs its own `Dispatcher`, if the login server is the same host.** Here is why. Five requests fail and all five wait in the authenticator, one for the refresh and four for the lock. They hold all five places for that host. The refresh is number six and waits in the queue for a place that never becomes free. I tried it:
 
@@ -1618,8 +1683,10 @@ Key mechanics:
 - Give the refresh call a `callTimeout`. While it runs, every request that got a 401 waits for it.
 - `Authenticator` is **not** called for `403`. Many APIs return `403` for an expired token; if yours does, you need an interceptor-based path instead — and then you must implement loop-breaking yourself.
 - Distinguish `invalid_grant` (session genuinely dead → log out) from a `5xx`/network failure during refresh (transient → fail the call, keep the session). Treating the latter as logout signs users out during backend incidents.
+- **The reply to a refresh can get lost too.** The server has then already replaced R1 by R2, and the phone only knows R1. The next refresh sends R1 and is refused, and with strict rotation the server may end the whole session, because a used token looks stolen. The phone cannot repair this. Ask the server team for a short grace period in which the previous refresh token still works, and expect a login as the last resort.
 - Tokens must survive the end of the process and be deleted at logout. Chapter 11 shows [how to store them encrypted](11-data-and-persistence.md#encrypted-storage-), chapter [23](23-authentication-and-identity.md) the whole login.
-- Never attach the `Authorization` header to `@Url` requests pointing at third-party CDNs — tag such requests and skip them in the interceptor.
+- Never attach the `Authorization` header to requests that go to someone else's server, such as `@Url` downloads from a CDN. Let the interceptor compare scheme, host and port with your own.
+- **Redirects.** When a redirect leads to another host, port or scheme, OkHttp removes `Authorization`, and *only* that header. A secret in a header of your own, such as `X-Api-Key`, is sent on to the new address. Put such a secret into `Authorization`, or set `followRedirects(false)` on the client that carries it.
 
 ### 7 · 🧠 Misconceptions
 - *"An interceptor that catches 401 and retries is the same thing."* It recurses (the refresh call gets a 401 too), it has no `priorResponse` chain to bound the loop, and it must reimplement the retry that OkHttp already does.
@@ -1867,7 +1934,12 @@ sealed interface SocketEvent {
     data class Message(val text: String) : SocketEvent
 }
 
-/** A WebSocket as a Flow. Every kind of ending, also a polite one, arrives as an IOException. */
+class SocketRefused(code: Int) : Exception("HTTP $code")      // not an IOException, so not retried
+
+/**
+ * A WebSocket as a Flow. Every kind of ending, also a polite one, arrives as an IOException,
+ * except when the server refuses the connection, for example with 401 or 403.
+ */
 fun OkHttpClient.socketEvents(url: String): Flow<SocketEvent> = callbackFlow {
     val socket = newWebSocket(
         Request.Builder().url(url).build(),
@@ -1879,7 +1951,14 @@ fun OkHttpClient.socketEvents(url: String): Flow<SocketEvent> = callbackFlow {
                 close(IOException("closed by server: $code"))
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                close(if (t is IOException) t else IOException(t))
+                val code = response?.code ?: 0
+                close(
+                    when {
+                        code in 400..499 && code != 408 && code != 429 -> SocketRefused(code)
+                        t is IOException -> t
+                        else -> IOException(t)
+                    },
+                )
             }
         },
     )
@@ -1903,7 +1982,7 @@ fun chat(client: OkHttpClient, loadMissed: suspend () -> List<String>): Flow<Str
         .retryWhen { cause, attempt ->
             if (cause !is IOException) return@retryWhen false
             delay(Random.nextLong(min(30_000L, 1_000L shl attempt.toInt().coerceAtMost(5))))
-            true                                       // connect again, for as long as we are collected
+            true       // connect again, for as long as we are collected. SocketRefused reaches the collector
         }
 
 /** Several callers ask for the same thing at the same time; one request is sent. */
@@ -2313,9 +2392,10 @@ Worked examples worth memorising:
 
 Other relevant options: `inPreferredConfig` (request `RGB_565` for opaque photos), `inBitmap` (reuse an existing mutable bitmap's allocation — since API 19 the only requirement is that the new bitmap's byte count fits the reused one's `getAllocationByteCount()`), `inScaled`/`inDensity`/`inTargetDensity` (density-aware scaling), `inPremultiplied`.
 
-**`ImageDecoder`** (API 28+) is the modern replacement for `BitmapFactory`: `ImageDecoder.decodeBitmap(source) { decoder, info, _ -> decoder.setTargetSize(w, h) }` performs the sizing in one pass with the exact size (not just powers of two), supports animated GIF/WebP via `decodeDrawable` → `AnimatedImageDrawable`, and handles HEIF. `decodeDrawable` produces hardware bitmaps by default.
+**`ImageDecoder`** (API 28+) is the modern replacement for `BitmapFactory`: `ImageDecoder.decodeBitmap(source) { decoder, info, _ -> decoder.setTargetSize(w, h) }` performs the sizing in one pass with the exact size (not just powers of two), supports animated GIF/WebP via `decodeDrawable` → `AnimatedImageDrawable`, and handles HEIF. Both functions normally produce hardware bitmaps unless you choose another allocator.
 
 ### 6 · ⚠️ Caveats & gotchas
+- **A photo lies on its side.** Cameras often store the picture as the sensor saw it and add a note, the EXIF orientation, that says how to turn it. `BitmapFactory` ignores the note. Read it with `ExifInterface` from `androidx.exifinterface` and rotate the bitmap. Coil and Glide do this for you.
 - **File size tells you nothing about memory.** A 200 KB PNG can be 8000 × 8000 (256 MB decoded). Always check `outWidth`/`outHeight` first.
 - `inSampleSize` is rounded down to a power of two by `BitmapFactory`. Requesting 3 gives you 2 — and twice the memory you budgeted.
 - Hardware bitmaps consume file descriptors. Thousands of them exhaust the per-process FD limit and manifest as unrelated `IOException`s on file or socket operations.
@@ -2330,7 +2410,7 @@ Other relevant options: `inPreferredConfig` (request `RGB_565` for opaque photos
 - *"`OutOfMemoryError` means the device is out of RAM."* Pre-API-26 it meant the Java heap limit (often 128–512 MB, set per device) was exceeded. Since API 26 bitmaps are native, so bitmap pressure shows up as low-memory kills rather than clean OOMs — often *harder* to diagnose.
 - *"Compose `Image` handles sizing for me."* `Modifier.size()` constrains layout, not decode. A full-resolution `ImageBitmap` in a 48 dp box is still full resolution in memory.
 - *"`inSampleSize = 2` halves memory."* It halves each dimension, so it **quarters** memory.
-- *"I should recycle bitmaps to be safe."* Since API 26 `recycle()` is essentially a no-op-with-risk for loader-owned bitmaps. Let the loader and GC do it.
+- *"I should recycle bitmaps to be safe."* `recycle()` frees the pixels at once, whoever still needs them, and drawing the bitmap afterwards throws `Canvas: trying to use a recycled bitmap`. For a large bitmap that you made yourself and are certainly finished with, it is a fair way to release memory early. In all other cases let the loader and the garbage collector do it.
 - *"Loading at screen resolution is fine."* It is fine for one full-screen image. It is not fine for a scrolling list of them.
 
 ### 8 · ✅❌ Pros & cons
@@ -2482,7 +2562,7 @@ First-party fetchers and decoders are registered automatically through a **servi
 - `Precision.EXACT` vs `Precision.INEXACT` decides whether the decoded bitmap must match the requested size exactly (a cache-key concern: `INEXACT` allows reusing a slightly larger cached bitmap).
 - `maxBitmapSize` defaults to 4096 × 4096 as an accidental-OOM guard; set it to `Size.ORIGINAL` only deliberately.
 
-**Caching.** `MemoryCache` is sized by `maxSizePercent(context, 0.25)` by default. `DiskCache` is an Okio LRU. Note that **Coil 3 does not respect HTTP cache-control headers by default** — a deliberate change from Coil 2, configurable through the network artifact. `ImageRequest.Builder.memoryCachePolicy`/`diskCachePolicy`/`networkCachePolicy` take `CachePolicy.ENABLED`/`READ_ONLY`/`WRITE_ONLY`/`DISABLED`.
+**Caching.** Unless you set it, the `MemoryCache` may use 20 % of the memory Android allows the app (15 % on low-memory phones). The 0.25 in the example is a choice. `DiskCache` is an Okio LRU. Note that **Coil 3 does not respect HTTP cache-control headers by default** — a deliberate change from Coil 2, configurable through the network artifact. `ImageRequest.Builder.memoryCachePolicy`/`diskCachePolicy`/`networkCachePolicy` take `CachePolicy.ENABLED`/`READ_ONLY`/`WRITE_ONLY`/`DISABLED`.
 
 **Other Coil 3 changes worth knowing:** `Coil` → `SingletonImageLoader`; `ImageLoaderFactory` → `SingletonImageLoader.Factory`; `Parameters` → `Extras` (identity-based, no string keys); `AsyncImagePainter.state` is now a `StateFlow`; a file's last-modified timestamp is no longer part of the cache key by default (it required a main-thread disk read).
 
@@ -2490,6 +2570,7 @@ First-party fetchers and decoders are registered automatically through a **servi
 - **`coil-core` alone cannot load `http(s)://` URLs.** Missing the network artifact produces a failed request, not a build error. This is the most common Coil 2 → 3 migration bug.
 - `rememberAsyncImagePainter` defaults to `Size.ORIGINAL`. Supply a size or use `AsyncImage`.
 - `SubcomposeAsyncImage` costs subcomposition per item; do not use it as the default in lists.
+- **Private pictures stay on the phone after logout.** Clear both caches then: `imageLoader.memoryCache?.clear()` and, on a background thread, `imageLoader.diskCache?.clear()`.
 - Cache-control headers are ignored by default in Coil 3; if you relied on server-driven expiry, configure it explicitly.
 - Coil 3 changed Maven coordinates (`io.coil-kt` → `io.coil-kt.coil3`) and package (`coil` → `coil3`) so both majors can coexist — which means a transitive dependency can silently pull Coil 2 alongside your Coil 3.
 - `maxBitmapSize` caps output at 4096 × 4096 by default; a deliberately huge image is downsampled rather than faithfully decoded.
@@ -2626,12 +2707,12 @@ Glide also reuses the *memory* of pictures that are no longer shown for the next
 ### 3 · Example
 ```kotlin
 // ✅ Lifecycle-bound: pauses on stop, cancels on destroy, no manual cleanup.
-fun ImageView.bindPoster(url: String, version: String) {
+fun ImageView.bindPoster(url: String, smallUrl: String, version: String) {
     Glide.with(this)                                   // View → finds the host lifecycle
         .load(url)
         .diskCacheStrategy(DiskCacheStrategy.AUTOMATIC)
         .signature(ObjectKey(version))                 // cache-bust when the server version changes
-        .thumbnail(0.25f)                              // show a quarter-size image immediately
+        .thumbnail(Glide.with(this).load(smallUrl).centerCrop())   // a small file, shown first
         .centerCrop()                                  // size: Glide waits for the view's layout
         .placeholder(R.drawable.poster_placeholder)
         .error(R.drawable.poster_error)
@@ -2689,7 +2770,7 @@ Glide finds out about the screen's lifecycle by itself. Older versions added an 
 
 **`BitmapPool`.** `LruBitmapPool` sized by `MemorySizeCalculator`. On API 19+ `SizeConfigStrategy` buckets bitmaps by `(allocationByteCount, config)`, because `inBitmap` since API 19 only requires the new bitmap to *fit*. Recycled bitmaps go back to the pool instead of to the GC. Hardware bitmaps cannot participate — which is why Glide's hardware-bitmap support and its pool are in tension, and why `HardwareConfigState` limits how many hardware bitmaps exist at once (they consume file descriptors).
 
-**Other machinery:** `RequestOptions`/`RequestBuilder` (`override(w, h)`, `placeholder`, `error`, `format(DecodeFormat.PREFER_RGB_565)`, `signature(ObjectKey(version))`, `transform(...)`); `thumbnail(0.25f)` fires a parallel quarter-size request that displays first and is replaced by the full one; `preload()` warms the cache ahead of scroll; a custom `ModelLoader<Model, Data>` teaches Glide to load your own model type (an authenticated internal URI, for example), registered via an `@GlideModule AppGlideModule`/`LibraryGlideModule`.
+**Other machinery:** `RequestOptions`/`RequestBuilder` (`override(w, h)`, `placeholder`, `error`, `format(DecodeFormat.PREFER_RGB_565)`, `signature(ObjectKey(version))`, `transform(...)`); `thumbnail(otherRequest)` starts a second, smaller request that is shown until the full one is ready (the older `thumbnail(0.25f)` is deprecated); `preload()` warms the cache ahead of scroll; a custom `ModelLoader<Model, Data>` teaches Glide to load your own model type (an authenticated internal URI, for example), registered via an `@GlideModule AppGlideModule`/`LibraryGlideModule`.
 
 **Picasso 🔵.** Square's first loader: `Picasso.get().load(url).into(imageView)`. Simple and small, for `ImageView` only. The last stable release, 2.71828, is from 2018, and version 3 never got past alpha. Fine to keep in an old app, not a choice for new work.
 
@@ -2710,7 +2791,7 @@ Glide finds out about the screen's lifecycle by itself. Older versions added an 
 - *"`DiskCacheStrategy.ALL` is the safest choice."* It stores both the original *and* every transformed variant — often several times the disk of `AUTOMATIC` for no benefit.
 - *"Fresco is better because of ashmem."* That advantage was against the Java-heap bitmap era. Since API 26 all bitmaps are in native memory.
 - *"Picasso is maintained because the repo isn't archived."* There has been no stable release since 2018.
-- *"`thumbnail()` doubles my network traffic."* `thumbnail(0.25f)` reuses the same source; with `DiskCacheStrategy.DATA` the bytes are downloaded once and decoded twice.
+- *"`thumbnail()` with the same URL costs nothing extra."* On the first load it can cost a second download. The two requests have different sizes, so Glide treats them as separate and starts both before either has filled the disk cache. For pictures from the network, give the thumbnail the address of a smaller file.
 - *"Glide's memory cache is the same as its bitmap pool."* The cache holds *results* keyed by request; the pool holds *empty allocations* ready to be decoded into. Different subsystems.
 
 ### 8 · ✅❌ Pros & cons
@@ -2824,7 +2905,10 @@ actual fun httpClient(tokens: TokenStore): HttpClient = HttpClient(OkHttp) {
 }
 ```
 
-The `Auth` plugin guards the refresh with a lock, so several 401s lead to one refresh. The other points under [Authentication & token refresh](#authentication--token-refresh) apply here as well.
+The `Auth` plugin guards the refresh with a lock, so several 401s lead to one refresh. The other points under [Authentication & token refresh](#authentication--token-refresh) apply here as well. Two more belong to Ktor:
+
+- **It keeps the tokens in memory.** After a logout or a change of account the client goes on using the old ones until you call `client.clearAuthTokens()`.
+- **`sendWithoutRequest` decides only about the first attempt.** If you call a full address on another server and it answers 401, the plugin repeats the request *with your token*. Use a second client without `Auth` for servers that are not yours.
 
 ### 4 · Why it was designed this way
 Two facts shaped it. Shared code cannot use Java's reflection, so types are passed along by the compiler (`body<PostDto>()`). And each platform has its own way to reach the network, so Ktor has exchangeable **engines**: OkHttp on Android, Apple's `NSURLSession` on iOS, `fetch` in the browser, and CIO, which is written in Kotlin.
@@ -3292,6 +3376,8 @@ object UserPrefsSerializer : Serializer<UserPrefs> {
 val Context.userPrefs: DataStore<UserPrefs> by dataStore(
     fileName = "user_prefs.pb",
     serializer = UserPrefsSerializer,
+    // Without a handler, a damaged file makes every later read fail (chapter 11).
+    corruptionHandler = ReplaceFileCorruptionHandler { UserPrefs.getDefaultInstance() },
 )
 
 // gRPC: one channel for the process, a deadline on every call.
@@ -3583,7 +3669,8 @@ For your second visit. Answer aloud before you read on.
 - 🔴 Guard refresh with a `Mutex` **and** an inside-the-lock check that the stored token still equals the one that failed. The check is the fix; the mutex only makes it meaningful.
 - 🔴 Break 401 loops by counting the 401s in the `priorResponse` chain, and never repeat a request under another account.
 - 🔴 Route the refresh call through a derived client with **no** authenticator, no auth interceptor and its **own `Dispatcher`**.
-- 🔴 Never attach `Authorization` to `@Url` requests aimed at third-party hosts; tag them and skip.
+- 🔴 Attach a token only to requests for your own scheme, host and port. OkHttp removes `Authorization` when it is redirected elsewhere, but not a secret in any other header.
+- 🔴 At logout, clear the HTTP cache and the image caches as well as the tokens.
 - 🟠 Distinguish `invalid_grant` (log out) from a transient 5xx during refresh (fail the call, keep the session).
 
 **TLS and privacy**
