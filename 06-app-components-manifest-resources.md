@@ -1,116 +1,189 @@
 # 06 · App Components, Manifest & Resources
 
-> An Android app has no `main()`. It is an **install-time declaration** of entry points, permissions, process boundaries and configuration-selected resources that `system_server` can activate long after your heap was reclaimed. Every oddity in this chapter — the manifest, `Intent`, `PendingIntent`, launch modes, `resources.arsc` — follows from that one inversion of control.
+> An Android app has no `main()` that you write. You hand the phone a list of doors into your app, and the system decides when to open one, when to shut the building, and when to start it again. Most of the strange rules in this chapter follow from that one fact.
 
-**In this chapter:**
-[Definitions](#precise-definitions) · [Four components](#the-four-app-components) · [Process start](#process-start--activitythread) · [App Startup](#app-startup-androidxstartup) · [Activity lifecycle](#activity--its-lifecycle) · [Launch modes & tasks](#launch-modes--tasks) · [Intent resolution](#intent--intent-resolution) · [PendingIntent](#pendingintent) · [Package visibility](#package-visibility) · [Deep linking](#deep-linking--app-links) · [Fragment](#fragment) · [Service](#service) · [BroadcastReceiver](#broadcastreceiver) · [ContentProvider](#contentprovider) · [Processes](#processes) · [Manifest](#the-manifest-line-by-line) · [Resources](#resources) · [Localisation](#localisation--i18n) · [Patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+You need Kotlin classes and lambdas (chapter 01) and a rough idea of `launch` (chapter 03). You do not need to know Compose; the few lines of it here are explained where they appear, and chapter 04 teaches it. A `ViewModel` appears in a few examples. For now, read it as "an object that keeps a screen's data"; chapter 07 teaches it properly.
+
+1. **Start here:** [a screen that will not open](#-beginner-mental-model--60-second-intuition), and what happens between tapping an icon and seeing the first screen.
+2. **The doors:** [Four components](#the-four-app-components) · [Activity lifecycle](#activity--its-lifecycle) · [Intent](#intent--intent-resolution) · [PendingIntent](#pendingintent) · [Launch modes & tasks](#launch-modes--tasks) · [Package visibility](#package-visibility) · [Deep linking](#deep-linking--app-links) · [Fragment](#fragment) · [Service](#service) · [BroadcastReceiver](#broadcastreceiver) · [ContentProvider](#contentprovider)
+3. **The list, and starting up:** [Manifest](#the-manifest-line-by-line) · [Process start](#process-start--activitythread) · [App Startup](#app-startup-androidxstartup) · [Processes](#processes)
+4. **Text, images and layouts:** [Resources](#resources) · [Localisation](#localisation--i18n)
+5. **Test yourself:** [Exercises](#exercises)
+
+For looking things up later: [Definitions](#precise-definitions) · [Patterns](#-design-patterns-in-play) · [Senior questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+
+**On a first reading**, do part 1, then in parts 2 and 4 read subsections 1 to 3 of each section (what it is, the problem, the example) and the exercises. Subsections 4 and 5 explain the design and the internals. Come back for those, and for part 3, once you have built something with two or three screens.
+
+Checked in December 2026 against Android 17 (API 37) and Android Gradle Plugin 9.5.3, with `targetSdk` 36, the level Google Play requires. Commands are written for a Windows terminal; on macOS or Linux, use `grep -i` where you see `findstr`.
 
 ---
 
 ## 🌱 Beginner Mental Model & 60-Second Intuition
 
-> 🌍 **Real-world analogy:** Imagine an Android app not as a desktop program that runs from top to bottom (`main()`), but as a **modular hospital with four specialized departments (`Activity`, `Service`, `BroadcastReceiver`, `ContentProvider`) registered with the city's central 911 dispatch (`system_server`)**.
-> - Before a single doctor is hired (before your Linux process even exists), the city reads your building blueprint (`AndroidManifest.xml`) and your multilingual signage catalog (`resources.arsc`) at construction time (app install).
-> - When a call comes in (an `Intent` from the launcher, a push notification, or another app's photo picker), 911 dispatch checks its blueprint index (`PackageManagerService`), unlocks only the specific hospital wing if the caller has a security badge (`exported` + permissions), wakes up the building (`Zygote` fork → `ActivityThread`), and routes the patient directly to Room 302 (`Activity.onCreate` or `onNewIntent`).
-> - If the city runs low on electricity (RAM), it can shut down your building silently overnight while keeping a clipboard of which rooms the patient visited (`Task` + `Bundle` saved in `system_server`) so the hospital can reconstruct the exact room state the instant the patient looks back.
+### The bug: a screen that will not open
 
-### Compass: How to read this chapter if you're new
+An **Activity** is a class that shows one window of your app. Here are two, and a button that goes from the first to the second:
 
-| Core Mechanism | Plain-English Role | The #1 Question It Answers |
-|---|---|---|
-| **The 4 App Components & `AndroidManifest.xml`** | The install-time contract telling `system_server` which entry points exist and who may call them. | *"Why does an undeclared `Activity` or `Service` fail even though the class compiles?"* |
-| **Process Start & `ContentProvider` Order** | `Zygote` fork → `ActivityThread.main()` → **`ContentProvider.onCreate()`** → `Application.onCreate()` → Component. | *"How can adding a third-party library slow down cold start before `Application.onCreate()` even runs?"* |
-| **Tasks, Back Stack & Launch Modes** | System-owned stacks of `ActivityRecord`s mutated by `launchMode` and `FLAG_ACTIVITY_*`. | *"Why did tapping a notification ignore my new extras and skip `onCreate()`?"* |
-| **`Intent` Resolution & `PendingIntent`** | Late-bound routing requests and delegated UID capability tokens. | *"Why does an implicit `Intent` fail without `CATEGORY_DEFAULT`, and why must `PendingIntent` be `FLAG_IMMUTABLE`?"* |
-| **`resources.arsc` & Qualifier Precedence** | A compiled binary lookup table (`0x7fTTEEEE`) matched against `Configuration` in a fixed precedence order. | *"Why did a French tablet ignore `layout-sw720dp-land/` and render a phone layout instead?"* |
+```kotlin
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            Button(onClick = {
+                startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
+            }) { Text("Settings") }
+        }
+    }
+}
 
----
-
-```mermaid
-sequenceDiagram
-    participant L as Launcher
-    participant ATMS as ActivityTaskManagerService
-    participant PMS as PackageManagerService
-    participant Z as Zygote
-    participant AT as AppProcess
-    L->>ATMS: startActivity MAIN/LAUNCHER
-    ATMS->>PMS: resolve component, check exported + permission
-    ATMS->>Z: no process, so fork
-    Z->>AT: RuntimeInit then ActivityThread.main
-    AT->>AT: Looper.prepareMainLooper
-    AT->>ATMS: attachApplication with ApplicationThread binder
-    ATMS->>AT: bindApplication
-    AT->>AT: LoadedApk, Instrumentation, Application.attachBaseContext
-    AT->>AT: installContentProviders, every provider onCreate
-    AT->>AT: Application.onCreate
-    ATMS->>AT: ClientTransaction - LaunchActivityItem, ResumeActivityItem
-    AT->>AT: Activity onCreate, onStart, onResume, first frame
+class SettingsActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { Text("Settings screen") }
+    }
+}
 ```
 
----
+The part inside `setContent { … }` says what the window shows. It is written with **Compose**, Android's toolkit for screens: `Text` shows words, and `Button` runs the code in `onClick` when it is tapped. That is all the Compose you need for this chapter.
 
-## Precise definitions
+It compiles. Tap the button and the app crashes:
 
-The words in this chapter are routinely used interchangeably and are not interchangeable.
+```text
+android.content.ActivityNotFoundException: Unable to find explicit activity class
+{com.example.shop/com.example.shop.SettingsActivity}; have you declared this activity
+in your AndroidManifest.xml ...?
+```
 
-| Term | Rigorous definition | The trap |
+The class is right there in the app. Why can Android not find it? Because Android never looked in your code. It looked in a list.
+
+### Step 1: the list
+
+Every app contains a file called `AndroidManifest.xml`, the **manifest**. It lists the parts of the app that the system may start:
+
+```xml
+<application android:label="Shop">
+    <activity android:name=".MainActivity" android:exported="true">
+        <intent-filter>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent-filter>
+    </activity>
+
+    <activity android:name=".SettingsActivity" android:exported="false" />
+</application>
+```
+
+The last `<activity>` line is the fix. Read the rest like this:
+
+- `android:name=".MainActivity"` is the class to create.
+- The `<intent-filter>` with `MAIN` and `LAUNCHER` says "show an icon for this one on the home screen".
+- `android:exported` says whether *other* apps may open this door. The home screen is another app, so `MainActivity` must be `true`. Nobody outside needs Settings, so it is `false`.
+
+When the app is installed, Android reads this file once and keeps its contents. From then on it can answer "what can this app do?" without running a line of your code. That is also how your icon and name appear on the home screen while your app is not running.
+
+### Step 2: the tap
+
+You tap the icon. The home screen (its technical name is the **launcher**) does not start your app itself. It asks the system, using a small message called an **Intent**: "open `com.example.shop/.MainActivity`". Your own button did the same thing with `startActivity(Intent(…))`.
+
+The part of Android that receives these requests is one long-lived process called **`system_server`**. It checks its list, checks that the caller is allowed in, and decides what to do.
+
+### Step 3: waking the app
+
+A **process** is a running program with its own private memory. Each app gets its own, so one app cannot read another's data. If your app is not running, `system_server` has one created. The new process then runs, in this order:
+
+1. **your `ContentProvider`s**, a kind of component used for sharing data. Libraries often add one, so some library code can run before any of yours;
+2. **`Application.onCreate()`**, if you wrote an `Application` class;
+3. **`MainActivity.onCreate()`**, where you describe the screen;
+4. **`onStart()` and `onResume()`**, after which the first picture is drawn.
+
+While this happens the user sees a plain window with your icon, which Android draws for you. Android 12 made this **splash screen** standard; the `androidx.core:core-splashscreen` library gives older versions the same look.
+
+```mermaid
+flowchart LR
+    T["Tap on icon"] --> S["system_server: is it in the list? is the caller allowed?"]
+    S -- "not running" --> P["New process"]
+    P --> C["ContentProviders"] --> A["Application.onCreate"]
+    A --> M["MainActivity.onCreate, onStart, onResume"]
+    S -- "already running" --> M
+    M --> F["First frame on screen"]
+```
+
+You can watch it. Run this, then tap the icon:
+
+```bash
+adb logcat -s ActivityTaskManager:I
+```
+
+The line to look for resembles `Displayed com.example.shop/.MainActivity for user 0: +612ms`. That is the time from the request to your first frame.
+
+Starting with no process is a **cold start**, and it is the slow case. If the process is alive but the Activity must be created again, it is a **warm start**. If both are still there and are only brought to the front, it is a **hot start**.
+
+### Step 4: how it ends
+
+You do not decide this either. Suppose the user has typed half a message on your screen:
+
+| What happens | Activity object | Process | A small saved note |
+|---|---|---|---|
+| The phone is rotated | Replaced by a new one | Stays | Kept |
+| The app is in the background and Android needs memory | Gone | Gone, with no warning to your code | Kept by `system_server` |
+| The user swipes the app away in Recents | Gone | Usually gone | **Deleted** |
+
+The "small saved note" is a `Bundle`: a little map of simple values that the system keeps for you. In the first two cases the user expects to find the screen as they left it, and in the second your app has to rebuild it from that note alone. Chapter 07 is about doing this well. Here, remember that your process can vanish at any time while it is in the background.
+
+### Step 5: there are four kinds of door
+
+An Activity is for showing something. There are three other reasons the system may need your app, and each has its own kind of class. Together they are the four **components**:
+
+| Someone needs… | Component | Everyday example |
 |---|---|---|
-| **App component** | **Plain English:** One of the four official entry-point classes the Android OS can wake up and launch on its own. Formally, one of exactly four classes — `Activity`, `Service`, `BroadcastReceiver`, `ContentProvider` — that `system_server` can construct inside your process and drive over Binder, addressed by a `ComponentName` parsed from the manifest at install time. | `Application`, `Fragment`, `ViewModel` and `Worker` are **not** components. Nothing outside your app can address them. |
-| **Task** | **Plain English:** A stack of screens representing one user workflow (like "buying shoes") that shows up as a card in Recents, even if those screens come from multiple apps. Formally, a `system_server`-owned stack of `ActivityRecord`s representing one user-facing job, identified by a `taskId` and grouped by `taskAffinity`. It can contain activities from several packages. | A task is not a process and not an app. Your camera-picker flow may live in *your* task while running *their* code. |
-| **Back stack** | **Plain English:** The history list of Activities inside a single Task that gets popped when the user swipes Back. Formally, the ordered activity list *inside one task* that the system Back gesture pops. | `FragmentManager` and Navigation each have their own independent "back stack". Three different stacks share the name. |
-| **Process** | **Plain English:** A running Linux sandbox with its own memory heap and main UI thread, cloned from `Zygote`. Formally, a Linux process forked from Zygote: one `ActivityThread`, one main `Looper`, one `Application` instance, one heap, one `ClassLoader`. | One app can own several; one process can host activities belonging to several tasks. |
-| **Exported** | **Plain English:** A manifest switch (`android:exported="true"`) that opens a component's door so other apps or the OS can call it. Formally, `android:exported="true"` — the component's Binder entry point is reachable from another UID. | Exported ≠ unprotected: `android:permission` still gates it. And `exported="false"` does not revoke a URI permission you explicitly granted. |
-| **Enabled** | **Plain English:** A master switch that turns a component on or off in `PackageManager` as if it were added or removed from the manifest. Formally, `android:enabled` / `PackageManager.setComponentEnabledSetting()` — whether the component exists at all for intent resolution. | Enabled state set at runtime is **persistent** across reboots and app updates. Disabling a `LAUNCHER` alias removes your icon until you re-enable it. |
-| **Intent filter** | **Plain English:** A checklist in the manifest declaring what kinds of implicit `Intent` requests (`ACTION_SEND`, `https://...`) a component knows how to handle. Formally, a declarative predicate over action + categories + data that `PackageManagerService` evaluates before your code runs. | It is documentation, not a security boundary. `exported` and permissions are the boundary. |
-| **Resource qualifier** | **Plain English:** A suffix on a `res/` folder name (like `-night` or `-sw600dp`) telling Android when to pick that folder's files. Formally, a configuration predicate encoded in a resource directory name, evaluated in a **fixed platform precedence order**. | Qualifiers must appear in the directory name in table order; wrong order means the directory is silently ignored, not an error. |
-| **Configuration** | **Plain English:** A snapshot of the device's current environment (language, dark mode, screen size, font scale, orientation) used to pick resources. Formally, the `Configuration` object (locale list, density, layout direction, night mode, size buckets, API level) that `ResourcesImpl` matches candidates against. | `Resources.getSystem()` carries the *device* configuration; per-app locale and night-mode overrides are absent from it. |
-| **Cold / warm / hot start** | **Plain English:** *Cold* = starting from a dead process; *Warm* = process is alive in RAM but the Activity must be recreated; *Hot* = both process and Activity are alive and just brought to the front. Formally, Cold: no process — Zygote forks, `ActivityThread.main()` runs. Warm: process alive, activity must be created. Hot: process and activity alive, only resumed. | "Cold start" is about the *process*, not about whether the user has opened the app before. |
+| to show a screen | `Activity` | Tapping an icon or a notification |
+| to keep something running that the user can notice | `Service` | Music playing while the phone is locked |
+| to tell you that something happened | `BroadcastReceiver` | The phone has finished starting |
+| data that your app owns | `ContentProvider` | A mail app attaching a file you shared |
+
+Anything else you write, such as a repository, a `ViewModel` or a composable, is an ordinary class that only your own code can reach.
+
+### One more word: `Context`
+
+You will see `context` passed everywhere. A **`Context`** is an object through which your code reaches the system: starting an Activity, reading a string, opening a file. There are two you will use:
+
+- An **Activity** is itself a `Context`. It knows the screen's theme and size, and it dies with the screen.
+- The **application context**, `context.applicationContext`, lives as long as the process and knows nothing about any screen.
+
+Use the Activity for anything visual. Use the application context for anything that outlives the screen. If a long-lived object keeps hold of an Activity, the dead Activity and all its views cannot be freed from memory. That is called a **leak**.
+
+### The whole model
+
+| You saw | Its name | What to read for more |
+|---|---|---|
+| The list Android reads at install | the manifest | [Manifest](#the-manifest-line-by-line) |
+| The request to open something | `Intent` | [Intent](#intent--intent-resolution) |
+| The process waking up | cold start | [Process start](#process-start--activitythread) |
+| `onCreate`, `onStart`, `onResume` | the lifecycle | [Activity](#activity--its-lifecycle) |
+| Doors that others may open | `exported` | [Four components](#the-four-app-components) |
 
 ---
 
 ## The four app components
 
-🟢 **Do this:** treat the manifest as an API contract with the OS, and every exported component as a public network endpoint.
+🟢 **Do this:** treat the manifest as a contract with the system, and every exported component as if it were a public web address.
 
 ### 1 · In one line
-`Activity`, `Service`, `BroadcastReceiver` and `ContentProvider` are the only classes `system_server` can instantiate and drive inside your process without your app already running — which is exactly why they must be declared in the manifest at install time.
+A component is a class that the system itself can start. There are four kinds, and you list each one in the manifest. (One exception: a `BroadcastReceiver` can also be registered in code while your app runs.)
 
 ### 2 · The problem it solves
-A desktop program owns its process: `main()` starts, allocates, and exits when it decides to. Android has to break every one of those assumptions:
+A program on a desktop owns its own life: it starts at `main()`, and stops when it decides to. A phone cannot work that way.
 
-- The launcher must draw your icon and label **before your process exists**.
-- Play must decide whether a device can install you **before any byte of your code runs**.
-- A photo picker must hand a `content://` URI to a *dead* app and have it come alive holding that URI.
-- The kernel's low-memory killer must be free to destroy your process at any moment and the user must not notice.
+- The home screen must show your icon and name **while your app is not running**.
+- Play must decide whether a phone can install your app **before any of your code runs**.
+- A photo app must be able to hand a picture to your app when your app is closed, and have it open with that picture in hand.
+- When memory runs short, the system must be free to end your process, and the user should not notice.
 
-If entry points were discovered by scanning the classpath at runtime, none of that is possible — the classpath is not readable until the process exists, and a process must not be forked before the system knows the request is legal. The manifest exists to move that knowledge to install time.
+Android cannot answer these by searching your code for classes. Reading your code needs a running process, and a process should not be started before the system knows the request is allowed. So the information has to be available beforehand. That is the manifest's job: it moves the knowledge from run time to install time.
 
-### 3 · Why it was designed this way
+### 3 · Example
+Your app should appear when the user shares a photo from another app. That needs a door that other apps may open, so it is `exported`, and whatever comes through it must be checked. The XML that belongs in the manifest is shown as a comment above the class.
 
-| Force | Design consequence |
-|---|---|
-| Memory pressure | Any process is killable at any time, so entry points must be re-enterable from a cold heap. |
-| Frame deadline | Lifecycle callbacks run on the main `Looper`; component start-up cost is directly user-visible. |
-| Security sandbox | Cross-UID reachability has to be decidable by `system_server` alone, without executing app code. |
-| Fragmentation | Behaviour is gated on `targetSdk` so old declarations keep old semantics forever. |
-| Battery | Components the OS starts (receivers, services) must be throttleable centrally, not per app. |
-
-### 4 · 🏗️ How it works internally
-At install, `PackageManagerService` parses the APK's **binary** `AndroidManifest.xml` into `ParsedActivity` / `ParsedService` / `ParsedProvider` / `ParsedActivity` (receiver) objects held in `system_server`, and indexes their intent filters into `ComponentResolver`'s `IntentResolver` tables keyed by action, scheme, authority and MIME type. That index — not your classes — is what a start request is matched against.
-
-Only after `ActivityTaskManagerService` / `ActivityManagerService` has decided the request is legal does anything of yours load: `ActivityThread` resolves the class through `LoadedApk`'s `ClassLoader` and `Instrumentation` constructs it. Two consequences fall out immediately:
-
-- A class that exists but is not declared is **unreachable**, with no error anywhere.
-- A declared class that does not exist fails with `ClassNotFoundException` at *start* time, not install time — which is why manifest/ProGuard mismatches surface as user crashes.
-
-| Component | Started by | Runs on | Typical cost | Ends when |
-|---|---|---|---|---|
-| `Activity` | `startActivity`, launcher, deep link, `PendingIntent` | Main thread, owns a window + `ActivityRecord` | Window + `ViewRootImpl` + theme inflation | `finish()`, Back, task removal, process death |
-| `Service` | `startService`/`startForegroundService`, `bindService` | Main thread, no window | Cheapest component; the *policy* around it is expensive | `stopSelf`/`stopService`, last unbind, system reclaim |
-| `BroadcastReceiver` | Broadcast dispatch (manifest or runtime) | Main thread, object discarded after `onReceive` | Can fork a whole process for one callback | `onReceive` returns (or `goAsync()` result finishes) |
-| `ContentProvider` | Any `ContentResolver` call, **and unconditionally at process start** | Main thread for `onCreate`, binder pool for calls | Paid on *every* cold start whether used or not | Process death only |
-
-### 5 · Example
 ```kotlin
 // The declaration is the contract. This Activity is reachable by other apps
 // (exported), so treat everything arriving in `intent` as untrusted input.
@@ -142,12 +215,39 @@ class ReceiveShareActivity : ComponentActivity() {
 }
 ```
 
+### 4 · Why it was designed this way
+
+| Force | Design consequence |
+|---|---|
+| Memory pressure | Any process is killable at any time, so entry points must be re-enterable from a cold heap. |
+| Frame deadline | Lifecycle callbacks run on the main `Looper`; component start-up cost is directly user-visible. |
+| Security sandbox | Cross-UID reachability has to be decidable by `system_server` alone, without executing app code. |
+| Fragmentation | Behaviour is gated on `targetSdk` so old declarations keep old semantics forever. |
+| Battery | Components the OS starts (receivers, services) must be throttleable centrally, not per app. |
+
+### 5 · 🏗️ How it works internally
+At install, `PackageManagerService` parses the APK's **binary** `AndroidManifest.xml` into `ParsedActivity` / `ParsedService` / `ParsedProvider` / `ParsedActivity` (receiver) objects held in `system_server`. (A receiver really is parsed into the same `ParsedActivity` type as an Activity.) It then indexes their intent filters into `ComponentResolver`'s `IntentResolver` tables, keyed by action, URI scheme, authority (the host part of a URI) and MIME type (the "kind of file" label, such as `image/png`). A start request is matched against that index, not against your classes.
+
+Only after `ActivityTaskManagerService` / `ActivityManagerService` has decided the request is legal does anything of yours load: `ActivityThread` resolves the class through `LoadedApk`'s `ClassLoader` and `Instrumentation` constructs it. Two consequences fall out immediately:
+
+- A class that exists but is not declared is **unreachable**. Your own `startActivity()` for it throws; the system simply never starts it, and tells nobody.
+- A declared class that does not exist fails with `ClassNotFoundException` when it is *started*, not when the app is installed. A class renamed by hand, or removed by the code shrinker, therefore appears as a crash on users' phones.
+
+| Component | Started by | Runs on | Typical cost | Ends when |
+|---|---|---|---|---|
+| `Activity` | `startActivity`, launcher, deep link, `PendingIntent` | Main thread, owns a window + `ActivityRecord` | Window + `ViewRootImpl` + theme inflation | `finish()`, Back, task removal, process death |
+| `Service` | `startService`/`startForegroundService`, `bindService` | Main thread, no window | Cheapest component; the *policy* around it is expensive | `stopSelf`/`stopService`, last unbind, system reclaim |
+| `BroadcastReceiver` | Broadcast dispatch (manifest or runtime) | Main thread, object discarded after `onReceive` | Can fork a whole process for one callback | `onReceive` returns (or `goAsync()` result finishes) |
+| `ContentProvider` | Any `ContentResolver` call, **and unconditionally at process start** | Main thread for `onCreate`, Binder thread pool for calls | Paid on *every* cold start whether used or not | Process death only |
+
+**Binder** is Android's way of calling a method in another process. Each process keeps a small pool of threads to receive such calls.
+
 ### 6 · ⚠️ Caveats & gotchas
 - `android:exported` is **mandatory** for any component with an `<intent-filter>` when `targetSdk >= 31`; omitting it is a build failure, and blindly setting `true` to fix the build is the most common way to ship an unintended IPC surface.
 - A component declared in a library manifest is merged into yours and is yours to defend. Review the merged manifest, not your source manifest.
-- Manifest-declared components cannot be added, removed or renamed at runtime — only enabled/disabled. Feature flags that gate a component must use `setComponentEnabledSetting`, and that state persists across updates.
+- Manifest-declared components cannot be added, removed or renamed at runtime — only enabled/disabled. Feature flags that gate a component must use `setComponentEnabledSetting`, and that state persists across updates. By default the call also kills your process; pass `DONT_KILL_APP` to avoid that.
 - R8 keeps manifest-referenced classes automatically, but not classes referenced only from `android:name` strings you build dynamically.
-- `android:name=".Foo"` is relative to the **manifest `package`**, which since AGP 7 is decoupled from `applicationId` (`namespace` in `build.gradle.kts`). Renaming `namespace` silently changes which class every relative name resolves to.
+- `android:name=".Foo"` is short for "`Foo` in the package given by `namespace` in `build.gradle.kts`". The app's identity on the device, `applicationId`, is a separate setting. Changing `namespace` therefore changes which class every relative name means.
 
 ### 7 · 🧠 Misconceptions
 - *"My app starts at `Activity.onCreate()`."* — Six framework phases run first: fork, `ActivityThread.main()`, `bindApplication`, `attachBaseContext`, every `ContentProvider.onCreate()`, then `Application.onCreate()`.
@@ -179,11 +279,11 @@ class ReceiveShareActivity : ComponentActivity() {
 # Everything system_server knows about you, parsed from the manifest at install:
 adb shell dumpsys package com.example.app
 
-# The resolver table — what your filters actually matched into:
-adb shell dumpsys package com.example.app | sed -n '/Activity Resolver Table/,/Receiver Resolver Table/p'
+# The resolver table — what your filters actually matched into (sed runs on the phone):
+adb shell "dumpsys package com.example.app | sed -n '/Activity Resolver Table/,/Receiver Resolver Table/p'"
 
 # Ask the resolver a question directly, bypassing your app's package visibility:
-adb shell cmd package query-intent-activities -a android.intent.action.SEND -t image/png
+adb shell cmd package query-activities -a android.intent.action.SEND -t image/png
 ```
 In Android Studio, **Build → Analyze APK → AndroidManifest.xml** shows the merged, binary-decoded manifest that actually shipped — not the source file.
 
@@ -195,311 +295,39 @@ In Android Studio, **Build → Analyze APK → AndroidManifest.xml** shows the m
 
 ---
 
-## Process start & `ActivityThread`
-
-🟢 **Do this:** treat cold start as a fixed framework protocol you can only make *shorter*, never reorder.
-
-### 1 · In one line
-A cold start is Zygote fork → `ActivityThread.main()` → `Looper.prepareMainLooper()` → `bindApplication` → every `ContentProvider.onCreate()` → `Application.onCreate()` → `LaunchActivityItem`; your first line of code runs at step five, and every millisecond before first frame is on the critical path.
-
-### 2 · The problem it solves
-Starting a JVM per app launch is unaffordable: class loading, verification and JIT warm-up of the framework alone cost hundreds of milliseconds and tens of MB. Zygote solves it by loading and pre-initialising the framework **once at boot**, then `fork()`ing for every app — the child inherits a warm heap with framework classes already loaded and resources already mapped, and copy-on-write means most of those pages are never actually duplicated.
-
-But a forked process is a blank slate with respect to *your* app: it has no `Application`, no `Context`, no `ClassLoader` for your dex. The `bindApplication` protocol exists to bootstrap that, and `ActivityThread` is the state machine that runs it.
-
-### 3 · Why it was designed this way
-The design trades **flexibility for start latency and memory**. Because the framework is pre-loaded before the fork, apps cannot choose their framework version — but they start in tens of milliseconds instead of seconds, and a hundred processes share one copy of framework code.
-
-The second trade-off is that `system_server` drives your lifecycle over Binder rather than your process polling for work. That keeps policy (who may start what, when, and at what priority) in one privileged place, at the cost of your app never knowing *why* a callback arrived.
-
-### 4 · 🏗️ How it works internally
-1. **Fork.** `ZygoteInit` accepts a socket command from `system_server`, forks, and the child runs `RuntimeInit.applicationInit()` which reflects into `ActivityThread.main(String[])`.
-2. **Main looper.** `main()` calls `Looper.prepareMainLooper()`, constructs `ActivityThread`, calls `attach(false, startSeq)`, then `Looper.loop()`. If `loop()` ever returns, the framework throws `RuntimeException("Main thread loop unexpectedly exited")` — the main thread is *defined* as the thread running that loop.
-3. **Attach.** `attach()` calls `IActivityManager.attachApplication(mAppThread, startSeq)`. `mAppThread` is an `ApplicationThread`, an `IApplicationThread.Stub` — a **Binder stub, not a Java `Thread`**. This is the single most-misread class name in the framework.
-4. **Bind.** `system_server` calls back into `ApplicationThread.bindApplication(...)`, which posts `H.BIND_APPLICATION` to the main looper. `handleBindApplication()` then, in order: sets the process name via `Process.setArgV0`, builds `LoadedApk` (your `ClassLoader`, your resources), creates `Instrumentation`, creates the app `ContextImpl`, and calls `Instrumentation.newApplication()`.
-5. **`attachBaseContext`.** `Application.attach(context)` invokes `attachBaseContext(context)`. This is the earliest app code that can run and the only place `Context` exists before `onCreate` — it is where `SplitCompat.install()` goes (and where `MultiDex.install()` went, 🔵 obsolete since minSdk 21 + AGP native multidex).
-6. **Providers.** `installContentProviders()` runs **before** `Application.onCreate()`. Each declared provider for this process is class-loaded, constructed, `attachInfo()`-ed and its `onCreate()` called on the main thread. Publishing must finish within roughly **10 s** or the process is killed.
-7. **`Application.onCreate()`.** `Instrumentation.callApplicationOnCreate(app)`.
-8. **Activity.** `system_server` sends a `ClientTransaction` carrying `LaunchActivityItem` (+ `ResumeActivityItem`), executed by `TransactionExecutor`. `performLaunchActivity()` calls `Instrumentation.newActivity()`, `Activity.attach()` (base context, window, token, `mMainThread`), then `callActivityOnCreate()`.
-9. **First frame.** `onResume` → `WindowManagerGlobal.addView` → `ViewRootImpl` → first `Choreographer#doFrame` traversal. Only now does the user see anything; `ActivityTaskManager` logs `Displayed com.example/.MainActivity: +NNNms`.
-
-**Multi-process:** steps 1–7 repeat *in full* for every process. `Application.onCreate()` runs once **per process**, not once per app — an `:remote` service start pays your entire DI graph, logging setup and SDK init again.
-
-**`Instrumentation`** is the seam the whole test stack hangs on: `AndroidJUnitRunner` *is* an `Instrumentation`, and because it owns `newActivity`/`callActivityOnCreate`, `ActivityScenario` and Espresso can drive lifecycle deterministically. See [19 · Platform internals](19-platform-internals.md) for `system_server`, Binder threading and `ClientTransaction` details.
-
-### 5 · Example
-```kotlin
-class ShopApplication : Application() {
-
-    // Static since API 28 — reliable, no ActivityManager scan, safe before onCreate.
-    private val isMainProcess: Boolean
-        get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            getProcessName() == packageName
-        } else {
-            // Pre-28 fallback: the process name is the cmdline of this pid.
-            File("/proc/self/cmdline").readText().trim('\u0000') == packageName
-        }
-
-    override fun attachBaseContext(base: Context) {
-        super.attachBaseContext(base)
-        // Runs before onCreate and before any provider. Dynamic-feature resources
-        // must be installed here or later code will not see split assets.
-        SplitCompat.install(this)
-    }
-
-    override fun onCreate() {
-        // Trace before super so the section covers the whole callback in Perfetto.
-        Trace.beginSection("ShopApplication.onCreate")
-        super.onCreate()
-        try {
-            if (!isMainProcess) return          // :playback process needs none of this
-            CrashReporter.install(this)         // must be first: it reports the rest
-            ProcessLifecycleOwner.get().lifecycle.addObserver(SessionTracker)
-            // Everything else is deferred until after the first frame is on screen.
-        } finally {
-            Trace.endSection()
-        }
-    }
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-- Work in `Application.onCreate()` is charged to **every** entry point: a widget refresh, a `BOOT_COMPLETED` receiver and a Firebase message all pay it, not just app launch.
-- `attachBaseContext` runs before resources are fully configured; calling `getString()` there can return the wrong locale under per-app language settings.
-- `Application.onTerminate()` is never called on a real device — it exists for the emulator's simulated process teardown only. There is no process-shutdown hook.
-- Blocking I/O in `Application.onCreate()` is the single most common cause of "startup ANR" reports, because the 5 s input-dispatch timer can start before your first frame.
-- `Instrumentation` is replaceable, so anything that assumes `newActivity` produces exactly your class breaks under Robolectric and instrumentation test runners.
-
-### 7 · 🧠 Misconceptions
-- *"`ApplicationThread` is a background thread."* — It is a Binder stub. Its methods run on a Binder thread pool thread and immediately post to the main looper.
-- *"Zygote forks a copy of my app."* — Zygote contains only the framework. Your dex is loaded after the fork, in `bindApplication`.
-- *"`Application.onCreate()` is the earliest hook."* — `attachBaseContext` and every `ContentProvider.onCreate()` run before it. Libraries exploit exactly that ordering.
-- *"Cold start ends at `onCreate()`."* — Vitals and `am start -W` measure to first frame. Heavy `onCreate` work that defers layout still counts.
-
-### 8 · ✅❌ Pros & cons
-
-| Aspect | Zygote + `ActivityThread` model | Cost |
-|---|---|---|
-| Start latency | Framework pre-loaded and pre-verified before fork | App dex load, verification and provider init still on the critical path |
-| Memory | Copy-on-write sharing of framework heap/classes across all app processes | Every extra process re-pays app-level init (DI graph, SDKs) with no sharing |
-| Determinism | One fixed sequence, identical on every device | You cannot reorder it — provider init before `Application.onCreate` is not negotiable |
-| Testability | `Instrumentation` is a clean substitution point | Anything caching `Application` statically breaks between tests |
-| Framework version | Locked to the device image | No per-app framework upgrades; hence the AndroidX compat layer |
-
-### 9 · 🎯 When to use / avoid
-
-| Do this in `Application.onCreate()` | Put it somewhere else |
-|---|---|
-| Crash reporter installation (must precede everything it reports) | Analytics/session SDKs → after first frame, via `Lifecycle` observer or `Handler.post` |
-| Cheap process-wide singletons with no I/O | Anything touching disk, network or `SharedPreferences` → lazy or coroutine after draw |
-| `StrictMode` policy in debug builds | Feature-specific setup → the feature's entry point |
-| A process-name guard around all of the above | Library init → an `androidx.startup` lazy `Initializer` |
-
-### 10 · 🔍 How to observe it
-```bash
-# Authoritative cold-start number, including first frame:
-adb shell am start -W -S -n com.example.app/.MainActivity   # TotalTime / WaitTime
-
-# The framework's own measurement, on every launch:
-adb logcat -s ActivityTaskManager:I | findstr Displayed
-```
-Perfetto with the "app startup" preset shows `bindApplication`, `activityStart` and `Choreographer#doFrame` slices; your `Trace.beginSection` names appear inline. Macrobenchmark's `StartupTimingMetric` is the regression gate for CI.
-
-### 11 · 📚 References
-- <https://developer.android.com/topic/performance/vitals/launch-time>
-- <https://developer.android.com/reference/android/app/Application>
-- <https://cs.android.com/android/platform/superproject/main/+/main:frameworks/base/core/java/android/app/ActivityThread.java>
-- <https://developer.android.com/guide/components/processes-and-threads>
-
----
-
-## App Startup (`androidx.startup`)
-
-🟢 **Do this:** use it to make library initialisation *ordered and lazy*; do not expect the consolidation alone to be a win.
-
-### 1 · In one line
-`androidx.startup` replaces the "every SDK ships its own auto-init `ContentProvider`" pattern with a single `InitializationProvider` plus a topologically ordered graph of `Initializer<T>` objects that you can make lazy or delete.
-
-### 2 · The problem it solves
-Because `installContentProviders()` runs before `Application.onCreate()`, a provider is the only guaranteed hook a library can use to initialise itself without asking the app developer to write a line of code. So libraries used it — Firebase, WorkManager, Lifecycle, Emoji2, Room's multi-instance invalidation, ad SDKs, all of them. A real app in 2019 could ship eight to fifteen auto-init providers, and each one costs:
-
-- a `<provider>` entry with a unique authority in the merged manifest,
-- class loading + construction + `attachInfo()` + `onCreate()` **on the main thread, before your app code**,
-- and no ordering guarantee, no laziness, and no supported way to opt out.
-
-The pathological version is a library whose `onCreate()` opens a database or reads `SharedPreferences` — synchronous disk I/O executed before you could possibly have deferred it.
-
-### 3 · Why it was designed this way
-The constraint is that the *hook* must stay a `ContentProvider` — nothing earlier exists. So App Startup keeps exactly one provider and turns the rest into **metadata**. That converts N provider registrations into 1 provider + N `<meta-data>` entries, adds a dependency edge model the platform never had, and — crucially — makes "eager" an opt-in property of each initialiser rather than a property of the mechanism.
-
-Honest framing: the per-provider saving is small (a few hundred microseconds to a couple of milliseconds each). **The real win is that `dependencies()` gives you a safe way to move work off the eager path**, which the raw provider model did not.
-
-### 4 · 🏗️ How it works internally
-`startup-runtime` declares one provider:
-
-```xml
-<provider
-    android:name="androidx.startup.InitializationProvider"
-    android:authorities="${applicationId}.androidx-startup"
-    android:exported="false"
-    tools:node="merge" />
-```
-
-`InitializationProvider.onCreate()` calls `AppInitializer.getInstance(context).discoverAndInitialize()`, which reads its **own** `<meta-data>` entries via `PackageManager.getProviderInfo(..., GET_META_DATA)`. Every entry whose value is the string `androidx.startup` names an `Initializer` class:
-
-```xml
-<meta-data android:name="com.example.log.LoggingInitializer"
-           android:value="androidx.startup" />
-```
-
-For each discovered class `AppInitializer` runs a depth-first walk: it pushes the class onto a `mDiscovered` set, recurses into `dependencies()` first, then calls `create(context)` and caches the result in `mInitialized` keyed by class. Re-entering a class already on the stack throws `IllegalStateException("Cannot initialize … Cycle detected.")`. Lazy consumers call `AppInitializer.getInstance(context).initializeComponent(Foo::class.java)`, which runs the same walk on demand and returns the cached instance thereafter.
-
-Two levels of opt-out, both merger directives:
-
-| Goal | Directive |
-|---|---|
-| Disable one library's initialiser, keep App Startup | `<meta-data android:name="…Initializer" tools:node="remove" />` inside a `tools:node="merge"` provider element |
-| Remove App Startup's provider entirely | `<provider android:name="androidx.startup.InitializationProvider" android:authorities="${applicationId}.androidx-startup" tools:node="remove" />` |
-
-⚠️ Removing `WorkManagerInitializer` without supplying `Configuration.Provider` on your `Application` (or calling `WorkManager.initialize()`) makes the first `WorkManager.getInstance()` throw `IllegalStateException: WorkManager is not initialized properly`. That is the intended contract, not a bug.
-
-### 5 · Example
-```kotlin
-// 1. Cheap, must be eager: everything else logs through it.
-class LoggingInitializer : Initializer<Logger> {
-    override fun create(context: Context): Logger =
-        Logger.install(context.applicationContext, level = if (BuildConfig.DEBUG) VERBOSE else WARN)
-
-    override fun dependencies(): List<Class<out Initializer<*>>> = emptyList()
-}
-
-// 2. Expensive: opens the catalogue DB. Declared but NOT listed in the manifest,
-//    so it never runs eagerly — the first screen that needs it triggers it.
-class CatalogInitializer : Initializer<CatalogRepository> {
-    override fun create(context: Context): CatalogRepository {
-        val logger = AppInitializer.getInstance(context).initializeComponent(LoggingInitializer::class.java)
-        return CatalogRepository(CatalogDatabase.open(context), logger)
-    }
-
-    // Declaring the edge is what guarantees Logger exists inside create().
-    override fun dependencies(): List<Class<out Initializer<*>>> =
-        listOf(LoggingInitializer::class.java)
-}
-
-// 3. Lazy trigger, off the cold-start path, on a background dispatcher.
-class CatalogViewModel(app: Application) : AndroidViewModel(app) {
-    private val repo = viewModelScope.async(Dispatchers.IO) {
-        AppInitializer.getInstance(getApplication()).initializeComponent(CatalogInitializer::class.java)
-    }
-}
-```
-```xml
-<!-- src/main/AndroidManifest.xml — only LoggingInitializer is eager. -->
-<provider
-    android:name="androidx.startup.InitializationProvider"
-    android:authorities="${applicationId}.androidx-startup"
-    android:exported="false"
-    tools:node="merge">
-    <meta-data android:name="com.example.log.LoggingInitializer"
-               android:value="androidx.startup" />
-    <!-- Third-party SDK auto-init we do not want before consent: -->
-    <meta-data android:name="com.acme.ads.AdsInitializer"
-               tools:node="remove" />
-</provider>
-```
-
-### 6 · ⚠️ Caveats & gotchas
-- `create()` runs **on the main thread** during provider init. `androidx.startup` does not make anything asynchronous; it only lets you not run it yet.
-- Cycles are detected at runtime, not compile time, and only on the path that is actually initialised — a cycle behind a lazy initialiser can ship undetected.
-- The metadata name must be the **fully qualified class name** and is not refactor-safe: renaming the class in Kotlin does not rewrite the manifest string. Failure mode is `StartupException: Unable to instantiate …` at cold start.
-- `tools:node="remove"` on a `<meta-data>` only works if your `<provider>` element uses `tools:node="merge"`; a bare provider element with `tools:node="replace"` drops every other library's entry too.
-- App Startup does not remove providers you do not control — a library that ships its own provider still ships its own provider. Check the merged manifest, not the dependency list.
-
-### 7 · 🧠 Misconceptions
-- *"Adding App Startup speeds up cold start."* — Adding it changes nothing by itself. Moving work behind `initializeComponent()` is what speeds it up.
-- *"Initialisers run in declaration order."* — They run in dependency order; anything not expressed in `dependencies()` has undefined relative order.
-- *"`dependencies()` injects the dependency."* — It only orders creation. You still fetch the instance yourself via `initializeComponent`.
-- *"It replaces dependency injection."* — It has no scopes, no qualifiers, no lifetimes beyond process. Hilt/Dagger own that; see [10 · Dependency injection](10-dependency-injection.md).
-
-### 8 · ✅❌ Pros & cons
-
-| Aspect | With `androidx.startup` | Without (per-library providers) |
-|---|---|---|
-| Manifest entries | 1 provider + N `<meta-data>` | N providers, N unique authorities |
-| Cold-start cost | Provider overhead paid once; eager initialisers still on critical path | Provider overhead × N, all eager, all before `Application.onCreate` |
-| Ordering | Explicit DAG, cycle-checked at runtime | Undefined; libraries work around it with retries and static flags |
-| Laziness | `initializeComponent()` opt-in per initialiser | Impossible without forking the library |
-| Binary size | ~10 KB library | Zero extra |
-| Opt-out | `tools:node="remove"` on one `<meta-data>` | `tools:node="remove"` on the whole provider, often breaking the SDK |
-
-### 9 · 🎯 When to use / avoid
-
-| Use `androidx.startup` when… | Use instead… |
-|---|---|
-| You publish a library that needs zero-config init | Require an explicit `Foo.init(context)` call — clearer, and app authors control timing |
-| Several initialisers have a real ordering constraint | Hilt/Dagger with `@Singleton` providers if the graph is app-internal |
-| You want SDK init to be lazy without forking the SDK | `tools:node="remove"` plus a manual call at the point of first use |
-| The work must complete before the first frame | Nothing — if it must be eager, it is cold-start cost either way; make it cheaper instead |
-
-### 10 · 🔍 How to observe it
-```bash
-# Which providers actually shipped (the ground truth, after merging):
-adb shell dumpsys package com.example.app | sed -n '/Content Provider Authorities/,/^$/p'
-```
-`Build → Analyze APK → AndroidManifest.xml` lists every merged `<meta-data>`. In Perfetto, provider work appears inside the `bindApplication` slice **before** any `Application.onCreate` slice you added — that gap is exactly the auto-init cost.
-
-### 11 · 📚 References
-- <https://developer.android.com/topic/libraries/app-startup>
-- <https://developer.android.com/reference/androidx/startup/Initializer>
-- <https://developer.android.com/build/manage-manifests>
-
----
-
 ## Activity & its lifecycle
 
-🟢 **Do this:** treat `onStop` as the last callback that will realistically run, and `onDestroy` as best-effort cleanup only.
+🟢 **Do this:** save as you go, treat `onStop` as the last callback you will realistically get, and `onDestroy` as tidying up that may never happen.
 
 ### 1 · In one line
-An `Activity` is a window plus an entry in a system-owned task stack; its lifecycle callbacks describe *visibility and focus*, not object liveness, and only some of them are guaranteed before the process disappears.
+An Activity is one window of your app. Its **lifecycle** is the set of methods the system calls to tell it "you exist", "you can be seen", "you have the user's attention", and the reverse.
 
 ### 2 · The problem it solves
-A phone shows one app at a time on a device that can run out of memory at any moment. The system needs to (a) tell an app it is no longer visible so it can stop burning battery, (b) reclaim its memory without asking, and (c) put the user back exactly where they were afterwards. A single "closed" callback cannot express that, because "not visible" and "destroyed" and "process gone" are three different events with three different guarantees.
+Your app shows a camera preview. The user presses Home. If the camera keeps running, the battery drains and other apps cannot use it. So the app has to be told that it is no longer visible.
 
-The lifecycle is the protocol for that: `onPause`/`onStop` are *cooperative* notices you will receive, `onDestroy` is a *courtesy* you may not receive, and `onSaveInstanceState` is the only snapshot that survives the process.
+One "closed" event would not be enough, because three different things can happen:
 
-### 3 · Why it was designed this way
-Two forces shaped it. **Memory pressure** means the system must be able to kill a process with no warning at all — so nothing can be promised at destruction time; the state you need must already be written. **The frame deadline** means every callback runs on the main thread and blocks the next frame, so the protocol is deliberately coarse: a handful of callbacks rather than fine-grained visibility events.
+- The window is **no longer visible**, but may come back in a second.
+- The Activity object is **destroyed**, perhaps only to be replaced after a rotation.
+- The whole **process is gone**, and no code of yours runs at all.
 
-The result is asymmetric and that asymmetry is the whole design: *entering* a state is announced reliably, *leaving existence* is not.
+Here is the order in the ordinary case. Opening a screen: `onCreate`, `onStart`, `onResume`. Pressing Home: `onPause`, `onStop`. Coming back: `onRestart`, `onStart`, `onResume`. Leaving for good: `onPause`, `onStop`, `onDestroy`.
 
-### 4 · 🏗️ How it works internally
-`system_server` holds an `ActivityRecord` and sends `ClientTransaction`s carrying lifecycle items; `TransactionExecutor` in your process computes the path from the current state to the requested one and calls the intermediate callbacks itself. That is why you can never receive `onResume` without `onStart` — the executor synthesises the missing steps.
+```mermaid
+stateDiagram-v2
+    [*] --> Created: onCreate
+    Created --> Started: onStart (visible)
+    Started --> Resumed: onResume (has focus)
+    Resumed --> Started: onPause
+    Started --> Created: onStop (not visible)
+    Created --> [*]: onDestroy (may never come)
+```
 
-| Callback | Fires when | Guaranteed? | Right use |
-|---|---|---|---|
-| `onCreate(Bundle?)` | Instance created | Yes | Inflate/compose, wire ViewModel, restore from `SavedStateHandle` |
-| `onStart()` | Becoming visible | Yes | Register visible-only observers |
-| `onResume()` | Has input focus | Yes | Start camera/sensors/animations |
-| `onTopResumedActivityChanged(Boolean)` | API 29+, gains/loses *the* top slot in multi-window | Yes on API 29+ | Exclusive resources (single camera) |
-| `onPause()` | Losing focus (may still be visible) | Yes | Stop input-driven work only — runs *before* the next activity resumes, so keep it under a few ms |
-| `onStop()` | No longer visible | Yes, while the process lives | Release visible-only resources; last realistic durable-save point |
-| `onSaveInstanceState(Bundle)` | Before the instance becomes killable | Only if the system may restore it | Small transient UI state |
-| `onDestroy()` | Finishing or config-change recreation | **No** — never runs if the process is killed | Cancel scopes, null out references |
-| `onNewIntent(Intent)` | Re-delivery to an existing instance | Only for `singleTop`/`singleTask`/`SINGLE_TOP` | Handle notification/deep-link re-entry |
+Going up, every step is announced. Coming down, the last one is not guaranteed. `onPause` and `onStop` are notices you will receive. `onDestroy` is a courtesy you may not receive. `onSaveInstanceState`, which writes the small saved note from the opening, is the only one whose result outlives the process.
 
-**Ordering fact that catches everyone:** per the `Activity` reference, `onSaveInstanceState()` "will occur **after** `onStop()` for applications targeting platforms starting with `Build.VERSION_CODES.P`"; for earlier targets it occurs before `onStop()` with no guarantee relative to `onPause()`. Everything after that point is "state already saved" territory — which is precisely when `FragmentTransaction.commit()` throws.
+### 3 · Example
+A checkout screen. Look at what each method is *not* trusted with. `registerForActivityResult` asks another screen for an answer, here a scanned card; chapter 07 explains it.
 
-**Discriminating the three destructions.** In `onDestroy`, `isFinishing()` and `isChangingConfigurations()` partition the reasons:
-
-| `isFinishing` | `isChangingConfigurations` | Meaning | ViewModel |
-|---|---|---|---|
-| `true` | `false` | Real finish: Back, `finish()`, task swipe | `onCleared()` runs |
-| `false` | `true` | Rotation / night mode / window resize | Retained, `onCleared()` does **not** run |
-| `false` | `false` | System is destroying the activity (or process) to reclaim resources | Gone with the process, `onCleared()` may not run |
-
-`ComponentActivity` (androidx.activity) layers the parts you actually use on top: `LifecycleRegistry`, `SavedStateRegistry`, `ViewModelStore` (retained across configuration change via `NonConfigurationInstances`), `ActivityResultRegistry`, and `OnBackPressedDispatcher` bridged to the platform `OnBackInvokedCallback`. See [07 · Lifecycle, ViewModel & Navigation](07-lifecycle-viewmodel-navigation.md).
-
-### 5 · Example
 ```kotlin
 class CheckoutActivity : ComponentActivity() {
 
@@ -517,8 +345,8 @@ class CheckoutActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // Last callback we can rely on. onDestroy may never run, so the draft
-        // is persisted here — asynchronously, because onStop blocks the transition.
+        // The draft is already saved as the user types. This is only a last flush:
+        // it must not block the main thread, and it may be cut short.
         viewModel.persistDraftOrder()
     }
 
@@ -534,10 +362,48 @@ class CheckoutActivity : ComponentActivity() {
 }
 ```
 
+### 4 · Why it was designed this way
+Two forces shaped it. **Memory pressure** means the system must be able to kill a process with no warning at all — so nothing can be promised at destruction time; the state you need must already be written. **The frame deadline** means every callback runs on the main thread and blocks the next frame, so the protocol is deliberately coarse: a handful of callbacks rather than fine-grained visibility events.
+
+The result is asymmetric and that asymmetry is the whole design: *entering* a state is announced reliably, *leaving existence* is not.
+
+### 5 · 🏗️ How it works internally
+`system_server` holds an `ActivityRecord` and sends `ClientTransaction`s carrying lifecycle items; `TransactionExecutor` in your process computes the path from the current state to the requested one and calls the intermediate callbacks itself. That is why you can never receive `onResume` without `onStart` — the executor synthesises the missing steps.
+
+| Callback | Fires when | Guaranteed? | Right use |
+|---|---|---|---|
+| `onCreate(Bundle?)` | Instance created | Yes | Inflate/compose, wire ViewModel, restore from `SavedStateHandle` |
+| `onStart()` | Becoming visible | Yes | Register visible-only observers |
+| `onResume()` | In the foreground, ready for input. In multi-window several Activities can be resumed and only one has focus | Yes | Start camera/sensors/animations |
+| `onTopResumedActivityChanged(Boolean)` | API 29+, gains/loses *the* top slot in multi-window | Yes on API 29+ | Exclusive resources (single camera) |
+| `onPause()` | Losing focus (may still be visible) | Yes | Stop input-driven work only — runs *before* the next activity resumes, so keep it under a few ms |
+| `onStop()` | No longer visible | Yes, while the process lives | Release visible-only resources; last realistic durable-save point |
+| `onSaveInstanceState(Bundle)` | Before the instance becomes killable | Only if the system may restore it | Small transient UI state |
+| `onDestroy()` | Finishing or config-change recreation | **No** — never runs if the process is killed | Cancel scopes, null out references |
+| `onNewIntent(Intent)` | Re-delivery to an existing instance | Only when an instance is reused ([launch modes](#launch-modes--tasks)) | Handle notification/deep-link re-entry |
+
+**Ordering fact that catches everyone:** per the `Activity` reference, `onSaveInstanceState()` "will occur **after** `onStop()` for applications targeting platforms starting with `Build.VERSION_CODES.P`"; for earlier targets it occurs before `onStop()` with no guarantee relative to `onPause()`. Everything after that point is "state already saved" territory — which is precisely when `FragmentTransaction.commit()` throws.
+
+**After `onStop()` you are living on borrowed time.** Once nothing in the process is visible or otherwise important, the process is **cached**. Android may freeze it so that no code runs at all (Android 14 made this consistent), and may kill it later without a callback. Work *started* in `onStop()` often finishes, but nothing promises it. Save important input while the user is typing, and treat `onStop()` as the last convenient moment rather than the plan.
+
+**Discriminating the three destructions.** In `onDestroy`, `isFinishing()` and `isChangingConfigurations()` partition the reasons:
+
+| `isFinishing` | `isChangingConfigurations` | Meaning | ViewModel |
+|---|---|---|---|
+| `true` | `false` | Real finish: `finish()`, or Back (except on the first screen, see below) | `onCleared()` runs |
+| `false` | `true` | Rotation / night mode / window resize | Retained, `onCleared()` does **not** run |
+| `false` | `false` | The system is destroying this Activity but expects to recreate it, as "Don't keep activities" does | `onCleared()` runs; the saved `Bundle` is kept |
+
+If the *process* is killed there is no row, because no callback runs at all. Swiping the app away in Recents finishes the task, but the process is often killed immediately, so do not count on `onDestroy()` there either.
+
+**Back on the first screen.** Since Android 12, Back on the launcher Activity at the bottom of its task no longer finishes it. The task moves to the background, as if the user had pressed Home, so the next tap on the icon is quick.
+
+`ComponentActivity` (androidx.activity) layers the parts you actually use on top: `LifecycleRegistry`, `SavedStateRegistry`, `ViewModelStore` (retained across configuration change via `NonConfigurationInstances`), `ActivityResultRegistry`, and `OnBackPressedDispatcher` bridged to the platform `OnBackInvokedCallback`. See [07 · Lifecycle, ViewModel & Navigation](07-lifecycle-viewmodel-navigation.md).
+
 ### 6 · ⚠️ Caveats & gotchas
 - `onPause()` runs **before** the incoming activity's `onResume()` and delays it. Disk or network work there is a measurable navigation stutter.
 - Since `targetSdk` 36, orientation and resize locks are ignored on displays with `smallestWidth ≥ 600dp`, so "we don't handle rotation, we locked portrait" is no longer a strategy on tablets and foldables.
-- With `targetSdk` 36, predictive back is mandatory: `onBackPressed()` is no longer called. Migrate to `OnBackPressedDispatcher` / `BackHandler`; `enableOnBackInvokedCallback` was only the temporary manifest bridge.
+- With `targetSdk` 36 on Android 16+, `onBackPressed()` is no longer called by default. Migrate to `OnBackPressedDispatcher` / `BackHandler` ([chapter 07](07-lifecycle-viewmodel-navigation.md#predictive-back)). Setting `enableOnBackInvokedCallback="false"` in the manifest is documented only as a temporary opt-out.
 - `onSaveInstanceState`'s `Bundle` is parcelled through Binder into `system_server`'s memory — it counts against the ~1 MB per-process Binder buffer and against system memory for every app on the device. A few tens of KB is the honest ceiling.
 - Config-change recreation is not the same as process death. Testing rotation proves nothing about `adb shell am kill`.
 
@@ -545,7 +411,7 @@ class CheckoutActivity : ComponentActivity() {
 - *"`onDestroy` is where I release things."* — It is where you release things *when you get the chance*. The durable version of that logic belongs in `onStop` or a `ViewModel.onCleared`, and the real durable version belongs on disk.
 - *"`onPause` means the user left."* — In multi-window and above dialogs the activity is paused but fully visible. `onStop` means invisible.
 - *"`onStart`/`onStop` are cheap so I can do work there."* — They are on the navigation critical path; both are inside the frame budget of a screen transition.
-- *"`onSaveInstanceState` runs before `onPause`."* — Only on targets below API 28. On modern targets it is after `onStop`.
+- *"`onSaveInstanceState` runs before `onPause`."* — For apps targeting API 28+ it is after `onStop`. For older targets it was before `onStop`, with no promise about `onPause`.
 - *"`onRestoreInstanceState` always runs if `onSaveInstanceState` ran."* — It runs only when the system actually recreates the activity from saved state; a genuine finish discards the bundle.
 
 ### 8 · ✅❌ Pros & cons
@@ -564,8 +430,8 @@ class CheckoutActivity : ComponentActivity() {
 |---|---|
 | UI-visibility work → `onStart`/`onStop` | Business logic → `ViewModel`, which survives configuration change |
 | Exclusive hardware → `onResume`/`onPause` | Long work in `onPause` → it blocks the next screen |
-| Small transient UI state → `rememberSaveable` / `SavedStateHandle` | Large state in `onSaveInstanceState` → `TransactionTooLargeException` |
-| Durable user data → `onStop`, written asynchronously | Durable user data in `onDestroy` → may never run |
+| Small transient UI state → `SavedStateHandle`, or `rememberSaveable` in Compose | Large state in `onSaveInstanceState` → `TransactionTooLargeException` |
+| Durable user data → saved as the user edits, with a last flush in `onStop` | Durable user data saved *only* in `onStop` or `onDestroy` → may be cut short or never run |
 | Reason-for-destruction analytics → `isFinishing`/`isChangingConfigurations` | Correctness decisions based on those flags → a kill skips them |
 
 ### 10 · 🔍 How to observe it
@@ -580,7 +446,7 @@ adb shell settings put system user_rotation 1
 # Which activities exist, in which task, in which state:
 adb shell dumpsys activity activities | findstr /i "ActivityRecord state="
 ```
-Developer options → **Don't keep activities** simulates the "destroyed but restorable" path continuously. `ActivityScenario.moveToState(Lifecycle.State.CREATED)` covers it in instrumentation tests.
+Developer options → **Don't keep activities** simulates the "destroyed but restorable" path continuously. In an instrumentation test, `ActivityScenario.recreate()` destroys and rebuilds the Activity through its saved state. (`moveToState(CREATED)` only stops it.)
 
 ### 11 · 📚 References
 - <https://developer.android.com/guide/components/activities/activity-lifecycle>
@@ -589,24 +455,378 @@ Developer options → **Don't keep activities** simulates the "destroyed but res
 
 ---
 
+## Intent & intent resolution
+
+🟢 **Do this:** explicit intents inside your app, narrow implicit intents outward, and always handle "nothing matched".
+
+### 1 · In one line
+An `Intent` is a message asking the system to open something. It either names the exact class to open (an **explicit** intent) or describes a job, such as "view this PDF", and lets the system find an app that can do it (an **implicit** intent).
+
+### 2 · The problem it solves
+Your app has a PDF receipt and wants to show it. You could write a PDF viewer, or you could use the one already on the phone. But you do not know which one that is, and a better one may be installed next year.
+
+So you describe the job instead of naming the app:
+
+```kotlin
+Intent(Intent.ACTION_VIEW).setDataAndType(receiptUri, "application/pdf")
+```
+
+A viewer has declared the matching half in its own manifest: "I can `VIEW` data of type `application/pdf`". The system compares the two. This is called **late binding**: the connection is made when the user taps, not when the apps were built.
+
+An intent can carry:
+
+| Part | Meaning | Example |
+|---|---|---|
+| component | the exact class, for an explicit intent | `SettingsActivity` |
+| action | what to do | `ACTION_VIEW`, `ACTION_SEND` |
+| data | what to do it to, as a URI | `https://…`, `content://…` |
+| type | the kind of data, as a MIME type | `application/pdf` |
+| category | extra requirements | `CATEGORY_BROWSABLE` |
+| extras | your own named values | `"order_id" → "A-1729"` |
+
+Every way of reaching a component uses the same message, so notifications, alarms and links all turn out to be intents underneath.
+
+### 3 · Example
+Sharing a receipt, first wrongly and then correctly, then opening one. A `content://` URI is an address for a file inside an app; the flag `FLAG_GRANT_READ_URI_PERMISSION` lends the receiving app permission to read that one file.
+
+```kotlin
+// ❌ Three bugs in one short function.
+fun shareBroken(context: Context, receipt: Uri) {
+    val intent = Intent(Intent.ACTION_SEND)
+        .setData(receipt)                    // 1. SEND receivers read EXTRA_STREAM, not data
+        .setType("application/pdf")          // 2. ...and setType() has just erased the data
+    context.startActivity(intent)            // 3. no read permission granted, and a crash
+}                                            //    if no installed app accepts a PDF
+
+// ✅ The file goes in EXTRA_STREAM, with a grant to read it, through the system chooser.
+fun shareReceipt(context: Context, receipt: Uri) {
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "application/pdf"
+        putExtra(Intent.EXTRA_STREAM, receipt)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    // With no matching app the chooser says so itself, instead of your app crashing.
+    context.startActivity(Intent.createChooser(send, context.getString(R.string.share_receipt)))
+}
+
+// ✅ VIEW is different: the file *is* the data, so set data and type in one call.
+fun openReceipt(context: Context, receipt: Uri) {
+    val view = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(receipt, "application/pdf")
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    try {
+        context.startActivity(view)
+    } catch (e: ActivityNotFoundException) {
+        Toast.makeText(context, R.string.no_pdf_app, Toast.LENGTH_LONG).show()
+    }
+}
+
+// Reading extras on API 33+ without the deprecated untyped overload:
+val ref = IntentCompat.getParcelableExtra(intent, EXTRA_ORDER, OrderRef::class.java)
+```
+
+### 4 · Why it was designed this way
+The matching had to be evaluable by `system_server` without running any app code (security) and without loading any app (latency). That forces a declarative, index-friendly predicate language — hence action strings, category sets and URI/MIME patterns rather than arbitrary code.
+
+The awkward part, `CATEGORY_DEFAULT`, exists because activities need a way to say "I am startable by an anonymous implicit request" separately from "I appear in the launcher" (`CATEGORY_LAUNCHER`) or "a browser may hand me a URL" (`CATEGORY_BROWSABLE`). Without an explicit opt-in, every `MAIN` activity in the system would be an implicit target.
+
+### 5 · 🏗️ How it works internally
+`PackageManagerService.queryIntentActivities()` walks `ComponentResolver`'s inverted index and applies `IntentFilter.match()`:
+
+**1 · Action test.** If the intent names an action, the filter must list it. A filter with no action matches nothing. An intent with *no* action passes any filter that has at least one.
+
+**2 · Category test.** **Every** category in the intent must appear in the filter; the filter may list more. `Context.startActivity()` implicitly adds `CATEGORY_DEFAULT` to any intent without a component — which is why *an implicit activity filter without `<category android:name="android.intent.category.DEFAULT" />` can never be started implicitly*, no matter how well the action and data match. (Launcher and browser entries work because `LAUNCHER` filters are started explicitly by the launcher and `BROWSABLE` filters also declare `DEFAULT`.) The intent object itself is not changed; the resolver simply insists on `DEFAULT`. To ask the same question from code, pass `PackageManager.MATCH_DEFAULT_ONLY`, or the answer includes Activities that `startActivity()` would not open.
+
+**3 · Data test.** Scheme → authority (host, port) → path → MIME type, in that order:
+
+| Intent has | Filter must have |
+|---|---|
+| Neither URI nor type | No `<data>` elements at all |
+| URI, no type, and none can be worked out | A matching scheme/authority/path and **no** `android:mimeType` |
+| Type, no URI | A matching `android:mimeType` and no scheme at all |
+| Both | Both, with `content:`/`file:` assumed when the filter declares only a MIME type |
+
+One detail saves some confusion. For a `content://` URI with no type, Android asks the provider that owns it for the MIME type (`ContentResolver.getType()`), so the intent behaves as if you had set both.
+
+**4 · Post-filters.** Package visibility (API 30+), component `enabled` state, user/work-profile availability, domain verification state, and the user's preferred-activity settings. Only survivors are returned.
+
+Then the modern hardening layer: since Android 16 (API 36) an app can opt into stricter matching with `android:intentMatchingFlags="enforceIntentFilter"` on `<activity>` or `<application>`, which requires even **explicit** intents to match the target's filter and rejects action-less intents (`allowNullAction` relaxes the latter). This is the "Safer Intents" initiative — Android 15 hardened the sender, Android 16 lets the receiver opt in.
+
+Some of this is already on. On Android 13 and later, an explicit intent from *another app* to a component that has filters is delivered only if it matches one, provided the receiving app targets API 33+. Components without filters are exempt, and so are intents from your own app and from the system.
+
+**Payload limits.** Extras are parcelled through Binder. A process shares roughly a **1 MB** Binder transaction buffer across all in-flight transactions, and `onSaveInstanceState` bundles, fragment arguments and activity results all compete for it. The crash — `TransactionTooLargeException` — surfaces at whichever transaction happens to overflow, usually `onStop`, not at the line that added the big extra. Treat tens of KB as the working ceiling and pass IDs or `content://` URIs instead.
+
+**`Parcelable` vs `Serializable`.** `Serializable` derives a marshalling plan by reflecting over fields at runtime and writes type metadata into the stream. `Parcelable` writes fields explicitly into a `Parcel` with no metadata and no reflection — less garbage, no field-name strings, and a `CREATOR` that reads them back positionally. The cost was boilerplate, which `kotlin-parcelize` removes:
+
+```kotlin
+@Parcelize
+data class OrderRef(val id: String, val lineCount: Int) : Parcelable
+```
+The plugin generates `writeToParcel`/`describeContents`/`CREATOR` at compile time. Note the flip side of positional marshalling: a `Parcel` is **not** a persistence format — field order is part of the wire format and changes between builds, so never write one to disk or a database.
+
+The table below runs four requests through these tests. "Gate" means test, and gate 4 is visibility and `exported`.
+
+#### Step-by-Step Dry Run: `IntentFilter.match()` & `PackageManagerService` Resolution
+
+Suppose `ShareActivity` declares `<action android:name="android.intent.action.SEND"/>`, `<category android:name="android.intent.category.DEFAULT"/>`, and `<data android:mimeType="application/pdf"/>`:
+
+| Caller's `Intent` Code | Gate 1: Action Test | Gate 2: Category Test (`DEFAULT` added by `startActivity`) | Gate 3: Data (URI + MIME) Test | Gate 4: Visibility (`<queries>`) & `exported` | Final Resolution Verdict |
+|---|---|---|---|---|---|
+| `Intent(ACTION_SEND).setType("application/pdf")` | ✅ Matches `ACTION_SEND` | ✅ Filter lists `CATEGORY_DEFAULT` | ✅ No URI, MIME matches `application/pdf` | ✅ Visible & `exported="true"` | **Matches `ShareActivity`** |
+| `Intent(ACTION_SEND).setData(contentUri).setType("application/pdf")` | ✅ Matches `ACTION_SEND` | ✅ Matches `DEFAULT` | ✅ Matches MIME `application/pdf`, **but `setType()` wiped `contentUri`!** (In the reverse order `setData()` wipes the MIME type, which Android must then ask the provider for) | ✅ Visible & `exported="true"` | **Resolves, but `contentUri` is silently lost (`intent.data == null`)** — always use `setDataAndType()` |
+| Same intent, but `ShareActivity` manifest omitted `<category DEFAULT/>` | ✅ Matches `ACTION_SEND` | ❌ **Fails Gate 2:** Intent has `DEFAULT`, filter does not | — | — | **`ActivityNotFoundException`** |
+| Same valid intent, but the caller targets API 30+ with no `<queries>` | ✅ Matches `ACTION_SEND` | ✅ Matches `DEFAULT` | ✅ Matches `application/pdf` | ❌ for a *question* (`resolveActivity()`), ✅ for a *start* (`startActivity()`) | `resolveActivity()` returns `null`, yet **`startActivity()` works** |
+
+### 6 · ⚠️ Caveats & gotchas
+- `setData()` clears the type and `setType()` clears the data. Only `setDataAndType()` sets both — a silent, filter-level failure with no exception at the call site.
+- `resolveActivity()` is subject to package visibility, so a null return means "not visible to you", not "not installed". Prefer `try { startActivity() } catch (ActivityNotFoundException)` over pre-checking.
+- Extras from an exported component are attacker-controlled. Validate URIs (`scheme == content`), never dereference a caller-supplied file path, and never trust a caller-supplied package name.
+- An intent carrying another intent (`putExtra(EXTRA_INTENT, inner)`) that your app then starts is **intent redirection** — the classic Android privilege-escalation bug. Never start an intent you received from outside without checking its component.
+- `Intent` extras are lazily unparcelled: a `BadParcelableException` for a class the receiving process cannot load surfaces at the first `getExtra` call, not at delivery.
+
+### 7 · 🧠 Misconceptions
+- *"An intent filter makes my activity secure."* — Filters are matching rules. An exported component with no filter can be reached by any explicit intent. Since Android 13, if your app targets 33+ and the component *has* filters, an explicit intent from another app must match one of them, but anyone can write an intent that does.
+- *"`CATEGORY_DEFAULT` is added automatically to my filter."* — It is added to the *intent*, not to your filter. You must declare it.
+- *"`Serializable` is thousands of times slower than `Parcelable`."* — Modern ART narrowed the gap considerably; the durable arguments are allocation count, stream size, and the absence of reflection — not a folkloric multiplier.
+- *"`TransactionTooLargeException` points at the offending code."* — It points at whichever transaction overflowed the shared buffer. The cause is usually elsewhere and earlier.
+- *"Implicit intents are a nice default."* — They are a public contract with unknown apps. Inside your own app, explicit intents are faster (no resolver walk) and cannot be hijacked.
+
+### 8 · ✅❌ Pros & cons
+
+| Aspect | Explicit intent | Implicit intent |
+|---|---|---|
+| Resolution cost | Direct `ComponentName` lookup | Resolver walk over the filter index + visibility filtering |
+| Failure mode | `ClassNotFoundException` / `ActivityNotFoundException`, deterministic | Silent zero matches, device-dependent |
+| Security | Target is fixed at the call site | Any app can register a matching filter |
+| Interop | None — same app (or a known package) only | The entire installed app ecosystem |
+| Testability | Assert `ComponentName` in a unit test | Requires the resolver; `Intents.intended()` in Espresso |
+
+### 9 · 🎯 When to use / avoid
+
+| Use | Use instead |
+|---|---|
+| Explicit intent for anything inside your app or a known package | Implicit intent, which another app can claim |
+| `Intent.createChooser` for user-facing share/send | Bare implicit `startActivity`, which can crash or silently pick a default |
+| `content://` URI + `FLAG_GRANT_READ_URI_PERMISSION` | Passing bytes or file paths in extras |
+| An ID + a repository read on the other side | A `Parcelable` object graph in extras |
+| `ActivityResultContracts` (`PickVisualMedia`, `OpenDocument`, `GetContent`) | Hand-rolled implicit intents for standard pickers |
+
+### 10 · 🔍 How to observe it
+```bash
+# Ask the resolver directly — bypasses YOUR app's package visibility, so a result
+# here plus a null resolveActivity() in-app suggests a <queries> problem.
+adb shell cmd package query-activities -a android.intent.action.SEND -t application/pdf
+
+# Fire an implicit intent by hand:
+adb shell am start -a android.intent.action.VIEW -d "https://shop.example.com/orders/42"
+
+# Catch oversized parcels in debug builds before users do:
+adb logcat | findstr /i TransactionTooLargeException
+```
+`StrictMode.VmPolicy.Builder().detectAll()` in debug builds surfaces file-URI exposure and unclosed resources at the moment of the offending call.
+
+### 11 · 📚 References
+- <https://developer.android.com/guide/components/intents-filters>
+- <https://developer.android.com/kotlin/parcelize>
+- <https://developer.android.com/reference/android/os/TransactionTooLargeException>
+- <https://developer.android.com/about/versions/16/behavior-changes-16#safer-intents>
+
+---
+
+## `PendingIntent`
+
+🔴 **Hard rule:** `FLAG_IMMUTABLE` unless a platform feature (inline reply, bubbles) genuinely requires fill-in.
+
+### 1 · In one line
+A `PendingIntent` is an intent you give to somebody else to send later, **as if your app had sent it**.
+
+### 2 · The problem it solves
+You post a notification. When the user taps it, your order screen should open. But the notification is drawn by another program (SystemUI), and by then your app may not be running.
+
+Giving SystemUI a plain `Intent` would not work. Your order screen is not `exported`, so no other app may open it, and exporting it just for this would open it to every app on the phone.
+
+So your app, which *does* have the right to open the screen, asks the system for a token: "whoever presents this may open that screen on my behalf". You hand over the token. Alarms, widgets and media controls work in the same way.
+
+A token like this has power in itself, which leads to the one serious danger. If you leave parts of the inner intent empty and allow others to fill them in, the holder can decide *what your app does with your app's permissions*. The two flags below exist for that: `FLAG_IMMUTABLE` means "nobody may change this", `FLAG_MUTABLE` means "the holder may fill in the blanks".
+
+### 3 · Example
+The arguments are a context, a **request code** (your own number, which helps to tell tokens apart), the intent, and flags. The intent's `data` address also tells tokens apart, and unlike a number made from an id it cannot collide. The two activity flags decide whether an existing screen is reused; [the next section](#launch-modes--tasks) explains them.
+
+```kotlin
+// ❌ Vulnerable: mutable, and no component, so the holder chooses the target.
+//    (On Android 14+, an app targeting 34+ gets an IllegalArgumentException here:
+//    a mutable PendingIntent must now name its component or package.)
+val bad = PendingIntent.getActivity(
+    context, 0, Intent(),                                  // completely fillable
+    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+)
+
+// ✅ Safe: explicit component, immutable, and a distinct identity per order.
+fun orderPendingIntent(context: Context, orderId: String): PendingIntent =
+    PendingIntent.getActivity(
+        context,
+        0,
+        Intent(context, HomeActivity::class.java)
+            .setData("shop-internal://order/${Uri.encode(orderId)}".toUri())  // the identity
+            .putExtra(EXTRA_ORDER_ID, orderId)                                // the payload
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+// 🟠 The one common legitimate mutable case: inline reply, where the system
+//    must attach the user's typed text. Keep the component explicit so fill-in
+//    can only add extras, never redirect the target.
+fun replyPendingIntent(context: Context, threadId: Long): PendingIntent =
+    PendingIntent.getBroadcast(
+        context,
+        0,
+        Intent(context, ReplyReceiver::class.java)
+            .setData("shop-internal://thread/$threadId".toUri())
+            .putExtra(EXTRA_THREAD, threadId),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+    )
+
+// Does this token exist? Asks without creating it. It does not prove that an alarm is
+// still set: the token stays after the alarm has fired, until you cancel it.
+val tokenExists = PendingIntent.getBroadcast(
+    context, REQ_SYNC, Intent(context, SyncReceiver::class.java),
+    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+) != null
+```
+
+### 4 · Why it was designed this way
+The token is deliberately opaque and lives in `system_server`, not in the holder's memory, so the holder cannot inspect or forge it — it can only trigger it. That is a capability, and it makes the security model simple: *possession is permission.*
+
+Which immediately creates the classic capability hazard. If the wrapped `Intent` has unset fields, `Intent.fillIn()` lets the holder supply them at send time — and now an untrusted process is partially authoring an operation that runs with your identity. That is a **confused deputy**. API 31 forced everyone to state their intent by making one of `FLAG_IMMUTABLE` / `FLAG_MUTABLE` mandatory: the default was too dangerous to leave implicit.
+
+### 5 · 🏗️ How it works internally
+`PendingIntent.getActivity/getBroadcast/getService(context, requestCode, intent, flags)` performs a Binder call into `ActivityManagerService`, which creates or looks up a `PendingIntentRecord` keyed by a tuple of **creator package + type + request code + the intent's action, data, type, class, categories and (for some types) the target component** — but **not** the extras. It returns a token wrapping an `IIntentSender` Binder proxy.
+
+Two consequences that cause real bugs:
+
+- **Two `PendingIntent`s with different extras but the same key are the *same* record.** Ten notifications built with `requestCode = 0` share one record; whichever extras were written last win for all ten. The fix is a distinct identity per target: a `data` URI that contains the id, or a request code that you know is unique. `orderId.hashCode()` is not: `"Aa"` and `"BB"` have the same hash, 2112. `FLAG_UPDATE_CURRENT` only refreshes the extras of an existing record; it does not separate two.
+- **The record outlives your process.** `FLAG_ONE_SHOT` self-cancels after one send; `FLAG_CANCEL_CURRENT` invalidates any existing token first; `FLAG_NO_CREATE` returns null instead of creating, which tests whether the *token* exists. Many apps use that as a sign that an alarm is set. It is reliable only if you also call `cancel()` on the token when the alarm fires or is cancelled.
+
+| Flag | Meaning | When |
+|---|---|---|
+| `FLAG_IMMUTABLE` (API 23) | `fillIn()` cannot change anything | 🟢 default for everything |
+| `FLAG_MUTABLE` (API 31) | Holder may fill unset fields | Only `RemoteInput` inline reply, bubbles, `CarAppExtender` |
+| `FLAG_UPDATE_CURRENT` | Replace extras on the existing record | Notifications with changing payloads |
+| `FLAG_CANCEL_CURRENT` | Cancel the old record, create a new one | Rotating a security-sensitive payload |
+| `FLAG_ONE_SHOT` | Auto-cancel after one use | Single-use confirmation links |
+| `FLAG_NO_CREATE` | Return null if none exists | Finding an existing token, for example to cancel its alarm |
+
+Since `targetSdk` 31, omitting both mutability flags throws `IllegalArgumentException` at creation time.
+
+**The attack, concretely.** This worked until Android 14 closed the version with no component, and still works for apps that target below 34. Your app creates a mutable `PendingIntent` wrapping `Intent()` with no component, and hands it to a partner SDK for callbacks. The SDK (or anything that obtains the token) calls `send()` with a fill-in intent naming `com.yourapp/.internal.DebugExportActivity` and a `content://` URI for your private provider. `AMS` executes it **with your UID**, so the non-exported activity starts and the URI grant is honoured. Nothing in your code ran; nothing in your logs shows an external caller.
+
+### 6 · ⚠️ Caveats & gotchas
+- Extras are **not** part of the record key. Reusing `requestCode = 0` across notifications makes them all open the last one added.
+- Cancelling requires reconstructing an equal `PendingIntent` (same request code and same base intent fields) — if you cannot reproduce it, you cannot cancel the alarm.
+- Since API 31 a notification may not use a "trampoline": tapping cannot go through your `BroadcastReceiver`/`Service` to then call `startActivity()`. Point the `PendingIntent` at the Activity directly.
+- **Opening an Activity through a `PendingIntent` needs somebody's permission to do so from the background.** A notification tap is fine, because the system sends it. When an *app* sends the token, an app targeting API 34+ no longer lends its own right to open screens unless it opts in with `ActivityOptions.setPendingIntentBackgroundActivityStartMode(…)`; from API 35 the creator must opt in too, with `setPendingIntentCreatorBackgroundActivityStartMode(…)`. At least one of the two must have opted in *and* be allowed to launch at that moment. Prefer `MODE_BACKGROUND_ACTIVITY_START_ALLOW_IF_VISIBLE` (API 36). A blocked launch shows only as a line in Logcat.
+- `PendingIntent`s survive app upgrade but are cancelled on uninstall and on `clear data`. Since Android 15 they are also cancelled when the user force-stops the app, which greys out its widgets. Your app receives `BOOT_COMPLETED` when the user next opens it, so that you can register them again.
+
+### 7 · 🧠 Misconceptions
+- *"It is just a wrapped `Intent`."* — It is a reference to a record in `system_server` that carries your identity. Holding it is holding a slice of your app's authority.
+- *"`FLAG_IMMUTABLE` means the extras cannot change."* — You can still update them with `FLAG_UPDATE_CURRENT`. Immutable means the *holder* cannot change anything via `fillIn()`.
+- *"Two `PendingIntent`s with different extras are different."* — They are not. Extras are excluded from equality by design.
+- *"Only exported components are at risk."* — The opposite: the value of the attack is reaching your **non-exported** components with your own UID.
+- *"`FLAG_MUTABLE` is needed for `FLAG_UPDATE_CURRENT`."* — Unrelated flags. `UPDATE_CURRENT` is the creator updating; `MUTABLE` is the holder filling in.
+
+### 8 · ✅❌ Pros & cons
+
+| Aspect | Immutable | Mutable |
+|---|---|---|
+| Security | Holder can only trigger | Holder co-authors the intent — confused-deputy surface |
+| Compatibility | API 23+ | API 31+ constant (use `PendingIntentCompat` below that) |
+| Notification actions | Works for every ordinary action | Required for `RemoteInput` inline reply and bubbles |
+| Debuggability | Payload is exactly what you wrote | Effective payload only exists at send time, in another process |
+| Cost | Identical — one `PendingIntentRecord` in `system_server` either way | Identical |
+
+### 9 · 🎯 When to use / avoid
+
+| Use `PendingIntent` when… | Use instead… |
+|---|---|
+| A notification, alarm, widget, or `Slice` must start something in your app | A direct call — inside your process a `PendingIntent` is pure overhead |
+| A trusted system API demands one (`AlarmManager`, `AppWidgetManager`, `MediaSession`) | `WorkManager`, which owns its own scheduling and survives reboot |
+| You need a capability that outlives your process | A `Binder` you hand out, if both processes are alive and yours |
+| `FLAG_MUTABLE` for `RemoteInput` inline reply | `FLAG_MUTABLE` "because the SDK docs said so" — ask what it fills in |
+
+### 10 · 🔍 How to observe it
+```bash
+# Every PendingIntentRecord your app owns, with its key and flags:
+adb shell dumpsys activity intents | findstr /i com.example.app
+
+# Scheduled alarms and the PendingIntent behind each:
+adb shell dumpsys alarm | findstr /i com.example.app
+```
+Android Lint flags missing mutability flags. For third-party code, `Build → Analyze APK → dex` and search for `PendingIntent.getActivity` call sites to audit the flags argument; Play Console's pre-launch security report also reports mutable-`PendingIntent` findings.
+
+### 11 · 📚 References
+- <https://developer.android.com/reference/android/app/PendingIntent>
+- <https://developer.android.com/about/versions/12/behavior-changes-12#pending-intent-mutability>
+- <https://developer.android.com/privacy-and-security/risks/pending-intent>
+
+---
+
 ## Launch modes & tasks
 
 🟠 **Depends:** `standard` + explicit `Intent` flags at the call site is right for almost every app; manifest launch modes are global and easy to get wrong.
 
 ### 1 · In one line
-A task is a system-owned stack of activities that Back walks; launch modes and `FLAG_ACTIVITY_*` flags are the two ways to say "reuse an instance instead of pushing a new one", and they are evaluated by `ActivityStarter` in `system_server`, not by your code.
+A **task** is the pile of screens that Back walks through. **Launch modes** and intent flags decide whether opening a screen puts a new one on the pile or reuses one that is already there.
 
 ### 2 · The problem it solves
-Without task rules, every notification tap, every deep link and every "share to" would push another copy of your home screen, and Back would walk a nonsense history. Worse, cross-app flows would interleave: picking a contact from your app would leave the contacts screen in *your* Back stack forever.
+A shopping app has the pile `Home → Category → Product`. A notification arrives, the user taps it, and `Home` opens to show an order. The pile is now `Home → Category → Product → Home`. Another notification adds another `Home`. The user presses Back four times and keeps meeting the same screens.
 
-Tasks give the user a mental model — "one job, one Back sequence, one Recents card" — that survives crossing app boundaries mid-flow.
+What the user wants is one `Home`, reused. Android can do that, but reusing has a consequence that surprises everybody once: the existing screen is **not created again**. `onCreate` does not run. The new intent arrives in a different method, `onNewIntent()`, and if you did not write one, the notification appears to do nothing.
 
-### 3 · Why it was designed this way
+Tasks also explain what happens when screens of two apps mix. If your app opens the contact picker, that screen joins *your* pile, so Back returns to your app. The user sees one job and one card in Recents.
+
+### 3 · Example
+`Home` handles the intent in both places. The notification asks for reuse with two flags: `CLEAR_TOP` ("close whatever is above it") and `SINGLE_TOP` ("and do not recreate it"). The Activity does not open the order itself. It notes the request and lets the screen open it when it is ready, because right after `setContent` the screen does not exist yet.
+
+```kotlin
+class HomeActivity : ComponentActivity() {
+
+    // What the screen should open next. Compose watches a value held like this.
+    private var requestedOrder by mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Only for a real launch. After a rotation the old intent is still here, and the
+        // screen has already restored the place where the user was.
+        if (savedInstanceState == null) handleIntent(intent)
+        setContent {
+            // HomeScreen opens the order once it is ready, then calls onOpened.
+            HomeScreen(openOrder = requestedOrder, onOpened = { requestedOrder = null })
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)                    // ❗ without this, getIntent() stays stale forever
+        handleIntent(intent)                 // onCreate did NOT run
+    }
+
+    private fun handleIntent(intent: Intent) {
+        intent.getStringExtra(EXTRA_ORDER_ID)?.let { requestedOrder = it }
+    }
+}
+
+// The notification. Prefer flags at the call site over a manifest launchMode: they affect
+// this one start and nothing else. orderPendingIntent() from the previous section sets
+// FLAG_ACTIVITY_CLEAR_TOP or FLAG_ACTIVITY_SINGLE_TOP.
+val tap: PendingIntent = orderPendingIntent(context, orderId)
+```
+
+### 4 · Why it was designed this way
 The user's notion of "the thing I'm doing" does not align with process or package boundaries, so the grouping had to live above both — hence a `system_server`-owned stack keyed by `taskAffinity` (defaulting to the package name) rather than by process.
 
 The cost of that choice is that reuse policy is expressed in two places with overlapping semantics: a static manifest attribute (`launchMode`) that applies to *every* start of that activity, and dynamic intent flags that apply to *one* start. Where they disagree, flags win. Most launch-mode bugs are a manifest attribute silently applying to a code path nobody considered.
 
-### 4 · 🏗️ How it works internally
+### 5 · 🏗️ How it works internally
 `ActivityStarter` computes, in order: which task the activity belongs in (affinity + `NEW_TASK`), whether an existing record can be reused (launch mode + `SINGLE_TOP`), and what to remove (`CLEAR_TOP` / `CLEAR_TASK`). Reuse means an existing `ActivityRecord` receives a `NewIntentItem` → `onNewIntent()`; no reuse means a new `ActivityRecord` and a fresh `onCreate`.
 
 | `launchMode` | Instances | Behaviour (per the tasks guide) |
@@ -635,14 +855,14 @@ The cost of that choice is that reuse policy is expressed in two places with ove
 >
 > 1. `ActivityStarter` reads `Home`'s `taskAffinity` — unset, so it is `com.example.shop` — and finds task 42 already matches.
 > 2. `launchMode="singleTask"` means "at most one `Home` here". An instance exists, so **no new `ActivityRecord` is created**.
-> 3. `FLAG_ACTIVITY_CLEAR_TOP` finishes every record above the target. `Reviews`, `Product`, `Category` each get `onPause → onStop → onDestroy` via `DestroyActivityItem`. (`singleTask` would have destroyed them anyway; the flag makes the intent explicit and is what you would need for a `standard` activity.)
+> 3. `FLAG_ACTIVITY_CLEAR_TOP` finishes every record above the target. `Reviews`, which was on top, goes through `onPause → onStop → onDestroy`. `Product` and `Category` were already stopped, so they receive only `onDestroy` (sent as a `DestroyActivityItem`). (`singleTask` would have destroyed them anyway; the flag makes the intent explicit and is what you would need for a `standard` activity.)
 > 4. The surviving `Home` instance receives `NewIntentItem` → **`onNewIntent(intent)`**. Its `onCreate` does **not** run again, so any routing logic that lives only in `onCreate` is skipped — this is the bug.
-> 5. `Home` then gets `onRestart → onStart → onResume`.
+> 5. `Home` was stopped, so it also gets `onRestart → onStart` on its way back, and finally `onResume`. The one ordering the documentation promises is that `onNewIntent` arrives before `onResume`.
 > 6. Final stack: `[Home]`, with the order id delivered to `onNewIntent`.
 >
 > **The fix that this walkthrough implies:** factor routing into a single `handleIntent(intent)` called from *both* `onCreate` and `onNewIntent`, and call `setIntent(intent)` in `onNewIntent` so later `getIntent()` reads are not stale.
 
-> 🌍 **Real-world analogy:** Think of a Task back stack as a **tray of cafeteria plates** managed by `system_server`. `standard` always drops a brand-new plate on top, even if an identical plate is already right there. `singleTop` checks the *very top plate only*: if it's already `Details`, it wipes and reuses that top plate (`onNewIntent`); if `Details` is buried two plates down, it still stacks a new one on top. `singleTask` (or `CLEAR_TOP + SINGLE_TOP`) searches the whole stack for `Home`, **throws every plate sitting above `Home` into the dishwasher (`onDestroy`)**, and hands the new food ticket to that existing `Home` plate via `onNewIntent()`.
+The table below does the same for each mode. The pattern to notice: `standard` never looks for an existing screen, `singleTop` looks only at the top one, and `singleTask` (or `CLEAR_TOP` with `SINGLE_TOP`) looks through the whole stack and closes whatever was above the one it finds.
 
 #### Step-by-Step Task Back-Stack State Trace Across Launch Modes & Flags
 
@@ -654,46 +874,13 @@ Starting from initial Task 42 stack **`[Home, Category, Product]`** (where `Prod
 | `startActivity(Product)` | `singleTop` (or `FLAG_ACTIVITY_SINGLE_TOP`) | `[Home, Category, Product#1]` | None (`Product#1` is at top!) | `Product#1`: `onPause` → **`onNewIntent(intent)`** → `onResume` | `[Home, Category, Product#1]` |
 | `startActivity(Category)` | `singleTop` (target is *not* at top!) | `[Home, Category#1, Product]` | None (`Category#1` is buried) | `Category#2`: `onCreate → onStart → onResume` | `[Home, Category#1, Product, Category#2]` |
 | `startActivity(Category)` | `standard` + `FLAG_ACTIVITY_CLEAR_TOP` (**without** `SINGLE_TOP`) | `[Home, Category#1, Product]` | `Product` **and** `Category#1`! | `Category#1` destroyed; fresh `Category#2` runs **`onCreate()`** | `[Home, Category#2]` |
-| `startActivity(Category)` | `standard` + `CLEAR_TOP \| SINGLE_TOP` (or `singleTask`) | `[Home, Category#1, Product]` | `Product` only | `Category#1` survives: **`onNewIntent(intent)`** `→ onRestart → onStart → onResume` | `[Home, Category#1]` |
-
-### 5 · Example
-```kotlin
-class HomeActivity : ComponentActivity() {
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContent { HomeScreen(navController) }
-        handleIntent(intent)                 // cold path
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)                    // ❗ without this, getIntent() stays stale forever
-        handleIntent(intent)                 // warm path — onCreate did NOT run
-    }
-
-    private fun handleIntent(intent: Intent) {
-        intent.getStringExtra(EXTRA_ORDER_ID)?.let { navController.navigate(OrderRoute(it)) }
-    }
-}
-
-// Building the notification. Prefer flags at the call site over a manifest launchMode:
-// with `standard` + these flags the behaviour is identical but scoped to this one start.
-val pendingIntent = PendingIntent.getActivity(
-    context,
-    orderId.hashCode(),                      // distinct request code per order, see §PendingIntent
-    Intent(context, HomeActivity::class.java)
-        .putExtra(EXTRA_ORDER_ID, orderId)
-        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-)
-```
+| `startActivity(Category)` | `standard` + `CLEAR_TOP \| SINGLE_TOP` (or `singleTask`) | `[Home, Category#1, Product]` | `Product` only | `Category#1` survives: `onRestart → onStart`, with **`onNewIntent(intent)`** before `onResume` | `[Home, Category#1]` |
 
 ### 6 · ⚠️ Caveats & gotchas
 - A manifest `launchMode` applies to **every** start, including ones written years later by someone else. Intent flags are local and reviewable.
 - `singleTask`/`singleInstance` on anything other than a launcher root activity produces surprising cross-app behaviour: a chooser or a third-party app starting you can pull your whole task to the foreground.
 - Starting an Activity from a `Service`, `BroadcastReceiver` or `Application` context without `FLAG_ACTIVITY_NEW_TASK` throws `AndroidRuntimeException: Calling startActivity() from outside of an Activity context…`.
-- Background activity launch is heavily restricted from API 29 and tightened since; a `PendingIntent` fired from the background may be silently dropped rather than throwing.
+- Opening a screen while your app is in the background has been restricted since API 29. The launch is blocked with a "Background activity launch blocked!" line in Logcat, not an exception. See [`PendingIntent`](#pendingintent) for the opt-in rules.
 - `documentLaunchMode="always"` with no `finishAndRemoveTask()` fills Recents with stale cards that outlive the process.
 - Up navigation from a deep link has no history to pop; without a synthesised stack the user is dropped on the launcher.
 
@@ -742,298 +929,71 @@ Developer options → **Show taps** plus the Recents screen shows the task/docum
 
 ---
 
-## Intent & intent resolution
-
-🟢 **Do this:** explicit intents inside your app, narrow implicit intents outward, and always handle "nothing matched".
-
-### 1 · In one line
-An `Intent` is a `Parcelable` request; an explicit one names a `ComponentName` directly, an implicit one is matched by `PackageManagerService` against every installed filter using a three-stage action/category/data test.
-
-### 2 · The problem it solves
-Late binding between apps that were never compiled together. Before intents, sharing a photo meant one app knowing another app's class names — impossible to evolve and impossible to secure. The intent model makes "I need something that can view a PDF" a runtime query against a system index, so a PDF viewer installed tomorrow serves an app shipped years ago.
-
-The same mechanism doubles as the *only* way the OS can address your components at all, which is why lifecycle, notifications, alarms and deep links are all expressed as intents.
-
-### 3 · Why it was designed this way
-The matching had to be evaluable by `system_server` without running any app code (security) and without loading any app (latency). That forces a declarative, index-friendly predicate language — hence action strings, category sets and URI/MIME patterns rather than arbitrary code.
-
-The awkward part, `CATEGORY_DEFAULT`, exists because activities need a way to say "I am startable by an anonymous implicit request" separately from "I appear in the launcher" (`CATEGORY_LAUNCHER`) or "a browser may hand me a URL" (`CATEGORY_BROWSABLE`). Without an explicit opt-in, every `MAIN` activity in the system would be an implicit target.
-
-### 4 · 🏗️ How it works internally
-`PackageManagerService.queryIntentActivities()` walks `ComponentResolver`'s inverted index and applies `IntentFilter.match()`:
-
-**1 · Action test.** If the intent names an action, the filter must list it. A filter with no action matches nothing. An intent with *no* action passes any filter that has at least one.
-
-**2 · Category test.** **Every** category in the intent must appear in the filter; the filter may list more. `Context.startActivity()` implicitly adds `CATEGORY_DEFAULT` to any intent without a component — which is why *an implicit activity filter without `<category android:name="android.intent.category.DEFAULT" />` can never be started implicitly*, no matter how well the action and data match. (Launcher and browser entries work because `LAUNCHER` filters are started explicitly by the launcher and `BROWSABLE` filters also declare `DEFAULT`.)
-
-**3 · Data test.** Scheme → authority (host, port) → path → MIME type, in that order:
-
-| Intent has | Filter must have |
-|---|---|
-| Neither URI nor type | No `<data>` elements at all |
-| URI, no type | A matching scheme/authority/path and **no** `android:mimeType` |
-| Type, no URI | A matching `android:mimeType` and no scheme (or `content:`/`file:`, which are assumed) |
-| Both | Both, with `content:`/`file:` assumed when the filter declares only a MIME type |
-
-**4 · Post-filters.** Package visibility (API 30+), component `enabled` state, user/work-profile availability, domain verification state, and the user's preferred-activity settings. Only survivors are returned.
-
-Then the modern hardening layer: since Android 16 (API 36) an app can opt into stricter matching with `android:intentMatchingFlags="enforceIntentFilter"` on `<activity>` or `<application>`, which requires even **explicit** intents to match the target's filter and rejects action-less intents (`allowNullAction` relaxes the latter). This is the "Safer Intents" initiative — Android 15 hardened the sender, Android 16 lets the receiver opt in.
-
-**Payload limits.** Extras are parcelled through Binder. A process shares roughly a **1 MB** Binder transaction buffer across all in-flight transactions, and `onSaveInstanceState` bundles, fragment arguments and activity results all compete for it. The crash — `TransactionTooLargeException` — surfaces at whichever transaction happens to overflow, usually `onStop`, not at the line that added the big extra. Treat tens of KB as the working ceiling and pass IDs or `content://` URIs instead.
-
-**`Parcelable` vs `Serializable`.** `Serializable` derives a marshalling plan by reflecting over fields at runtime and writes type metadata into the stream. `Parcelable` writes fields explicitly into a `Parcel` with no metadata and no reflection — less garbage, no field-name strings, and a `CREATOR` that reads them back positionally. The cost was boilerplate, which `kotlin-parcelize` removes:
-
-```kotlin
-@Parcelize
-data class OrderRef(val id: String, val lineCount: Int) : Parcelable
-```
-The plugin generates `writeToParcel`/`describeContents`/`CREATOR` at compile time. Note the flip side of positional marshalling: a `Parcel` is **not** a persistence format — field order is part of the wire format and changes between builds, so never write one to disk or a database.
-
-> 🌍 **Real-world analogy:** `IntentFilter.match()` is a **four-gate customs checkpoint** inside `system_server`. Every implicit `Intent` must show its passport at Gate 1 (**Action**), Gate 2 (**Category**—where `startActivity()` secretly stamps `CATEGORY_DEFAULT` onto your passport before you arrive!), Gate 3 (**Data URI & MIME Type**), and Gate 4 (**Package Visibility & Exported status**). If a filter in your `AndroidManifest.xml` forgot to list `CATEGORY_DEFAULT`, Gate 2 rejects the passport immediately—even if the Action and URL match 100%.
-
-#### Step-by-Step Dry Run: `IntentFilter.match()` & `PackageManagerService` Resolution
-
-Suppose `ShareActivity` declares `<action android:name="android.intent.action.SEND"/>`, `<category android:name="android.intent.category.DEFAULT"/>`, and `<data android:mimeType="application/pdf"/>`:
-
-| Caller's `Intent` Code | Gate 1: Action Test | Gate 2: Category Test (`DEFAULT` added by `startActivity`) | Gate 3: Data (URI + MIME) Test | Gate 4: Visibility (`<queries>`) & `exported` | Final Resolution Verdict |
-|---|---|---|---|---|---|
-| `Intent(ACTION_SEND).setType("application/pdf")` | ✅ Matches `ACTION_SEND` | ✅ Filter lists `CATEGORY_DEFAULT` | ✅ No URI, MIME matches `application/pdf` | ✅ Visible & `exported="true"` | **Matches `ShareActivity`** |
-| `Intent(ACTION_SEND).setData(contentUri).setType("application/pdf")` | ✅ Matches `ACTION_SEND` | ✅ Matches `DEFAULT` | ✅ Matches MIME `application/pdf`, **but `setType()` wiped `contentUri`!** (If called in reverse order, `setData()` wipes MIME → ❌ fails Gate 3) | ✅ Visible & `exported="true"` | **Resolves, but `contentUri` is silently lost (`intent.data == null`)** — always use `setDataAndType()` |
-| Same intent, but `ShareActivity` manifest omitted `<category DEFAULT/>` | ✅ Matches `ACTION_SEND` | ❌ **Fails Gate 2:** Intent has `DEFAULT`, filter does not | — | — | **`ActivityNotFoundException`** |
-| Same valid intent, but caller targets API 30+ with no `<queries>` and doesn't use `createChooser` | ✅ Matches `ACTION_SEND` | ✅ Matches `DEFAULT` | ✅ Matches `application/pdf` | ❌ Filtered out for `resolveActivity()` unless visible or launched via system chooser | `resolveActivity()` returns `null` |
-
-### 5 · Example
-```kotlin
-// ❌ Broken three ways: no visibility declaration, no null handling,
-//    and setType() has silently erased the data URI set by setData().
-fun shareBroken(context: Context, receipt: Uri) {
-    val intent = Intent(Intent.ACTION_SEND)
-        .setData(receipt)
-        .setType("application/pdf")          // clears the URI set above
-    context.startActivity(intent)            // ActivityNotFoundException on API 30+
-}
-
-// ✅ Correct: single call that sets both, explicit grant, chooser, and a fallback.
-fun shareReceipt(context: Context, receipt: Uri) {
-    val send = Intent(Intent.ACTION_SEND).apply {
-        setDataAndType(receipt, "application/pdf")
-        putExtra(Intent.EXTRA_STREAM, receipt)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    // createChooser always resolves (the system chooser is the target), so it is
-    // both better UX and immune to "no app installed" crashes.
-    val chooser = Intent.createChooser(send, context.getString(R.string.share_receipt))
-    try {
-        context.startActivity(chooser)
-    } catch (e: ActivityNotFoundException) {
-        // Reachable on stripped/enterprise images with no chooser at all.
-        Snackbar.make(rootView, R.string.no_share_target, Snackbar.LENGTH_LONG).show()
-    }
-}
-
-// Reading extras on API 33+ without the deprecated untyped overload:
-val ref = IntentCompat.getParcelableExtra(intent, EXTRA_ORDER, OrderRef::class.java)
-```
-
-### 6 · ⚠️ Caveats & gotchas
-- `setData()` clears the type and `setType()` clears the data. Only `setDataAndType()` sets both — a silent, filter-level failure with no exception at the call site.
-- `resolveActivity()` is subject to package visibility, so a null return means "not visible to you", not "not installed". Prefer `try { startActivity() } catch (ActivityNotFoundException)` over pre-checking.
-- Extras from an exported component are attacker-controlled. Validate URIs (`scheme == content`), never dereference a caller-supplied file path, and never trust a caller-supplied package name.
-- An intent carrying another intent (`putExtra(EXTRA_INTENT, inner)`) that your app then starts is **intent redirection** — the classic Android privilege-escalation bug. Never start an intent you received from outside without checking its component.
-- `Intent` extras are lazily unparcelled: a `BadParcelableException` for a class the receiving process cannot load surfaces at the first `getExtra` call, not at delivery.
-
-### 7 · 🧠 Misconceptions
-- *"An intent filter makes my activity secure."* — Filters are matching rules. An exported component can always be reached by an explicit intent that matches no filter at all (unless you opt into `enforceIntentFilter` on API 36+).
-- *"`CATEGORY_DEFAULT` is added automatically to my filter."* — It is added to the *intent*, not to your filter. You must declare it.
-- *"`Serializable` is thousands of times slower than `Parcelable`."* — Modern ART narrowed the gap considerably; the durable arguments are allocation count, stream size, and the absence of reflection — not a folkloric multiplier.
-- *"`TransactionTooLargeException` points at the offending code."* — It points at whichever transaction overflowed the shared buffer. The cause is usually elsewhere and earlier.
-- *"Implicit intents are a nice default."* — They are a public contract with unknown apps. Inside your own app, explicit intents are faster (no resolver walk) and cannot be hijacked.
-
-### 8 · ✅❌ Pros & cons
-
-| Aspect | Explicit intent | Implicit intent |
-|---|---|---|
-| Resolution cost | Direct `ComponentName` lookup | Resolver walk over the filter index + visibility filtering |
-| Failure mode | `ClassNotFoundException` / `ActivityNotFoundException`, deterministic | Silent zero matches, device-dependent |
-| Security | Target is fixed at the call site | Any app can register a matching filter |
-| Interop | None — same app (or a known package) only | The entire installed app ecosystem |
-| Testability | Assert `ComponentName` in a unit test | Requires the resolver; `Intents.intended()` in Espresso |
-
-### 9 · 🎯 When to use / avoid
-
-| Use | Use instead |
-|---|---|
-| Explicit intent for anything inside your app or a known package | Implicit intent, which another app can claim |
-| `Intent.createChooser` for user-facing share/send | Bare implicit `startActivity`, which can crash or silently pick a default |
-| `content://` URI + `FLAG_GRANT_READ_URI_PERMISSION` | Passing bytes or file paths in extras |
-| An ID + a repository read on the other side | A `Parcelable` object graph in extras |
-| `ActivityResultContracts` (`PickVisualMedia`, `OpenDocument`, `GetContent`) | Hand-rolled implicit intents for standard pickers |
-
-### 10 · 🔍 How to observe it
-```bash
-# Ask the resolver directly — bypasses YOUR app's package visibility, so a result
-# here plus a null resolveActivity() in-app proves it is a <queries> problem.
-adb shell cmd package query-intent-activities -a android.intent.action.SEND -t application/pdf
-
-# Fire an implicit intent by hand:
-adb shell am start -a android.intent.action.VIEW -d "https://shop.example.com/orders/42"
-
-# Catch oversized parcels in debug builds before users do:
-adb logcat | findstr /i TransactionTooLargeException
-```
-`StrictMode.VmPolicy.Builder().detectAll()` in debug builds surfaces file-URI exposure and unclosed resources at the moment of the offending call.
-
-### 11 · 📚 References
-- <https://developer.android.com/guide/components/intents-filters>
-- <https://developer.android.com/kotlin/parcelize>
-- <https://developer.android.com/reference/android/os/TransactionTooLargeException>
-- <https://developer.android.com/about/versions/16/behavior-changes-16#safer-intents>
-
----
-
-## `PendingIntent`
-
-🔴 **Hard rule:** `FLAG_IMMUTABLE` unless a platform feature (inline reply, bubbles) genuinely requires fill-in.
-
-### 1 · In one line
-A `PendingIntent` is a token that lets another process perform an operation **as your app, with your UID and your permissions**, at a time when your process may not even be running.
-
-### 2 · The problem it solves
-A notification is drawn by SystemUI, an alarm is fired by `AlarmManagerService`, a widget is hosted by the launcher — all in *other* processes, often while your process is dead. Each needs to start something in your app. Handing them a raw `Intent` would be useless: they cannot start your non-exported components, and exporting them to make it work would open those components to every app on the device.
-
-`PendingIntent` inverts it: your app creates the token while it *does* have the permission, and the token carries that authority forward.
-
-### 3 · Why it was designed this way
-The token is deliberately opaque and lives in `system_server`, not in the holder's memory, so the holder cannot inspect or forge it — it can only trigger it. That is a capability, and it makes the security model simple: *possession is permission.*
-
-Which immediately creates the classic capability hazard. If the wrapped `Intent` has unset fields, `Intent.fillIn()` lets the holder supply them at send time — and now an untrusted process is partially authoring an operation that runs with your identity. That is a **confused deputy**. API 31 forced everyone to state their intent by making one of `FLAG_IMMUTABLE` / `FLAG_MUTABLE` mandatory: the default was too dangerous to leave implicit.
-
-### 4 · 🏗️ How it works internally
-`PendingIntent.getActivity/getBroadcast/getService(context, requestCode, intent, flags)` performs a Binder call into `ActivityManagerService`, which creates or looks up a `PendingIntentRecord` keyed by a tuple of **creator package + type + request code + the intent's action, data, type, class, categories and (for some types) the target component** — but **not** the extras. It returns a token wrapping an `IIntentSender` Binder proxy.
-
-Two consequences that cause real bugs:
-
-- **Two `PendingIntent`s with different extras but the same key are the *same* record.** Ten notifications built with `requestCode = 0` share one record; whichever extras were written last win for all ten. The fix is a distinct `requestCode` per logical target, plus `FLAG_UPDATE_CURRENT` to refresh the extras of an existing record.
-- **The record outlives your process.** `FLAG_ONE_SHOT` self-cancels after one send; `FLAG_CANCEL_CURRENT` invalidates any existing token first; `FLAG_NO_CREATE` returns null instead of creating, which is the correct way to *test* whether an alarm is already scheduled.
-
-| Flag | Meaning | When |
-|---|---|---|
-| `FLAG_IMMUTABLE` (API 23) | `fillIn()` cannot change anything | 🟢 default for everything |
-| `FLAG_MUTABLE` (API 31) | Holder may fill unset fields | Only `RemoteInput` inline reply, bubbles, `CarAppExtender` |
-| `FLAG_UPDATE_CURRENT` | Replace extras on the existing record | Notifications with changing payloads |
-| `FLAG_CANCEL_CURRENT` | Cancel the old record, create a new one | Rotating a security-sensitive payload |
-| `FLAG_ONE_SHOT` | Auto-cancel after one use | Single-use confirmation links |
-| `FLAG_NO_CREATE` | Return null if none exists | Checking / cancelling a scheduled alarm |
-
-Since `targetSdk` 31, omitting both mutability flags throws `IllegalArgumentException` at creation time.
-
-**The attack, concretely.** Your app creates a mutable `PendingIntent` wrapping `Intent()` with no component, and hands it to a partner SDK for callbacks. The SDK (or anything that obtains the token) calls `send()` with a fill-in intent naming `com.yourapp/.internal.DebugExportActivity` and a `content://` URI for your private provider. `AMS` executes it **with your UID**, so the non-exported activity starts and the URI grant is honoured. Nothing in your code ran; nothing in your logs shows an external caller.
-
-### 5 · Example
-```kotlin
-// ❌ Vulnerable: mutable, no component, no request code discipline.
-val bad = PendingIntent.getActivity(
-    context, 0, Intent(),                                  // completely fillable
-    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-)
-
-// ✅ Safe: explicit component, immutable, distinct request code per order.
-fun orderPendingIntent(context: Context, orderId: String): PendingIntent =
-    PendingIntent.getActivity(
-        context,
-        orderId.hashCode(),                                // distinct record per order
-        Intent(context, HomeActivity::class.java)
-            .putExtra(EXTRA_ORDER_ID, orderId)
-            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
-
-// 🟠 The one common legitimate mutable case: inline reply, where the system
-//    must attach the user's typed text. Keep the component explicit so fill-in
-//    can only add extras, never redirect the target.
-fun replyPendingIntent(context: Context, threadId: Long): PendingIntent =
-    PendingIntent.getBroadcast(
-        context,
-        threadId.toInt(),
-        Intent(context, ReplyReceiver::class.java).putExtra(EXTRA_THREAD, threadId),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-    )
-
-// Checking whether an alarm is already scheduled — without creating one.
-val alreadyScheduled = PendingIntent.getBroadcast(
-    context, REQ_SYNC, Intent(context, SyncReceiver::class.java),
-    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
-) != null
-```
-
-### 6 · ⚠️ Caveats & gotchas
-- Extras are **not** part of the record key. Reusing `requestCode = 0` across notifications makes them all open the last one added.
-- Cancelling requires reconstructing an equal `PendingIntent` (same request code and same base intent fields) — if you cannot reproduce it, you cannot cancel the alarm.
-- Since API 31 a notification may not use a "trampoline": tapping cannot go through your `BroadcastReceiver`/`Service` to then call `startActivity()`. Point the `PendingIntent` at the Activity directly.
-- A `PendingIntent` fired while your app is in the background is subject to background-activity-launch restrictions and may be dropped without an exception.
-- `PendingIntent`s survive app upgrade but are cancelled on uninstall and on `clear data`; widgets and alarms must be re-registered after `MY_PACKAGE_REPLACED` in some flows.
-
-### 7 · 🧠 Misconceptions
-- *"It is just a wrapped `Intent`."* — It is a reference to a record in `system_server` that carries your identity. Holding it is holding a slice of your app's authority.
-- *"`FLAG_IMMUTABLE` means the extras cannot change."* — You can still update them with `FLAG_UPDATE_CURRENT`. Immutable means the *holder* cannot change anything via `fillIn()`.
-- *"Two `PendingIntent`s with different extras are different."* — They are not. Extras are excluded from equality by design.
-- *"Only exported components are at risk."* — The opposite: the value of the attack is reaching your **non-exported** components with your own UID.
-- *"`FLAG_MUTABLE` is needed for `FLAG_UPDATE_CURRENT`."* — Unrelated flags. `UPDATE_CURRENT` is the creator updating; `MUTABLE` is the holder filling in.
-
-### 8 · ✅❌ Pros & cons
-
-| Aspect | Immutable | Mutable |
-|---|---|---|
-| Security | Holder can only trigger | Holder co-authors the intent — confused-deputy surface |
-| Compatibility | API 23+ | API 31+ constant (use `PendingIntentCompat` below that) |
-| Notification actions | Works for every ordinary action | Required for `RemoteInput` inline reply and bubbles |
-| Debuggability | Payload is exactly what you wrote | Effective payload only exists at send time, in another process |
-| Cost | Identical — one `PendingIntentRecord` in `system_server` either way | Identical |
-
-### 9 · 🎯 When to use / avoid
-
-| Use `PendingIntent` when… | Use instead… |
-|---|---|
-| A notification, alarm, widget, or `Slice` must start something in your app | A direct call — inside your process a `PendingIntent` is pure overhead |
-| A trusted system API demands one (`AlarmManager`, `AppWidgetManager`, `MediaSession`) | `WorkManager`, which owns its own scheduling and survives reboot |
-| You need a capability that outlives your process | A `Binder` you hand out, if both processes are alive and yours |
-| `FLAG_MUTABLE` for `RemoteInput` inline reply | `FLAG_MUTABLE` "because the SDK docs said so" — ask what it fills in |
-
-### 10 · 🔍 How to observe it
-```bash
-# Every PendingIntentRecord your app owns, with its key and flags:
-adb shell dumpsys activity intents | findstr /i com.example.app
-
-# Scheduled alarms and the PendingIntent behind each:
-adb shell dumpsys alarm | findstr /i com.example.app
-```
-Android Lint flags missing mutability flags. For third-party code, `Build → Analyze APK → dex` and search for `PendingIntent.getActivity` call sites to audit the flags argument; Play Console's pre-launch security report also reports mutable-`PendingIntent` findings.
-
-### 11 · 📚 References
-- <https://developer.android.com/reference/android/app/PendingIntent>
-- <https://developer.android.com/about/versions/12/behavior-changes-12#pending-intent-mutability>
-- <https://developer.android.com/privacy-and-security/risks/pending-intent>
-
----
-
 ## Package visibility
 
 🔴 **Hard rule:** declare a narrow `<queries>`; `QUERY_ALL_PACKAGES` is a Play policy-restricted permission, not a shortcut.
 
 ### 1 · In one line
-Since API 30 an app sees a **filtered** view of installed packages: anything not in your `<queries>`, not automatically visible, and not covered by a granted permission simply does not exist to `PackageManager`.
+On Android 11 and later, your app sees only a few of the other installed apps, unless you declared in the manifest that you need to know about more.
 
 ### 2 · The problem it solves
-`getInstalledPackages()` was an unrestricted, permissionless fingerprint of the user. The installed-app list is remarkably identifying — it reveals religion, health conditions, finance, employer, sexuality and political affiliation — and it was routinely harvested by ad SDKs for cross-app tracking and device fingerprinting.
+You want to show an "Open in PDF viewer" button only if there is a viewer. You ask the system, and it answers `null`, on a phone with three PDF viewers. Nothing is broken. You were not allowed to know.
 
-The platform could not simply remove the API (thousands of apps have legitimate uses: file managers opening documents, launchers, browsers, anti-malware) so it moved from "read everything" to "declare what you interoperate with".
+The reason is privacy. A list of installed apps says a great deal about a person: their religion, health, bank, employer, whom they date. Advertising libraries used to read that list freely, and with no permission prompt.
 
-### 3 · Why it was designed this way
+Android could not simply remove the feature, because file managers, launchers and antivirus apps need it. So the default became "you see your own app, some system apps, and apps that have dealt with you", with a declaration, `<queries>`, for what you really work with.
+
+### 3 · Example
+Three attempts at the PDF button: the one that misleads, the one that asks properly, and the one that does not need to ask. The second needs this in the manifest, directly inside `<manifest>`. It must describe the same request that the code makes, here `VIEW`:
+
+```xml
+<queries>
+    <intent>
+        <action android:name="android.intent.action.VIEW" />
+        <data android:scheme="content" android:mimeType="application/pdf" />
+    </intent>
+</queries>
+```
+
+```kotlin
+// ❌ Pre-API-30 idiom that silently degrades: null means "not visible", not
+//    "not installed", so this reports "no PDF viewer" on a device that has three.
+fun canOpenPdfBroken(context: Context, pdf: Uri): Boolean =
+    Intent(Intent.ACTION_VIEW).setDataAndType(pdf, "application/pdf")
+        .resolveActivity(context.packageManager) != null
+
+// ✅ With the <queries> declaration above. MATCH_DEFAULT_ONLY asks for the apps that
+//    startActivity() could really open. An empty list is still a possible answer.
+fun pdfViewers(context: Context, pdf: Uri): List<ResolveInfo> {
+    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(pdf, "application/pdf")
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        context.packageManager.queryIntentActivities(
+            intent,
+            PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
+        )
+    } else {
+        @Suppress("DEPRECATION")
+        context.packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+    }
+}
+
+// ✅ For "open this thing", do not ask first. Starting needs no <queries>;
+//    the chooser handles "nothing installed", and catch covers stripped-down devices.
+fun openPdf(context: Context, pdf: Uri) {
+    val view = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(pdf, "application/pdf")
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    runCatching { context.startActivity(Intent.createChooser(view, null)) }
+        .onFailure { Log.w(TAG, "No PDF handler visible or installed", it) }
+}
+```
+
+### 4 · Why it was designed this way
 The declaration lives in the manifest rather than in a runtime permission prompt because the answer must be computable by `PackageManagerService` at install time with no UI and no per-call cost. It is a *filter*, not a *permission check*: invisible packages produce empty results and nulls, never `SecurityException`.
 
 That is a deliberate trade — it keeps old code from crashing, at the cost of turning a security boundary into a class of **silent** bugs. The debugging tax is real and was the loudest complaint about Android 11.
 
-### 4 · 🏗️ How it works internally
+### 5 · 🏗️ How it works internally
 `PackageManagerService` maintains a per-app visibility set. A package is visible to you if **any** of these hold:
 
 - It is your own package, or shares your UID.
@@ -1059,67 +1019,35 @@ That is a deliberate trade — it keeps old code from crashing, at the cost of t
 </queries>
 ```
 
-**The silent failures this caused**, all of which return "nothing found" rather than an error:
+**What is filtered, and what is not.** The filter applies to *questions about* other apps and to binding or starting their services. It does **not** apply to `startActivity()`. The documentation says so for both implicit and explicit intents: opening another app's screen needs no `<queries>`. That is why the usual advice is to try, and to catch `ActivityNotFoundException`.
+
+The failures below all look like "not installed":
 
 | Call | Symptom without `<queries>` |
 |---|---|
 | `intent.resolveActivity(pm)` | `null` even though the handler is installed |
-| `startActivity(implicitIntent)` | `ActivityNotFoundException` |
+| `startActivity(intent)` | **None.** It works if a suitable app is installed |
 | `pm.getPackageInfo("com.other", 0)` | `NameNotFoundException` |
 | `pm.getInstalledPackages(0)` | A short list of your own + system packages |
 | `pm.getLaunchIntentForPackage("com.other")` | `null` |
-| `bindService(explicitIntent, …)` | Returns `false`, `onServiceConnected` never fires |
+| `bindService(explicitIntent, …)` / `startService` | Returns `false` / `null`; `onServiceConnected` never fires |
 | Custom Tabs provider discovery | No provider found → falls back to a plain browser intent |
 
 `QUERY_ALL_PACKAGES` exists but Play restricts it to a narrow set of use cases where broad awareness is *core* functionality (device management, anti-malware, accessibility, file managers, some financial anti-fraud). Declaring it without an approved declaration blocks the release.
 
-### 5 · Example
-```kotlin
-// ❌ Pre-API-30 idiom that silently degrades: null means "not visible", not
-//    "not installed", so this reports "no PDF viewer" on a device that has three.
-fun canOpenPdfBroken(context: Context, pdf: Uri): Boolean =
-    Intent(Intent.ACTION_VIEW).setDataAndType(pdf, "application/pdf")
-        .resolveActivity(context.packageManager) != null
-
-// ✅ Declare the query in the manifest (see <queries> above), then use the
-//    modern flags overload and still handle the empty case as a real outcome.
-fun pdfViewers(context: Context, pdf: Uri): List<ResolveInfo> {
-    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(pdf, "application/pdf")
-    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        context.packageManager.queryIntentActivities(
-            intent,
-            PackageManager.ResolveInfoFlags.of(0L),
-        )
-    } else {
-        @Suppress("DEPRECATION")
-        context.packageManager.queryIntentActivities(intent, 0)
-    }
-}
-
-// ✅ For "open this thing" the robust pattern skips resolution entirely:
-//    the chooser always resolves, and catch covers stripped device images.
-fun openPdf(context: Context, pdf: Uri) {
-    val view = Intent(Intent.ACTION_VIEW)
-        .setDataAndType(pdf, "application/pdf")
-        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    runCatching { context.startActivity(Intent.createChooser(view, null)) }
-        .onFailure { Log.w(TAG, "No PDF handler visible or installed", it) }
-}
-```
-
 ### 6 · ⚠️ Caveats & gotchas
-- Filtering applies when **your** `targetSdk` is 30+, regardless of the device's API level for behaviour gating — test on an API 30+ device with a 30+ target, not just on old emulators.
+- Filtering needs both a device on Android 11+ and **your** `targetSdk` at 30+. An old emulator will never show the bug.
 - `<queries>` is additive across the manifest merger: a library can widen your visibility set without you noticing. Audit the merged manifest.
 - Visibility is per-package, not per-component: seeing a package means seeing its exported components, nothing more.
 - `forceQueryable` is effectively unavailable to Play-distributed apps; it is honoured for pre-installed/sideloaded packages.
 - Instant apps, work profiles and multi-user add further filtering that `<queries>` does not lift.
 
 ### 7 · 🧠 Misconceptions
-- *"It throws a `SecurityException` so I'll see it in Crashlytics."* — It never throws. It returns nulls and empty lists, which is why these bugs reach production.
+- *"It throws a `SecurityException` so I'll see it in Crashlytics."* — Filtering never throws a security error. It answers with null, an empty list or "name not found", which is why these bugs reach production.
 - *"`<queries>` grants access."* — It grants *awareness*. Calling an exported component still needs that component to be exported, and reading a provider still needs a permission or a grant.
 - *"`QUERY_ALL_PACKAGES` is just a normal permission."* — It is a Play **policy**-restricted permission; using it for convenience gets releases blocked.
-- *"I'm safe because I use explicit intents."* — `bindService` to another package's explicit component also fails without visibility.
-- *"Only Android 11 devices are affected."* — The filtering follows your `targetSdk`, and Play has required 30+ for years.
+- *"I'm safe because I use explicit intents."* — True for `startActivity`, false for services: `bindService` to another package's explicit component fails without visibility.
+- *"Only Android 11 devices are affected."* — Every version since Android 11 filters, and Play has required a `targetSdk` above 30 for years.
 
 ### 8 · ✅❌ Pros & cons
 
@@ -1144,8 +1072,8 @@ fun openPdf(context: Context, pdf: Uri) {
 ### 10 · 🔍 How to observe it
 ```bash
 # What the resolver knows, independent of your app's visibility set —
-# results here + a null in-app is a definitive <queries> diagnosis.
-adb shell cmd package query-intent-activities -a android.intent.action.VIEW -t application/pdf
+# results here + a null in-app points to <queries>, if URI, type, flags and user are the same.
+adb shell cmd package query-activities -a android.intent.action.VIEW -t application/pdf
 
 # What your app can see:
 adb shell dumpsys package com.example.app | findstr /i "queries"
@@ -1164,19 +1092,75 @@ Android Lint's `QueryPermissionsNeeded` check flags `queryIntentActivities`/`get
 🟢 **Do this:** ship verified HTTPS App Links for anything a user or a server can send; keep custom schemes for internal plumbing only.
 
 ### 1 · In one line
-A deep link is an `<intent-filter>` for `ACTION_VIEW` + `BROWSABLE`; an **Android App Link** is the same filter with `android:autoVerify="true"` plus a Digital Asset Links file on your HTTPS domain, which is what lets the OS open your app with no chooser.
+A **deep link** is a web-style address that opens a particular screen in your app. An **App Link** is a deep link to a website that you have proved is yours, so Android opens your app without asking the user.
 
 ### 2 · The problem it solves
-Unverified deep links have no ownership model. `myapp://reset-password?token=…` can be claimed by *any* installed app: the manifest is just a string, and the system has no way to know who really owns `myapp`. That turned custom schemes into a well-documented OAuth/token-theft vector — a malicious app registering the same scheme receives the authorization code, and the user sees only a chooser they will not read.
+You email customers a link, `https://shop.example.com/orders/42`. On a phone with your app installed it should open that order.
 
-App Links fix ownership by anchoring it to something already ownership-proven: an HTTPS domain plus your app's signing certificate.
+The simple method is to invent your own scheme, `myshop://orders/42`, and declare it in the manifest. It works, but *any* app can declare the same scheme. For an order number that is a nuisance. For a password-reset or sign-in link it is a security hole: a malicious app declares `myshop://` and receives the secret. The user sees at most a list of apps to choose from, and will not read it.
 
-### 3 · Why it was designed this way
+App Links fix this by using something that already has an owner: a web domain. You put a small file on your website that names your app. Only the owner of the site can do that. Android fetches the file, sees that site and app agree, and from then on trusts your app with links to that site.
+
+### 3 · Example
+The Activity that receives the link. The long comment is a checklist for the most common complaint, "the browser opens instead of my app" (before Android 12, a chooser appeared); `get-app-links` and the file it refers to are explained under the internals below.
+
+```kotlin
+// Diagnosing "the browser opens instead of my app", in order.
+//
+//   adb shell pm get-app-links --user cur com.example.shop
+//
+//   com.example.shop:
+//     ID: 0d3a…
+//     Signatures: [AA:BB:…:FF]
+//     Domain verification state:
+//       shop.example.com: verified          <- good
+//       help.example.com: 1026              <- failed; numeric = not verified
+//
+// Root causes, in the order they actually occur:
+//   1. sha256_cert_fingerprints holds the local/debug keystore, not the Play
+//      App Signing certificate (Play Console -> Test and release -> App integrity).
+//   2. assetlinks.json is behind a redirect, a 403, or not served as JSON.
+//   3. The filter is missing android:autoVerify, CATEGORY_BROWSABLE, or the host
+//      differs (www.shop.example.com is NOT shop.example.com).
+//   4. The file was fixed recently — Android 15+ takes up to 7 days; Android 14
+//      and below only re-check on install/update. Use verify-app-links to retest.
+
+class HomeActivity : ComponentActivity() {
+
+    private var requestedOrder by mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) route(intent)      // not again after a rotation
+        setContent { AppRoot(openOrder = requestedOrder, onOpened = { requestedOrder = null }) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent); setIntent(intent); route(intent)
+    }
+
+    private fun route(intent: Intent) {
+        val uri = intent.takeIf { it.action == Intent.ACTION_VIEW }?.data ?: return
+        // ❗ A deep link is untrusted input even when verified: verification proves
+        //    domain ownership, never that THIS user may see THIS order.
+        val orderId = uri.pathSegments.getOrNull(1)?.takeIf(::isWellFormedOrderId) ?: return
+        requestedOrder = orderId                      // the server re-checks entitlement
+    }
+}
+```
+```bash
+# Test the link exactly as a browser would hand it over:
+adb shell am start -a android.intent.action.VIEW \
+    -c android.intent.category.BROWSABLE \
+    -d "https://shop.example.com/orders/A-1729"
+```
+
+### 4 · Why it was designed this way
 The verification had to work with **zero** server-side cooperation from Google and no new PKI, so it reuses TLS: if you can serve a file at `https://yourdomain/.well-known/assetlinks.json`, you control the domain, and if the fingerprint in it matches the installed APK's signing certificate, you control the app. Two facts the platform can already check.
 
 The cost is a deployment coupling that surprises teams every single time: **the app's release signing certificate must be in a file on the web server**. With Play App Signing the signing key is Google's, not your keystore's, so the fingerprint you test with locally is not the one that ships.
 
-### 4 · 🏗️ How it works internally
+### 5 · 🏗️ How it works internally
 ```xml
 <activity android:name=".HomeActivity" android:exported="true">
     <intent-filter android:autoVerify="true">
@@ -1204,67 +1188,25 @@ If the fingerprint matches the installed APK's signer, the host moves to state *
 
 Update latency differs by version: on **Android 15 (API 35) and higher** the system re-verifies periodically, and a changed `assetlinks.json` can take **up to seven days** to propagate. On **Android 14 and lower** there is no periodic re-verification — changes are picked up only at install/update. Neither is instant, which is why "we fixed the file, why is it still broken" is the second most common report.
 
+To test a corrected file without reinstalling, reset the state and ask for a new check, then read the result after a few seconds:
+
+```bash
+adb shell pm set-app-links --package com.example.shop 0 all
+adb shell pm verify-app-links --re-verify com.example.shop
+adb shell pm get-app-links com.example.shop
+```
+
 Your app can query and prompt at runtime with `DomainVerificationManager.getDomainVerificationUserState()` (states `DOMAIN_STATE_VERIFIED`, `DOMAIN_STATE_SELECTED`, `DOMAIN_STATE_NONE`) and send the user to `Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS` with a `package:` URI.
 
 **Deferred deep links** — "install the app, then land on the product page" — are **not** a platform feature. They are implemented with the Play Install Referrer API or an attribution SDK, which carries an opaque token through the Play install and reads it on first launch. Nothing in the framework preserves a URL across an install.
-
-### 5 · Example
-```kotlin
-// Diagnosing "the chooser appears instead of my app", in order.
-//
-//   adb shell pm get-app-links --user cur com.example.shop
-//
-//   com.example.shop:
-//     ID: 0d3a…
-//     Signatures: [AA:BB:…:FF]
-//     Domain verification state:
-//       shop.example.com: verified          <- good
-//       help.example.com: 1026              <- failed; numeric = not verified
-//
-// Root causes, in the order they actually occur:
-//   1. sha256_cert_fingerprints holds the local/debug keystore, not the Play
-//      App Signing certificate (Play Console -> Test and release -> App integrity).
-//   2. assetlinks.json is behind a redirect, a 403, or not served as JSON.
-//   3. The filter is missing android:autoVerify, CATEGORY_BROWSABLE, or the host
-//      differs (www.shop.example.com is NOT shop.example.com).
-//   4. The file was fixed recently — Android 15+ takes up to 7 days; Android 14
-//      and below only re-check on install/update, so reinstall to retest.
-
-class HomeActivity : ComponentActivity() {
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContent { AppRoot(navController) }
-        route(intent)
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent); setIntent(intent); route(intent)
-    }
-
-    private fun route(intent: Intent) {
-        val uri = intent.takeIf { it.action == Intent.ACTION_VIEW }?.data ?: return
-        // ❗ A deep link is untrusted input even when verified: verification proves
-        //    domain ownership, never that THIS user may see THIS order.
-        val orderId = uri.pathSegments.getOrNull(1)?.takeIf(::isWellFormedOrderId) ?: return
-        navController.navigate(OrderRoute(orderId))   // server re-checks entitlement
-    }
-}
-```
-```bash
-# Test the link exactly as a browser would hand it over:
-adb shell am start -a android.intent.action.VIEW \
-    -c android.intent.category.BROWSABLE \
-    -d "https://shop.example.com/orders/A-1729"
-```
 
 ### 6 · ⚠️ Caveats & gotchas
 - The fingerprint must be the **Play App Signing** certificate. Everything works in debug and fails in production otherwise — the single most common App Links failure.
 - `assetlinks.json` must be served over HTTPS with a valid certificate, return 200 without redirects, and be reachable without a user agent check or bot filter. CDNs and WAFs break this routinely.
 - Every host is verified independently, and subdomains are not covered by the parent. `example.com` and `www.example.com` are two entries.
-- `pathPrefix` matching is prefix-only, on the *encoded* path. Query parameters are never matched.
+- `pathPrefix` compares the start of the *decoded* path. Plain `<data>` elements cannot match query parameters; since API 35 a `<uri-relative-filter-group>` can match paths, queries and fragments.
 - A verified App Link still needs authorisation on the server. Verification says "this app owns this domain", never "this user may see this record".
-- `adb shell am start` bypasses the browser's own link-handling logic, so it can succeed while a real tap in Chrome still shows a chooser. Confirm with `pm get-app-links`, not with `am start`.
+- `adb shell am start` bypasses the browser's own link-handling logic, so it can succeed while a real tap on a web page still stays in the browser. Confirm with `pm get-app-links`, not with `am start`.
 
 ### 7 · 🧠 Misconceptions
 - *"`autoVerify` makes it verified."* — It only *requests* verification. Success depends entirely on the file and the fingerprint.
@@ -1320,48 +1262,18 @@ Android Studio's **App Links Assistant** generates the filter and the JSON and r
 🟠 **Depends:** essential in View-based and hybrid apps; for a new Compose app it is usually one `ComponentActivity` and no fragments at all.
 
 ### 1 · In one line
-A `Fragment` is a reusable, back-stack-aware host for a piece of UI with **two** lifecycles — the fragment instance's and its view's — and almost every fragment bug is a confusion between those two.
+A Fragment is a piece of a screen, with its own lifecycle, that lives inside an Activity. Older apps are built from them; a new Compose app rarely needs one.
 
 ### 2 · The problem it solves
-Honeycomb (API 11) brought tablets, and the Activity-per-screen model broke: a list and a detail pane are one screen on a tablet and two on a phone, but an Activity cannot be embedded in another Activity. Fragments made a screen chunk composable and independently lifecycle-aware.
+In 2011 tablets arrived. A mail app shows a list on a phone and opens the message as a second screen. On a tablet both fit side by side. If each were an Activity, they could not be placed in one window. Fragments made a part of a screen into something you can place, swap and reuse.
 
-The second problem, which outlived tablets, is that Activities are expensive: each one is an `ActivityRecord`, a window, a theme inflation and a task-stack entry, all mediated by `system_server`. Swapping fragments inside one Activity turned screen navigation from an IPC round trip into an in-process transaction — which is why single-Activity architecture became the recommendation.
+They turned out to be useful for a second reason. Opening an Activity involves the system and a new window, while swapping a Fragment happens inside your own process. "One Activity, many Fragments" became the standard design, and most existing Android code is written that way.
 
-### 3 · Why it was designed this way
-Fragments had to survive configuration change, which meant the `FragmentManager` had to own instantiation (hence the no-arg constructor requirement and `FragmentFactory`) and had to be able to re-create fragments from a saved state without your code.
+The part to understand is this. When you move from the list Fragment to a detail Fragment, the list goes onto a back stack. Its **object stays alive, but its views are destroyed** to save memory. When the user returns, new views are created for the same object. So a Fragment has two lifetimes, and most Fragment bugs come from treating them as one.
 
-That in turn forced the two-lifecycle design: on the back stack the fragment **instance** is kept (so its state and `ViewModel` survive) while its **view** is destroyed to free memory. Two lifetimes, one object — a genuinely necessary complexity, and also the source of the single most common Android memory leak.
+### 3 · Example
+Three things matter here: the list is observed for as long as the *view* lives, the reference to the views is cleared in `onDestroyView`, and an answer from another Fragment arrives through a named result. `FragmentOrderListBinding` is a generated class that holds the views (chapter 08).
 
-### 4 · 🏗️ How it works internally
-`FragmentManager` holds a `FragmentStore` of active fragments and a list of `BackStackRecord`s. A `FragmentTransaction` is a recorded list of ops (`add`/`replace`/`remove`/`show`/`hide`/`setMaxLifecycle`) that is *not* executed when you build it:
-
-| Call | Execution | Back stack | Throws after state saved? |
-|---|---|---|---|
-| `commit()` | Posted to the main looper, runs on the next pass | Allowed | ✅ `IllegalStateException` |
-| `commitNow()` | Synchronous, immediately | ❌ Not allowed (throws if `addToBackStack` was used) | ✅ `IllegalStateException` |
-| `commitAllowingStateLoss()` | Posted | Allowed | ❌ Silently drops the transaction from saved state |
-| `executePendingTransactions()` | Forces all pending commits to run now | — | — |
-
-`IllegalStateException: Can not perform this action after onSaveInstanceState` means the `FragmentManager` has already parcelled its state; a transaction after that point cannot be represented in the saved state, so restoring would silently lose it. The exception is the framework refusing to lose user data quietly. `commitAllowingStateLoss()` accepts the loss — legitimate only when the transaction is genuinely disposable (dismissing a transient progress dialog), never for navigation.
-
-**The two lifecycles:**
-
-| | Fragment lifecycle | `viewLifecycleOwner` |
-|---|---|---|
-| Created at | `onAttach`/`onCreate` | `onCreateView` returning non-null |
-| Destroyed at | `onDestroy`/`onDetach` | `onDestroyView` |
-| On the back stack | **Stays alive**, state intact | **Destroyed and recreated** on return |
-| Instances per fragment | 1 | N (one per view creation) |
-
-Observing with `this` binds the observer to the *fragment* lifetime. Push the fragment onto the back stack and come back: `onCreateView` runs again, a **second** observer is registered against the same still-alive lifecycle, and the first one is still holding the old, destroyed view hierarchy. The symptom is a leak plus duplicated emissions plus `NullPointerException` on a stale binding. `viewLifecycleOwner` exists precisely to scope observers to the view.
-
-**`FragmentContainerView`** replaced `<fragment>` tags and plain `FrameLayout` hosts. It routes `WindowInsets` to *all* children rather than only the first, fixes the z-ordering of exiting fragments during transitions, and ensures the `FragmentManager` — not the layout inflater — creates the fragment, so `FragmentFactory` and state restoration behave.
-
-**`setFragmentResult` / `setFragmentResultListener`** replaced target-fragment and interface-callback patterns. Results are stored in the `FragmentManager` under a `requestKey` and delivered when the receiving fragment reaches `STARTED`, so a result produced while the receiver was stopped is not lost — the thing interface callbacks always got wrong.
-
-**`DialogFragment`** exists because a bare `AlertDialog` is not lifecycle-aware: it leaks its `Activity` and vanishes on rotation. `DialogFragment` gives the dialog a `FragmentManager`-owned lifetime.
-
-### 5 · Example
 ```kotlin
 class OrderListFragment : Fragment(R.layout.fragment_order_list) {
 
@@ -1397,6 +1309,40 @@ class OrderListFragment : Fragment(R.layout.fragment_order_list) {
 }
 ```
 
+### 4 · Why it was designed this way
+Fragments had to survive configuration change, which meant the `FragmentManager` had to own instantiation (hence the no-arg constructor requirement and `FragmentFactory`) and had to be able to re-create fragments from a saved state without your code.
+
+That in turn forced the two-lifecycle design: on the back stack the fragment **instance** is kept (so its state and `ViewModel` survive) while its **view** is destroyed to free memory. Two lifetimes, one object — a genuinely necessary complexity, and also the source of the single most common Android memory leak.
+
+### 5 · 🏗️ How it works internally
+`FragmentManager` holds a `FragmentStore` of active fragments and a list of `BackStackRecord`s. A `FragmentTransaction` is a recorded list of ops (`add`/`replace`/`remove`/`show`/`hide`/`setMaxLifecycle`) that is *not* executed when you build it:
+
+| Call | Execution | Back stack | Throws after state saved? |
+|---|---|---|---|
+| `commit()` | Posted to the main looper, runs on the next pass | Allowed | ✅ `IllegalStateException` |
+| `commitNow()` | Synchronous, immediately | ❌ Not allowed (throws if `addToBackStack` was used) | ✅ `IllegalStateException` |
+| `commitAllowingStateLoss()` | Posted | Allowed | ❌ Silently drops the transaction from saved state |
+| `executePendingTransactions()` | Forces all pending commits to run now | — | — |
+
+`IllegalStateException: Can not perform this action after onSaveInstanceState` means the `FragmentManager` has already parcelled its state; a transaction after that point cannot be represented in the saved state, so restoring would silently lose it. The exception is the framework refusing to lose user data quietly. `commitAllowingStateLoss()` accepts the loss — legitimate only when the transaction is genuinely disposable (dismissing a transient progress dialog), never for navigation.
+
+**The two lifecycles:**
+
+| | Fragment lifecycle | `viewLifecycleOwner` |
+|---|---|---|
+| Created at | `onAttach`/`onCreate` | `onCreateView` returning non-null |
+| Destroyed at | `onDestroy`/`onDetach` | `onDestroyView` |
+| On the back stack | **Stays alive**, state intact | **Destroyed and recreated** on return |
+| Instances per fragment | 1 | N (one per view creation) |
+
+**What goes wrong with `this`.** Observing with `this` binds the observer to the *fragment* lifetime. Push the fragment onto the back stack and come back: `onCreateView` runs again, a **second** observer is registered against the same still-alive lifecycle, and the first one is still holding the old, destroyed view hierarchy. The symptom is a leak plus duplicated emissions plus `NullPointerException` on a stale binding. `viewLifecycleOwner` exists precisely to scope observers to the view.
+
+**`FragmentContainerView`** replaced `<fragment>` tags and plain `FrameLayout` hosts. It routes `WindowInsets` to *all* children rather than only the first, fixes the z-ordering of exiting fragments during transitions, and ensures the `FragmentManager` — not the layout inflater — creates the fragment, so `FragmentFactory` and state restoration behave.
+
+**`setFragmentResult` / `setFragmentResultListener`** replaced target-fragment and interface-callback patterns. Results are stored in the `FragmentManager` under a `requestKey` and delivered when the receiving fragment reaches `STARTED`, so a result produced while the receiver was stopped is not lost — the thing interface callbacks always got wrong.
+
+**`DialogFragment`** exists because a bare `AlertDialog` is not lifecycle-aware: it leaks its `Activity` and vanishes on rotation. `DialogFragment` gives the dialog a `FragmentManager`-owned lifetime.
+
 ### 6 · ⚠️ Caveats & gotchas
 - `viewLifecycleOwner` throws `IllegalStateException` when there is no view — do not touch it in `onCreate`, `onAttach` or after `onDestroyView`.
 - Fragments must have a no-arg constructor; the `FragmentManager` re-creates them after process death. Constructor arguments are lost. Use `arguments: Bundle` or a `FragmentFactory`.
@@ -1416,7 +1362,7 @@ class OrderListFragment : Fragment(R.layout.fragment_order_list) {
 
 | Aspect | Fragment | Activity per screen | Compose destination |
 |---|---|---|---|
-| Screen switch cost | In-process transaction | Binder round trip + window + theme inflation | Recomposition only |
+| Screen switch cost | In-process transaction | Binder round trip + window + theme inflation | None of these; Compose redraws part of the same window |
 | Config-change survival | Manager re-creates from saved state | Full activity recreation | Handled by `ViewModel` + `rememberSaveable` |
 | Lifecycles to reason about | **2** per fragment | 1 | 1 (the host activity) |
 | Back stack | `FragmentManager`, independent of the task stack | The task stack itself | Navigation's own stack |
@@ -1453,48 +1399,18 @@ adb shell dumpsys activity com.example.app | findstr /i "Fragment"
 🔴 **Hard rule:** if the work is deferrable, it is `WorkManager`, not a `Service`. A foreground service is a promise to the user, not a scheduling trick.
 
 ### 1 · In one line
-A `Service` is a component with no UI that either runs *started* work or exposes an `IBinder`; since API 26 the platform has progressively removed every way to use one as "background execution", leaving foreground services (user-visible, typed, permissioned) and binding.
+A Service is a component without a screen. Today it has two uses: work the user can see happening through a notification (a **foreground service**), and letting other code call into it (a **bound service**).
 
 ### 2 · The problem it solves
-Some work must outlive the visible screen: playing audio, a navigation session, an active call, an upload the user is watching. Before services existed on Android, that meant keeping an Activity alive off-screen — which the memory killer would destroy and which gave the user no way to see or stop it.
+The user starts a podcast and locks the phone. Your Activity is no longer visible, and soon the process may be killed. Something has to tell the system "this process is doing something the user cares about". That is a Service.
 
-The *original* service model then became the platform's biggest battery problem: any app could start a background service at any time and hold the process alive indefinitely. Everything since API 26 is the walk-back.
+At first any app could start one at any time and stay alive as long as it liked. Dozens did, and batteries died by the afternoon. Since Android 8 the rules have become tighter with each version, and they amount to one idea: **if you want to stay alive, the user must be able to see it.** A foreground service must show a notification, must say what kind of work it does, and must hold the permission for that kind.
 
-### 3 · Why it was designed this way
-The design tension is that a service is a lifetime extension request, and lifetime extension is exactly what the memory killer and Doze exist to prevent. The platform's answer was to make the *user* the arbiter: work that keeps the process alive must be visible in the notification shade, and from API 34 it must additionally declare **which kind** of work it is (`foregroundServiceType`) and hold a matching permission — so the promise is machine-checkable, not just a claim.
+If the work can wait until the phone is charging or online, it does not need a service at all. `WorkManager` runs such work when conditions are right, even after a restart (chapter 13).
 
-Binding was left comparatively untouched because a bound service's lifetime is derived from a *live* client that already has its own priority; it extends nothing on its own.
+### 3 · Example
+The user pressed "Export" and watches the progress in a notification. Note the order in `onStartCommand`: the notification comes first, before anything that could be slow. The notification needs a channel, and on Android 13+ the `POST_NOTIFICATIONS` permission, for the user to see it.
 
-### 4 · 🏗️ How it works internally
-**Started services.** `startService()` → `onCreate()` (first time) → `onStartCommand(intent, flags, startId)` on the **main thread**. The return value tells `ActivityManagerService` what to do if the process is killed:
-
-| Return | After a kill |
-|---|---|
-| `START_NOT_STICKY` | Not restarted. 🟢 Correct for almost everything — the work is re-triggered by whatever triggered it originally. |
-| `START_STICKY` | Restarted with a **null** intent. Your `onStartCommand` must handle `intent == null`. |
-| `START_REDELIVER_INTENT` | Restarted with the last intent redelivered. For work that must not be lost. |
-
-`stopSelf(startId)` stops only if no newer start command arrived — bare `stopSelf()` races with a concurrent start and kills work you just accepted.
-
-**Foreground services.** `startForegroundService()` gives you a **5-second** window to call `startForeground(id, notification, type)`. Miss it and API 31+ throws `ForegroundServiceDidNotStartInTimeException`. Since **API 34** `android:foregroundServiceType` is mandatory and each type requires its permission:
-
-| Type | Permission |
-|---|---|
-| `mediaPlayback` | `FOREGROUND_SERVICE_MEDIA_PLAYBACK` |
-| `location` | `FOREGROUND_SERVICE_LOCATION` |
-| `dataSync` | `FOREGROUND_SERVICE_DATA_SYNC` |
-| `camera` / `microphone` | `FOREGROUND_SERVICE_CAMERA` / `…_MICROPHONE` |
-| `connectedDevice` | `FOREGROUND_SERVICE_CONNECTED_DEVICE` |
-
-Since **API 35**, `dataSync` and the new `mediaProcessing` type are capped at **6 hours per 24-hour period**; the system then calls `Service.onTimeout(startId, fgsType)` and you have a few seconds to `stopSelf()` before a `RemoteServiceException`. Android 15 also restricts which FGS types a `BOOT_COMPLETED` receiver may launch.
-
-**Background-start restrictions.** API 26 blocks `startService()` from a background app (`IllegalStateException: Not allowed to start service Intent … app is in background`). API 31 blocks `startForegroundService()` from the background too (`ForegroundServiceStartNotAllowedException`), with a documented exception list (visible app, high-priority FCM, exact alarm, `BOOT_COMPLETED`, Bluetooth/companion-device events, and a few more).
-
-**Bound services.** `bindService(intent, connection, BIND_AUTO_CREATE)` returns a boolean and is asynchronous: `ServiceConnection.onServiceConnected(name, binder)` arrives later on the main thread. The service lives while ≥1 client is bound. Cross-process binding needs a marshallable interface — **Messenger** (a single `Handler`, serialised, simple) or **AIDL** (generated stub, concurrent on the Binder pool, needed for real throughput or callbacks).
-
-**`IntentService`** 🔴 (deprecated API 30) queued intents onto a single `HandlerThread` and stopped itself when the queue drained. `JobIntentService` 🔵 was the interim shim. Both are dead ends because they cannot be started from the background at all on modern releases. `WorkManager` replaces them and adds constraints, retry with backoff, reboot persistence and observability — see [13 · Concurrency & background work](13-concurrency-and-background-work.md).
-
-### 5 · Example
 ```kotlin
 // Legitimate FGS: the user pressed "Export", sees a progress notification,
 // and can cancel. Not "I want my sync to run".
@@ -1514,10 +1430,14 @@ class ExportService : LifecycleService() {
         }
 
         lifecycleScope.launch {
-            runCatching { exporter.run(exportId) { p -> updateNotification(p) } }
-                .onFailure { Log.e(TAG, "Export $exportId failed", it) }
-            // stopSelf(startId), not stopSelf(): a newer start must not be cancelled.
-            stopSelf(startId)
+            try {
+                exporter.run(exportId) { p -> updateNotification(p) }
+            } catch (e: IOException) {
+                Log.e(TAG, "Export $exportId failed", e)
+            } finally {
+                // stopSelf(startId), not stopSelf(): a newer start must not be cancelled.
+                stopSelf(startId)
+            }
         }
         return START_NOT_STICKY
     }
@@ -1537,6 +1457,41 @@ class ExportService : LifecycleService() {
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 ```
+
+### 4 · Why it was designed this way
+The design tension is that a service is a lifetime extension request, and lifetime extension is exactly what the memory killer and Doze exist to prevent. The platform's answer was to make the *user* the arbiter: work that keeps the process alive must be visible in the notification shade, and from API 34 it must additionally declare **which kind** of work it is (`foregroundServiceType`) and hold a matching permission — so the promise is machine-checkable, not just a claim.
+
+Binding was left comparatively untouched because a bound service's lifetime is derived from a *live* client that already has its own priority; it extends nothing on its own.
+
+### 5 · 🏗️ How it works internally
+**Started services.** `startService()` → `onCreate()` (first time) → `onStartCommand(intent, flags, startId)` on the **main thread**. The return value tells `ActivityManagerService` what to do if the process is killed:
+
+| Return | After a kill |
+|---|---|
+| `START_NOT_STICKY` | Not restarted. 🟢 Correct for almost everything — the work is re-triggered by whatever triggered it originally. |
+| `START_STICKY` | Restarted with a **null** intent. Your `onStartCommand` must handle `intent == null`. |
+| `START_REDELIVER_INTENT` | Restarted with the last intent redelivered. For work that must not be lost. |
+
+`stopSelf(startId)` stops only if no newer start command arrived — bare `stopSelf()` races with a concurrent start and kills work you just accepted. It has a limit of its own: it compares only with the *newest* start. If exports 1 and 2 run at the same time and 2 finishes first, `stopSelf(2)` stops the service while 1 is still running. When starts can overlap, run them one after another or count them.
+
+**Foreground services.** `startForegroundService()` gives you a **5-second** window to call `startForeground(id, notification, type)`. Miss it and API 31+ throws `ForegroundServiceDidNotStartInTimeException`. Since **API 34** `android:foregroundServiceType` is mandatory and each type requires its permission:
+
+| Type | Permission |
+|---|---|
+| `mediaPlayback` | `FOREGROUND_SERVICE_MEDIA_PLAYBACK` |
+| `location` | `FOREGROUND_SERVICE_LOCATION` |
+| `dataSync` | `FOREGROUND_SERVICE_DATA_SYNC` |
+| `camera` / `microphone` | `FOREGROUND_SERVICE_CAMERA` / `…_MICROPHONE` |
+| `connectedDevice` | `FOREGROUND_SERVICE_CONNECTED_DEVICE` |
+| `shortService` | None; for urgent work of up to about 3 minutes |
+
+Since **API 35**, `dataSync` and the new `mediaProcessing` type are capped at **6 hours per 24-hour period**. The allowance is counted per type, is shared by all of your services of that type, and starts again when the user brings your app to the front. At the limit the system calls `Service.onTimeout(startId, fgsType)`, and you have a few seconds to call `stopSelf()` before a `RemoteServiceException` crashes the app. Android 15 also restricts which FGS types a `BOOT_COMPLETED` receiver may launch.
+
+**Background-start restrictions.** API 26 blocks `startService()` from a background app (`IllegalStateException: Not allowed to start service Intent … app is in background`). API 31 blocks `startForegroundService()` from the background too (`ForegroundServiceStartNotAllowedException`), with a documented exception list (visible app, high-priority FCM, exact alarm, `BOOT_COMPLETED`, Bluetooth/companion-device events, and a few more).
+
+**Bound services.** The service's `onBind()` returns an `IBinder`, the object through which clients call it. `bindService(intent, connection, BIND_AUTO_CREATE)` returns a boolean and is asynchronous: `ServiceConnection.onServiceConnected(name, binder)` arrives later on the main thread. The service lives while ≥1 client is bound. Cross-process binding needs a marshallable interface — **Messenger** (a single `Handler`, serialised, simple) or **AIDL** (generated stub, concurrent on the Binder pool, needed for real throughput or callbacks).
+
+**`IntentService`** 🔴 (deprecated API 30) queued intents onto a single `HandlerThread` and stopped itself when the queue drained. `JobIntentService` 🔵 was the interim shim. Both are dead ends because they cannot be started from the background at all on modern releases. `WorkManager` replaces them and adds constraints, retry with backoff, reboot persistence and observability — see [13 · Concurrency & background work](13-concurrency-and-background-work.md).
 
 ### 6 · ⚠️ Caveats & gotchas
 - Every service callback is on the **main thread**. A `Service` is not a thread; it is a lifetime.
@@ -1603,44 +1558,24 @@ Perfetto's `binder` and `sched` tracks show whether `onStartCommand` blocked the
 🟠 **Depends:** a receiver is a doorbell, not a worker. Do under 10 ms of routing and hand off.
 
 ### 1 · In one line
-A `BroadcastReceiver` is a one-shot callback the system instantiates, calls `onReceive()` on, and discards — with a hard ANR deadline, an exported/not-exported declaration requirement since API 34, and, for manifest receivers, an implicit-broadcast ban since API 26.
+A `BroadcastReceiver` is a small object that the system calls to tell you something happened. One declared in the manifest is created for each message and thrown away afterwards.
 
 ### 2 · The problem it solves
-System events — connectivity change, battery low, boot, timezone change, package replaced — need to reach apps that are not running, and apps need a way to publish events without every listener knowing the sender.
+Your app must reschedule its reminders after the phone restarts, because a restart clears alarms. Nothing of yours is running at that moment. The system announces "the phone has started", and wakes your app to hear it.
 
-The original design was maximally permissive: any app could declare a manifest receiver for any implicit broadcast, and the system would start its process to deliver it. On a device with 60 apps installed, plugging in a charger woke dozens of processes. `CONNECTIVITY_ACTION` on a flaky train connection was a device-wide battery catastrophe.
+Originally any app could be woken for any announcement. Plug in a charger, and dozens of processes started at once. On a train with a flickering signal, "the network changed" (`CONNECTIVITY_ACTION`) did the same every few seconds. So Android 8 limited it. A receiver in the *manifest* can now be woken only for a short list of rare events, while a receiver registered *in code*, by an app that is already running, can still hear most of them.
 
-### 3 · Why it was designed this way
-API 26 could not simply delete manifest receivers — millions of apps depended on them — so it split the mechanism by *cost*: **context-registered** receivers cost nothing when your app is not running (there is nothing to deliver to), while **manifest** receivers cost a process fork per app per event. So manifest receivers were restricted to explicit broadcasts and a short allowlist of genuinely rare, genuinely important events.
+A receiver runs on the main thread and has seconds, not minutes. Think of it as a doorbell. It tells you someone is there; it is not the place to hold the conversation.
 
-API 34 then closed the other hole: a context-registered receiver was implicitly exported, so any app could forge your internal events. Forcing `RECEIVER_EXPORTED`/`RECEIVER_NOT_EXPORTED` makes that a decision instead of a default.
+### 3 · Example
+Four receivers: a wrong one, one that is woken when the phone starts and hands the work to `WorkManager`, one that needs a moment of background work, and one that listens only while a screen is showing.
 
-### 4 · 🏗️ How it works internally
-`AMS.broadcastIntent()` resolves the intent against the manifest receiver index **and** the live runtime-registered receiver list, builds a `BroadcastRecord`, and enqueues it. For each target the system may fork a process, instantiate the receiver class, call `onReceive(context, intent)` on the **main thread**, and then drop the instance — a receiver object never survives its callback.
-
-| | Manifest (`<receiver>`) | Context-registered |
-|---|---|---|
-| Can start a dead process | ✅ (allowlisted broadcasts only) | ❌ |
-| Implicit broadcasts | 🔴 Banned since API 26 except the documented exceptions | ✅ Allowed |
-| Lifetime | Per delivery | Until `unregisterReceiver` |
-| API 34 requirement | `android:exported` | `RECEIVER_EXPORTED` / `RECEIVER_NOT_EXPORTED` |
-| Right for | `BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`, explicit app-to-app | Everything scoped to a live screen |
-
-**The API 26 exception list** (documented; not exhaustive here) keeps `ACTION_BOOT_COMPLETED`, `ACTION_LOCKED_BOOT_COMPLETED`, `ACTION_MY_PACKAGE_REPLACED`, `ACTION_LOCALE_CHANGED`, SMS/MMS delivery, USB accessory attach, and a few connectivity/telephony actions available to manifest receivers. Explicit broadcasts (targeting your component by name) and broadcasts guarded by a signature permission were never restricted.
-
-**Ordered vs normal.** `sendBroadcast()` delivers to all receivers in unspecified order, concurrently. `sendOrderedBroadcast()` delivers one at a time in descending `android:priority`, and each receiver can `setResultData()`/`setResultCode()` for the next or `abortBroadcast()` to stop the chain. Ordered is far slower and serialises the deadline across every receiver — use it only when result propagation is the point.
-
-**The deadline.** `onReceive` must return within roughly **10 seconds** for a foreground broadcast and **60 seconds** for a background one (widened to about 10–20 s / 60–120 s on Android 14+ with the new broadcast queue). Overrunning is an ANR of type "BroadcastReceiver timeout". `goAsync()` returns a `PendingResult` that keeps the process at raised priority until you call `finish()` — it buys a *little* more time and, critically, keeps the process alive while a coroutine finishes; it does **not** remove the deadline, and leaking the `PendingResult` keeps your process pinned.
-
-**Deprecated in-app buses.** Sticky broadcasts 🔴 (deprecated API 21) had no delivery guarantees and no security. `LocalBroadcastManager` 🔴 was deprecated by AndroidX because it is an app-wide event bus with no lifecycle awareness, no ordering, and no type safety — `SharedFlow`/`StateFlow` gives all three plus cancellation. See [03 · Coroutines & Flow](03-coroutines-and-flow.md).
-
-### 5 · Example
 ```kotlin
-// ❌ Two bugs: implicit exported registration (SecurityException on API 34+),
-//    and blocking I/O inside onReceive (ANR, and the object is dead afterwards).
+// ❌ Slow work inside onReceive. It runs on the main thread, so the app freezes for
+//    8 seconds, and close to the deadline the system reports an ANR.
 class BadReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        database.rebuildIndex()          // 8 seconds; ANR + no lifecycle
+        database.rebuildIndex()          // 8 seconds
     }
 }
 
@@ -1668,16 +1603,29 @@ class ConfigReceiver : BroadcastReceiver() {
     }
 }
 
-// ✅ Context-registered, API 34-safe, unregistered with the view lifecycle.
-DisposableEffect(context) {
-    val receiver = object : BroadcastReceiver() {
-        override fun onReceive(c: Context, i: Intent) = viewModel.onPowerChanged(i)
+// ✅ Context-registered, API 34-safe: listens only while the screen is visible.
+class BatteryActivity : ComponentActivity() {
+
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = showCharging()
     }
-    ContextCompat.registerReceiver(
-        context, receiver, IntentFilter(Intent.ACTION_POWER_CONNECTED),
-        ContextCompat.RECEIVER_NOT_EXPORTED,     // mandatory on targetSdk 34+
-    )
-    onDispose { context.unregisterReceiver(receiver) }
+
+    override fun onStart() {
+        super.onStart()
+        ContextCompat.registerReceiver(
+            this, receiver, IntentFilter(Intent.ACTION_POWER_CONNECTED),
+            // targetSdk 34+ requires a flag unless every action is sent only by the system,
+            // as this one is. Always passing one means you never have to check.
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+    }
+
+    override fun onStop() {
+        unregisterReceiver(receiver)
+        super.onStop()
+    }
+
+    private fun showCharging() { /* update the screen */ }
 }
 ```
 ```xml
@@ -1687,19 +1635,47 @@ DisposableEffect(context) {
 </receiver>
 ```
 
+### 4 · Why it was designed this way
+API 26 could not simply delete manifest receivers — millions of apps depended on them — so it split the mechanism by *cost*: **context-registered** receivers cost nothing when your app is not running (there is nothing to deliver to), while **manifest** receivers cost a process fork per app per event. So manifest receivers were restricted to explicit broadcasts and a short allowlist of genuinely rare, genuinely important events.
+
+API 34 then closed the other hole: a context-registered receiver was implicitly exported, so any app could forge your internal events. Forcing `RECEIVER_EXPORTED`/`RECEIVER_NOT_EXPORTED` makes that a decision instead of a default.
+
+### 5 · 🏗️ How it works internally
+`AMS.broadcastIntent()` resolves the intent against the manifest receiver index **and** the live runtime-registered receiver list, builds a `BroadcastRecord`, and enqueues it. For each target the system may fork a process, instantiate the receiver class, call `onReceive(context, intent)` on the **main thread**, and then drop the instance. That describes a *manifest* receiver. For one registered in code, the system calls the same object, which you created, as often as needed.
+
+| | Manifest (`<receiver>`) | Context-registered |
+|---|---|---|
+| Can start a dead process | ✅ (allowlisted broadcasts only) | ❌ |
+| Implicit broadcasts | 🔴 Banned since API 26 except the documented exceptions | ✅ Allowed |
+| Lifetime | Per delivery | Until `unregisterReceiver` |
+| API 34 requirement | `android:exported` | `RECEIVER_EXPORTED` / `RECEIVER_NOT_EXPORTED` |
+| Right for | `BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`, explicit app-to-app | Everything scoped to a live screen |
+
+**The API 26 exception list** (documented; not exhaustive here) keeps `ACTION_BOOT_COMPLETED`, `ACTION_LOCKED_BOOT_COMPLETED`, `ACTION_MY_PACKAGE_REPLACED`, `ACTION_LOCALE_CHANGED`, SMS/MMS delivery, USB accessory attach, and a few connectivity/telephony actions available to manifest receivers. Explicit broadcasts (targeting your component by name) and broadcasts guarded by a signature permission were never restricted.
+
+**Ordered vs normal.** `sendBroadcast()` delivers to all receivers in unspecified order, concurrently. `sendOrderedBroadcast()` delivers one at a time in descending `android:priority`, and each receiver can `setResultData()`/`setResultCode()` for the next or `abortBroadcast()` to stop the chain. Ordered is far slower, because each receiver waits for the one before it. Use it only when passing a result along is the point. Since Android 16, priority is respected only among receivers in the *same process*, so you cannot use it to run ahead of another app.
+
+**Cached apps wait.** Since Android 14 the system may hold broadcasts for context-registered receivers while your process is cached, then deliver them, sometimes merged into one, when it wakes. Do not count them. Read the current state instead.
+
+**The deadline.** `onReceive` must return within roughly **10 seconds** for a foreground broadcast and **60 seconds** for a background one (about 10–20 s and 60–120 s on Android 14+, depending on how busy the processor is). Overrunning is an ANR, an "App Not Responding" error, of type "BroadcastReceiver timeout".
+
+`goAsync()` returns a `PendingResult` that keeps the process at raised priority until you call `finish()` — it buys a *little* more time and, critically, keeps the process alive while a coroutine finishes; it does **not** remove the deadline, and leaking the `PendingResult` keeps your process pinned.
+
+**Deprecated in-app buses.** Sticky broadcasts 🔴 (deprecated API 21) had no delivery guarantees and no security. `LocalBroadcastManager` 🔴 was deprecated by AndroidX because it is an app-wide event bus with no lifecycle awareness, no ordering, and no type safety — `SharedFlow`/`StateFlow` gives all three plus cancellation. See [03 · Coroutines & Flow](03-coroutines-and-flow.md).
+
 ### 6 · ⚠️ Caveats & gotchas
 - Always check `intent.action`. One receiver class registered for several filters, or a forged explicit broadcast, will otherwise run the wrong branch.
 - The `Context` handed to a manifest receiver is a `ReceiverRestrictedContext`: `registerReceiver` and `bindService` from it throw.
 - `BOOT_COMPLETED` is delivered to every registered app at once, on a device that is also finishing boot. Anything expensive there is contended and slow, and on Android 15+ a `BOOT_COMPLETED` receiver may not launch several foreground-service types.
-- A receiver instance is discarded after `onReceive`. Callbacks captured inside it fire into a dead object; coroutines launched without `goAsync()` are killed when the process is deprioritised.
-- Registering in `onCreate` and unregistering in `onDestroy` leaks across configuration changes and misses events while stopped. Pair `onStart`/`onStop`, or use `DisposableEffect`/`repeatOnLifecycle`.
+- A manifest receiver's instance is discarded after `onReceive`. Callbacks captured inside it fire into a dead object; coroutines launched without `goAsync()` are killed when the process is deprioritised.
+- Registering in `onCreate` and unregistering in `onDestroy` does not leak, but it keeps listening while the screen is hidden. Pair `onStart`/`onStop` for anything that only updates the screen. Forgetting to unregister does leak the Activity. (In a Compose screen, `DisposableEffect` does the pairing; chapter 04.)
 - Exported receivers with no permission are directly callable by any app — treat `intent` as attacker-controlled.
 
 ### 7 · 🧠 Misconceptions
 - *"Manifest receivers no longer work."* — They work for explicit broadcasts and the documented exception list. Only *implicit* ones were banned.
 - *"`goAsync()` gives me unlimited time."* — It raises priority and defers completion; the ANR deadline and the low-memory killer still apply.
 - *"`onReceive` runs on a background thread."* — It runs on the main thread of your process.
-- *"`LocalBroadcastManager` is a lightweight in-app bus."* — It is deprecated; `SharedFlow` is lifecycle-aware, typed and cancellable.
+- *"`LocalBroadcastManager` is a lightweight in-app bus."* — It is deprecated; `SharedFlow` is typed and cancellable, and `repeatOnLifecycle` makes collecting it lifecycle-aware.
 - *"Ordered broadcasts are just prioritised."* — They are **serialised**: each receiver's latency is added to every later receiver's deadline.
 
 ### 8 · ✅❌ Pros & cons
@@ -1721,7 +1697,7 @@ DisposableEffect(context) {
 | Context-registered receiver for a live screen observing a system event | `LocalBroadcastManager` 🔴 → `SharedFlow` |
 | Explicit broadcast between two of your own apps (signature permission) | Implicit broadcast for in-app events — any app can hear it |
 | `goAsync()` for sub-second async work | `goAsync()` for anything slow → `WorkManager` |
-| `ContextCompat.registerReceiver` with an explicit export flag | `registerReceiver` without a flag on targetSdk 34+ → `SecurityException` |
+| `ContextCompat.registerReceiver` with an explicit export flag | `registerReceiver` without a flag → `SecurityException` on targetSdk 34+ for anything but system broadcasts |
 
 ### 10 · 🔍 How to observe it
 ```bash
@@ -1748,53 +1724,24 @@ adb logcat | findstr /i "BroadcastReceiver timeout ANR in"
 🟠 **Depends:** essential at the UID boundary (`FileProvider`, SAF, search, sync); pure overhead inside one app.
 
 ### 1 · In one line
-A `ContentProvider` is the platform's structured data boundary across Binder — a URI-addressed, permission-and-grant-controlled interface over rows and files — and, because it is initialised before `Application.onCreate()`, it is also the hook libraries hijacked for auto-initialisation.
+A `ContentProvider` lets another app read or write data that your app owns, through addresses that start with `content://`.
 
 ### 2 · The problem it solves
-Before scoped storage, cross-app data sharing meant world-readable files on external storage: no permissions, no schema, no revocation. Providers gave three things files could not:
+You want to email a report your app generated. The file is in your app's private folder, which the mail app cannot open. Making the folder public would expose everything in it to everyone.
 
-1. **A permission model per URI**, including temporary grants that a receiving app holds only for the life of one task.
-2. **A stable address** (`content://com.android.contacts/contacts/42`) that survives the backing store being rewritten — the contacts database schema has changed many times without breaking callers.
-3. **Streaming over Binder** via `CursorWindow` shared memory, so a 100k-row query does not have to fit in a single ~1 MB transaction.
+What you want is narrower: *this app* may read *this file*, for *this* job. A provider makes that possible. The mail app receives an address such as `content://com.example.app.fileprovider/reports/may.pdf`, asks for its contents, and the request goes through your provider, which checks that permission was given.
 
-### 3 · Why it was designed this way
-The interface is deliberately CRUD-shaped (`query`/`insert`/`update`/`delete`/`openFile`) rather than arbitrary RPC because it had to be *generic*: `ContentResolver`, sync adapters, `CursorAdapter`, `SearchManager` and the Storage Access Framework are all written against that fixed shape. Arbitrary RPC would have required every consumer to know every provider.
+Three things make this better than a shared folder:
 
-The startup ordering — providers before `Application.onCreate()` — exists because another app may call your provider without ever starting your UI; the process must be able to answer a `ContentResolver` call the moment it is bound. That guarantee is what libraries then exploited.
+1. Permission can be given for a single address, for as long as the receiving screen is open.
+2. The address stays the same when you change how the data is stored. The phone's contacts database has been redesigned several times without breaking the apps that read it.
+3. Large results are passed through shared memory a window at a time, so a list of 100,000 rows does not have to fit in one message.
 
-### 4 · 🏗️ How it works internally
-`ContentResolver.query(uri, …)` asks `ActivityManagerService` for the provider owning the authority (starting the process if necessary), receives an `IContentProvider` Binder proxy, and calls through `ContentProvider.Transport` in the target process, which enforces permissions before dispatching to your method. Provider methods run on the **Binder thread pool**, so they must be thread-safe — unlike every other component callback.
+For sharing files you do not write a provider at all. AndroidX has a ready-made one, `FileProvider`. Inside a single app you do not need one either; read your database directly.
 
-A `Cursor` is not copied through the transaction. The provider fills a `CursorWindow` — an ashmem shared-memory region, **2 MB** by default — and the client reads directly from it; scrolling past the window triggers a re-fill. A single row larger than the window throws `CursorWindowAllocationException`, which is why you never `SELECT` a blob column.
+### 3 · Example
+First the everyday case, sharing a file with `FileProvider`. Then a provider written by hand, which you need only when you publish your own data. `Cursor` is the platform's type for reading rows one at a time.
 
-**Permissions and grants:**
-
-| Mechanism | Scope |
-|---|---|
-| `android:readPermission` / `writePermission` | Blanket, install-time |
-| `android:grantUriPermissions` + `<grant-uri-permission>` | Enables per-URI temporary grants |
-| `FLAG_GRANT_READ_URI_PERMISSION` on the intent | Grant lives until the receiving task finishes |
-| `takePersistableUriPermission()` | Survives reboot; used by SAF for "remember this folder" |
-
-**`FileProvider`** is the sanctioned answer to `FileUriExposedException`, thrown since API 24 whenever a `file://` URI crosses to another app. It maps configured directories to `content://` URIs so the receiver gets a revocable handle instead of a raw path:
-
-```xml
-<provider
-    android:name="androidx.core.content.FileProvider"
-    android:authorities="${applicationId}.fileprovider"
-    android:exported="false"
-    android:grantUriPermissions="true">
-    <meta-data android:name="android.support.FILE_PROVIDER_PATHS"
-               android:resource="@xml/file_paths" />
-</provider>
-```
-Note `exported="false"` **and** `grantUriPermissions="true"`: nobody may query it directly; access exists only through a grant you attached to an intent.
-
-**`DocumentsProvider`** is the SAF variant — it exposes a document tree to the system file picker so users pick from your app's storage as if it were a drive.
-
-**Startup cost.** `ActivityThread.installContentProviders()` runs before `Application.onCreate()`. Each provider is class-loaded, constructed, given a context and has `onCreate()` called on the main thread, and publishing must complete in roughly **10 seconds** or the process is killed. Ten SDK auto-init providers is ten class loads and ten `onCreate()`s that no profiler attributes to your code — see [App Startup](#app-startup-androidxstartup).
-
-### 5 · Example
 ```kotlin
 // ❌ FileUriExposedException on API 24+, and it hands out a permanent raw path.
 fun shareBroken(context: Context, report: File) {
@@ -1808,7 +1755,7 @@ fun shareBroken(context: Context, report: File) {
 fun shareReport(context: Context, report: File) {
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", report)
     val send = Intent(Intent.ACTION_SEND).apply {
-        setDataAndType(uri, "application/pdf")
+        type = "application/pdf"
         putExtra(Intent.EXTRA_STREAM, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
@@ -1850,11 +1797,59 @@ class ExportProvider : ContentProvider() {
 }
 ```
 
+### 4 · Why it was designed this way
+The interface is deliberately CRUD-shaped (`query`/`insert`/`update`/`delete`/`openFile`) rather than arbitrary RPC because it had to be *generic*: `ContentResolver`, sync adapters, `CursorAdapter`, `SearchManager` and the Storage Access Framework are all written against that fixed shape. Arbitrary RPC would have required every consumer to know every provider.
+
+The startup ordering — providers before `Application.onCreate()` — exists because another app may call your provider without ever starting your UI; the process must be able to answer a `ContentResolver` call the moment it is bound. That guarantee is what libraries then exploited.
+
+### 5 · 🏗️ How it works internally
+`ContentResolver.query(uri, …)` asks `ActivityManagerService` for the provider owning the authority (starting the process if necessary), receives an `IContentProvider` Binder proxy, and calls through `ContentProvider.Transport` in the target process, which enforces permissions before dispatching to your method. Provider methods run on the **Binder thread pool**, so they must be thread-safe — unlike every other component callback.
+
+A `Cursor` is not copied through the transaction. The provider fills a `CursorWindow` — an ashmem shared-memory region, **2 MB** by default — and the client reads directly from it; scrolling past the window triggers a re-fill. A single row larger than the window throws `SQLiteBlobTooBigException` ("Row too big to fit into CursorWindow"), which is why you never `SELECT` a column of large binary data (a **BLOB**). The similarly named `CursorWindowAllocationException` is different: the window itself could not be created, usually because cursors were opened and never closed.
+
+**Permissions and grants:**
+
+| Mechanism | Scope |
+|---|---|
+| `android:readPermission` / `writePermission` | Blanket, install-time |
+| `android:grantUriPermissions` + `<grant-uri-permission>` | Enables per-URI temporary grants |
+| `FLAG_GRANT_READ_URI_PERMISSION` on the intent | Grant lives until the receiving task finishes |
+| `takePersistableUriPermission()` | Survives reboot; used by SAF for "remember this folder" |
+
+**`FileProvider`** is the sanctioned answer to `FileUriExposedException`, thrown since API 24 whenever a `file://` URI crosses to another app. It maps configured directories to `content://` URIs so the receiver gets a revocable handle instead of a raw path:
+
+```xml
+<provider
+    android:name="androidx.core.content.FileProvider"
+    android:authorities="${applicationId}.fileprovider"
+    android:exported="false"
+    android:grantUriPermissions="true">
+    <meta-data android:name="android.support.FILE_PROVIDER_PATHS"
+               android:resource="@xml/file_paths" />
+</provider>
+```
+The other half is `res/xml/file_paths.xml`, which says which folder may be shared. Name one narrow folder, never the root:
+
+```xml
+<paths>
+    <!-- context.filesDir/reports/ appears as content://…fileprovider/reports/ -->
+    <files-path name="reports" path="reports/" />
+</paths>
+```
+
+A file outside the listed folders makes `getUriForFile()` throw `IllegalArgumentException: Failed to find configured root`.
+
+Note `exported="false"` **and** `grantUriPermissions="true"`: nobody may query it directly; access exists only through a grant you attached to an intent.
+
+**`DocumentsProvider`** is the SAF variant — it exposes a document tree to the system file picker so users pick from your app's storage as if it were a drive.
+
+**Startup cost.** `ActivityThread.installContentProviders()` runs before `Application.onCreate()`. Each provider is class-loaded, constructed, given a context and has `onCreate()` called on the main thread, and publishing must complete in roughly **10 seconds** or the process is killed. Ten SDK auto-init providers is ten class loads and ten `onCreate()`s that no profiler attributes to your code — see [App Startup](#app-startup-androidxstartup).
+
 ### 6 · ⚠️ Caveats & gotchas
 - Provider methods run on Binder pool threads. Unsynchronised mutable state in a provider is a genuine race, not a theoretical one.
 - A provider whose `onCreate()` opens a database or reads preferences puts synchronous disk I/O on every cold start of every entry point, before you can defer anything.
-- `selection`/`selectionArgs` from another app are untrusted. String-concatenating them into SQL is remote SQL injection across the UID boundary.
-- `exported` defaults to **true** below `targetSdk` 17 and false at 17+; being explicit is mandatory at 31+. An accidentally exported provider is a full data leak.
+- `selection`/`selectionArgs` from another app are untrusted. Joining them into an SQL string lets another app run its own SQL in your database (**SQL injection**).
+- `exported` defaults to **true** below `targetSdk` 17 and false at 17+. State it anyway, so that nobody has to remember. An accidentally exported provider is a full data leak.
 - URI grants persist for the life of the receiving *task*, which can be far longer than the user expects. Use `revokeUriPermission` for sensitive one-shot shares.
 - A cursor row larger than the 2 MB `CursorWindow` throws. Stream blobs with `openFile`/`ParcelFileDescriptor`, never a BLOB column.
 
@@ -1909,43 +1904,530 @@ adb shell am start -W -S -n com.example.app/.HomeActivity
 
 ---
 
+## The manifest, line by line
+
+🔴 **Hard rule:** review the **merged** manifest for every release variant, not the file you wrote.
+
+### 1 · In one line
+The manifest that ships in your app is not the file you wrote. The build combines yours with one from every library you use, and the result is the only description of your app that Android and Google Play ever read.
+
+### 2 · The problem it solves
+You release an update. Play now says your app needs the `READ_PHONE_STATE` permission. You never asked for it. You search your project and find nothing.
+
+It came from a library. Libraries need components and permissions too, and it would be tedious if every app had to copy their XML by hand. So the build **merges** the manifests automatically. Adding a dependency is one line in Gradle, and you do not see what else came with it.
+
+Two skills follow: knowing what each important line means, and knowing how to see and control the merged result.
+
+### 3 · Example
+First the Gradle settings that end up in the manifest, then a realistic manifest. `${deepLinkHost}` is a **placeholder** that the build replaces with the value from Gradle. Anything starting with `tools:` is an instruction to the build and does not ship.
+
+```kotlin
+// build.gradle.kts — the numbers that end up in <uses-sdk>, plus placeholders.
+android {
+    namespace = "com.example.shop"       // where relative android:name values resolve
+    compileSdk = 37                      // build against the newest API surface
+    defaultConfig {
+        applicationId = "com.example.shop"
+        minSdk = 26                      // install gate
+        targetSdk = 36                   // behaviour gate; Play floor since 31 Aug 2026
+        manifestPlaceholders["deepLinkHost"] = "shop.example.com"
+    }
+    buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"   // so both builds can be installed at once
+            manifestPlaceholders["deepLinkHost"] = "staging.example.com"
+        }
+    }
+}
+```
+```xml
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+                     android:maxSdkVersion="28" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Without this, Play delists every device with no camera. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <application
+        android:name=".ShopApplication"
+        android:label="@string/app_name"
+        android:allowBackup="false"
+        tools:replace="android:allowBackup"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:localeConfig="@xml/locales_config"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Shop">
+
+        <activity android:name=".HomeActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="${deepLinkHost}" />
+            </intent-filter>
+        </activity>
+
+        <!-- An SDK's auto-init provider we do not want on the cold-start path. -->
+        <provider
+            android:name="com.acme.ads.AdsInitProvider"
+            android:authorities="${applicationId}.acme-init"
+            tools:node="remove" />
+    </application>
+</manifest>
+```
+
+### 4 · Why it was designed this way
+Two design choices dominate. First, **behaviour is gated on `targetSdk`, not on the device's API level**, so a five-year-old APK keeps most of its five-year-old behaviour after an OS update. Not all of it: each release also has a list of changes that affect *every* app, whatever its target. That is why `targetSdk` bumps are real work: they opt you into every behaviour change at once.
+
+Second, the merger **fails loudly on attribute conflicts** rather than picking a winner. It cannot know whether a library's `allowBackup="true"` is a considered decision or a copy-paste, so it stops and makes a human choose. `tools:replace` is that human's signature on the decision.
+
+### 5 · 🏗️ How it works internally
+
+**`<uses-sdk>` — three numbers, three completely different jobs:**
+
+| Setting | Where it lives | What it actually does |
+|---|---|---|
+| `minSdkVersion` | Gradle → manifest | Install gate on Play; enables/disables desugaring and lint API checks; the *floor* for every API you call unqualified |
+| `targetSdkVersion` | Gradle → manifest | **Behaviour gate.** Declares "I was tested against API N", so the platform applies N's semantics. Play requires **API 36+** for new apps and updates since 31 Aug 2026 |
+| `compileSdk` | Gradle **only** — you never write it in the manifest | The `android.jar` you compile against. Can (and normally should) be newer than `targetSdk`; affects nothing at runtime |
+
+**`<uses-permission>`** installs an install-time permission or declares a runtime one. `android:maxSdkVersion` retires a permission that a newer API replaced — the canonical case being `WRITE_EXTERNAL_STORAGE` with `android:maxSdkVersion="28"`, after which scoped storage and `MediaStore` took over. Leaving it unbounded requests a sensitive permission on modern devices for nothing.
+
+**`<uses-feature android:required>`** drives **Play filtering**: `required="true"` removes your app from the store for devices lacking the hardware. The trap is *implicit* features — declaring `CAMERA` permission implies `android.hardware.camera` is required unless you say otherwise, which hides your app from every device without a suitable camera, such as many TVs, cars and Chromebooks:
+
+```xml
+<uses-permission android:name="android.permission.CAMERA" />
+<uses-feature android:name="android.hardware.camera" android:required="false" />
+```
+
+**`<application>` attributes worth an explicit decision:**
+
+| Attribute | Default | Why it matters |
+|---|---|---|
+| `allowBackup` | **`true`** | Opts your app data into cloud backup. Auth tokens, databases and preferences leave the device unless excluded. Set `false`, or scope precisely with `android:dataExtractionRules` (API 31+) / `android:fullBackupContent`. For apps targeting 31+, `false` stops cloud backup but, on some manufacturers' devices, not a direct phone-to-phone transfer; exclude secrets in the rules as well. |
+| `usesCleartextTraffic` | `false` at targetSdk 28+ | Setting `true` re-enables plaintext HTTP app-wide. Use `networkSecurityConfig` for a single legacy host instead. |
+| `networkSecurityConfig` | none | Per-domain trust anchors, certificate pinning, and debug-only overrides. See [18 · Security & privacy](18-security-and-privacy.md). |
+| `largeHeap` | `false` | 🔺 Requests a bigger heap **limit**. It lengthens GC pauses and hides leaks; justified only for genuinely large working sets (photo/video editing). |
+| `enableOnBackInvokedCallback` | `true` at targetSdk 36+ on Android 16+, otherwise `false` | Predictive back. Below target 36, `true` opts in. At 36, `false` is a documented *temporary* opt-out. Migrate to `OnBackPressedDispatcher` / `BackHandler` instead. |
+| `supportsRtl` | `false` | Without it, `start`/`end` attributes silently behave as `left`/`right`. |
+| `localeConfig` | none | Required for the system per-app language picker (API 33+). |
+| `intentMatchingFlags` | none | API 36+ Safer Intents opt-in; also settable per `<activity>`. |
+
+**`android:exported`** is mandatory for every component with an `<intent-filter>` at `targetSdk` 31+ — a build error otherwise. The fix is a decision, not a value: `false` unless another app genuinely must reach it.
+
+**Manifest merger.** Documents are merged lowest-priority first, highest last, so the highest priority wins:
+
+1. Build-variant manifests: the full variant first (`src/freeDebug/`), then the build type (`src/debug/`), then the flavour (`src/free/`)
+2. The app module's `src/main/AndroidManifest.xml`
+3. Library manifests, including those of the libraries your libraries bring with them, in dependency order (earlier dependencies outrank later ones)
+
+| Directive | Effect |
+|---|---|
+| `tools:node="merge"` | Default — combine attributes and children |
+| `tools:node="replace"` | Your element wholly replaces the lower-priority one, **discarding its children** |
+| `tools:node="remove"` | Delete the element from the merged output |
+| `tools:node="removeAll"` | Delete every matching element of that type |
+| `tools:replace="a,b"` | Your values for these attributes win |
+| `tools:remove="a"` | Strip this attribute from the merged element |
+| `tools:overrideLibrary="pkg"` | Accept a library whose `minSdkVersion` is higher than yours |
+
+> **Worked conflict.** Your app sets `android:allowBackup="false"`; `com.acme:sdk:1.0` declares `true`. The build fails:
+> ```
+> Manifest merger failed : Attribute application@allowBackup value=(false) from AndroidManifest.xml:12:9-36
+>   is also present at [com.acme:sdk:1.0] AndroidManifest.xml:8:9-35 value=(true).
+>   Suggestion: add 'tools:replace="android:allowBackup"' to <application> element
+>   at AndroidManifest.xml:9:5-41:19 to override.
+> ```
+> The merger refuses because both are explicit and it cannot rank intent. The fix records the decision:
+> ```xml
+> <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+>           xmlns:tools="http://schemas.android.com/tools">
+>     <application
+>         android:allowBackup="false"
+>         tools:replace="android:allowBackup">
+> ```
+> ⚠️ The wrong fixes are (a) changing your value to match the library — which silently opts your users' tokens into cloud backup — and (b) `tools:node="replace"` on `<application>`, which discards every child element the library contributed, including its provider.
+
+**Placeholders** are substituted by AGP at merge time: `manifestPlaceholders["deepLinkHost"] = "shop.example.com"` in `build.gradle.kts`, `${deepLinkHost}` in the manifest. `${applicationId}` is always available and is why library provider authorities are written `${applicationId}.fileprovider` — two apps built from the same library must not collide on an authority, which is a hard install failure (`INSTALL_FAILED_CONFLICTING_PROVIDER`).
+
+### 6 · ⚠️ Caveats & gotchas
+- `allowBackup` defaults to **`true`**. Every app that never thought about it is backing user data to the cloud.
+- `tools:node="replace"` on `<application>` silently drops library-contributed children. Prefer the narrowest directive that works.
+- A misspelled placeholder fails an app build: `requires a placeholder substitution but no value for <typo> is provided`. A *wrong value* does not. `deepLinkHost = "shop.exmaple.com"` builds happily and your links never open the app.
+- Two apps on one device cannot share a provider authority. Hard-coding one in a library breaks any user who installs both your app and your debug build.
+- `android:name=".Foo"` resolves against `namespace`, which is decoupled from `applicationId`. Changing `applicationId` per flavour is safe; changing `namespace` is not.
+- A library can add a permission you never requested. Users see it on the Play listing and in Settings; only the merged manifest reveals it.
+- `targetSdk` 36 turns on edge-to-edge (your app draws behind the status and navigation bars, with no way to opt out) and predictive back, and makes orientation/resize locks advisory on displays at least 600 dp wide. Bumping it is a UI project, not a one-line change.
+
+### 7 · 🧠 Misconceptions
+- *"`compileSdk` changes runtime behaviour."* — It only changes which APIs compile. `targetSdk` is the behaviour gate.
+- *"Raising `targetSdk` is a version-number change."* — It opts you into every behaviour change between your old and new target simultaneously.
+- *"The manifest I wrote is the manifest that ships."* — The merged one ships. Libraries add components, permissions and metadata to it.
+- *"`<uses-permission>` and `<uses-feature>` are the same list."* — Permissions gate access; features gate **Play distribution**. Getting `required` wrong removes you from the store for whole device classes.
+- *"`largeHeap` gives my app more memory."* — It raises a limit. Real memory comes from the same constrained device, and GC pauses grow with heap size.
+
+### 8 · ✅❌ Pros & cons
+
+| Aspect | Declarative manifest | Cost |
+|---|---|---|
+| Install-time decisions | Play filtering and permission grants with zero app CPU | Wrong `required` flags silently delist device classes |
+| Compatibility | `targetSdk` keeps most old behaviour per app | Every bump is a batch of behaviour changes to test |
+| Library ergonomics | Dependencies bring their own components automatically | Your attack surface, permissions and startup cost grow invisibly |
+| Conflict handling | Merger fails loudly rather than guessing | `tools:` directives are a second language with sharp edges |
+| Build cost | Merging is milliseconds | The merger report is a build artefact nobody reads until an incident |
+
+### 9 · 🎯 When to use / avoid
+
+| Do | Don't |
+|---|---|
+| `tools:replace="android:allowBackup"` — narrow and explicit | `tools:node="replace"` on `<application>` |
+| `tools:node="remove"` on a specific `<meta-data>` to disable one initialiser | `tools:node="removeAll"` on `<provider>`, which strips `FileProvider` too |
+| `${applicationId}.authority` for any provider in shared code | A literal authority string in a library |
+| `maxSdkVersion` on permissions superseded by newer APIs | Requesting a legacy storage permission unbounded |
+| Read `manifest-merger-<variant>-report.txt` when anything is surprising | Guess which manifest won |
+
+### 10 · 🔍 How to observe it
+```bash
+# What actually shipped, decoded from the binary manifest in the APK/AAB:
+# (Android Studio: Build -> Analyze APK -> AndroidManifest.xml)
+
+# The merger's decision log, per variant — every element, and who won:
+type app\build\outputs\logs\manifest-merger-release-report.txt
+
+# The final merged XML before packaging:
+type app\build\intermediates\merged_manifests\release\processReleaseManifest\AndroidManifest.xml
+```
+Android Studio's manifest editor has a **Merged Manifest** tab that colour-codes each element by its originating manifest — the fastest way to answer "where did this permission come from".
+
+### 11 · 📚 References
+- <https://developer.android.com/guide/topics/manifest/manifest-intro>
+- <https://developer.android.com/build/manage-manifests>
+- <https://developer.android.com/guide/topics/manifest/uses-sdk-element>
+- <https://developer.android.com/guide/topics/manifest/uses-feature-element>
+- <https://developer.android.com/google/play/requirements/target-sdk>
+
+---
+
+## Process start & `ActivityThread`
+
+🟢 **Do this:** treat cold start as a fixed framework protocol you can only make *shorter*, never reorder.
+
+### 1 · In one line
+This is what happens, step by step, between "the system wants your app" and your first line of code, and why each step can make your app slow to open.
+
+### 2 · The problem it solves
+Your app takes two seconds to open. You time `MainActivity.onCreate()`, and it takes 80 ms. Where is the rest?
+
+Most of it is spent before your Activity exists. The process has to be created, your code loaded, every `ContentProvider` started, and your `Application` object created. To shorten that, you have to know what is in it.
+
+Android has already removed the largest part. Loading the framework's own classes from scratch would cost every app hundreds of milliseconds and tens of megabytes. So at boot the phone prepares one process, **Zygote**, with the framework loaded, and copies it for each app. Copying a process is called a **fork**, and it is quick because the copy shares its memory with the original until one of them changes something (**copy-on-write**).
+
+The copy knows nothing about *your* app, though. The rest of the sequence, called `bindApplication`, loads your code and creates your `Application`. `ActivityThread` is the class that runs it.
+
+### 3 · Example
+An `Application` class that does very little, on purpose. `attachBaseContext` is the earliest point where your code can run. `Trace` puts a named mark in a performance recording. The process check matters only for apps that use more than one process, covered in [Processes](#processes).
+
+```kotlin
+class ShopApplication : Application() {
+
+    // Static since API 28 — reliable, no ActivityManager scan, safe before onCreate.
+    private val isMainProcess: Boolean
+        get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            getProcessName() == packageName
+        } else {
+            // Pre-28 fallback: the process name is the cmdline of this pid.
+            File("/proc/self/cmdline").readText().trim('\u0000') == packageName
+        }
+
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        // Runs before onCreate and before any provider. Dynamic-feature resources
+        // must be installed here or later code will not see split assets.
+        SplitCompat.install(this)
+    }
+
+    override fun onCreate() {
+        // Trace before super so the section covers the whole callback in Perfetto.
+        Trace.beginSection("ShopApplication.onCreate")
+        super.onCreate()
+        try {
+            if (!isMainProcess) return          // :playback process needs none of this
+            CrashReporter.install(this)         // must be first: it reports the rest
+            ProcessLifecycleOwner.get().lifecycle.addObserver(SessionTracker)
+            // Everything else is deferred until after the first frame is on screen.
+        } finally {
+            Trace.endSection()
+        }
+    }
+}
+```
+
+### 4 · Why it was designed this way
+The design trades **flexibility for start latency and memory**. Because the framework is pre-loaded before the fork, apps cannot choose their framework version — but they start in tens of milliseconds instead of seconds, and a hundred processes share one copy of framework code.
+
+The second trade-off is that `system_server` drives your lifecycle over Binder rather than your process polling for work. That keeps policy (who may start what, when, and at what priority) in one privileged place, at the cost of your app never knowing *why* a callback arrived.
+
+### 5 · 🏗️ How it works internally
+The same story as in the opening, now with the real names:
+
+```mermaid
+sequenceDiagram
+    participant L as Launcher
+    participant ATMS as ActivityTaskManagerService
+    participant PMS as PackageManagerService
+    participant Z as Zygote
+    participant AT as AppProcess
+    L->>ATMS: startActivity MAIN/LAUNCHER
+    ATMS->>PMS: resolve component, check exported + permission
+    ATMS->>Z: no process, so fork
+    Z->>AT: RuntimeInit then ActivityThread.main
+    AT->>AT: Looper.prepareMainLooper
+    AT->>ATMS: attachApplication with ApplicationThread binder
+    ATMS->>AT: bindApplication
+    AT->>AT: LoadedApk, Instrumentation, Application.attachBaseContext
+    AT->>AT: installContentProviders, every provider onCreate
+    AT->>AT: Application.onCreate
+    ATMS->>AT: ClientTransaction - LaunchActivityItem, ResumeActivityItem
+    AT->>AT: Activity onCreate, onStart, onResume, first frame
+```
+
+`ActivityTaskManagerService`, `ActivityManagerService` and `PackageManagerService` are three parts of `system_server`: they manage screens and tasks, processes and services, and installed apps.
+
+1. **Fork.** `ZygoteInit` accepts a socket command from `system_server`, forks, and the child runs `RuntimeInit.applicationInit()` which reflects into `ActivityThread.main(String[])`.
+2. **Main looper.** `main()` calls `Looper.prepareMainLooper()`, constructs `ActivityThread`, calls `attach(false, startSeq)`, then `Looper.loop()`. If `loop()` ever returns, the framework throws `RuntimeException("Main thread loop unexpectedly exited")` — the main thread is *defined* as the thread running that loop.
+3. **Attach.** `attach()` calls `IActivityManager.attachApplication(mAppThread, startSeq)`. `mAppThread` is an `ApplicationThread`, an `IApplicationThread.Stub` — a **Binder stub, not a Java `Thread`**. This is the single most-misread class name in the framework.
+4. **Bind.** `system_server` calls back into `ApplicationThread.bindApplication(...)`, which posts `H.BIND_APPLICATION` to the main looper. `handleBindApplication()` then, in order: sets the process name via `Process.setArgV0`, builds `LoadedApk` (your `ClassLoader`, your resources), creates `Instrumentation`, creates the app `ContextImpl`, and calls `Instrumentation.newApplication()`.
+5. **`attachBaseContext`.** `Application.attach(context)` invokes `attachBaseContext(context)`. Apart from the constructor of your `Application` class, this is the earliest code of yours that can run, and the first place where a `Context` is usable — it is where `SplitCompat.install()` goes (and where `MultiDex.install()` went, 🔵 obsolete since minSdk 21 + AGP native multidex).
+6. **Providers.** `installContentProviders()` runs **before** `Application.onCreate()`. Each declared provider for this process is class-loaded, constructed, `attachInfo()`-ed and its `onCreate()` called on the main thread. Publishing must finish within roughly **10 s** or the process is killed.
+7. **`Application.onCreate()`.** `Instrumentation.callApplicationOnCreate(app)`.
+8. **Activity.** `system_server` sends a `ClientTransaction` carrying `LaunchActivityItem` (+ `ResumeActivityItem`), executed by `TransactionExecutor`. `performLaunchActivity()` calls `Instrumentation.newActivity()`, `Activity.attach()` (base context, window, token, `mMainThread`), then `callActivityOnCreate()`.
+9. **First frame.** `onResume` → `WindowManagerGlobal.addView` → `ViewRootImpl` → first `Choreographer#doFrame` traversal. Only now does the user see anything; `ActivityTaskManager` logs `Displayed com.example/.MainActivity: +NNNms`.
+
+**Multi-process:** steps 1–7 repeat *in full* for every process. `Application.onCreate()` runs once **per process**, not once per app — an `:remote` service start pays your entire DI graph, logging setup and SDK init again.
+
+**`Instrumentation`** is the seam the whole test stack hangs on: `AndroidJUnitRunner` *is* an `Instrumentation`, and because it owns `newActivity`/`callActivityOnCreate`, `ActivityScenario` and Espresso can drive lifecycle deterministically. See [19 · Platform internals](19-platform-internals.md) for `system_server`, Binder threading and `ClientTransaction` details.
+
+### 6 · ⚠️ Caveats & gotchas
+- Work in `Application.onCreate()` is charged to **every** entry point: a widget refresh, a `BOOT_COMPLETED` receiver and a Firebase message all pay it, not just app launch.
+- `attachBaseContext` runs before resources are fully configured; calling `getString()` there can return the wrong locale under per-app language settings.
+- `Application.onTerminate()` is never called on a real device — it exists for the emulator's simulated process teardown only. There is no process-shutdown hook.
+- Blocking I/O in `Application.onCreate()` is the single most common cause of "startup ANR" reports, because the 5 s input-dispatch timer can start before your first frame.
+- `Instrumentation` is replaceable, so anything that assumes `newActivity` produces exactly your class breaks under Robolectric and instrumentation test runners.
+
+### 7 · 🧠 Misconceptions
+- *"`ApplicationThread` is a background thread."* — It is a Binder stub. Its methods run on a Binder thread pool thread and immediately post to the main looper.
+- *"Zygote forks a copy of my app."* — Zygote contains only the framework. Your dex is loaded after the fork, in `bindApplication`.
+- *"`Application.onCreate()` is the earliest hook."* — `attachBaseContext` and every `ContentProvider.onCreate()` run before it. Libraries exploit exactly that ordering.
+- *"Cold start ends at `onCreate()`."* — Vitals and `am start -W` measure to first frame. Heavy `onCreate` work that defers layout still counts.
+
+### 8 · ✅❌ Pros & cons
+
+| Aspect | Zygote + `ActivityThread` model | Cost |
+|---|---|---|
+| Start latency | Framework pre-loaded and pre-verified before fork | App dex load, verification and provider init still on the critical path |
+| Memory | Copy-on-write sharing of framework heap/classes across all app processes | Every extra process re-pays app-level init (DI graph, SDKs) with no sharing |
+| Determinism | One fixed sequence, identical on every device | You cannot reorder it — provider init before `Application.onCreate` is not negotiable |
+| Testability | `Instrumentation` is a clean substitution point | Anything caching `Application` statically breaks between tests |
+| Framework version | Locked to the device image | No per-app framework upgrades; hence the AndroidX compat layer |
+
+### 9 · 🎯 When to use / avoid
+
+| Do this in `Application.onCreate()` | Put it somewhere else |
+|---|---|
+| Crash reporter installation (must precede everything it reports) | Analytics/session SDKs → after first frame, via `Lifecycle` observer or `Handler.post` |
+| Cheap process-wide singletons with no I/O | Anything touching disk, network or `SharedPreferences` → lazy or coroutine after draw |
+| `StrictMode` policy in debug builds | Feature-specific setup → the feature's entry point |
+| A process-name guard around all of the above | Library init → an `androidx.startup` lazy `Initializer` |
+
+### 10 · 🔍 How to observe it
+```bash
+# Authoritative cold-start number, including first frame:
+adb shell am start -W -S -n com.example.app/.MainActivity   # TotalTime / WaitTime
+
+# The framework's own measurement, on every launch:
+adb logcat -s ActivityTaskManager:I | findstr Displayed
+```
+From API 35, `ActivityManager.getHistoricalProcessStartReasons()` returns `ApplicationStartInfo` objects on the user's own device: why the process started, whether it was cold, warm or hot, and a timestamp for each phase. That is the way to measure real starts in production.
+
+**Perfetto** is Android's trace viewer: it draws what each thread did, millisecond by millisecond, as named bars called slices. With the "app startup" preset it shows `bindApplication`, `activityStart` and `Choreographer#doFrame` slices; your `Trace.beginSection` names appear inline. Macrobenchmark's `StartupTimingMetric` is the regression gate for CI.
+
+### 11 · 📚 References
+- <https://developer.android.com/topic/performance/vitals/launch-time>
+- <https://developer.android.com/reference/android/app/Application>
+- <https://cs.android.com/android/platform/superproject/main/+/main:frameworks/base/core/java/android/app/ActivityThread.java>
+- <https://developer.android.com/guide/components/processes-and-threads>
+
+---
+
+## App Startup (`androidx.startup`)
+
+🟢 **Do this:** use it to make library initialisation *ordered and lazy*; do not expect the consolidation alone to be a win.
+
+### 1 · In one line
+App Startup is a small library that lets several libraries share one start-up `ContentProvider`, run in a stated order, and run later instead of at launch.
+
+### 2 · The problem it solves
+You add an analytics library. You write no code to start it, and yet it works. How?
+
+It added a `ContentProvider` to your merged manifest. Firebase, WorkManager, Lifecycle, Emoji2 and many advertising SDKs have all used this. Providers are created before `Application.onCreate()`, so a library can use one as a hook to start itself. It shares no data; it is a trick.
+
+One is harmless. An app with ten such libraries has ten extra `<provider>` entries, each with its own unique authority, and creates ten objects on the main thread at every launch, before your `Application.onCreate()`. The order between them is not defined, there is no standard way to delay them, and a library that opens a database or reads preferences there delays every start.
+
+### 3 · Example
+An `Initializer` has two methods: `create()` does the work, and `dependencies()` says what must be ready first. Logging is wanted from the beginning, so it is listed in the manifest. The catalogue is expensive, so it is not listed, and runs only when a screen asks for it.
+
+```kotlin
+// 1. Cheap, must be eager: everything else logs through it.
+class LoggingInitializer : Initializer<Logger> {
+    override fun create(context: Context): Logger =
+        Logger.install(context.applicationContext, level = if (BuildConfig.DEBUG) VERBOSE else WARN)
+
+    override fun dependencies(): List<Class<out Initializer<*>>> = emptyList()
+}
+
+// 2. Expensive: opens the catalogue DB. Declared but NOT listed in the manifest,
+//    so it never runs eagerly — the first screen that needs it triggers it.
+class CatalogInitializer : Initializer<CatalogRepository> {
+    override fun create(context: Context): CatalogRepository {
+        val logger = AppInitializer.getInstance(context).initializeComponent(LoggingInitializer::class.java)
+        return CatalogRepository(CatalogDatabase.open(context), logger)
+    }
+
+    // Declaring the edge is what guarantees Logger exists inside create().
+    override fun dependencies(): List<Class<out Initializer<*>>> =
+        listOf(LoggingInitializer::class.java)
+}
+
+// 3. Lazy trigger, off the cold-start path, on a background dispatcher.
+class CatalogViewModel(app: Application) : AndroidViewModel(app) {
+    private val repo = viewModelScope.async(Dispatchers.IO) {
+        AppInitializer.getInstance(getApplication()).initializeComponent(CatalogInitializer::class.java)
+    }
+}
+```
+```xml
+<!-- src/main/AndroidManifest.xml — only LoggingInitializer is eager. -->
+<provider
+    android:name="androidx.startup.InitializationProvider"
+    android:authorities="${applicationId}.androidx-startup"
+    android:exported="false"
+    tools:node="merge">
+    <meta-data android:name="com.example.log.LoggingInitializer"
+               android:value="androidx.startup" />
+    <!-- Third-party SDK auto-init we do not want before consent: -->
+    <meta-data android:name="com.acme.ads.AdsInitializer"
+               tools:node="remove" />
+</provider>
+```
+
+### 4 · Why it was designed this way
+The constraint is that the *hook* must stay a `ContentProvider` — nothing earlier exists. So App Startup keeps exactly one provider and turns the rest into **metadata**. That converts N provider registrations into 1 provider + N `<meta-data>` entries, adds a dependency edge model the platform never had, and — crucially — makes "eager" an opt-in property of each initialiser rather than a property of the mechanism.
+
+Honest framing: the per-provider saving is small (a few hundred microseconds to a couple of milliseconds each). **The real win is that `dependencies()` gives you a safe way to move work off the eager path**, which the raw provider model did not.
+
+### 5 · 🏗️ How it works internally
+`startup-runtime` declares one provider:
+
+```xml
+<provider
+    android:name="androidx.startup.InitializationProvider"
+    android:authorities="${applicationId}.androidx-startup"
+    android:exported="false"
+    tools:node="merge" />
+```
+
+`InitializationProvider.onCreate()` calls `AppInitializer.getInstance(context).discoverAndInitialize()`, which reads its **own** `<meta-data>` entries via `PackageManager.getProviderInfo(..., GET_META_DATA)`. Every entry whose value is the string `androidx.startup` names an `Initializer` class. (`tools:node="merge"` is an instruction to the build, explained in [the manifest section](#the-manifest-line-by-line).)
+
+```xml
+<meta-data android:name="com.example.log.LoggingInitializer"
+           android:value="androidx.startup" />
+```
+
+For each discovered class `AppInitializer` runs a depth-first walk: it adds the class to a set of those being initialised, recurses into `dependencies()` first, then calls `create(context)` and caches the result in `mInitialized` keyed by class. (`mDiscovered` is a different set: the classes named in the manifest.) Re-entering a class already on the stack throws `IllegalStateException("Cannot initialize … Cycle detected.")`. Lazy consumers call `AppInitializer.getInstance(context).initializeComponent(Foo::class.java)`, which runs the same walk on demand and returns the cached instance thereafter.
+
+Two levels of opt-out, both merger directives:
+
+| Goal | Directive |
+|---|---|
+| Disable one library's initialiser, keep App Startup | `<meta-data android:name="…Initializer" tools:node="remove" />` inside a `tools:node="merge"` provider element |
+| Remove App Startup's provider entirely | `<provider android:name="androidx.startup.InitializationProvider" android:authorities="${applicationId}.androidx-startup" tools:node="remove" />` |
+
+⚠️ Removing `WorkManagerInitializer` without supplying `Configuration.Provider` on your `Application` (or calling `WorkManager.initialize()`) makes the first `WorkManager.getInstance()` throw `IllegalStateException: WorkManager is not initialized properly`. That is the intended contract, not a bug.
+
+### 6 · ⚠️ Caveats & gotchas
+- `create()` runs **on the main thread** during provider init. `androidx.startup` does not make anything asynchronous; it only lets you not run it yet.
+- Cycles are detected at runtime, not compile time, and only on the path that is actually initialised — a cycle behind a lazy initialiser can ship undetected.
+- The metadata name must be the **fully qualified class name** and is not refactor-safe: renaming the class in Kotlin does not rewrite the manifest string. Failure mode is `StartupException: Unable to instantiate …` at cold start.
+- `tools:node="remove"` on a `<meta-data>` only works if your `<provider>` element uses `tools:node="merge"`; a bare provider element with `tools:node="replace"` drops every other library's entry too.
+- App Startup does not remove providers you do not control — a library that ships its own provider still ships its own provider. Check the merged manifest, not the dependency list.
+
+### 7 · 🧠 Misconceptions
+- *"Adding App Startup speeds up cold start."* — Adding it changes nothing by itself. Moving work behind `initializeComponent()` is what speeds it up.
+- *"Initialisers run in declaration order."* — They run in dependency order; anything not expressed in `dependencies()` has undefined relative order.
+- *"`dependencies()` injects the dependency."* — It only orders creation. You still fetch the instance yourself via `initializeComponent`.
+- *"It replaces dependency injection."* — It has no scopes, no qualifiers, no lifetimes beyond process. Hilt/Dagger own that; see [10 · Dependency injection](10-dependency-injection.md).
+
+### 8 · ✅❌ Pros & cons
+
+| Aspect | With `androidx.startup` | Without (per-library providers) |
+|---|---|---|
+| Manifest entries | 1 provider + N `<meta-data>` | N providers, N unique authorities |
+| Cold-start cost | Provider overhead paid once; eager initialisers still on critical path | Provider overhead × N, all eager, all before `Application.onCreate` |
+| Ordering | Explicit DAG, cycle-checked at runtime | Undefined; libraries work around it with retries and static flags |
+| Laziness | `initializeComponent()` opt-in per initialiser | Impossible without forking the library |
+| Binary size | ~10 KB library | Zero extra |
+| Opt-out | `tools:node="remove"` on one `<meta-data>` | `tools:node="remove"` on the whole provider, often breaking the SDK |
+
+### 9 · 🎯 When to use / avoid
+
+| Use `androidx.startup` when… | Use instead… |
+|---|---|
+| You publish a library that needs zero-config init | Require an explicit `Foo.init(context)` call — clearer, and app authors control timing |
+| Several initialisers have a real ordering constraint | Hilt/Dagger with `@Singleton` providers if the graph is app-internal |
+| You want SDK init to be lazy without forking the SDK | `tools:node="remove"` plus a manual call at the point of first use |
+| The work must complete before the first frame | Nothing — if it must be eager, it is cold-start cost either way; make it cheaper instead |
+
+### 10 · 🔍 How to observe it
+```bash
+# Which providers actually shipped (the ground truth, after merging):
+adb shell "dumpsys package com.example.app | sed -n '/ContentProvider Authorities/,/^$/p'"
+```
+`Build → Analyze APK → AndroidManifest.xml` lists every merged `<meta-data>`. In Perfetto, provider work appears inside the `bindApplication` slice **before** any `Application.onCreate` slice you added — that gap is exactly the auto-init cost.
+
+### 11 · 📚 References
+- <https://developer.android.com/topic/libraries/app-startup>
+- <https://developer.android.com/reference/androidx/startup/Initializer>
+- <https://developer.android.com/build/manage-manifests>
+
+---
+
 ## Processes
 
 🔺 **Rarely correct:** multi-process is justified by isolation, never by a wish for "more background".
 
 ### 1 · In one line
-`android:process` puts a component in a different Linux process with its own `Application`, heap, class loading and DI graph — buying crash and memory isolation at the price of paying every per-process cost twice and turning every shared object into IPC.
+One app can run in more than one process. It buys isolation, and it costs a second copy of everything.
 
 ### 2 · The problem it solves
-Three real cases: a native decoder or WebView that can segfault and must not take the app down; a memory-hungry feature (map rendering, video export) whose peak should be reclaimable independently; and untrusted content that must run with **no** permissions at all.
+Your photo app uses a native library that sometimes crashes on damaged files. A native crash ends the process, and the whole app closes.
 
-The last one is what `android:isolatedProcess="true"` exists for — a service running under a dedicated isolated UID with no permissions, no filesystem access and no ability to talk to anything except through the Binder you gave it. That is how the Chrome/WebView renderer sandbox is built.
+If the decoder ran in a process of its own, only that process would die, and your screen could say "this photo could not be opened". There are two more reasons of the same kind: a feature with a very large memory peak, which you want to release completely afterwards, and content you do not trust, which should run with **no** permissions at all.
 
-### 3 · Why it was designed this way
-Android's security and memory model is already per-process — UID, sandbox, heap limit and `oom_score_adj` are all process properties — so extending the manifest with a process name gave apps access to the *existing* isolation primitives with no new machinery.
+The last has its own switch, `android:isolatedProcess="true"`. The service gets a separate user id with no permissions and no access to your files, and can talk only through the connection you give it. The browser engine inside Chrome and `WebView` is protected in this way.
 
-The trade the platform declined to make was sharing: two processes of the same app share **nothing** in the Java heap. There is no shared-memory object model, so all coordination is Binder, `ContentProvider`, or a file. That is a deliberate simplification — a shared mutable heap across processes would need distributed GC — and it is exactly what makes multi-process expensive in practice.
+What does *not* work is using a second process to keep background work alive. It is the most common reason people try it, and the internals below show why it does the opposite.
 
-### 4 · 🏗️ How it works internally
-`android:process=":playback"` on a component creates a **private** process named `com.example.app:playback` (the leading colon means private to your UID and not accessible to other apps). A name without a colon is a global process name and requires a shared user ID — 🔴 deprecated and effectively unusable for new apps.
+### 3 · Example
+`:playback` runs in its own process, so it also runs `Application.onCreate()` again. The class below asks which process it is in and starts only what that one needs.
 
-The full `bindApplication` sequence from [Process start](#process-start--activitythread) repeats for each process:
-
-| Cost | Consequence |
-|---|---|
-| `Application.onCreate()` | Runs **again**, in full — SDKs, logging, DI graph |
-| `ContentProvider.onCreate()` | Every provider declared for that process is created again |
-| Class loading | Dex files are mmapped and shared, but `Class` objects, statics and JIT profiles are per-process |
-| Singletons | Two instances. `object Foo` in Kotlin is per-process, and each sees its own state |
-| Heap | Two separate heaps, each with its own per-app limit; no object sharing |
-| Shared state | Only via Binder, `ContentProvider`, `MessageQueue`-backed IPC, or files — never a field |
-| Crash reporting / StrictMode / LeakCanary | Must be initialised per process, or the `:remote` process reports nothing |
-
-**Priority.** `ActivityManagerService` assigns each process an `oom_score_adj` from its most important component: foreground activity ≪ visible ≪ foreground service ≪ perceptible ≪ backgrounded service ≪ cached ≪ empty. The kernel's `lmkd` kills the highest score first. A `:remote` process running only a bound service sits far down that list, so it dies **before** your main process — which is precisely the isolation you wanted, and precisely the surprise when you assumed it would live as long.
-
-`ActivityManager.RunningAppProcessInfo.importance` reports the current bucket, but it is a diagnostic snapshot, not a lifecycle contract.
-
-### 5 · Example
 ```kotlin
 // Guarding init is not optional in a multi-process app — without it, every
 // :playback start pays the full main-process initialisation.
@@ -1984,12 +2466,39 @@ class ShopApplication : Application() {
     android:process=":render" />
 ```
 
+### 4 · Why it was designed this way
+Android's security and memory model is already per-process — UID, sandbox, heap limit and `oom_score_adj` are all process properties — so extending the manifest with a process name gave apps access to the *existing* isolation primitives with no new machinery.
+
+The trade the platform declined to make was sharing: two processes of the same app share **nothing** in the Java heap. There is no shared-memory object model, so all coordination is Binder, `ContentProvider`, or a file. That is a deliberate simplification — a shared mutable heap across processes would need distributed GC — and it is exactly what makes multi-process expensive in practice.
+
+### 5 · 🏗️ How it works internally
+`android:process=":playback"` on a component creates a **private** process named `com.example.app:playback` (the leading colon means private to your UID and not accessible to other apps). A name that starts with a lower-case letter creates a *global* process with that exact name. It works, but its only extra ability is letting another app with the same shared user id run inside it, and shared user ids are 🔴 deprecated. Use the colon form.
+
+The full `bindApplication` sequence from [Process start](#process-start--activitythread) repeats for each process:
+
+| Cost | Consequence |
+|---|---|
+| `Application.onCreate()` | Runs **again**, in full — SDKs, logging, DI graph |
+| `ContentProvider.onCreate()` | Every provider declared for that process is created again |
+| Class loading | Dex files are mmapped and shared, but `Class` objects, statics and JIT profiles are per-process |
+| Singletons | Two instances. `object Foo` in Kotlin is per-process, and each sees its own state |
+| Heap | Two separate heaps, each with its own per-app limit; no object sharing |
+| Shared state | Only via Binder (including `Messenger`), `ContentProvider`, or files — never a field |
+| Crash reporting / StrictMode / LeakCanary | Must be initialised per process, or the `:remote` process reports nothing |
+
+**Priority.** `ActivityManagerService` assigns each process an `oom_score_adj` from its most important component: foreground activity, then visible activity, foreground service, other things the user can notice, background service, and last of all cached. Low scores are safest. When memory runs short, a system daemon called `lmkd` (the low-memory killer) kills the highest score first.
+
+A `:remote` process running only a *started background* service sits far down that list. It dies **before** your main process while the user is looking at your app. (Once your app is in the background with nothing running, its main process is cached, and that ranks lower still.) A *bound* service is different: it is lifted to roughly the importance of the client bound to it, for as long as the binding lasts. While your visible Activity is bound to `:remote`, that process is well protected; when the Activity unbinds, the protection ends.
+
+`ActivityManager.RunningAppProcessInfo.importance` reports the current bucket, but it is a diagnostic snapshot, not a lifecycle contract.
+
 ### 6 · ⚠️ Caveats & gotchas
 - Kotlin `object` singletons, Hilt `@Singleton` bindings and in-memory caches are **per process**. Two processes silently diverge, and the bug looks like data corruption.
 - Room's default invalidation is per-process; multi-process access needs `enableMultiInstanceInvalidation()` and a shared-file locking story.
-- `SharedPreferences.MODE_MULTI_PROCESS` is 🔴 broken by design — each process caches the file independently and there is no linearizability. DataStore is explicitly single-process.
+- `SharedPreferences.MODE_MULTI_PROCESS` is 🔴 broken by design — each process caches the file independently and nothing guarantees that one sees what the other wrote. An ordinary DataStore must also be used from one process only; `MultiProcessDataStoreFactory` (DataStore 1.1+) exists for sharing.
 - A separate process does **not** exempt you from background execution limits, Doze, or app standby buckets. They are per-app policies.
 - Debugging: Android Studio attaches to one process at a time; `adb logcat` mixes them. Tag your logs with the process name or you will chase ghosts.
+- Two processes of one app cannot use the same `WebView` data directory since API 28. Call `WebView.setDataDirectorySuffix("render")` in the second process before creating a `WebView` there, or it crashes.
 - Each process re-pays cold-start cost, so a `:remote` service start can be surprisingly slow the first time — often hundreds of milliseconds of pure initialisation.
 
 ### 7 · 🧠 Misconceptions
@@ -2040,278 +2549,40 @@ In Android Studio, **Logcat** has a process selector, and the Profiler attaches 
 
 ---
 
-## The manifest, line by line
-
-🔴 **Hard rule:** review the **merged** manifest for every release variant, not the file you wrote.
-
-### 1 · In one line
-`AndroidManifest.xml` is the only description of your app that `PackageManagerService` and Google Play ever read — and the file that ships is not the one in your source tree, but the output of a merger that consumed every library you depend on.
-
-### 2 · The problem it solves
-Install-time decisions (can this device run it? which permissions? which components exist? which behaviour set applies?) must be answerable without executing app code. The manifest is that answer sheet.
-
-The merger exists because libraries also need components: a library that ships a `FileProvider`, a receiver or a permission cannot ask every consumer to hand-copy XML. Without merging, adding a dependency would be a manual manifest chore; with merging, it is invisible — which is the new problem.
-
-### 3 · Why it was designed this way
-Two design choices dominate. First, **behaviour is gated on `targetSdk`, not on the device's API level**, so a five-year-old APK keeps its five-year-old semantics forever and cannot be broken by an OS update. That is why `targetSdk` bumps are real work: they opt you into every behaviour change at once.
-
-Second, the merger **fails loudly on attribute conflicts** rather than picking a winner. It cannot know whether a library's `allowBackup="true"` is a considered decision or a copy-paste, so it stops and makes a human choose. `tools:replace` is that human's signature on the decision.
-
-### 4 · 🏗️ How it works internally
-
-**`<uses-sdk>` — three numbers, three completely different jobs:**
-
-| Setting | Where it lives | What it actually does |
-|---|---|---|
-| `minSdkVersion` | Gradle → manifest | Install gate on Play; enables/disables desugaring and lint API checks; the *floor* for every API you call unqualified |
-| `targetSdkVersion` | Gradle → manifest | **Behaviour gate.** Declares "I was tested against API N", so the platform applies N's semantics. Play requires **API 36+** for new apps and updates since 31 Aug 2026 |
-| `compileSdk` | Gradle **only** — never in the manifest | The `android.jar` you compile against. Can (and normally should) be newer than `targetSdk`; affects nothing at runtime |
-
-**`<uses-permission>`** installs an install-time permission or declares a runtime one. `android:maxSdkVersion` retires a permission that a newer API replaced — the canonical case being `WRITE_EXTERNAL_STORAGE` with `android:maxSdkVersion="28"`, after which scoped storage and `MediaStore` took over. Leaving it unbounded requests a sensitive permission on modern devices for nothing.
-
-**`<uses-feature android:required>`** drives **Play filtering**: `required="true"` removes your app from the store for devices lacking the hardware. The trap is *implicit* features — declaring `CAMERA` permission implies `android.hardware.camera` is required unless you say otherwise, which silently delists most tablets:
-
-```xml
-<uses-permission android:name="android.permission.CAMERA" />
-<uses-feature android:name="android.hardware.camera" android:required="false" />
-```
-
-**`<application>` attributes worth an explicit decision:**
-
-| Attribute | Default | Why it matters |
-|---|---|---|
-| `allowBackup` | **`true`** | Opts your app data into cloud backup. Auth tokens, databases and preferences leave the device unless excluded. Set `false`, or scope precisely with `android:dataExtractionRules` (API 31+) / `android:fullBackupContent`. |
-| `usesCleartextTraffic` | `false` at targetSdk 28+ | Setting `true` re-enables plaintext HTTP app-wide. Use `networkSecurityConfig` for a single legacy host instead. |
-| `networkSecurityConfig` | none | Per-domain trust anchors, certificate pinning, and debug-only overrides. See [18 · Security & privacy](18-security-and-privacy.md). |
-| `largeHeap` | `false` | 🔺 Requests a bigger heap **limit**. It lengthens GC pauses and hides leaks; justified only for genuinely large working sets (photo/video editing). |
-| `enableOnBackInvokedCallback` | `false` below targetSdk 33 | Historical predictive-back opt-in below target 36; at target 36 it only remained as a temporary compatibility bridge when set `false`, and that opt-out is unavailable at target 37. Migrate to `OnBackPressedDispatcher` / `BackHandler`. |
-| `supportsRtl` | `false` | Without it, `start`/`end` attributes silently behave as `left`/`right`. |
-| `localeConfig` | none | Required for the system per-app language picker (API 33+). |
-| `intentMatchingFlags` | none | API 36+ Safer Intents opt-in; also settable per `<activity>`. |
-
-**`android:exported`** is mandatory for every component with an `<intent-filter>` at `targetSdk` 31+ — a build error otherwise. The fix is a decision, not a value: `false` unless another app genuinely must reach it.
-
-**Manifest merger.** Documents are merged lowest-priority first, highest last, so the highest priority wins:
-
-1. Build-variant manifests (`src/<buildType>/`, `src/<flavor>/`) — highest
-2. The app module's `src/main/AndroidManifest.xml`
-3. Library manifests, in dependency order (earlier dependencies outrank later ones)
-4. Included AAR/JAR transitive manifests — lowest
-
-| Directive | Effect |
-|---|---|
-| `tools:node="merge"` | Default — combine attributes and children |
-| `tools:node="replace"` | Your element wholly replaces the lower-priority one, **discarding its children** |
-| `tools:node="remove"` | Delete the element from the merged output |
-| `tools:node="removeAll"` | Delete every matching element of that type |
-| `tools:replace="a,b"` | Your values for these attributes win |
-| `tools:remove="a"` | Strip this attribute from the merged element |
-| `tools:overrideLibrary="pkg"` | Accept a library whose `minSdkVersion` is higher than yours |
-
-> **Worked conflict.** Your app sets `android:allowBackup="false"`; `com.acme:sdk:1.0` declares `true`. The build fails:
-> ```
-> Manifest merger failed : Attribute application@allowBackup value=(false) from AndroidManifest.xml:12:9-36
->   is also present at [com.acme:sdk:1.0] AndroidManifest.xml:8:9-35 value=(true).
->   Suggestion: add 'tools:replace="android:allowBackup"' to <application> element
->   at AndroidManifest.xml:9:5-41:19 to override.
-> ```
-> The merger refuses because both are explicit and it cannot rank intent. The fix records the decision:
-> ```xml
-> <manifest xmlns:android="http://schemas.android.com/apk/res/android"
->           xmlns:tools="http://schemas.android.com/tools">
->     <application
->         android:allowBackup="false"
->         tools:replace="android:allowBackup">
-> ```
-> ⚠️ The wrong fixes are (a) changing your value to match the library — which silently opts your users' tokens into cloud backup — and (b) `tools:node="replace"` on `<application>`, which discards every child element the library contributed, including its provider.
-
-**Placeholders** are substituted by AGP at merge time: `manifestPlaceholders["deepLinkHost"] = "shop.example.com"` in `build.gradle.kts`, `${deepLinkHost}` in the manifest. `${applicationId}` is always available and is why library provider authorities are written `${applicationId}.fileprovider` — two apps built from the same library must not collide on an authority, which is a hard install failure (`INSTALL_FAILED_CONFLICTING_PROVIDER`).
-
-### 5 · Example
-```kotlin
-// build.gradle.kts — the numbers that end up in <uses-sdk>, plus placeholders.
-android {
-    namespace = "com.example.shop"       // where relative android:name values resolve
-    compileSdk = 37                      // build against the newest API surface
-    defaultConfig {
-        applicationId = "com.example.shop"
-        minSdk = 26                      // install gate
-        targetSdk = 36                   // behaviour gate; Play floor since 31 Aug 2026
-        manifestPlaceholders["deepLinkHost"] = "shop.example.com"
-    }
-    buildTypes {
-        debug {
-            applicationIdSuffix = ".debug"   // so both builds can be installed at once
-            manifestPlaceholders["deepLinkHost"] = "staging.example.com"
-        }
-    }
-}
-```
-```xml
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-          xmlns:tools="http://schemas.android.com/tools">
-
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-                     android:maxSdkVersion="28" />
-    <uses-permission android:name="android.permission.CAMERA" />
-    <!-- Without this, Play delists every device with no camera. -->
-    <uses-feature android:name="android.hardware.camera" android:required="false" />
-
-    <application
-        android:name=".ShopApplication"
-        android:allowBackup="false"
-        tools:replace="android:allowBackup"
-        android:dataExtractionRules="@xml/data_extraction_rules"
-        android:networkSecurityConfig="@xml/network_security_config"
-        android:localeConfig="@xml/locales_config"
-        android:supportsRtl="true"
-        android:theme="@style/Theme.Shop">
-
-        <activity android:name=".HomeActivity" android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-            <intent-filter android:autoVerify="true">
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="https" android:host="${deepLinkHost}" />
-            </intent-filter>
-        </activity>
-
-        <!-- An SDK's auto-init provider we do not want on the cold-start path. -->
-        <provider
-            android:name="com.acme.ads.AdsInitProvider"
-            android:authorities="${applicationId}.acme-init"
-            tools:node="remove" />
-    </application>
-</manifest>
-```
-
-### 6 · ⚠️ Caveats & gotchas
-- `allowBackup` defaults to **`true`**. Every app that never thought about it is backing user data to the cloud.
-- `tools:node="replace"` on `<application>` silently drops library-contributed children. Prefer the narrowest directive that works.
-- Placeholders are not type-checked. A typo yields a literal `${typo}` in the merged manifest and a runtime resolution failure, not a build error.
-- Two apps on one device cannot share a provider authority. Hard-coding one in a library breaks any user who installs both your app and your debug build.
-- `android:name=".Foo"` resolves against `namespace`, which is decoupled from `applicationId`. Changing `applicationId` per flavour is safe; changing `namespace` is not.
-- A library can add a permission you never requested. Users see it on the Play listing and in Settings; only the merged manifest reveals it.
-- `targetSdk` 36 turns on edge-to-edge and predictive back, and makes orientation/resize locks advisory on `sw≥600dp` displays. Bumping it is a UI project, not a one-line change.
-
-### 7 · 🧠 Misconceptions
-- *"`compileSdk` changes runtime behaviour."* — It only changes which APIs compile. `targetSdk` is the behaviour gate.
-- *"Raising `targetSdk` is a version-number change."* — It opts you into every behaviour change between your old and new target simultaneously.
-- *"The manifest I wrote is the manifest that ships."* — The merged one ships. Libraries add components, permissions and metadata to it.
-- *"`<uses-permission>` and `<uses-feature>` are the same list."* — Permissions gate access; features gate **Play distribution**. Getting `required` wrong removes you from the store for whole device classes.
-- *"`largeHeap` gives my app more memory."* — It raises a limit. Real memory comes from the same constrained device, and GC pauses grow with heap size.
-
-### 8 · ✅❌ Pros & cons
-
-| Aspect | Declarative manifest | Cost |
-|---|---|---|
-| Install-time decisions | Play filtering and permission grants with zero app CPU | Wrong `required` flags silently delist device classes |
-| Compatibility | `targetSdk` freezes semantics per app, forever | Every bump is a batch of behaviour changes to test |
-| Library ergonomics | Dependencies bring their own components automatically | Your attack surface, permissions and startup cost grow invisibly |
-| Conflict handling | Merger fails loudly rather than guessing | `tools:` directives are a second language with sharp edges |
-| Build cost | Merging is milliseconds | The merger report is a build artefact nobody reads until an incident |
-
-### 9 · 🎯 When to use / avoid
-
-| Do | Don't |
-|---|---|
-| `tools:replace="android:allowBackup"` — narrow and explicit | `tools:node="replace"` on `<application>` |
-| `tools:node="remove"` on a specific `<meta-data>` to disable one initialiser | `tools:node="removeAll"` on `<provider>`, which strips `FileProvider` too |
-| `${applicationId}.authority` for any provider in shared code | A literal authority string in a library |
-| `maxSdkVersion` on permissions superseded by newer APIs | Requesting a legacy storage permission unbounded |
-| Read `manifest-merger-<variant>-report.txt` when anything is surprising | Guess which manifest won |
-
-### 10 · 🔍 How to observe it
-```bash
-# What actually shipped, decoded from the binary manifest in the APK/AAB:
-# (Android Studio: Build -> Analyze APK -> AndroidManifest.xml)
-
-# The merger's decision log, per variant — every element, and who won:
-type app\build\outputs\logs\manifest-merger-release-report.txt
-
-# The final merged XML before packaging:
-type app\build\intermediates\merged_manifests\release\AndroidManifest.xml
-```
-Android Studio's manifest editor has a **Merged Manifest** tab that colour-codes each element by its originating manifest — the fastest way to answer "where did this permission come from".
-
-### 11 · 📚 References
-- <https://developer.android.com/guide/topics/manifest/manifest-intro>
-- <https://developer.android.com/build/manage-manifests>
-- <https://developer.android.com/guide/topics/manifest/uses-sdk-element>
-- <https://developer.android.com/guide/topics/manifest/uses-feature-element>
-- <https://developer.android.com/google/play/requirements/target-sdk>
-
----
-
 ## Resources
 
 🟢 **Do this:** treat `res/` as a compiled, configuration-indexed database — because that is exactly what `resources.arsc` is.
 
 ### 1 · In one line
-Resources are rows in a compiled binary table (`resources.arsc`) addressed by build-local 32-bit IDs and selected at read time by a **fixed-precedence** match against the current `Configuration` — which is why IDs are unstable, why a missing default crashes, and why the wrong drawable appears on one device only.
+Resources are the texts, images, colours, sizes and layouts in your `res/` folder. You may provide several versions of the same one, and Android picks the version that suits the phone.
 
 ### 2 · The problem it solves
-One APK must serve a 4-inch 240 dpi phone in Arabic at night and a 13-inch 640 dpi tablet in Japanese in daylight. Doing that in code means `if` ladders at every call site, evaluated on the main thread, impossible to translate and impossible for tooling to strip.
+You write "Pay now" on a button. A French user needs "Payer", a user in the dark needs a lighter colour, and a tablet has room for two columns. With `if` statements in code, every screen would be full of them, and a translator could not work on it.
 
-Externalising it gives four things code cannot: translators work on XML without touching source, Play can split an AAB by density and language so users download only what they need, R8 can delete unreachable entries, and the platform can re-resolve everything when the configuration changes.
+Instead you put each version in a folder whose name says when to use it:
 
-### 3 · Why it was designed this way
-Lookup happens constantly during inflation and drawing, so the design optimised hard for **read speed and zero parsing at runtime**. Hence: XML is compiled to a binary table at build time; every string lives in one shared pool so repeated strings cost one entry; and resources are addressed by a packed integer rather than a name, so a lookup is an array index rather than a hash of a string.
+```text
+res/values/strings.xml          <string name="pay">Pay now</string>
+res/values-fr/strings.xml       <string name="pay">Payer</string>
+res/values-night/colors.xml     colours for dark mode
+res/layout-sw600dp/home.xml     layout for screens at least 600 dp wide
+```
 
-The price is paid in exactly the places that surprise people. Integer IDs are assigned at link time, so they **change between builds**. And qualifier precedence must be a fixed table rather than "most specific wins", because "most specific" is not well-defined when a device matches `sw600dp` and `night` and `fr` simultaneously.
+The part after the dash is a **qualifier**. Your code says only `R.string.pay`. `R` is a class the build generates, with a number for each resource. If nothing more specific fits, Android uses the folder without a qualifier, which is why you must always have one.
 
-### 4 · 🏗️ How it works internally
-**The table.** AAPT2 compiles each `res/` file to a flat intermediate, then *links* them into `resources.arsc`: one chunk per package containing, per resource type, a type-spec (which configurations exist for each entry) and one type chunk per configuration holding the actual values — plus a global string pool. A resource ID is packed as `0xPPTTEEEE`:
+This also makes downloads smaller, since Play can send each phone only the languages and image sizes it needs. And when the user changes the language or switches to dark mode, the system can choose everything again.
 
-| Field | Width | Meaning |
-|---|---|---|
-| `PP` | 8 bits | Package: `0x01` = the framework (`android.R`), `0x7f` = your app, other values for shared/overlay packages |
-| `TT` | 8 bits | Type index: 1-based index of `string`/`drawable`/`layout`/… **in this build** |
-| `EEEE` | 16 bits | Entry index within that type **in this build** |
+One rule causes most of the confusion: when several folders fit, Android does **not** pick "the most specific". It follows a fixed list of priorities. The worked example below shows a tablet layout losing to a French one.
 
-Both indices are assigned at link time. Add one string and every later entry's ID shifts. **Resource IDs are therefore build-local and must never be persisted** to disk, a database, a server or an analytics event.
+### 3 · Example
+A class with three common mistakes, and the corrected version. `prefs` is a `SharedPreferences`, a small key-value file.
 
-**The selection algorithm** (the documented one, in order):
-
-1. Eliminate every candidate whose qualifiers *contradict* the device configuration. (`values-fr` is eliminated on a Japanese device; unqualified `values` never is.)
-2. Take the next qualifier from the fixed precedence table.
-3. If no surviving candidate uses that qualifier, go to step 2.
-4. Otherwise eliminate every candidate that does **not** use it, and go to step 2.
-
-Precedence, highest first: **MCC/MNC → language+script+region → layout direction → smallestWidth → available width → available height → screen size → screen aspect → round → wide colour gamut → HDR → orientation → UI mode → night mode → density → touchscreen → keyboard availability → primary text input → navigation availability → primary non-touch navigation → platform version.**
-
-Density is the exception: it is never eliminated, because a bitmap from any bucket can be scaled. The system picks the closest bucket, preferring to downscale.
-
-> **Worked resolution.** Device: `fr-rCA`, `sw720dp`, landscape, night mode on, `xxhdpi`. Candidates for `@layout/dashboard`: `layout/`, `layout-fr/`, `layout-sw600dp/`, `layout-sw720dp-land/`, `layout-night/`.
->
-> 1. Nothing contradicts the config, so all five survive. (`layout-de/` would have been eliminated here.)
-> 2. MCC/MNC: no candidate uses it → skip.
-> 3. Language: `layout-fr/` uses it → eliminate `layout/`, `layout-sw600dp/`, `layout-sw720dp-land/`, `layout-night/`. **Only `layout-fr/` remains.**
-> 4. Done — `layout-fr/dashboard.xml` wins.
->
-> This is the result that shocks people: the carefully built `layout-sw720dp-land/` is discarded because **language outranks screen size**, and the French layout is a phone layout. The fix is not reordering folders — precedence is not configurable — it is `layout-fr-sw720dp-land/`, or (far better) not having language-specific layouts at all: put translations in `values-fr/strings.xml` and keep one layout.
-
-Key resource-system rules that govern sizing, assets, themes, and build shrinking:
-
-- **Density and `dp`.** `mdpi` = 160 dpi is the baseline, so `px = dp × (dpi / 160)`: `ldpi` 0.75×, `mdpi` 1×, `hdpi` 1.5×, `xhdpi` 2×, `xxhdpi` 3×, `xxxhdpi` 4×. A 48 dp touch target is 144 px on `xxhdpi`.
-- **`sp` vs `dp`.** `sp` is `dp` multiplied by the user's font scale. Since **API 34** that multiplication is **non-linear**: with scaling up to 200%, already-large text scales less than small text, so headings do not overflow while body text still becomes readable. Consequences: `TypedValue.applyDimension(COMPLEX_UNIT_SP, …)` and Compose's `.sp` are correct; hand-rolled `spValue * configuration.fontScale * density` is now **wrong** and produces oversized headings. Use `sp` for text and `dp` for everything else — a `dp`-sized button around `sp`-sized text is the classic clipping bug at 200%.
-- **Vector vs bitmap.** `VectorDrawable` stores paths and renders them at draw time (caching into a bitmap internally), so one asset serves every density and shrinks the APK. The cost is path rendering: complex paths, many gradients or large sizes are measurably slow, and Google's guidance is to keep vectors small and simple. Photographs and complex art stay raster — WebP over PNG, one asset per needed bucket.
-- **Styles, themes and `?attr/`.** A *style* is a bag of attribute→value pairs applied to one view. A *theme* is a style attached to a `Context`, and `?attr/colorPrimary` is resolved **at read time** by walking the current theme's bag and its parent chain. That late resolution is what makes day/night and dynamic colour work without duplicating layouts — and what makes `?attr/` fail with `IllegalStateException`/`UnsupportedOperationException` when a view is inflated from an `Application` context that has no Material theme. `android:theme` on a view wraps it in a `ContextThemeWrapper` for its subtree.
-- **Configuration changes** destroy and recreate the Activity by default so that resource re-resolution happens uniformly. `android:configChanges` suppresses that and hands you `onConfigurationChanged` — but resources have *still* changed, so anything you cached (a resolved colour, a dimension, an inflated drawable) is now stale.
-- **Shrinking.** `isShrinkResources = true` (requires `isMinifyEnabled = true`) removes entries R8 proves unreachable. `Resources.getIdentifier()` defeats it completely — the reference is a runtime string, so the shrinker must keep everything. Where dynamic lookup is unavoidable, protect it with `res/raw/keep.xml` (`tools:keep`, `tools:discard`, `tools:shrinkMode="strict"`).
-
-### 5 · Example
 ```kotlin
 // ❌ Three bugs in three lines.
 class BadIcons(private val context: Context) {
     fun iconFor(name: String): Int =
-        // 1. getIdentifier is a runtime string lookup: slow, and it disables
-        //    resource shrinking for the entire app.
+        // 1. getIdentifier is a runtime string lookup: slow, and the resource
+        //    shrinker can only guess which drawables it needs.
         context.resources.getIdentifier(name, "drawable", context.packageName)
 
     fun remember(id: Int) =
@@ -2348,19 +2619,73 @@ class Icons(private val context: Context) {
 // never the Application context.
 @ColorInt
 fun View.themeColor(@AttrRes attr: Int): Int = TypedValue().let { out ->
-    context.theme.resolveAttribute(attr, out, true)
-    ContextCompat.getColor(context, out.resourceId)
+    check(context.theme.resolveAttribute(attr, out, true)) { "Attribute is not in this theme" }
+    // The theme may point at a colour resource or contain the colour itself.
+    if (out.resourceId != 0) ContextCompat.getColor(context, out.resourceId) else out.data
 }
 ```
 
+### 4 · Why it was designed this way
+Lookup happens constantly during inflation and drawing, so the design optimised hard for **read speed and zero parsing at runtime**. Hence: XML is compiled to a binary table at build time; every string lives in one shared pool so repeated strings cost one entry; and resources are addressed by a packed integer rather than a name, so a lookup is an array index rather than a hash of a string.
+
+The price is paid in exactly the places that surprise people. Integer IDs are assigned at link time, so they **change between builds**. And qualifier precedence must be a fixed table rather than "most specific wins", because "most specific" is not well-defined when a device matches `sw600dp` and `night` and `fr` simultaneously.
+
+### 5 · 🏗️ How it works internally
+**The table.** AAPT2 compiles each `res/` file to a flat intermediate, then *links* them into `resources.arsc`: one chunk per package containing, per resource type, a type-spec (which configurations exist for each entry) and one type chunk per configuration holding the actual values — plus a global string pool. A resource ID is packed as `0xPPTTEEEE`:
+
+| Field | Width | Meaning |
+|---|---|---|
+| `PP` | 8 bits | Package: `0x01` = the framework (`android.R`), `0x7f` = your app, other values for shared/overlay packages |
+| `TT` | 8 bits | Type index: 1-based index of `string`/`drawable`/`layout`/… **in this build** |
+| `EEEE` | 16 bits | Entry index within that type **in this build** |
+
+Read `0x7f0b0002` as: your app (`7f`), type 11 (`0b`, perhaps `string` in this build), entry 2. Both indices are assigned at link time. Add one string and every later entry's ID can shift. **Resource IDs are therefore build-local and must never be persisted** to disk, a database, a server or an analytics event.
+
+**The selection algorithm** (the documented one, in order):
+
+1. Eliminate every candidate whose qualifiers *contradict* the device configuration. (`values-fr` is eliminated on a Japanese device; unqualified `values` never is.)
+2. Take the next qualifier from the fixed precedence table.
+3. If no surviving candidate uses that qualifier, go to step 2.
+4. Otherwise eliminate every candidate that does **not** use it, and go to step 2.
+
+Precedence, highest first: **MCC/MNC (mobile country and network code) → language+script+region → grammatical gender (API 34+) → layout direction → smallestWidth → available width → available height → screen size → screen aspect → round → wide colour gamut → HDR → orientation → UI mode → night mode → density → touchscreen → keyboard availability → primary text input → navigation availability → primary non-touch navigation → platform version.**
+
+Density is the exception: it is never eliminated, because a bitmap from any bucket can be scaled. The system picks the closest bucket, preferring to downscale.
+
+> **Worked resolution.** Device: `fr-rCA`, `sw720dp`, landscape, night mode on, `xxhdpi`. Candidates for `@layout/dashboard`: `layout/`, `layout-fr/`, `layout-sw600dp/`, `layout-sw720dp-land/`, `layout-night/`.
+>
+> 1. Nothing contradicts the config, so all five survive. (`layout-de/` would have been eliminated here.)
+> 2. MCC/MNC: no candidate uses it → skip.
+> 3. Language: `layout-fr/` uses it → eliminate `layout/`, `layout-sw600dp/`, `layout-sw720dp-land/`, `layout-night/`. **Only `layout-fr/` remains.**
+> 4. Done — `layout-fr/dashboard.xml` wins.
+>
+> This is the result that shocks people: the carefully built `layout-sw720dp-land/` is discarded because **language outranks screen size**, and the French layout is a phone layout. The fix is not reordering folders — precedence is not configurable — it is `layout-fr-sw720dp-land/`, or (far better) not having language-specific layouts at all: put translations in `values-fr/strings.xml` and keep one layout.
+
+The rest of this subsection covers the rules you meet every week.
+
+**Density and `dp`.** Screens pack different numbers of dots into an inch (dpi), so a size given in pixels would look different on every phone. A `dp` is a pixel on a 160 dpi screen, scaled for every other. `mdpi` = 160 dpi is the baseline, so `px = dp × (dpi / 160)`: `ldpi` 0.75×, `mdpi` 1×, `hdpi` 1.5×, `xhdpi` 2×, `xxhdpi` 3×, `xxxhdpi` 4×. A 48 dp touch target is 144 px on `xxhdpi`.
+**`sp` vs `dp`.** `sp` is `dp` adjusted for the text size the user chose in Settings. Since **API 34** the adjustment is **non-linear**: with scaling up to 200%, text that is already large grows less than small text. Body text becomes readable and headings do not overflow.
+
+So let the platform convert. `TypedValue.applyDimension(COMPLEX_UNIT_SP, …)` and Compose's `.sp` are correct. Hand-written `spValue * configuration.fontScale * density` is now **wrong**, and gives oversized headings. Use `sp` for text and `dp` for everything else, but do not put `sp` text in a container with a fixed `dp` height: at 200% the text is cut off.
+
+**Vector vs bitmap.** A `VectorDrawable` stores shapes and draws them when needed (keeping the result in a bitmap internally), so one file serves every density and the app is smaller. The cost is the drawing. Complex paths, many gradients or large sizes are measurably slow, so keep vectors small and simple. Photographs and complex art stay as bitmaps: WebP rather than PNG, one per density bucket you need.
+
+**Styles, themes and `?attr/`.** A *style* is a set of attribute values applied to one view. A *theme* is a style attached to a whole `Context`, so everything inside can refer to it. `?attr/colorPrimary` means "whatever `colorPrimary` is in the current theme". It is looked up **when it is read**, by searching the current theme and then its parents.
+
+That late lookup is what makes dark mode and dynamic colour work without duplicate layouts. It is also why inflating a view with the `Application` context fails: that context has no Material theme, so the lookup ends in `IllegalStateException` or `UnsupportedOperationException`. Putting `android:theme` on a view wraps its context in a `ContextThemeWrapper` for everything beneath it.
+
+**Configuration changes** destroy and recreate the Activity by default, so that every resource is chosen again. `android:configChanges` suppresses that and calls `onConfigurationChanged` instead. The resources have *still* changed, so anything you kept (a resolved colour, a dimension, an inflated drawable) is now out of date.
+
+**Shrinking.** `isShrinkResources = true` (with `isMinifyEnabled = true`) removes resources that nothing refers to. AGP 9.3 adds a shorter form, `optimization { enable = true }`, that turns on both. The trouble is `Resources.getIdentifier()`, which finds a resource by a *name built at runtime*. The shrinker cannot know that name. In its default "safe" mode it guesses, keeping every resource whose name could match a string in your code. The result is that unused files stay in, and that a name it did not guess is removed and missing at runtime. Where a dynamic lookup is unavoidable, state what to keep in `res/raw/keep.xml` (`tools:keep`, `tools:discard`, `tools:shrinkMode="strict"`).
+
 ### 6 · ⚠️ Caveats & gotchas
-- Every qualified resource needs an **unqualified default**, or you get `Resources.NotFoundException` on the first device whose configuration you did not anticipate.
-- Qualifiers in a directory name must appear in precedence order (`values-fr-sw600dp-night`, not `values-night-fr`). A wrongly ordered directory is silently ignored — no error, no warning.
-- `R` fields are non-final in library modules, so they cannot be used in Java `switch` or annotation arguments. With `nonTransitiveRClass` (default since AGP 8) a module's `R` contains only its **own** resources.
+- Every qualified resource needs an **unqualified default**, or you get `Resources.NotFoundException` on the first device whose configuration you did not anticipate. (Images that differ only by density are the exception: Android scales the nearest one.)
+- Qualifiers in a directory name must appear in precedence order (`values-fr-night`, not `values-night-fr`). The documentation says a wrongly ordered directory is ignored; a current build (tried with AGP 9.5) stops with "Invalid resource directory name".
+- `R` fields are not compile-time constants (in library modules always, and in app modules by default since AGP 8), so they cannot be used in Java `switch` cases or annotation arguments. With `nonTransitiveRClass` (default since AGP 8) a module's `R` contains only its **own** resources.
 - Caching a resolved colour, dimension or drawable across a configuration change gives you yesterday's theme. Re-read from `Resources` after `onConfigurationChanged`.
 - `Resources.getSystem()` carries the *device* configuration: no per-app locale, no app theme, no app density overrides.
 - Large `VectorDrawable`s are re-rendered on size change; a full-screen illustration as a vector is measurably slower than a WebP.
-- Resource shrinking is not verification. `shrinkMode="strict"` plus a `keep.xml` is required whenever any lookup is dynamic.
+- Resource shrinking is not verification. When any lookup is dynamic, list those resources in `keep.xml` and test the release build. `shrinkMode="strict"` goes further and switches the guessing off; use it once the list is complete.
 
 ### 7 · 🧠 Misconceptions
 - *"The most specific folder wins."* — Precedence is a fixed table. Language outranks screen size, which outranks orientation, which outranks density.
@@ -2368,16 +2693,16 @@ fun View.themeColor(@AttrRes attr: Int): Int = TypedValue().let { out ->
 - *"`sp` is `dp` times `fontScale`."* — True only below API 34. Since 34 the curve is non-linear by design.
 - *"Vectors are always better."* — Better for simple, scalable icons. Worse for complex art and large surfaces, where path rendering costs real frame time.
 - *"`android:configChanges` avoids the resource problem."* — It avoids *recreation*. Resources still change, so your cached values are stale and you must handle it yourself.
-- *"Resource shrinking removes unused strings."* — Only entries R8 can prove unreachable. One `getIdentifier()` call anywhere disables the proof.
+- *"Resource shrinking removes everything unused."* — Only what the tools can tell is unused. With `getIdentifier()` in the app (your code or a library's), they must also keep whatever *might* be looked up by name.
 
 ### 8 · ✅❌ Pros & cons
 
 | Aspect | Compiled resource table | Cost |
 |---|---|---|
 | Lookup | Integer index into a mapped table; no parsing at runtime | IDs are build-local and unusable as durable keys |
-| APK size | Shared string pool; AAB splits by density and language | The full table is present in every split; `resources.arsc` can reach several MB |
+| APK size | Shared string pool; AAB splits by density and language | `resources.arsc` stays large when libraries bring in dozens of languages; limit them with `localeFilters` |
 | Selection | One declarative mechanism for locale, size, density, night mode, RTL | Fixed precedence produces "wrong folder won" bugs that reproduce on one device |
-| Tooling | R8 shrinking, translation export, lint | Any dynamic lookup disables shrinking app-wide |
+| Tooling | Resource shrinking, translation export, lint | Dynamic lookup makes the shrinker keep too much, or remove what you needed |
 | Theming | `?attr/` resolves late, so day/night and dynamic colour need no duplication | Resolution requires a themed `Context`; the wrong one crashes at inflation |
 
 ### 9 · 🎯 When to use / avoid
@@ -2385,7 +2710,7 @@ fun View.themeColor(@AttrRes attr: Int): Int = TypedValue().let { out ->
 | Use | Use instead |
 |---|---|
 | `values-night`, `?attr/` for theming | Duplicate layouts per theme |
-| `values-sw600dp` for genuine layout differences | `values-<lang>` layouts, which are outranked and unmaintainable |
+| `layout-sw600dp` for genuine layout differences | `layout-<lang>`, which outranks every size folder and has to be maintained for each language |
 | `dp` for sizes, `sp` for text | `px` anywhere in app code |
 | Vector drawables for icons and simple shapes | Vectors for photographs or full-screen art → WebP |
 | A `@DrawableRes` mapping or enum | `Resources.getIdentifier()` |
@@ -2393,8 +2718,8 @@ fun View.themeColor(@AttrRes attr: Int): Int = TypedValue().let { out ->
 
 ### 10 · 🔍 How to observe it
 ```bash
-# What resolves right now on this device, for this app:
-adb shell dumpsys package com.example.app | findstr /i "resource"
+# The configuration that resources are being matched against right now:
+adb shell am get-config
 
 # Force configurations and watch which resource wins:
 adb shell cmd uimode night yes
@@ -2417,61 +2742,20 @@ adb shell settings put system font_scale 2.0
 🟢 **Do this:** `<plurals>`, positional format args, `start`/`end`, and pseudolocales in CI. All four are cheap and all four are usually missing.
 
 ### 1 · In one line
-Localisation is a resource-selection problem plus a **formatting** problem: getting the right `values-<locale>` is the easy half; plural categories, argument order, bidirectional text and locale-aware number/date formatting are where apps actually break.
+Translating the words is the easy half. The rest is plurals, word order, numbers, dates and right-to-left languages, and you prepare for those before the first translation exists.
 
 ### 2 · The problem it solves
-English-shaped assumptions are wired into most codebases: two plural forms, left-to-right, `1,234.56`, `MM/DD/YYYY`, and word order that survives concatenation. Every one is wrong somewhere.
+Your app says `"Deleted " + count + " items"`. The translator receives three pieces: "Deleted ", " items", and no idea what goes between them.
 
-Russian has four plural categories keyed on the last digits (`1 файл`, `2 файла`, `5 файлов`, `21 файл`); Arabic has six and is right-to-left; Japanese has one and no spaces between words. `"Deleted " + count + " items"` cannot be translated into any of them, because the translator receives three disconnected fragments in an order that may need to change.
+Then the languages differ in ways English does not prepare you for. Russian needs `1 файл`, `2 файла`, `5 файлов`, and again `21 файл`. Arabic has six plural forms and is written from right to left. Japanese has one form and no spaces. In German, one thousand two hundred and a half is `1.200,5`.
 
-### 3 · Why it was designed this way
-Android delegates the linguistics to **CLDR/ICU** rather than inventing rules, because plural categories, date patterns and number formats are data that changes with real-world usage and must be shared across platforms. That is why the plural keys are `zero`/`one`/`two`/`few`/`many`/`other` — CLDR's category names, not counts.
+You cannot learn every language, and you do not have to. Android includes the rules, from a public collection called **CLDR**, and the code that applies them, a library called **ICU**. Your job is to hand over whole sentences with marked gaps, and never to build text by joining pieces.
 
-Per-app language (API 33+) was added because the OS-wide locale was the only lever for two decades, and multilingual users genuinely want their banking app in one language and their news app in another. Making it a **platform** setting rather than an in-app one means the setting survives reinstall, is discoverable in system Settings, and is one implementation instead of a thousand.
+("i18n" is short for "internationalisation": i, 18 letters, n. It means making the app *able* to be translated. Localisation is doing it for one language.)
 
-### 4 · 🏗️ How it works internally
-**Directories.** `values-fr`, `values-fr-rCA`, and BCP-47 form `values-b+sr+Latn`, `values-b+zh+Hant+TW` (API 24+, needed for scripts). Since API 24 the user has an ordered `LocaleList`, and resolution walks it in order with CLDR parent fallback (`fr-CA` → `fr` → default) before giving up on the unqualified `values/`.
+### 3 · Example
+One sentence, built wrongly and then properly. The three numbered bugs work perfectly in English, which is why they survive.
 
-**Per-app language (API 33+).**
-
-```xml
-<!-- res/xml/locales_config.xml -->
-<locale-config xmlns:android="http://schemas.android.com/apk/res/android">
-    <locale android:name="en" />
-    <locale android:name="fr" />
-    <locale android:name="ar" />
-</locale-config>
-<!-- <application android:localeConfig="@xml/locales_config" ...> -->
-```
-AGP can generate this from your `values-*` directories with `androidResources { generateLocaleConfig = true }`. The platform API is `LocaleManager.setApplicationLocales(LocaleList)`; `AppCompatDelegate.setApplicationLocales(LocaleListCompat)` is the back-compatible entry point that delegates to `LocaleManager` on 33+ and persists the choice itself below that.
-
-**`<plurals>` — why `if (n == 1)` is a bug.**
-```xml
-<plurals name="unread_messages">
-    <item quantity="one">%1$d unread message</item>
-    <item quantity="other">%1$d unread messages</item>
-</plurals>
-```
-`resources.getQuantityString(R.plurals.unread_messages, count, count)` — `count` appears **twice**: once to select the CLDR category, once as the format argument. Which categories exist is a property of the *language*, so `values-ru/` supplies `one`/`few`/`many`/`other` and `values-ja/` supplies only `other`. English code branching on `n == 1` hard-codes a two-category world into a six-category problem, and no translator can repair it.
-
-- **Positional arguments.** `"%1$s ordered %2$d items"` lets a translator write `"%2$d articles commandés par %1$s"`. Bare `%s`/`%d` are positional-by-occurrence and cannot be reordered, so translating them either produces nonsense or throws `IllegalFormatConversionException` at runtime. Use `%%` for a literal percent, and never concatenate translated fragments.
-- **RTL.** `android:supportsRtl="true"` on `<application>` is the master switch; without it `start`/`end` silently behave as `left`/`right`. Then: `paddingStart`/`paddingEnd`, `layout_marginStart`/`End`, `textAlignment="viewStart"`, `drawableStart`, and `android:autoMirrored="true"` on directional drawables (a back arrow must flip; a checkmark must not). In Compose, `Modifier.padding(start =, end =)` is layout-direction aware while `Modifier.absolutePadding` is not, and `LocalLayoutDirection` exposes the current direction.
-- **Pseudolocales.** `en-XA` renders `[Ĥéļļö Ŵöŕļð one two]` — accented, bracketed and roughly 30% longer, which exposes truncation and hard-coded strings in one pass. `ar-XB` renders a fake bidi locale that exposes every hard-coded `left`/`right`. Enable with `buildTypes { debug { isPseudoLocalesEnabled = true } }`, then pick the pseudolocale in Developer options.
-
-**ICU formatting.** `android.icu.*` has been available since API 24 and is what the platform itself uses. Never hand-format:
-
-| Need | Use |
-|---|---|
-| Currency | `NumberFormat.getCurrencyInstance(locale)` |
-| Numbers, percent, compact | `NumberFormat` / `CompactDecimalFormat` |
-| Dates and times | `java.time` + `DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale)` |
-| Relative time ("3 days ago") | `android.icu.text.RelativeDateTimeFormatter` |
-| Lists ("A, B and C") | `android.icu.text.ListFormatter` |
-| Complex plural/select messages | `android.icu.text.MessageFormat` |
-
-**`Locale.getDefault()` on background threads.** `Locale.getDefault()` returns a **process-wide** default. Under per-app languages, AppCompat updates it as part of activity creation on the main thread — so a background thread, a `Worker`, or a `ContentProvider.onCreate()` running *before* any activity can legitimately observe the system locale rather than the app's. The reliable sources are `LocaleManager.getApplicationLocales()` / `AppCompatDelegate.getApplicationLocales()`, or `context.resources.configuration.locales[0]` from a UI context. Note also that `Locale.getDefault(Locale.Category.FORMAT)` and `Category.DISPLAY` can differ.
-
-### 5 · Example
 ```kotlin
 // ❌ Every line is a different localisation bug.
 fun summaryBroken(res: Resources, name: String, count: Int, total: Double): String {
@@ -2503,16 +2787,74 @@ fun summary(context: Context, name: String, count: Int, total: BigDecimal): Stri
     )
 }
 
-// Per-app language switch — back-compatible, and it persists across restarts.
+// Per-app language switch. For the versions before Android 13 to follow it, your
+// Activities must extend AppCompatActivity. It persists by itself on API 33+, and below that only
+// with the autoStoreLocales manifest entry shown further down.
 fun setAppLanguage(tag: String) {
     AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tag))
 }
 ```
 
+### 4 · Why it was designed this way
+Android delegates the linguistics to **CLDR/ICU** rather than inventing rules, because plural categories, date patterns and number formats are data that changes with real-world usage and must be shared across platforms. That is why the plural keys are `zero`/`one`/`two`/`few`/`many`/`other` — CLDR's category names, not counts.
+
+Per-app language (API 33+) was added because the OS-wide locale was the only lever for two decades, and multilingual users genuinely want their banking app in one language and their news app in another. Making it a **platform** setting rather than an in-app one means the setting survives reinstall, is discoverable in system Settings, and is one implementation instead of a thousand.
+
+### 5 · 🏗️ How it works internally
+**Directories.** `values-fr`, `values-fr-rCA`, and BCP-47 form `values-b+sr+Latn`, `values-b+zh+Hant+TW` (API 24+, needed for scripts). Since API 24 the user has an ordered `LocaleList`, and resolution walks it in order with CLDR parent fallback (`fr-CA` → `fr` → default) before giving up on the unqualified `values/`.
+
+**Per-app language (API 33+).**
+
+```xml
+<!-- res/xml/locales_config.xml -->
+<locale-config xmlns:android="http://schemas.android.com/apk/res/android">
+    <locale android:name="en" />
+    <locale android:name="fr" />
+    <locale android:name="ar" />
+</locale-config>
+<!-- <application android:localeConfig="@xml/locales_config" ...> -->
+```
+AGP can generate this from your `values-*` directories with `androidResources { generateLocaleConfig = true }`. It then also needs a file `res/resources.properties` containing `unqualifiedResLocale=en`, to say which language your plain `values/` folder is in. The platform API is `LocaleManager.setApplicationLocales(LocaleList)`; `AppCompatDelegate.setApplicationLocales(LocaleListCompat)` is the back-compatible entry point, for apps whose Activities extend `AppCompatActivity`. On API 33+ it delegates to `LocaleManager`, and the system remembers the choice. Below 33 AppCompat remembers it only if you ask, by adding this to the manifest; otherwise you must store it yourself:
+
+```xml
+<service
+    android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"
+    android:enabled="false"
+    android:exported="false">
+    <meta-data android:name="autoStoreLocales" android:value="true" />
+</service>
+```
+
+**`<plurals>` — why `if (n == 1)` is a bug.**
+```xml
+<plurals name="unread_messages">
+    <item quantity="one">%1$d unread message</item>
+    <item quantity="other">%1$d unread messages</item>
+</plurals>
+```
+`resources.getQuantityString(R.plurals.unread_messages, count, count)` — `count` appears **twice**: once to select the CLDR category, once as the format argument. Which categories exist is a property of the *language*, so `values-ru/` supplies `one`/`few`/`many`/`other` and `values-ja/` supplies only `other`. English code branching on `n == 1` hard-codes a two-category world into a six-category problem, and no translator can repair it.
+
+- **Positional arguments.** `"%1$s ordered %2$d items"` lets a translator write `"%2$d articles commandés par %1$s"`. Bare `%s`/`%d` are matched in the order they occur, so a translator who swaps them gives a number to `%s` and a name to `%d`, which throws `IllegalFormatConversionException`. The build helps here: two or more bare arguments in one string are rejected with "multiple substitutions specified in non-positional format". Use `%%` for a literal percent, and never concatenate translated fragments.
+- **RTL.** `android:supportsRtl="true"` on `<application>` is the master switch; without it `start`/`end` silently behave as `left`/`right`. Then: `paddingStart`/`paddingEnd`, `layout_marginStart`/`End`, `textAlignment="viewStart"`, `drawableStart`, and `android:autoMirrored="true"` on directional drawables (a back arrow must flip; a checkmark must not). In Compose, `Modifier.padding(start =, end =)` is layout-direction aware while `Modifier.absolutePadding` is not, and `LocalLayoutDirection` exposes the current direction.
+- **Pseudolocales.** `en-XA` renders `[Ĥéļļö Ŵöŕļð one two]` — accented, bracketed and roughly 30% longer, which exposes truncation and hard-coded strings in one pass. `ar-XB` renders a fake bidi locale that exposes every hard-coded `left`/`right`. Enable with `buildTypes { debug { isPseudoLocalesEnabled = true } }`, then pick the pseudolocale in Developer options.
+
+**ICU formatting.** `android.icu.*` has been available since API 24 and is what the platform itself uses. Never hand-format:
+
+| Need | Use |
+|---|---|
+| Currency | `NumberFormat.getCurrencyInstance(locale)` |
+| Numbers, percent, compact | `NumberFormat` / `CompactDecimalFormat` |
+| Dates and times | `java.time` + `DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale)` |
+| Relative time ("3 days ago") | `android.icu.text.RelativeDateTimeFormatter` |
+| Lists ("A, B and C") | `android.icu.text.ListFormatter` |
+| Complex plural/select messages | `android.icu.text.MessageFormat` |
+
+**`Locale.getDefault()` on background threads.** `Locale.getDefault()` returns a **process-wide** default. Under per-app languages, AppCompat updates it as part of activity creation on the main thread — so a background thread, a `Worker`, or a `ContentProvider.onCreate()` running *before* any activity can legitimately observe the system locale rather than the app's. The reliable sources are `LocaleManager.getApplicationLocales()` / `AppCompatDelegate.getApplicationLocales()`, or `context.resources.configuration.locales[0]` from a UI context. Note also that `Locale.getDefault(Locale.Category.FORMAT)` and `Category.DISPLAY` can differ.
+
 ### 6 · ⚠️ Caveats & gotchas
 - `getQuantityString` needs the quantity **and** the format argument. Passing it once compiles and prints a stray count or throws at runtime.
 - CLDR `one` is not "exactly 1": in French `0` is `one`; in Russian `21` is `one`. Never reason about the keys as numbers.
-- `values-in` (Indonesian), `values-iw` (Hebrew) and `values-ji` (Yiddish) are the legacy ISO codes Android still requires; `id`, `he`, `yi` directories are silently ignored.
+- `values-in` (Indonesian), `values-iw` (Hebrew) and `values-ji` (Yiddish) are older ISO codes that Android resource folders still use. `values-id`, `values-he` or `values-yi` builds without complaint but may never be chosen; Lint reports it as `LocaleFolder`.
 - Without `android:supportsRtl="true"`, all your `start`/`end` attributes behave as `left`/`right` and RTL testing shows nothing wrong.
 - `String.format()` without an explicit `Locale` uses the default locale — which produces Arabic-Indic digits in `ar` and commas as decimal separators in `de`. That breaks any string later parsed as a number or sent to a server.
 - `translatable="false"` on protocol constants, brand names and format patterns saves translators from "translating" your API keys.
@@ -2572,6 +2914,96 @@ Enable `isPseudoLocalesEnabled` in the debug build type and select **Accented En
 
 ---
 
+## Exercises
+
+Try each one before opening the answers. The first four need only paper.
+
+**1. Which door?** For each, name the component, or say that none is needed: (a) opening your app from a home-screen icon; (b) resizing 200 photos overnight, some time before morning; (c) playing an audiobook with the screen off; (d) letting a mail app attach a PDF you created; (e) rescheduling alarms after a restart; (f) moving from the product list to a product inside a Compose app.
+
+**2. Predict the callbacks.** A ride app's map screen is open. List the lifecycle methods it receives when the user (a) presses Home, (b) returns, (c) rotates the phone, (d) presses Home and Android then kills the process, (e) returns after that.
+
+**3. Find the bug.** A chat app posts one notification per conversation. Whichever notification the user taps, the most recent conversation opens.
+
+```kotlin
+val open = Intent(context, ChatActivity::class.java).putExtra("chatId", chat.id)
+val pending = PendingIntent.getActivity(
+    context, 0, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+)
+```
+
+**4. Which file wins?** The phone is set to French, dark mode, and is 411 dp wide in portrait. `@color/surface` is defined in `values/`, `values-night/`, `values-fr/` and `values-sw600dp/`. Which is used, and is that what the designer wanted?
+
+**5. Two taps, one result.** `HomeActivity` reads `intent.getStringExtra("order_id")` in `onCreate`. Tapping a notification works when the app is closed. When the app is open on `Home`, the tap does nothing. The notification uses `CLEAR_TOP or SINGLE_TOP`. Explain it and fix it.
+
+**6. Build it.** Make an app with two Activities, `MainActivity` and `ReceiveTextActivity`. The second must appear in the share sheet when the user shares *text* from a browser, and must show that text. Then check it with `adb`, without a browser.
+
+<details>
+<summary>Answers</summary>
+
+**1.** (a) `Activity`. (b) None of your own; use `WorkManager` with a charging constraint. (c) A foreground `Service` of type `mediaPlayback`, in practice Media3's `MediaSessionService`. (d) A `ContentProvider`, and `FileProvider` already is one. (e) A manifest `BroadcastReceiver` for `BOOT_COMPLETED`. (f) None. It is navigation inside one Activity.
+
+**2.** (a) `onPause`, `onStop`, then `onSaveInstanceState`. (b) `onRestart`, `onStart`, `onResume`; the same object, so no `onCreate`. (c) `onPause`, `onStop`, `onSaveInstanceState`, `onDestroy`, then on a *new* object `onCreate` with the saved `Bundle`, `onStart`, `onRestoreInstanceState`, `onResume`. (d) The same three as (a), and nothing for the kill. (e) A new process and a new object: `onCreate` with the saved `Bundle`, `onStart`, `onRestoreInstanceState`, `onResume`.
+
+**3.** Extras are not part of a `PendingIntent`'s identity. With request code `0` every time, all notifications share one record, and `FLAG_UPDATE_CURRENT` overwrites its extras for all of them. Give each conversation its own identity: `open.setData("myapp://chat/${chat.id}".toUri())`, because `data`, unlike the extras, *is* part of it. A request code of `chat.id.hashCode()` usually works too, but two ids can have the same hash.
+
+**4.** `values-fr/`. `values-sw600dp/` contradicts the 411 dp screen and is eliminated first. Language is then the highest-priority qualifier that any remaining folder uses, so everything without `fr` goes, including `values-night/`. French users get a light surface in dark mode. Colours have no business in `values-fr/`; remove that definition.
+
+**5.** `SINGLE_TOP` reuses the existing `HomeActivity`, so `onCreate` does not run. The new intent goes to `onNewIntent()`. Move the reading into `handleIntent(intent)` and call it from both methods, with `setIntent(intent)` in `onNewIntent`. In `onCreate`, call it only when `savedInstanceState` is null, or every rotation opens the order again.
+
+**6.** The manifest entry:
+
+```xml
+<activity android:name=".ReceiveTextActivity" android:exported="true">
+    <intent-filter>
+        <action android:name="android.intent.action.SEND" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:mimeType="text/plain" />
+    </intent-filter>
+</activity>
+```
+
+```kotlin
+class ReceiveTextActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val shared = intent.getStringExtra(Intent.EXTRA_TEXT)   // null if the sender left it out
+        setContent { Text(shared ?: "Nothing was shared") }
+    }
+}
+```
+
+`adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT hello com.example.shop` should open it and show "hello". (A package name at the end limits the search to your app.) If you see an error saying that the Activity could not be found, check `CATEGORY_DEFAULT` first.
+
+</details>
+
+---
+
+## Precise definitions
+
+This is a reference list, to come back to. The words are often used loosely, and the loose use causes bugs.
+
+**App component.** One of exactly four kinds of class (`Activity`, `Service`, `BroadcastReceiver`, `ContentProvider`) that `system_server` can create in your process and call. It is addressed by a `ComponentName`: package plus class name, taken from the manifest at install. `Application`, `Fragment`, `ViewModel` and `Worker` are not components; nothing outside your app can address them.
+
+**Task.** A stack of Activities that represents one job for the user and appears as one card in Recents. `system_server` owns it as a stack of `ActivityRecord`s, gives it a `taskId`, and groups by `taskAffinity`. A task is neither a process nor an app: when you open another app's contact picker, *its* screen sits in *your* task while running *its* code.
+
+**Back stack.** The order of Activities inside one task, which Back walks through. `FragmentManager` and the Navigation library each keep a separate stack of their own, so three different things share this name.
+
+**Process.** A Linux process copied from a template process called Zygote. It has one `ActivityThread`, one main `Looper` (the loop that runs work on the main thread), one `Application` object, one memory heap and one `ClassLoader`. One app can have several, and one process can hold Activities belonging to several tasks.
+
+**Exported.** `android:exported="true"` means that other apps can reach the component. Each app has its own user id, or **UID**, and "another app" means "another UID". Exported does not mean unprotected, because `android:permission` can still restrict callers. And `exported="false"` does not cancel access to a URI that you explicitly granted.
+
+**Enabled.** `android:enabled`, or `PackageManager.setComponentEnabledSetting()` at runtime, decides whether the component exists at all as far as the system is concerned. A setting made at runtime **persists** across reboots and app updates. Disable your launcher alias and the icon is gone until you enable it again.
+
+**Intent filter.** A declaration of which requests a component understands, by action, category and data. The system evaluates it before your code runs. It advertises; it does not protect. `exported` and permissions protect.
+
+**Resource qualifier.** A suffix on a `res/` folder, such as `-night` or `-sw600dp`, saying when that folder applies. Qualifiers have a **fixed order of precedence**, and must be written in that order in the folder name.
+
+**Configuration.** The device's current settings: languages, density, layout direction, night mode, window size, font scale and more. The `Configuration` object is what qualifiers are matched against. `Resources.getSystem()` holds the *device* configuration, so per-app language and night-mode overrides are missing from it.
+
+**Cold, warm and hot start.** Cold: no process, so Zygote forks one and `ActivityThread.main()` runs. Warm: the process is alive and the Activity must be created. Hot: both are alive and the Activity is only resumed. "Cold" is about the process, not about whether the user has opened the app before.
+
+---
+
 ## 🧩 Design patterns in play
 
 ```mermaid
@@ -2616,31 +3048,31 @@ Full pattern write-ups live in the sibling guide: [Creational](https://github.co
    A `PendingIntent` is a capability: whoever holds it can trigger an operation with *your* UID. If the wrapped intent has unset fields, the holder supplies them at send time via `Intent.fillIn()` — so an untrusted process co-authors an operation that runs as you, reaching your non-exported components and honouring your URI grants. That is a confused deputy. The platform could not silently flip the default to immutable without breaking inline-reply notifications, and leaving it implicit had produced a long tail of real vulnerabilities. Forcing an explicit `FLAG_IMMUTABLE`/`FLAG_MUTABLE` converts a silent default into a reviewable decision at every call site.
 
 4. **Production: cold start regressed 180 ms after a dependency bump. No Activity or Application code changed. Diagnose it.**
-   Start from the merged manifest, not the source: `Build → Analyze APK → AndroidManifest.xml`, and diff `<provider>` and `<meta-data>` entries against the previous release. A new auto-init `ContentProvider`, or a new eager `androidx.startup` initialiser, runs inside `bindApplication` **before** `Application.onCreate()` — so a Perfetto startup trace shows the extra time inside `bindApplication` with no slice in your own code. Confirm with `adb shell am start -W -S` and Macrobenchmark `StartupTimingMetric`. The fix is `tools:node="remove"` on the offending `<meta-data>` (or the provider) plus explicit lazy initialisation via `AppInitializer.initializeComponent()` at first use — after checking whether the SDK requires eager init, as `WorkManagerInitializer` does.
+   Start from the merged manifest, not the source: `Build → Analyze APK → AndroidManifest.xml`, and diff `<provider>` and `<meta-data>` entries against the previous release. A new auto-init `ContentProvider`, or a new eager `androidx.startup` initialiser, runs inside `bindApplication` **before** `Application.onCreate()` — so a Perfetto startup trace shows the extra time inside `bindApplication` with no slice in your own code. Confirm with `adb shell am start -W -S` and Macrobenchmark `StartupTimingMetric`. The fix is `tools:node="remove"` on the offending `<meta-data>` (or the provider) plus explicit lazy initialisation via `AppInitializer.initializeComponent()` at first use — after checking what the SDK needs instead. WorkManager, for example, starts itself on first use if your `Application` implements `Configuration.Provider`.
 
 5. **Production: `TransactionTooLargeException` in `onStop()`, but the only recent change added an extra to a navigation intent. Explain.**
-   Binder gives each process roughly a **1 MB** transaction buffer shared by *all* in-flight transactions. When the activity stops, `onSaveInstanceState` parcels view state, fragment state, fragment arguments and intent extras into one transaction to `system_server`. The new extra pushed the aggregate over the limit, so the failure surfaces at the save, far from the line that added the payload — and only on devices where some other transaction happened to be in flight, which is why it looks random. Fix: pass an ID or a `content://` URI and reload from Room; audit `onSaveInstanceState`, fragment `arguments` and `ActivityResult` bundles; enable `StrictMode.VmPolicy.detectAll()` in debug to surface it earlier. Tens of KB is the honest working ceiling.
+   Binder gives each process roughly a **1 MB** transaction buffer shared by *all* in-flight transactions. When the activity stops, `onSaveInstanceState` parcels view state, fragment state and fragment arguments into one transaction to `system_server`. An intent's extras are not saved there by themselves, but this app copies them: the navigation code puts the extra into fragment `arguments` (or a `SavedStateHandle`), and those are. That pushed the total over the limit, so the failure surfaces at the save, far from the line that added the payload — and only on devices where some other transaction happened to be in flight, which is why it looks random. Fix: pass an ID or a `content://` URI and reload from Room; audit `onSaveInstanceState`, fragment `arguments` and `ActivityResult` bundles; and log the size of the saved `Bundle` in debug builds, as [chapter 07](07-lifecycle-viewmodel-navigation.md#savedstatehandle--process-death) shows, to see it earlier. Tens of KB is the honest working ceiling.
 
-6. **Production: an implicit intent that opened a partner app for two years now throws `ActivityNotFoundException`, and the partner app is definitely installed. What happened?**
-   `targetSdk` reached 30, which enables package-visibility filtering. Your app now sees a filtered package list, so `resolveActivity()` returns null and `startActivity()` throws — with no `SecurityException` anywhere, because filtering returns emptiness rather than errors. Prove it by running `adb shell cmd package query-intent-activities` for the same action: the shell is unfiltered, so results there plus nothing in-app is a definitive diagnosis. Fix with a narrow `<queries>` element (`<package>` for a named partner, `<intent>` for a capability), not `QUERY_ALL_PACKAGES`, which is a Play policy-restricted permission. Lint's `QueryPermissionsNeeded` catches this before release.
+6. **Production: an "Open in partner app" button disappeared for everyone after a release, and the partner app is definitely installed. What happened?**
+   `targetSdk` reached 30, which enables package-visibility filtering, and the button is shown only when `resolveActivity()` or `getLaunchIntentForPackage()` returns something. Both now return null, with no `SecurityException` anywhere, because filtering returns emptiness rather than errors. Calling `startActivity()` without asking first would still work, since starting an Activity is not filtered. Prove it by running `adb shell cmd package query-activities` for the same action: the shell is unfiltered, so results there plus nothing in-app, for the same URI, type, flags and user, points to visibility. If the UI only needs to open the app, drop the check and catch `ActivityNotFoundException`. If it must know in advance, add a narrow `<queries>` element (`<package>` for a named partner, `<intent>` for a capability), not `QUERY_ALL_PACKAGES`, which is a Play policy-restricted permission. Lint's `QueryPermissionsNeeded` catches this before release.
 
-7. **Production: the app opens correctly from `adb shell am start -d <url>` but taps in Gmail still show the app chooser. Where is the bug?**
-   `am start` bypasses browser link handling, so it proves the intent filter matches and proves nothing about verification. Run `adb shell pm get-app-links --user cur com.example.app`: a numeric state such as `1026` instead of `verified` means Digital Asset Links verification failed. In order of likelihood: the `sha256_cert_fingerprints` in `/.well-known/assetlinks.json` is your local keystore rather than the **Play App Signing** certificate; the file is behind a redirect, a 403 or a WAF; the filter lacks `android:autoVerify` or `CATEGORY_BROWSABLE`; or the host differs (`www.` is a separate entry). Note the propagation delay — on Android 15+ the system re-verifies periodically and a fix can take up to seven days; on Android 14 and below re-verification only happens on install or update, so reinstall to retest.
+7. **Production: the app opens correctly from `adb shell am start -d <url>` but a tap on the same link in Gmail opens the browser (or, before Android 12, a chooser). Where is the bug?**
+   `am start` bypasses browser link handling, so it proves the intent filter matches and proves nothing about verification. Run `adb shell pm get-app-links --user cur com.example.app`: a numeric state such as `1026` instead of `verified` means Digital Asset Links verification failed. In order of likelihood: the `sha256_cert_fingerprints` in `/.well-known/assetlinks.json` is your local keystore rather than the **Play App Signing** certificate; the file is behind a redirect, a 403 or a WAF; the filter lacks `android:autoVerify` or `CATEGORY_BROWSABLE`; or the host differs (`www.` is a separate entry). Note the propagation delay — on Android 15+ the system re-verifies periodically and a fix can take up to seven days; on Android 14 and below re-verification only happens on install or update. `adb shell pm verify-app-links --re-verify` forces a check while testing.
 
 8. **A `Fragment` leaks its entire view hierarchy after the user navigates away and comes back. Diagnose it precisely.**
    A fragment on the back stack keeps its **instance** while its **view** is destroyed. If observers were registered against `this` (the fragment `LifecycleOwner`) instead of `viewLifecycleOwner`, they are still active, still holding the destroyed view tree, and `onCreateView` on return registers a *second* set — so the leak grows per navigation and emissions duplicate. The second half is the binding: without `_binding = null` in `onDestroyView`, the fragment holds the old view root directly. LeakCanary reports the chain as `Fragment → Binding → View`. Fix: `viewLifecycleOwner.lifecycleScope` + `repeatOnLifecycle(STARTED)` for collection, `viewLifecycleOwner` for `LiveData`, and null the binding in `onDestroyView`.
 
 9. **Why is `android:process` almost never the right answer to "this work keeps getting killed"?**
-   A separate process is *more* killable, not less. `ActivityManagerService` assigns `oom_score_adj` from the most important component in each process, and a `:remote` process hosting only a background service ranks below your foreground UI process — so `lmkd` kills it first. It also does not exempt you from any per-app policy: background execution limits, Doze and standby buckets apply to the app, not the process. Meanwhile you pay a second full `Application.onCreate()`, a second copy of every provider, a second DI graph, and IPC for anything previously shared by a field. The legitimate reasons are isolation-shaped: crash containment for native code, a reclaimable memory peak, or `isolatedProcess` for untrusted content. For reliability, use `WorkManager`.
+   A separate process is *more* killable, not less. `ActivityManagerService` assigns `oom_score_adj` from the most important component in each process, and a `:remote` process hosting only a background service ranks below your UI process while that is visible — so `lmkd` kills it first exactly when the user is using your app. It also does not exempt you from any per-app policy: background execution limits, Doze and standby buckets apply to the app, not the process. Meanwhile you pay a second full `Application.onCreate()`, the providers assigned to that process, a second DI graph, and IPC for anything previously shared by a field. The legitimate reasons are isolation-shaped: crash containment for native code, a reclaimable memory peak, or `isolatedProcess` for untrusted content. For reliability, use `WorkManager`.
 
 10. **A `layout-sw720dp-land/` file is ignored on a French tablet in landscape. Why, and what is the fix?**
-    Resource selection applies a **fixed precedence table**, not "most specific wins". Language ranks above smallest-width and orientation, so as soon as any surviving candidate carries a language qualifier — `layout-fr/` — every candidate without one is eliminated, including the tablet layout. Diagnose by listing all candidate directories for that resource and walking the precedence list top-down. The mechanical fix is `layout-fr-sw720dp-land/`, but the design fix is to stop having language-qualified layouts: put translated text in `values-fr/strings.xml` and keep one layout per size class. Directory order matters too — qualifiers must appear in precedence order or the directory is silently ignored with no warning.
+    Resource selection applies a **fixed precedence table**, not "most specific wins". Language ranks above smallest-width and orientation, so as soon as any surviving candidate carries a language qualifier — `layout-fr/` — every candidate without one is eliminated, including the tablet layout. Diagnose by listing all candidate directories for that resource and walking the precedence list top-down. The mechanical fix is `layout-fr-sw720dp-land/`, but the design fix is to stop having language-qualified layouts: put translated text in `values-fr/strings.xml` and keep one layout per size class. Folder names must list qualifiers in the same precedence order; current build tools reject the folder otherwise.
 
 11. **Why does the platform expose `<plurals>` with CLDR category names instead of letting apps branch on the count?**
     Because plural category is a property of the *language*, not of the number, and there is no branch an app author can write that is correct in a language they do not speak. Russian selects `one`/`few`/`many` from the last one and two digits; Arabic uses all six categories including `zero` and `two`; Japanese has only `other`; French treats `0` as `one`. Android delegates to CLDR/ICU so the rules are shared data updated with the platform rather than app logic. Practically: `getQuantityString(id, count, count)` passes `count` twice — once to pick the category, once as the format argument — and each `values-<lang>/` file supplies exactly the categories its language needs.
 
 12. **Why does `targetSdk` gate behaviour instead of the device's API level?**
-    So an APK's semantics are frozen at the version it was tested against, forever. If behaviour followed the device, every OS update would break unmaintained apps, and users would blame the OS. Gating on `targetSdk` means an app compiled in 2018 keeps 2018 semantics on Android 17, while a new app opts into current behaviour in one deliberate step. The cost is a compatibility matrix inside the framework and a `targetSdk` bump that opts you into *every* behaviour change at once — at 36 that includes mandatory edge-to-edge, mandatory predictive back (`onBackPressed()` is no longer called), and orientation/resize locks being ignored on `sw≥600dp` displays. It is a UI project, not a version bump. Play now requires API 36+ for new apps and updates.
+    So that most of an APK's behaviour stays as it was in the version it was tested against. If everything followed the device, every OS update would break unmaintained apps, and users would blame the OS. Gating on `targetSdk` means an app from 2018 keeps most of its 2018 behaviour on Android 17 (each release also changes a few things for all apps), while a new app opts into current behaviour in one deliberate step. The cost is a compatibility matrix inside the framework and a `targetSdk` bump that opts you into *every* behaviour change at once — at 36 that includes mandatory edge-to-edge, predictive back by default (`onBackPressed()` is no longer called unless you use the temporary opt-out), and orientation/resize locks being ignored on `sw≥600dp` displays. It is a UI project, not a version bump. Play now requires API 36+ for new apps and updates.
 
 13. **A context-registered `BroadcastReceiver` started throwing `SecurityException` on `registerReceiver` after a `targetSdk` bump to 34. What changed, and what is the correct fix?**
     Before API 34, a context-registered receiver was implicitly exported, so any app could send it a forged broadcast. At `targetSdk` 34 the platform requires an explicit `RECEIVER_EXPORTED` or `RECEIVER_NOT_EXPORTED` flag for receivers listening to non-system broadcasts, and throws otherwise. The correct fix is `ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)` — `NOT_EXPORTED` unless another app genuinely must deliver to you, in which case the broadcast should also be guarded by a signature permission. Adding `RECEIVER_EXPORTED` to make the exception disappear reinstates exactly the vulnerability the change was introduced to close.
@@ -2650,7 +3082,7 @@ Full pattern write-ups live in the sibling guide: [Creational](https://github.co
 ## ✅ Best practices checklist
 
 - 🔴 Declare `android:exported` explicitly on every component; default to `false` and add a permission when it must be `true`.
-- 🔴 Create every `PendingIntent` with `FLAG_IMMUTABLE`, an explicit component, and a request code unique per logical target.
+- 🔴 Create every `PendingIntent` with `FLAG_IMMUTABLE`, an explicit component, and an identity unique per target (a `data` URI or a truly unique request code).
 - 🔴 Never start an `Intent` you received from another app without validating its component; never dereference a caller-supplied file path.
 - 🔴 Pass IDs and `content://` URIs through intents and bundles — never bitmaps, lists, or serialised documents.
 - 🔴 Share files with `FileProvider` (`exported="false"` + `grantUriPermissions="true"`) and `FLAG_GRANT_READ_URI_PERMISSION`, never `file://`.
@@ -2676,5 +3108,7 @@ Full pattern write-ups live in the sibling guide: [Creational](https://github.co
 - 🟠 Turn Lint's `QueryPermissionsNeeded`, `MissingTranslation`, `StringFormatMatches` and `RtlHardcoded` into build errors.
 
 ---
+
+You can now say what Android does between a tap and a first frame, choose the right component for a job, connect screens and apps with intents safely, and read a merged manifest. Chapter 07 takes up the question this one left open: how a screen keeps its place when its Activity, or its whole process, disappears.
 
 **Previous:** [← 05 · Compose UI, Performance & Adaptive Design](05-compose-ui-performance-and-adaptive.md) · **Index:** [README](README.md) · **Next:** [07 · Lifecycle, ViewModel, Navigation & Process Death →](07-lifecycle-viewmodel-navigation.md)

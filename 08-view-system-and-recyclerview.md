@@ -1,62 +1,174 @@
 # 08 · The Classic View System & RecyclerView
 
-> Compose is the default direction for new UI, while the View system remains widespread in shipping apps. Its constraints — a mutable retained tree, main-thread traversal, and explicit recycling — also explain several choices Compose made differently.
+> Before Compose, every Android screen was a tree of objects that you changed by hand. Most apps in the shops still are, so most Android jobs still need it. It is also the best way to see why Compose works as it does.
 
-**In this chapter:** [Precise definitions](#precise-definitions) · [Rendering pipeline](#the-view--viewgroup-rendering-pipeline) · [Hardware acceleration](#hardware-acceleration--rendernodes) · [Layout containers](#layout-containers) · [Custom views](#custom-views) · [Touch dispatch](#touch-dispatch) · [View Binding](#view-binding) · [Data Binding](#data-binding-) · [RecyclerView architecture](#recyclerview-architecture) · [The four-level cache](#the-four-level-view-cache) · [RecyclerView performance](#recyclerview-performance) · [DiffUtil](#diffutil--listadapter) · [LayoutManagers](#layoutmanagers--helpers) · [Epoxy](#airbnb-epoxy-) · [Lottie](#lottie-) · [Other essentials](#other-view-world-essentials) · [Compose interop](#compose--view-interop) · [Patterns](#-design-patterns-in-play) · [Questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+You need the Activity from chapter 06, and the lifecycle and Fragments from chapters 06 and 07. Compose (04 and 05) helps with the comparisons and is needed only for the interop section. You do not need to have used XML layouts before. On the [README's route](README.md) this chapter is optional: read it after 05 if your app has XML layouts, and otherwise when you first meet one.
+
+1. **Start here:** [a width of zero, and a star that will not go away](#-beginner-mental-model--60-second-intuition). The two bugs explain most of the chapter.
+2. **One screen:** [Rendering pipeline](#the-view--viewgroup-rendering-pipeline) · [Layout containers](#layout-containers) · [View Binding](#view-binding) · [Custom views](#custom-views) · [Touch dispatch](#touch-dispatch) · [Hardware acceleration](#hardware-acceleration--rendernodes)
+3. **Lists:** [RecyclerView architecture](#recyclerview-architecture) · [The four-level cache](#the-four-level-view-cache) · [DiffUtil](#diffutil--listadapter) · [Performance](#recyclerview-performance) · [LayoutManagers](#layoutmanagers--helpers)
+4. **Around them:** [Other essentials](#other-view-world-essentials) (paging, collapsing headers, web pages, system bars) · [Compose interop](#compose--view-interop)
+5. **Libraries you may inherit:** [Data Binding](#data-binding-) · [Epoxy](#airbnb-epoxy-) · [Lottie](#lottie-)
+6. **Test yourself:** [Exercises](#exercises)
+
+For looking things up later: [Definitions](#precise-definitions) · [Patterns](#-design-patterns-in-play) · [Senior questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+
+**On a first reading**, do part 1, then the pipeline, layout containers, View Binding and the first three sections on lists, reading subsections 1 to 3 of each, and then the exercises. That is enough to work in an existing View app. Read custom views, touch and hardware acceleration when you have to draw something yourself, and part 5 only if your app uses those libraries.
+
+Checked in December 2026 against RecyclerView 1.4.0, ConstraintLayout 2.2.2, Webkit 1.18.0, Epoxy 5.2.1 and Lottie 6.7.1.
 
 ---
 
 ## 🌱 Beginner Mental Model & 60-Second Intuition
 
-> 🌍 **Real-world analogy:** Imagine the Classic View System as a **custom furniture workshop** and `RecyclerView` as a **revolving sushi conveyor belt**:
-> - **The 3-Pass Rendering Pipeline (`Measure` → `Layout` → `Draw`)** is how the workshop builds a room: first the head carpenter asks every cabinet how big it wants to be given the room's walls (`MeasureSpec`), then assigns each cabinet its exact `(left, top, right, bottom)` floor coordinates (`Layout`), and finally writes down a checklist of paint instructions (`RenderNode` display list) for the spray-painting robot (`RenderThread` on the GPU).
-> - **`RecyclerView`'s 4-Level Cache** is the sushi conveyor belt: instead of throwing ceramic plates in the trash and firing new clay in a kiln (`LayoutInflater.inflate`) every time a customer takes a plate, plates that just left the table sit on a **2-plate side counter (`mCachedViews`)** with their food still on them (instant scroll-back, zero re-plating). Plates that go further wash into a **stack of clean plates sorted by shape (`RecycledViewPool`)**, where the chef puts fresh sushi on an existing plate (`onBindViewHolder`) without ever firing the kiln (`onCreateViewHolder`).
+### The first bug: a width of zero
 
-| Core Subsystem | Plain-English Role | The #1 Rule That Prevents Production Bugs |
-|---|---|---|
-| **Traversals (`measure` → `layout` → `draw`)** | Sizes views, places them in 2D space, and records GPU draw commands on every vsync | If only pixels changed, call `invalidate()`; only call `requestLayout()` when bounds might change |
-| **Hardware Acceleration (`RenderNode`)** | Records canvas ops into a replayable display list so `RenderThread` can animate alpha/translation without re-running `onDraw()` | Animate `translationX`/`Y`, `scaleX`/`Y`, and `alpha` via `RenderNode` properties rather than mutating layout params |
-| **Touch Dispatch (`MotionEvent`)** | Routes `DOWN → MOVE* → UP/CANCEL` down the tree while letting scrolling parents intercept mid-gesture | Return `true` on `ACTION_DOWN` if you want the rest of the gesture, and always handle `ACTION_CANCEL` |
-| **`RecyclerView` & 4-Level Cache** | Keeps memory flat and frame times under 8.3 ms by reusing `ViewHolder`s across scroll positions | Make `onBindViewHolder` **total and idempotent** — overwrite every mutable view property on every bind |
+A **View** is an object that occupies a rectangle on the screen: a text, a button, an image. You usually describe a screen in an XML file, `res/layout/activity_welcome.xml`:
+
+```xml
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <TextView
+        android:id="@+id/title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content" />
+
+    <Button
+        android:id="@+id/start"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Start" />
+</LinearLayout>
+```
+
+`match_parent` means "as large as my parent allows"; `wrap_content` means "as large as I need". The Activity loads the file and then works with the objects:
+
+```kotlin
+class WelcomeActivity : AppCompatActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_welcome)
+
+        val title = findViewById<TextView>(R.id.title)
+        title.text = "Welcome back"
+        Log.d("Size", "width = ${title.width}")
+    }
+}
+```
+
+The screen shows "Welcome back". The log says `width = 0`. How can a text that you can see have no width?
+
+### Step 1: the tree
+
+`setContentView` read the XML and created one object for each tag. This is called **inflating** the layout. The result is a tree:
 
 ```mermaid
 flowchart TD
-    mutate["setText / addView / requestLayout"] --> vri[ViewRootImpl.scheduleTraversals]
-    invalidate["invalidate()"] --> vri
-    chor[Choreographer vsync] --> traversal[performTraversals]
-    vri --> chor
-    traversal --> m[performMeasure]
-    m --> l[performLayout]
-    l --> d[performDraw]
-    d --> rn["RenderNode display lists"]
-    rn --> rt[RenderThread + GPU]
+    L["LinearLayout (a ViewGroup)"] --> T["TextView: title"]
+    L --> B["Button: start"]
 ```
 
----
+A View that contains others is a **ViewGroup**. At this moment the objects exist and have their text, but nobody has decided where anything goes. That happens later, in three steps, just before a frame is drawn.
 
-## Precise definitions
+### Step 2: measure, "how big would you like to be?"
 
-Terms in this chapter are used strictly. Where the community uses a word loosely, the rigorous definition is what the framework source actually means.
+Say the window is 1080 × 2400 pixels and 16 dp is 48 pixels on this phone. Android starts at the top of the tree and asks each View for a size, telling it the limit:
 
-| Term | Rigorous definition | Common loose usage |
+1. The window tells the `LinearLayout`: *you are exactly 1080 × 2400.*
+2. The `LinearLayout` takes off its padding, 48 on each side, and tells the title: *at most 984 wide, at most 2304 high.* The title said `wrap_content`, so it is free to choose, up to that.
+3. The title measures its letters and answers: *420 × 64.*
+4. The `Button` said `match_parent` for its width, so it is told: *exactly 984 wide, and at most 2240 high* (64 is used up). It answers *984 × 144*.
+
+Limits travel down and sizes travel up. "Exactly", "at most" and a third form, "no limit", are the three kinds of **`MeasureSpec`**.
+
+### Step 3: layout, "then you go here"
+
+Now every size is known, and the parent places its children. The title gets the rectangle from (48, 48) to (468, 112). The button goes below it, from (48, 112) to (1032, 256).
+
+**Only now** does `title.width` become 420. In `onCreate` this had not happened yet, so it was still 0. If you need a real size, ask to be told when it exists:
+
+```kotlin
+title.doOnLayout { view -> Log.d("Size", "width = ${view.width}") }   // width = 420
+```
+
+### Step 4: draw, "write down how you look"
+
+Each View now describes its looks as drawing commands: this text, here, in black. The list of commands goes to a separate thread, which has the graphics chip turn it into pixels.
+
+Measure, layout and draw together are a **traversal**. On a 60 Hz screen a new frame is due every 16.6 milliseconds, and on a 120 Hz screen every 8.3. A frame that takes longer is late, and the user sees a stutter, called **jank**.
+
+### Step 5: changing something
+
+Views are not rebuilt like composables. You keep the object and change it, and the View tells Android what has become out of date:
+
+| You change | It asks for | What runs again |
 |---|---|---|
-| **Measure pass** | The traversal in which each parent converts its own constraint into a child `MeasureSpec` and each child reports a *desired* size via `setMeasuredDimension()`. Produces `measuredWidth`/`measuredHeight`, not final bounds. | "Sizing the layout." |
-| **Layout pass** | The traversal in which parents assign **final bounds** by calling `child.layout(l, t, r, b)`. Produces `width`/`height`/`left`/`top`. | Conflated with measure. |
-| **Draw pass** | The traversal that records drawing commands. Under hardware acceleration it records into a `RenderNode` display list; it does **not** rasterize pixels on the UI thread. | "Painting." |
-| **`MeasureSpec`** | A 32-bit `Int` packing a 2-bit mode (`UNSPECIFIED`, `EXACTLY`, `AT_MOST`) in the top bits and a 30-bit size in the rest. It is a **parent→child protocol**, not a property of the child. | "The view's size." |
-| **`RenderNode`** | A native object holding a recorded display list plus transform/alpha/clip/elevation properties that can be mutated **without re-recording** the display list. | "The view's canvas." |
-| **Display list** | The serialized, replayable sequence of canvas ops produced by `View.draw()` under hardware acceleration. | "Cached bitmap." (It is not a bitmap.) |
-| **Layer** (`setLayerType`) | An explicit off-screen render target (GPU texture or `Bitmap`) that a subtree is composited into. Distinct from a `RenderNode`, which every view has. | "Hardware acceleration." |
-| **Overdraw** | The number of times a single screen pixel is written in one frame. | "Too many views." |
-| **Scrap** | A `ViewHolder` temporarily detached **during a layout pass** and eligible for reuse/rebinding in that pass; it may instead be recycled if not requested. Lives in `mAttachedScrap`/`mChangedScrap`. | Confused with "recycled." |
-| **Recycled** | A `ViewHolder` returned to `RecycledViewPool` with holder bookkeeping reset, keyed only by `viewType`, and rebound before reuse. Old widget properties are not magically cleared; binding must overwrite them. | Confused with "cached." |
-| **Cached** (`mCachedViews`) | A `ViewHolder` kept with bound data intact and keyed by adapter position. A valid bound hit normally skips `onBindViewHolder`; update/invalid flags can force binding. | Confused with "pooled." |
-| **Idempotent bind** | `onBindViewHolder(holder, position)` produces identical visual state regardless of what the holder previously displayed. Requires resetting *every* mutable property, not just the ones you set. | "Setting the data." |
-| **Stable ID** | An adapter-level `long` that identifies an *item* across data-set changes and survives reordering. Not a position, not a hash of contents. | "Any unique number." |
-| **Payload** | An arbitrary object passed through `notifyItemChanged(position, payload)` describing *which part* of an item changed, delivered to the 3-arg `onBindViewHolder`. | "A partial update flag." |
-| **Predictive item animation** | RecyclerView's two-phase layout (pre-layout with the old data set, post-layout with the new) that lets `ItemAnimator` animate items into and out of positions that were never simultaneously on screen. | "Item animations." |
-| **Touch slop** | The distance in pixels a pointer must travel before the system treats the gesture as a scroll rather than a tap (`ViewConfiguration.scaledTouchSlop`, ~8 dp). | "Drag threshold." |
-| **Jank** | User-visible cadence disruption caused by one or more frames missing their vsync deadlines during motion (16.6 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz). | "Lag." |
+| the text, so its size may change | `requestLayout()` | measure, layout and draw |
+| only the colour | `invalidate()` | draw only |
+
+If you change ten things in a row, Android does not run ten traversals. It makes a note, and does the work once, for the next frame.
+
+### The second bug: a star that will not go away
+
+A contact list has 1,000 people. Creating 1,000 rows would take seconds, and only about ten fit on the screen. **`RecyclerView`** creates enough rows to fill the screen plus a few more. When a row scrolls off the top, it is used again at the bottom for another person.
+
+You write an **adapter** with two important methods: one creates a row, the other fills a row with a person.
+
+```kotlin
+class PeopleAdapter(private val people: List<Person>) : RecyclerView.Adapter<PeopleAdapter.Row>() {
+
+    // A ViewHolder keeps the row's views, so they are looked up only once.
+    class Row(view: View) : RecyclerView.ViewHolder(view) {
+        val name: TextView = view.findViewById(R.id.name)
+        val star: View = view.findViewById(R.id.star)
+    }
+
+    override fun getItemCount() = people.size
+
+    // Called about a dozen times, whatever the length of the list.
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Row =
+        Row(LayoutInflater.from(parent.context).inflate(R.layout.row_person, parent, false))
+
+    // Called every time a row is about to show another person.
+    override fun onBindViewHolder(holder: Row, position: Int) {
+        val person = people[position]
+        holder.name.text = person.name
+        if (person.favourite) holder.star.visibility = View.VISIBLE       // ← the bug
+    }
+}
+```
+
+Only Asha is a favourite. Scroll down, and strangers have stars.
+
+Asha's row went off the top and came back at the bottom for Ravi. Its name was changed to "Ravi". Nobody turned the star off, so it is still there from Asha. Every row carries the marks of its previous owner. So **set everything, every time**:
+
+```kotlin
+holder.star.visibility = if (person.favourite) View.VISIBLE else View.GONE
+```
+
+This one rule prevents most list bugs you will ever meet.
+
+To see it run, put a `RecyclerView` with the id `people` in the layout and connect the pieces in `onCreate`. The id also lets Android restore the scroll position after a rotation.
+
+```kotlin
+val list = findViewById<RecyclerView>(R.id.people)
+list.layoutManager = LinearLayoutManager(this)      // rows in one column
+list.adapter = PeopleAdapter(people)
+```
+
+### The whole model
+
+| You saw | Its name | What to read for more |
+|---|---|---|
+| Sizes going down and up | measure, `MeasureSpec` | [Rendering pipeline](#the-view--viewgroup-rendering-pipeline) |
+| Rectangles assigned | layout | [Rendering pipeline](#the-view--viewgroup-rendering-pipeline) |
+| Commands recorded, drawn elsewhere | display list, `RenderThread` | [Hardware acceleration](#hardware-acceleration--rendernodes) |
+| "Something is out of date" | `invalidate()`, `requestLayout()` | [Rendering pipeline](#the-view--viewgroup-rendering-pipeline) |
+| Rows used again | recycling | [RecyclerView](#recyclerview-architecture), [the cache](#the-four-level-view-cache) |
 
 ---
 
@@ -65,78 +177,23 @@ Terms in this chapter are used strictly. Where the community uses a word loosely
 🟢 **Do this:** learn `performTraversals` once; almost every View-system performance question reduces to "how many times did measure run, and why?"
 
 ### 1 · In one line
-When a View window has pending layout or drawing work, `ViewRootImpl.performTraversals()` runs the required measure/layout/draw stages from a `Choreographer` traversal callback on the main thread; compositor frames need not each run a new traversal.
+When something on the screen changes, Android walks the tree of views up to three times before the next frame: measure (sizes), layout (positions), draw (appearance).
 
 ### 2 · The problem it solves
-Before this design, UI toolkits either re-created widgets on every change (expensive) or let application code paint whenever it liked (tearing, unbounded work per frame). Android needed a model where:
+You animate a progress bar by changing its width sixty times a second. It works on your phone and stutters on a cheap one. A colleague changes one line, and it is smooth.
 
-- an arbitrary widget can say "my size may have changed" without knowing who its ancestors are;
-- repeated requests before the traversal callback **coalesce into one scheduled traversal**;
-- the traversal is bounded and starts at a known root so the window manager can be told the final surface size.
+The difference is how much of the tree had to be walked. Your version asked for a new *layout* each time, so every view in the window might have to be measured again. Your colleague's asked only for a new *drawing* of one view.
 
-`requestLayout()` + `ViewRootImpl` + `Choreographer` is that model: dirtiness bubbles up, repeated requests coalesce into traversal callbacks aligned with vsync, and the resulting frame is submitted as one window update.
+To make that choice well you need to know what the system does with a change. The design solves three problems:
 
-### 3 · Why it was designed this way
-The forcing constraint is that **a child's size can depend on its parent's constraint, and a parent's size can depend on its children's desired sizes** — a two-way dependency. Android resolves it by splitting the problem in two:
+- A view can say "my size may have changed" without knowing who its parents are.
+- Many requests before the next frame are **collected into one** walk of the tree.
+- The walk always starts at the same root, a class called `ViewRootImpl`, so there is one place that knows when a frame is complete.
 
-- **Measure** is top-down constraint propagation plus bottom-up size reporting. Parents may call `measure()` on a child more than once to converge (weights, `wrap_content` parents, constraint chains).
-- **Layout** is a single top-down assignment of final bounds once all sizes are known.
+If nothing in your window changed, no walk happens at all. The screen can go on refreshing 120 times a second with the picture it already has.
 
-The cost of this choice is that measure is **not** guaranteed to be O(n): a parent that measures twice inside a parent that measures twice is O(2ⁿ) in nesting depth. Compose's single-pass intrinsic-measurement rule ("a layout may measure each child only once") is a direct rejection of this trade-off.
-
-### 4 · 🏗️ How it works internally
-
-**`MeasureSpec` bit packing** — from `android.view.View.MeasureSpec`:
-
-```text
-bit 31 30 | 29 ............................ 0
-   mode   |            size (30 bits)
-UNSPECIFIED = 0 << 30   (0b00)
-EXACTLY     = 1 << 30   (0b01)
-AT_MOST     = 2 << 30   (0b10)
-```
-
-In AOSP, `MODE_SHIFT = 30` and `MODE_MASK = 0x3 << MODE_SHIFT` (`0xC0000000`). `makeMeasureSpec(size, mode)` packs; `getMode(spec)` applies that mask, and `getSize(spec)` keeps the low 30 bits. One `Int` replaces an allocated object.
-
-**Scheduling.** `requestLayout()` sets `PFLAG_FORCE_LAYOUT | PFLAG_INVALIDATED` on the view and walks `mParent.requestLayout()` up to `ViewRootImpl`, which calls `scheduleTraversals()`. That posts a `CALLBACK_TRAVERSAL` on `Choreographer` and sets a barrier on the main `Looper` so ordinary messages cannot delay the frame. On the next vsync, `Choreographer.doFrame` runs its callback queues in fixed order: **input → animation → insets animation → traversal → commit**.
-
-**The traversal.** `performTraversals()` calls `performMeasure()` → `performLayout()` → `performDraw()`, each wrapped in a `Trace` section named `measure`, `layout`, `draw` under `Choreographer#doFrame`. For a window with `wrap_content` dimensions, `measureHierarchy()` may run the whole measure pass **two or three times** with progressively relaxed specs before it settles.
-
-**Weighted `LinearLayout` — the real double measurement.** In `measureVertical()`:
-
-1. **Pass 1** iterates children. A child with `layout_height="0dp"` *and* `layout_weight > 0` is **skipped** when the parent's own spec is `EXACTLY` (`skippedMeasure = true`). Every other child — including weighted children with a non-zero base height, and *all* weighted children when the parent spec is `AT_MOST`/`UNSPECIFIED` — is measured now.
-2. `delta = heightSize - mTotalLength` is the leftover space.
-3. **Pass 2** redistributes the delta and re-measures weighted children. For targetSdk ≥ 28, `sRemeasureWeightedChildren` is enabled, so weighted children measured in pass one are measured again even when the delta is zero.
-
-At the chapter's targetSdk floor (36), a `0dp` + weight child under an `EXACTLY` parent is normally measured once because pass one skipped it. Weighted children under `AT_MOST`/`UNSPECIFIED`, or with a non-zero base size under `EXACTLY`, are measured twice. Nesting such containers can multiply calls down the leaf path.
-
-**`RelativeLayout` calls `measure()` twice for every non-`GONE` child.** `onMeasure()` walks `mSortedHorizontalChildren` calling `measureChildHorizontal()`, then walks `mSortedVerticalChildren` calling `measureChild()` — because a child's vertical position can depend on a sibling whose height is not yet known. `View.measure()` can satisfy the second call from its measurement cache, so this guarantees two calls, not necessarily two `onMeasure()` executions.
-
-**The three invalidation verbs.**
-
-| Call | Dirty flag set | Bubbles to | Passes that run | Thread |
-|---|---|---|---|---|
-| `requestLayout()` | `PFLAG_FORCE_LAYOUT` | root (`ViewRootImpl`) | measure + layout + draw | UI only |
-| `invalidate()` | `PFLAG_DIRTY` + dirty rect | nearest ancestor that can absorb it | draw only | UI only |
-| `postInvalidate()` | — (posts invalidation work) | through the attached view root | draw only, later event-loop cycle | any thread while attached |
-
-`requestLayout()` is not recursively re-entrant. A request made during the first layout pass can cause a second measure/layout pass in the same traversal; requests made during that second pass are posted to a later traversal.
-
-> 🌍 **Real-world analogy:** `MeasureSpec` is a **budget envelope** handed from parent to child: `EXACTLY 1080px` means *"you must be 1080px wide, no negotiation"*; `AT_MOST 1080px` means *"take whatever you need up to 1080px"*; `UNSPECIFIED` means *"tell me your dream size with no ceiling."* Double-taxation happens when a parent hands out tentative envelopes first just to figure out how much space is left over, then hands out final envelopes a second time.
-
-#### Step-by-Step Dry Run: `performTraversals()` for a Row Inside a Vertical `LinearLayout`
-
-Suppose a screen root (`1080 × 2400 px`) contains a vertical `LinearLayout` (`match_parent` width, `wrap_content` height) with a `TextView` child whose text just changed via `titleView.text = "Breaking News"`:
-
-| Step | Component & Method | Input State / `MeasureSpec` | Action & State Transition | Output / Verdict |
-|---|---|---|---|---|
-| **1. Dirty propagation** | `TextView.setText()` → `requestLayout()` | `mPrivateFlags` clean | Sets `PFLAG_FORCE_LAYOUT \| PFLAG_INVALIDATED` on `TextView`, `LinearLayout`, and up to `ViewRootImpl`. Schedules `CALLBACK_TRAVERSAL` on `Choreographer`. | Coalesced: 5 more `requestLayout()` calls before vsync produce 0 extra traversals. |
-| **2. Measure downward** | `LinearLayout.onMeasure()` → `measureChildWithMargins()` | Parent width: `EXACTLY 1080px`; Parent height: `AT_MOST 2400px` | Combines parent `MeasureSpec` with child's `LayoutParams` (`WRAP_CONTENT`) and padding (`32px`), producing child width `AT_MOST 1048px`, height `AT_MOST 2400px`. | Calls `TextView.measure(wSpec, hSpec)`. |
-| **3. Measure upward** | `TextView.onMeasure()` | `wSpec = AT_MOST 1048`, `hSpec = AT_MOST 2400` | Shapes `"Breaking News"` via `BoringLayout`/`StaticLayout` (`420 × 64 px`) and calls `setMeasuredDimension(420, 64)`. `LinearLayout` finishes and calls `setMeasuredDimension(1080, 96)`. | `measuredWidth`/`measuredHeight` are now populated; `width`/`height` are still the old frame's values. |
-| **4. Layout** | `LinearLayout.onLayout()` → `TextView.layout(16, 16, 436, 80)` | `measuredWidth = 420`, `measuredHeight = 64` | Assigns final coordinates `mLeft=16, mTop=16, mRight=436, mBottom=80`. | `TextView.width` (`mRight - mLeft = 420`) and `height` (`64`) are now live. |
-| **5. Draw (record)** | `ViewRootImpl.performDraw()` → `TextView.draw(RecordingCanvas)` | `PFLAG_DIRTY` set on `TextView` | Records glyph draw commands into `TextView`'s `RenderNode` display list and clears `PFLAG_DIRTY`. Unchanged siblings keep their existing `RenderNode`s. | `RenderThread` syncs the updated `RenderNode` tree and submits the frame to the GPU. |
-
-### 5 · Example
+### 3 · Example
+The progress bar, drawn by hand in a small custom view. `onDraw` receives a `Canvas`, the object on which you draw. Compare what each setter asks for.
 
 ```kotlin
 // A progress bar that is animated 60 times per second.
@@ -171,6 +228,66 @@ class FrameBudgetGauge(context: Context) : View(context) {
     private val parentWidth get() = (parent as View).width
 }
 ```
+
+### 4 · Why it was designed this way
+The forcing constraint is that **a child's size can depend on its parent's constraint, and a parent's size can depend on its children's desired sizes** — a two-way dependency. Android resolves it by splitting the problem in two:
+
+- **Measure** is top-down constraint propagation plus bottom-up size reporting. Parents may call `measure()` on a child more than once to converge (weights, `wrap_content` parents, constraint chains).
+- **Layout** is a single top-down assignment of final bounds once all sizes are known.
+
+The cost of this choice is that one frame may measure a view many times. If a parent measures its child twice, and that child is a parent that also measures twice, the innermost view is measured four times. With five such levels it is 2 × 2 × 2 × 2 × 2 = 32 times, that is, O(2ⁿ) in nesting depth. Compose's single-pass intrinsic-measurement rule ("a layout may measure each child only once") is a direct rejection of this trade-off.
+
+### 5 · 🏗️ How it works internally
+
+**`MeasureSpec` bit packing** — from `android.view.View.MeasureSpec`:
+
+```text
+bit 31 30 | 29 ............................ 0
+   mode   |            size (30 bits)
+UNSPECIFIED = 0 << 30   (0b00)
+EXACTLY     = 1 << 30   (0b01)
+AT_MOST     = 2 << 30   (0b10)
+```
+
+In AOSP, `MODE_SHIFT = 30` and `MODE_MASK = 0x3 << MODE_SHIFT` (`0xC0000000`). `makeMeasureSpec(size, mode)` packs; `getMode(spec)` applies that mask, and `getSize(spec)` keeps the low 30 bits. One `Int` replaces an allocated object.
+
+**Scheduling.** `requestLayout()` sets `PFLAG_FORCE_LAYOUT | PFLAG_INVALIDATED` on the view and walks `mParent.requestLayout()` up to `ViewRootImpl`, which calls `scheduleTraversals()`. `Choreographer` is the class that receives the screen's "ready for the next frame" signal, **vsync**. `scheduleTraversals()` posts a `CALLBACK_TRAVERSAL` to it, and puts a **sync barrier** in the main thread's queue, so that ordinary messages wait and cannot delay the frame. On the next vsync, `Choreographer.doFrame` runs its callback queues in fixed order: **input → animation → insets animation → traversal → commit**.
+
+**The traversal.** `performTraversals()` calls `performMeasure()` → `performLayout()` → `performDraw()`, each wrapped in a `Trace` section named `measure`, `layout`, `draw` under `Choreographer#doFrame`. For a window with `wrap_content` dimensions, `measureHierarchy()` may run the whole measure pass **two or three times** with progressively relaxed specs before it settles.
+
+**Weighted `LinearLayout` — the real double measurement.** In `measureVertical()`:
+
+1. **Pass 1** iterates children. A child with `layout_height="0dp"` *and* `layout_weight > 0` is **skipped** when the parent's own spec is `EXACTLY` (`skippedMeasure = true`). Every other child — including weighted children with a non-zero base height, and *all* weighted children when the parent spec is `AT_MOST`/`UNSPECIFIED` — is measured now.
+2. `delta = heightSize - mTotalLength` is the leftover space.
+3. **Pass 2** redistributes the delta and re-measures weighted children. For targetSdk ≥ 28, `sRemeasureWeightedChildren` is enabled, so weighted children measured in pass one are measured again even when the delta is zero.
+
+At the chapter's targetSdk floor (36), a `0dp` + weight child under an `EXACTLY` parent is normally measured once because pass one skipped it. Weighted children under `AT_MOST`/`UNSPECIFIED`, or with a non-zero base size under `EXACTLY`, are measured twice. Nesting such containers can multiply calls down the leaf path.
+
+**`RelativeLayout` calls `measure()` twice for every non-`GONE` child.** `onMeasure()` walks `mSortedHorizontalChildren` calling `measureChildHorizontal()`, then walks `mSortedVerticalChildren` calling `measureChild()` — because a child's vertical position can depend on a sibling whose height is not yet known. `View.measure()` can satisfy the second call from its measurement cache, so this guarantees two calls, not necessarily two `onMeasure()` executions.
+
+**The three invalidation verbs.**
+
+| Call | Dirty flag set | Bubbles to | Passes that run | Thread |
+|---|---|---|---|---|
+| `requestLayout()` | `PFLAG_FORCE_LAYOUT` | root (`ViewRootImpl`) | measure + layout + draw | UI only |
+| `invalidate()` | `PFLAG_DIRTY` + dirty rect | nearest ancestor that can absorb it | draw only | UI only |
+| `postInvalidate()` | — (posts invalidation work) | through the attached view root | draw only, later event-loop cycle | any thread while attached |
+
+`requestLayout()` is not recursively re-entrant. A request made during the first layout pass can cause a second measure/layout pass in the same traversal; requests made during that second pass are posted to a later traversal.
+
+In words, the three modes are: `EXACTLY 1080px`, "be this size"; `AT_MOST 1080px`, "choose, up to this"; `UNSPECIFIED`, "how big would you be if nothing stopped you?" Measuring twice happens when a parent must first ask what everyone would like, to find out how much space is left, and then tell some of them their real size.
+
+#### Step-by-Step Dry Run: `performTraversals()` for a Row Inside a Vertical `LinearLayout`
+
+Suppose a screen root (`1080 × 2400 px`) contains a vertical `LinearLayout` (`match_parent` width, `wrap_content` height) with a `TextView` child whose text just changed via `titleView.text = "Breaking News"`:
+
+| Step | Component & Method | Input State / `MeasureSpec` | Action & State Transition | Output / Verdict |
+|---|---|---|---|---|
+| **1. Dirty propagation** | `TextView.setText()` → `requestLayout()` | `mPrivateFlags` clean | Sets `PFLAG_FORCE_LAYOUT \| PFLAG_INVALIDATED` on `TextView`, `LinearLayout`, and up to `ViewRootImpl`. Schedules `CALLBACK_TRAVERSAL` on `Choreographer`. | Coalesced: 5 more `requestLayout()` calls before vsync produce 0 extra traversals. |
+| **2. Measure downward** | `LinearLayout.onMeasure()` → `measureChildWithMargins()` | Parent width: `EXACTLY 1080px`; Parent height: `AT_MOST 2400px` | Combines parent `MeasureSpec` with child's `LayoutParams` (`WRAP_CONTENT`) and its own padding (16px on each side, so 32px in each direction), producing child width `AT_MOST 1048px`, height `AT_MOST 2368px`. | Calls `TextView.measure(wSpec, hSpec)`. |
+| **3. Measure upward** | `TextView.onMeasure()` | `wSpec = AT_MOST 1048`, `hSpec = AT_MOST 2368` | Shapes `"Breaking News"` via `BoringLayout`/`StaticLayout` (`420 × 64 px`) and calls `setMeasuredDimension(420, 64)`. `LinearLayout` finishes and calls `setMeasuredDimension(1080, 96)`. | `measuredWidth`/`measuredHeight` are now populated; `width`/`height` are still the old frame's values. |
+| **4. Layout** | `LinearLayout.onLayout()` → `TextView.layout(16, 16, 436, 80)` | `measuredWidth = 420`, `measuredHeight = 64` | Assigns final coordinates `mLeft=16, mTop=16, mRight=436, mBottom=80`. | `TextView.width` (`mRight - mLeft = 420`) and `height` (`64`) are now live. |
+| **5. Draw (record)** | `ViewRootImpl.performDraw()` → `TextView.draw(RecordingCanvas)` | `PFLAG_DIRTY` set on `TextView` | Records glyph draw commands into `TextView`'s `RenderNode` display list and clears `PFLAG_DIRTY`. Unchanged siblings keep their existing `RenderNode`s. | `RenderThread` syncs the updated `RenderNode` tree and submits the frame to the GPU. |
 
 ### 6 · ⚠️ Caveats & gotchas
 - `measuredWidth` is **not** `width`. Before the layout pass completes, `width` is `0`; reading it in `onMeasure` or in a constructor gives garbage. Use `doOnLayout { }` (core-ktx) or `OnGlobalLayoutListener` if you need real bounds.
@@ -223,146 +340,33 @@ class FrameBudgetGauge(context: Context) : View(context) {
 
 ---
 
-## Hardware acceleration & `RenderNode`s
-
-### 1 · In one line
-Since API 14 the draw pass does not rasterize — it **records** canvas ops into a per-view `RenderNode` display list, and a separate `RenderThread` replays that tree on the GPU.
-
-### 2 · The problem it solves
-Software rendering rasterized every dirty view into a `Bitmap` on the UI thread. Two consequences hurt: a scroll or fade re-rasterized identical content every frame, and the entire cost sat in the frame budget alongside measure and layout. Animating `alpha` on a list row meant redrawing the row's text and images 60 times a second.
-
-Display lists decouple **what to draw** from **when and how it is composited**. A translation or alpha change becomes a property write on a `RenderNode` — no re-recording, no UI-thread work beyond the property set.
-
-### 3 · Why it was designed this way
-The constraint is that mobile GPUs are fast at compositing textured quads and slow at state changes and off-screen buffer switches. So the framework:
-
-- keeps a `RenderNode` per view so the *structure* mirrors the view tree and unchanged subtrees are simply replayed;
-- promotes the properties that animations mutate most (`translationX/Y/Z`, `scaleX/Y`, `rotation`, `alpha`, `elevation`, clip) into `RenderNode` fields the RenderThread can read directly;
-- moves replay to `RenderThread` (API 21+) so the UI thread can be busy without stalling an already-recorded frame — this is what makes `ViewPropertyAnimator` and `RippleDrawable` survive a janky UI thread.
-
-The price is memory: every display list is retained, and every explicit layer is a real off-screen buffer.
-
-### 4 · 🏗️ How it works internally
-
-- **Recording.** `View.draw(Canvas)` under hardware acceleration is handed a `RecordingCanvas` obtained from the view's `RenderNode`. Every `drawRect`/`drawText`/`drawBitmap` appends to the display list rather than touching pixels. `ViewGroup.dispatchDraw` recurses; a child whose `PFLAG_DIRTY` is clear is **not** re-recorded — its existing display list is referenced by the parent's.
-- **Property vs content invalidation.** Setting `view.translationX = 40f` calls `RenderNode.setTranslationX()` and then `invalidateViewProperty()`, which marks the frame dirty **without** setting `PFLAG_INVALIDATED`. No `onDraw` runs. Setting `view.text = "…"` sets `PFLAG_DIRTY`, so `onDraw` re-records.
-- **Layers.** `setLayerType(LAYER_TYPE_HARDWARE, paint)` sets `RenderNode.setUseCompositingLayer(true)`: the subtree renders once into an FBO-backed texture of roughly `width × height × 4` bytes, and subsequent transform/alpha changes just re-composite that texture. That is a large win for a cross-fade of a complex subtree and a large loss if the content changes every frame — each change forces a full re-render into the layer. `ViewPropertyAnimator.withLayer()` exists precisely because the correct usage is "enable, animate, disable".
-- **Software layers.** `LAYER_TYPE_SOFTWARE` renders the subtree into a `Bitmap` on the UI thread and disables hardware acceleration for it — a legitimate escape hatch for unsupported canvas ops, and a common accidental cause of jank.
-- **Implicit layers.** `View.setAlpha()` on a view whose `hasOverlappingRendering()` returns `true` forces `Canvas.saveLayer()` — an off-screen buffer per frame — because drawing overlapping children at 50% alpha individually looks different from drawing the composed result at 50%. Overriding `hasOverlappingRendering()` to return `false` on a view you know has non-overlapping children removes that buffer entirely.
-- **Overdraw.** Each opaque draw over an already-written pixel is wasted fill-rate. The usual culprits are (1) the theme's `windowBackground` under an opaque root, (2) a container background under an item background under a text background, and (3) large translucent scrims.
-
-### 5 · Example
-
-```kotlin
-// Cross-fading a complex header. The subtree is expensive to re-record, so promote it to a
-// hardware layer for the duration of the animation only.
-fun crossFadeHeader(header: ViewGroup) {
-    header.animate()
-        .alpha(0f)
-        .setDuration(200)
-        .withLayer()          // enables LAYER_TYPE_HARDWARE for the animation, then clears it
-        .start()
-}
-
-// A card that draws its own opaque background and has strictly non-overlapping children.
-class FlatCardView(context: Context, attrs: AttributeSet?) : LinearLayout(context, attrs) {
-    // Tells the framework it may apply alpha per-child without an off-screen saveLayer buffer.
-    override fun hasOverlappingRendering(): Boolean = false
-}
-
-// ❌ Anti-pattern: a permanent hardware layer on a view whose content changes every frame.
-//    Every content change forces a full re-render into the layer texture *and* a re-composite.
-// scrollingList.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-
-// ✅ Removing theme overdraw: the window background is invisible behind an opaque root.
-class MainActivity : AppCompatActivity(R.layout.activity_main) {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        window.setBackgroundDrawable(null)   // one less full-screen fill per frame
-    }
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-- A hardware layer is capped by the GPU's maximum texture size. A view larger than that (long scrolling content, very wide tables) silently falls back or renders incorrectly.
-- `LAYER_TYPE_HARDWARE` on a `RecyclerView` or `ScrollView` is almost always wrong: content changes every frame, so you pay for the layer *and* the re-render.
-- `Canvas.saveLayer()` inside `onDraw` introduces off-screen compositing for that draw. Keep its bounds tight and avoid it in hot paths when clipping or direct blend operations can produce the same result.
-- Software-only canvas ops force `LAYER_TYPE_SOFTWARE` on the subtree. Check the platform's hardware-acceleration support table before using an exotic op in a hot path.
-- `Bitmap.Config.HARDWARE` (API 26+) bitmaps live in graphics memory and have **no** `getPixels()`. Any code path that reads pixels (a blur, a palette extraction) must request a software bitmap.
-- Elevation/shadows are rendered by the RenderThread from the view's outline. A large `elevation` on a large view is real per-frame GPU work, not a static image.
-
-### 7 · 🧠 Misconceptions
-- **"A display list is a cached bitmap."** It is a command list. Replaying it still rasterizes on the GPU; what is saved is the *recording*, not the fill.
-- **"`setLayerType(HARDWARE)` makes things faster."** It makes *re-compositing* faster and *content updates* slower. It is a trade, not an optimization.
-- **"Hardware acceleration means the UI thread is free."** The UI thread still runs measure, layout, and display-list recording. Only replay moved to `RenderThread`.
-- **"Overdraw shows up as high CPU."** It shows up as GPU fill-rate saturation — the `Execute` and GPU segments of `gfxinfo`, not the `Draw` segment.
-- **"Every view has a layer."** Every view has a `RenderNode`. Only views with `setLayerType` (or an implicit `saveLayer`) have a *layer*.
-
-### 8 · ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Transform/alpha animations cost a property write, not a re-record. | GPU memory grows with retained display lists and every explicit layer (`w × h × 4` bytes). |
-| Unchanged subtrees can be replayed without UI-thread display-list re-recording. | Replay still consumes RenderThread/GPU time, and display-list memory appears as native/graphics memory. |
-| `RenderThread` insulates already-recorded frames from a busy UI thread. | Debugging a RenderThread stall requires Perfetto, not a Java stack trace. |
-| Shadows, ripples, and rounded clipping are GPU-side and cheap on the UI thread. | Fill-rate is finite: full-screen translucent scrims on a low-end GPU are a hard jank source. |
-| Escape hatch (`LAYER_TYPE_SOFTWARE`) keeps unsupported ops working. | That escape hatch silently returns a subtree to UI-thread rasterization. |
-
-### 9 · 🎯 When to use / avoid
-
-| Situation | Do this | Instead of |
-|---|---|---|
-| Cross-fade / slide of a complex static subtree | `animate().withLayer()` | a permanent `setLayerType(HARDWARE)` |
-| Continuously changing content | leave layers off | any explicit layer |
-| Container with non-overlapping children that you fade | override `hasOverlappingRendering() = false` | accepting the implicit `saveLayer` |
-| 3–4× overdraw on the list background | remove `windowBackground` + redundant container backgrounds | tuning the item layout |
-| Need to read animation pixels (blur, palette) | software `Bitmap.Config.ARGB_8888` | `Config.HARDWARE` |
-| An op the GPU pipeline does not support | isolate it in the smallest possible view with `LAYER_TYPE_SOFTWARE` | putting the software layer on the screen root |
-
-### 10 · 🔍 How to observe it
-- **Developer Options → Debug GPU overdraw:** no tint = 1×, blue = 2×, green = 3×, pink = 4×, red = 5×+. Target blue/green for scrolling content.
-- **`adb shell dumpsys gfxinfo <package>`** reports total frames, jank statistics, and timing percentiles. With `framestats` it emits raw frame-timeline timestamp columns, from which stage durations can be calculated.
-- **Perfetto** with the `gfx` and `hwui` categories shows the `RenderThread` track, `DrawFrame` slices, and `syncFrameState` stalls.
-- **`adb shell setprop debug.hwui.profile true`** enables HWUI profiling data collection for `gfxinfo`.
-- Layout Inspector's 3D view makes stacked opaque backgrounds (the overdraw cause) visually obvious.
-
-### 11 · 📚 References
-- <https://developer.android.com/topic/performance/hardware-accel>
-- <https://developer.android.com/reference/android/graphics/RenderNode>
-- <https://developer.android.com/topic/performance/rendering/overdraw>
-
----
-
 ## Layout containers
 
 ### 1 · In one line
-`include`, `merge`, `ViewStub`, and `ConstraintLayout` are the four tools for the same goal — pay for hierarchy depth and inflation only where it earns its cost.
+Containers are the views that arrange other views. This section is about choosing one, and about not creating views you do not need.
 
 ### 2 · The problem it solves
-Three separate costs used to be unavoidable in XML layouts:
+A shopping app's product row looks simple, but the list stutters. Inside there are six containers nested in one another, because each developer who added something wrapped it in another box. There is also a "Sold out" panel that hardly any row ever shows, created for every one of them.
 
-1. **Duplication** — the same toolbar copy-pasted into 30 layouts (`<include>` fixes this).
-2. **Wrapper waste** — an included layout's root `LinearLayout` sitting inside an identical parent `LinearLayout`, adding a whole measure/layout level for nothing (`<merge>` fixes this).
-3. **Speculative inflation** — an error state, an empty state, and a "premium upsell" all inflated on every screen open even though 95% of sessions never show them (`ViewStub` fixes this).
+The common containers are:
 
-And underneath all three, **nesting depth itself** was the dominant cost, because of the double-measure behaviour described in the rendering-pipeline section. That is what `ConstraintLayout` addresses.
+| Container | Arranges its children |
+|---|---|
+| `LinearLayout` | in one row or one column; `layout_weight` shares out leftover space |
+| `FrameLayout` | on top of one another |
+| `RelativeLayout` | relative to each other (older; measures every child twice) |
+| `ConstraintLayout` | by rules such as "start of A at end of B", in one flat container |
 
-### 3 · Why it was designed this way
-`ViewStub` is a zero-size, invisible `View` that draws nothing and measures to `0×0`. It exists as a *placeholder in the parent's child list* so that when it inflates, the real content lands at exactly the right index with the right layout params without manual index/parameter bookkeeping.
+Three tools remove waste:
 
-`ConstraintLayout` replaces much recursive parent/child negotiation with a container-level linear constraint solve. A flatter hierarchy avoids multiplicative nested measure policies, but neither the solver nor child measurement is free; `wrap_content`, chains, ratios, and virtual layouts can require additional measurements and solver passes.
+1. **`<include>`** uses one layout file inside another, so that the same toolbar is not copied into 30 files.
+2. **`<merge>`** drops the outermost container of an included file when it would only sit inside an identical one.
+3. **`ViewStub`** is an empty placeholder that creates its content only when you ask for it, such as an error panel.
 
-### 4 · 🏗️ How it works internally
+Depth itself matters because some containers measure their children twice, and nesting multiplies that. `ConstraintLayout` avoids it by keeping everything at one level.
 
-**`<include>`** is handled by `LayoutInflater.parseInclude()`. It inflates the target layout and then, if the `<include>` tag carries **both** `layout_width` and `layout_height`, generates layout params from the *include tag's* attributes and applies them to the inflated root. An `android:id` on the `<include>` tag **overrides** the included root's own id. Supplying only one dimension attribute causes the other to be ignored — a silent source of "my included view is the wrong size".
-
-**`<merge>`** makes `LayoutInflater` skip creating a root view entirely and add the children directly to the supplied parent. It therefore requires `inflate(resource, parent, attachToRoot = true)`; inflating a `<merge>` layout with a null parent throws `InflateException`.
-
-**`ViewStub`** overrides `onMeasure` to `setMeasuredDimension(0, 0)` and `draw()` to do nothing. `inflate()` records the parent/index, removes the stub, inflates `android:layout` with the stub's layout params, inserts the result at that index, and retains only a weak reference to the inflated view. A stub can be inflated **once**; calling `inflate()` again through a retained, now-parentless stub throws `IllegalStateException`. `setVisibility(VISIBLE)` on a not-yet-inflated stub also triggers inflation.
-
-**`ConstraintLayout`'s measure loop** lives in the `BasicMeasure` helper. When a child's measured dimensions affect constraints, the container may measure it again and re-run solver work. `Guideline`, `Barrier`, and `Group` do not draw content; helpers still add solver/bookkeeping work. `Flow` is a `VirtualLayout` that performs measurement and arrangement calculations, so calling every helper "free" or "never measured" is incorrect.
-
-### 5 · Example
+### 3 · Example
+One row, before and after. (The two XML snippets leave out the `xmlns` lines that every real file has on its root.) The Kotlin code then shows the "Sold out" idea with an error panel: created the first time it is needed, and hidden afterwards.
 
 Flattening a real list item and deferring its error state:
 
@@ -412,14 +416,23 @@ Flattening a real list item and deferring its error state:
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
+    <!-- An invisible line below whichever is taller, the icon or the title. -->
+    <androidx.constraintlayout.widget.Barrier
+        android:id="@+id/row_bottom"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        app:barrierDirection="bottom"
+        app:constraint_referenced_ids="icon,title" />
+
     <ViewStub
         android:id="@+id/error_stub"
         android:inflatedId="@+id/error_container"
         android:layout="@layout/item_error_state"
-        android:layout_width="match_parent"
+        android:layout_width="0dp"
         android:layout_height="wrap_content"
-        app:layout_constraintTop_toBottomOf="@id/title"
-        app:layout_constraintStart_toStartOf="parent" />
+        app:layout_constraintTop_toBottomOf="@id/row_bottom"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
 </androidx.constraintlayout.widget.ConstraintLayout>
 ```
 
@@ -446,7 +459,22 @@ fun hideError() {
 ```
 
 **Depth before:** `RelativeLayout` → `LinearLayout` → 2 leaves, plus a sibling `TextView`. `RelativeLayout` issues two `measure()` calls per child; the weighted `LinearLayout` can issue two more to its weighted child → up to 4 calls on `title` (with measurement-cache hits potentially avoiding some `onMeasure()` executions).
-**Depth after:** `ConstraintLayout` → 3 leaves (one a 0×0 stub). Child remeasurement still depends on constraints and `wrap_content`, but the nested RelativeLayout × weighted-LinearLayout multiplication is gone.
+**Depth after:** `ConstraintLayout` → icon, title, a `Barrier` that draws nothing, and a 0×0 stub. Child remeasurement still depends on constraints and `wrap_content`, but the nested RelativeLayout × weighted-LinearLayout multiplication is gone.
+
+### 4 · Why it was designed this way
+`ViewStub` is a zero-size, invisible `View` that draws nothing and measures to `0×0`. It exists as a *placeholder in the parent's child list* so that when it inflates, the real content lands at exactly the right index with the right layout params without manual index/parameter bookkeeping.
+
+`ConstraintLayout` replaces much recursive parent/child negotiation with a container-level linear constraint solve. A flatter hierarchy avoids multiplicative nested measure policies, but neither the solver nor child measurement is free; `wrap_content`, chains, ratios, and virtual layouts can require additional measurements and solver passes.
+
+### 5 · 🏗️ How it works internally
+
+**`<include>`** is handled by `LayoutInflater.parseInclude()`. It inflates the target layout and then, if the `<include>` tag carries **both** `layout_width` and `layout_height`, generates layout params from the *include tag's* attributes and applies them to the inflated root. An `android:id` on the `<include>` tag **overrides** the included root's own id. With only one of the two, *every* `layout_…` attribute on the `<include>` tag is ignored, margins included, and the included root keeps its own. It is a silent source of "my included view is the wrong size".
+
+**`<merge>`** makes `LayoutInflater` skip creating a root view entirely and add the children directly to the supplied parent. It therefore requires `inflate(resource, parent, attachToRoot = true)`; inflating a `<merge>` layout with a null parent throws `InflateException`.
+
+**`ViewStub`** overrides `onMeasure` to `setMeasuredDimension(0, 0)` and `draw()` to do nothing. `inflate()` records the parent/index, removes the stub, inflates `android:layout` with the stub's layout params, inserts the result at that index, and retains only a weak reference to the inflated view. A stub can be inflated **once**; calling `inflate()` again through a retained, now-parentless stub throws `IllegalStateException`. `setVisibility(VISIBLE)` on a not-yet-inflated stub also triggers inflation.
+
+**`ConstraintLayout`'s measure loop** lives in the `BasicMeasure` helper. When a child's measured dimensions affect constraints, the container may measure it again and re-run solver work. `Guideline`, `Barrier`, and `Group` do not draw content; helpers still add solver/bookkeeping work. `Flow` is a `VirtualLayout` that performs measurement and arrangement calculations, so calling every helper "free" or "never measured" is incorrect.
 
 ### 6 · ⚠️ Caveats & gotchas
 - After `inflate()`, `findViewById(R.id.error_stub)` returns **null** — the stub removed itself. Use `android:inflatedId` and look that up, or keep the reference the inflate listener hands you.
@@ -503,30 +531,220 @@ fun hideError() {
 
 ---
 
+## View Binding
+
+### 1 · In one line
+View Binding generates a class for each layout file, with one correctly typed field for each view that has an id. It replaces `findViewById`.
+
+### 2 · The problem it solves
+`findViewById<TextView>(R.id.title)` can go wrong in ways the compiler does not see:
+
+1. **Wrong type.** The view is an `ImageView`, and the app crashes with a `ClassCastException`.
+2. **Wrong layout.** `R.id.title` exists, but in *another* layout. The result is null, and the crash comes somewhere else.
+3. **Only sometimes there.** The view is in `layout/` but was forgotten in `layout-land/`, so the app crashes only when the phone is turned.
+4. **Repetition.** Twelve views need twelve lines that say nothing.
+
+With View Binding, `activity_order.xml` becomes a class `ActivityOrderBinding`, with a field `title` of type `TextView`. A view that is missing from one version of the layout becomes nullable, so the compiler makes you deal with it. Turn it on with `buildFeatures { viewBinding = true }`.
+
+Two older answers appear in old code. ButterKnife removed only the repetition. Kotlin's "synthetics" let you write `title.text` directly, but made it even easier to use a view from the wrong layout.
+
+### 3 · Example
+A Fragment, wrong and right. The binding holds the whole view tree, and a Fragment can outlive its views (chapter 06), so the Fragment must let go of it. After that, a row in a list, where the problem does not exist.
+
+```kotlin
+// ❌ Broken: the binding (and therefore the whole destroyed view tree) outlives onDestroyView().
+class OrderDetailFragment : Fragment(R.layout.fragment_order_detail) {
+
+    private lateinit var binding: FragmentOrderDetailBinding   // strong ref, never cleared
+
+    override fun onViewCreated(
+        view: View,
+        savedInstanceState: Bundle?,
+    ) {
+        binding = FragmentOrderDetailBinding.bind(view)
+        binding.title.text = "Order #1042"
+    }
+    // No onDestroyView -> after navigating forward, LeakCanary reports:
+    //   FragmentOrderDetailBinding -> MaterialTextView -> ContextThemeWrapper -> Activity
+}
+```
+
+```kotlin
+// ✅ Fixed: nullable backing field, cleared in onDestroyView; accessor fails loudly if misused.
+class OrderDetailFragment : Fragment(R.layout.fragment_order_detail) {
+
+    private var _binding: FragmentOrderDetailBinding? = null
+    private val binding get() = checkNotNull(_binding) {
+        "Binding accessed outside onViewCreated..onDestroyView"
+    }
+
+    override fun onViewCreated(
+        view: View,
+        savedInstanceState: Bundle?,
+    ) {
+        _binding = FragmentOrderDetailBinding.bind(view)
+
+        binding.title.text = "Order #1042"
+
+        // Collect on viewLifecycleOwner, NOT on the Fragment's own lifecycle: the Fragment
+        // lifecycle outlives the view, so a Fragment-scoped collector would touch a null binding.
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.state.collect { binding.status.text = it.statusLabel }
+            }
+        }
+    }
+
+    override fun onDestroyView() {
+        _binding = null      // releases the entire destroyed view tree for GC
+        super.onDestroyView()
+    }
+}
+```
+
+```kotlin
+// ViewHolder usage: bind() on an inflated row, and keep the binding on the holder,
+// whose lifetime is exactly the row view's lifetime.
+class OrderViewHolder(private val binding: ItemOrderBinding) :
+    RecyclerView.ViewHolder(binding.root) {
+
+    fun bind(order: Order) {
+        binding.title.text = order.title
+        binding.amount.text = order.formattedAmount
+    }
+
+    companion object {
+        fun create(parent: ViewGroup) = OrderViewHolder(
+            ItemOrderBinding.inflate(LayoutInflater.from(parent.context), parent, false),
+        )
+    }
+}
+```
+
+### 4 · Why it was designed this way
+The design constraint was **zero runtime cost and zero configuration**. So View Binding:
+
+- generates **plain Java classes** at build time from the merged resources — no annotation processor, no reflection, no runtime library beyond a tiny `ViewBinding` interface;
+- derives nullability from resource-qualifier analysis rather than from annotations, because that is the only source of truth for "does this id exist in every variant?";
+- deliberately does **not** provide an expression language, observability, or two-way binding. Those are Data Binding's job, and bundling them is exactly what made Data Binding expensive.
+
+The result is a feature you enable with one Gradle flag that costs a few generated classes and nothing at runtime.
+
+### 5 · 🏗️ How it works internally
+
+Enabling `buildFeatures { viewBinding = true }` makes AGP scan every layout in the module and emit one class per layout into the build directory, named by upper-camel-casing the file name plus `Binding` (`fragment_order_detail.xml` → `FragmentOrderDetailBinding`).
+
+Each generated class provides:
+
+| Member | Behaviour |
+|---|---|
+| `inflate(LayoutInflater)` | Inflates with no parent. **Not generated for `<merge>` roots.** |
+| `inflate(LayoutInflater, ViewGroup?, Boolean)` | Normal-layout overload that lets the caller choose attachment. It is not generated for a `<merge>` root. |
+| `inflate(LayoutInflater, ViewGroup)` | `<merge>`-root overload; requires a parent and attaches the inflated children to it. |
+| `bind(View)` | Binds an already-inflated hierarchy — the form to use with `Fragment(@LayoutRes)` and `RecyclerView` holders. |
+| `getRoot()` | The layout's root view. For a `<merge>` layout this is the *parent* you passed in. |
+| one field per `android:id` | Typed to the declared widget class. |
+
+**Nullability.** A view whose id appears in **every** configuration variant of the layout is generated as a non-null field. A view present in only some variants (e.g. a tablet-only side panel in `layout-sw600dp/`) is generated as `@Nullable`, so Kotlin forces you to handle its absence.
+
+**`<include>`.** An `<include>` **with** an `android:id` produces a nested field typed as the included layout's binding class, so `binding.toolbar.title` works. An `<include>` without an id produces no field at all.
+
+**Opting out.** `tools:viewBindingIgnore="true"` on a layout root skips generation for layouts that will never be bound (pure `<merge>` fragments used only as includes, design-time-only layouts).
+
+**The Fragment lifetime problem.** A `Fragment` object outlives its `View`. When a Fragment goes onto the back stack, `onDestroyView()` runs and the view hierarchy is released, but the Fragment instance stays alive in the `FragmentManager`. A binding field on the Fragment holds every view in that destroyed hierarchy — and each view holds a `Context`. That is the single most common leak in View-based Android code.
+
+### 6 · ⚠️ Caveats & gotchas
+- The leak above is the default outcome, not an edge case: any `lateinit var binding` on a Fragment leaks the moment the Fragment goes on the back stack.
+- Collecting flows or observing `LiveData` with the **Fragment's** `lifecycleScope` instead of `viewLifecycleOwner.lifecycleScope` produces a callback that fires after `onDestroyView` and throws on `binding`.
+- `<merge>`-rooted bindings have neither the one-argument nor the normal three-argument inflate overload. Use the generated `inflate(inflater, parent)`, which attaches the children.
+- View Binding generates a class for **every** layout in the module, including ones only ever used as `<include>` targets. On a large module that is real (if small) build output; use `tools:viewBindingIgnore` to trim it.
+- Ids that exist in only some configuration variants become nullable — a compile error that is *correct* and usually reveals a real landscape/tablet bug.
+- View Binding does not exist for dynamically created views. `addView`-built UI still needs manual references.
+- A binding is not a lifecycle owner. Clearing `_binding` does not cancel coroutines, image loads, or animations you started; do that separately.
+
+### 7 · 🧠 Misconceptions
+- **"View Binding is Data Binding without the `<layout>` tag."** They share almost no machinery. View Binding is a code generator with no runtime; Data Binding has an expression compiler, a `ViewDataBinding` runtime, and dirty-flag invalidation.
+- **"View Binding slows the build."** It adds source generation, not annotation processing. The cost is closer to generating `R.java` than to running KAPT.
+- **"`lateinit` is fine if I'm careful."** The problem is not the null check, it is the *strong reference*. `lateinit` guarantees the leak; nullable + clear guarantees the fix.
+- **"Clearing the binding in `onDestroy()` is equivalent."** `onDestroy()` runs when the *Fragment* dies, which for a back-stack Fragment may be many screens later — that is exactly the leak window.
+- **"Generated fields are `findViewById` under the hood, so it's the same cost."** `bind()` runs `findViewById` once per id at bind time and then never again; the naive pattern re-looked-up on every access.
+
+### 8 · ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Compile-time type and null safety derived from the actual layout variants. | One generated class per layout: more build output and more classes in the dex. |
+| No annotation processor, no reflection, no measurable runtime cost. | No expressions, no observability — pure view references only. |
+| `<include>`/`<merge>` handled correctly, including nested binding fields. | `<merge>` layouts have a restricted API that surprises people. |
+| Enabled with a single Gradle flag; incremental adoption, no code migration required. | Does not solve the Fragment lifetime problem — it makes it *easier to hit*. |
+| Works identically in Activities, Fragments, `ViewHolder`s, and custom `ViewGroup`s. | Irrelevant to Compose, so effort here is not portable forward. |
+
+### 9 · 🎯 When to use / avoid
+
+| Situation | Do this | Instead of |
+|---|---|---|
+| Any View-based screen written today | View Binding | `findViewById`, ButterKnife, synthetics |
+| Fragment holding a binding | nullable field + `onDestroyView` clear, or a `viewLifecycleOwner`-aware delegate | `lateinit var binding` |
+| RecyclerView row | binding on the `ViewHolder` | binding on the adapter |
+| You need `@{viewModel.title}` expressions in XML | reconsider; set values in Kotlin | enabling Data Binding for this alone |
+| Layout used only as an `<include>` target | `tools:viewBindingIgnore="true"` | letting a class be generated |
+| Brand-new screen with no View constraint | Compose | View Binding |
+
+### 10 · 🔍 How to observe it
+- **LeakCanary** is the definitive check: navigate forward and back, and look for a retained `*Binding` in the leak trace. The trace names the exact field.
+- Inspect the generated source under `app/build/generated/data_binding_base_class_source_out/…` (View Binding shares this output tree) to confirm nullability decisions and `<include>` field types.
+- Android Studio's **Build → Analyze APK** shows how many `*Binding` classes made it into the dex.
+- Lint's `LifecycleOwner` / `FragmentLiveDataObserve` checks catch the "wrong lifecycle owner" variant of the bug statically.
+- **Don't keep activities** can stress activity/view recreation, but it is not a leak detector. Use LeakCanary and tests that deliver callbacks after `onDestroyView()` to verify binding access fails or is cancelled correctly.
+
+### 11 · 📚 References
+- <https://developer.android.com/topic/libraries/view-binding>
+- <https://developer.android.com/topic/libraries/view-binding/migration>
+- <https://developer.android.com/develop/ui/views/layout/improving-layouts/reusing-layouts>
+
+---
+
 ## Custom views
 
 ### 1 · In one line
-A custom `View` is a contract with five separate framework subsystems — measurement, layout, drawing, state persistence, and accessibility — and skipping any one of them produces a bug that only appears in a specific configuration.
+A custom view is a class of your own that measures and draws itself. You write one when no existing widget looks or behaves as you need.
 
 ### 2 · The problem it solves
-Composing stock widgets covers most UI, but three cases force a custom view: (1) drawing that no widget produces (charts, waveforms, custom progress); (2) measurement rules no `ViewGroup` implements (a flow layout, a radial menu); (3) a reusable component whose internals should not leak into every screen's XML. Before custom views, teams achieved these with deeply nested `FrameLayout`s and `Bitmap` compositing — expensive, unmeasurable, and impossible to theme.
+You need a row of five stars that shows a rating, on six screens. You could nest five `ImageView`s in a `LinearLayout` each time. Or you could write one class, `StarRatingView`, and use it like any other tag.
 
-### 3 · Why it was designed this way
-The framework needs to call *your* code at four points in a traversal it owns, so the design is **Template Method**: `View` implements `measure()`, `layout()`, and `draw()` (final or effectively final orchestration) and calls the overridable hooks `onMeasure()`, `onLayout()`, `onDraw()`. That is why `onMeasure` must call `setMeasuredDimension()` — the framework needs a result from a hook it cannot return a value from, and it throws `IllegalStateException` if you forget.
+There are three good reasons to write one: drawing that no widget offers (a chart, a sound wave), an arrangement that no container offers (words that flow like text), and a component whose inner workings should not be repeated on every screen.
 
-State saving is keyed by `android:id` because `dispatchSaveInstanceState` writes into a `SparseArray<Parcelable>` indexed by view id, then walks children. There is no other stable identity a view has across process death — object identity is gone, and position in the tree is not stable across configuration changes.
+What surprises people is how much a normal `View` does for you that you now have to do yourself. Five things are yours:
 
-`obtainStyledAttributes` returns a **pooled** `TypedArray` because attribute resolution happens for every view of every inflated layout; allocating one per view was measurable in 2010 and is still measurable in a `RecyclerView` that inflates 30 rows.
+1. **Measure:** say how big you want to be, within the limit you are given.
+2. **Layout:** place your children, if you have any.
+3. **Draw:** including leaving room for padding, which nobody else will do.
+4. **Save your state,** or the rating is lost on rotation.
+5. **Accessibility:** tell a screen reader what you are.
 
-### 4 · 🏗️ How it works internally
+Leave one out, and it still looks right on your desk. The bug appears for a user with large text, or after a rotation, or with TalkBack.
 
-- **Constructor chain.** `LayoutInflater` calls the `(Context, AttributeSet)` constructor via reflection. The 3-arg `(Context, AttributeSet, int defStyleAttr)` and 4-arg `(…, int defStyleRes)` forms exist for style resolution. `obtainStyledAttributes(attrs, styleable, defStyleAttr, defStyleRes)` resolves in precedence: **direct XML attribute → `style="…"` on the tag → the theme style named by `defStyleAttr` → `defStyleRes` → base theme values**. If none supplies an attribute, the fallback argument to `TypedArray.get*()` applies; `<declare-styleable>` itself does not define runtime defaults. `@JvmOverloads` generates the 1- and 2-arg forms.
-- **Measurement helpers.** `resolveSize(size, spec)` implements the standard contract: `EXACTLY` → return the spec size; `AT_MOST` → return `min(size, specSize)`; `UNSPECIFIED` → return `size`. `resolveSizeAndState` additionally sets `MEASURED_STATE_TOO_SMALL` so parents can react. `getSuggestedMinimumWidth()` folds in `android:minWidth` and the background drawable's intrinsic width.
-- **State persistence.** `View.saveHierarchyState` → `dispatchSaveInstanceState(container)` → `onSaveInstanceState()`. The result is stored as `container.put(mID, state)`. Three conditions must all hold: the view has an id, saving is enabled (`android:saveEnabled`), and the returned `Parcelable` is non-null. `BaseSavedState.EMPTY_STATE` is a valid stored value. `BaseSavedState` exists to chain the superclass's state — failing to wrap and restore `superState` silently drops `TextView`'s text selection, `View`'s focus, and everything else up the hierarchy.
-- **Compound `ViewGroup` child ID collisions.** For a compound custom `ViewGroup` whose children have ids (e.g. an internal `EditText` reused in three places on one screen), the child ids collide in the single `SparseArray`. `dispatchFreezeSelfOnly()`/`dispatchThawSelfOnly()` restrict saving to the container itself, which then persists its children's state inside its own parcel.
-- **Drawing order.** `draw()` runs: background → (optional `saveLayer` for fading edges) → `onDraw()` → `dispatchDraw()` (children) → decorations (scrollbars, foreground). Overriding `onDraw` in a `ViewGroup` works only if `setWillNotDraw(false)` — `ViewGroup` sets `WILL_NOT_DRAW` by default.
+### 3 · Example
+The star view. An **attribute** such as `app:starCount="5"` is declared in `res/values/attrs.xml` and read in `init`. `Paint` holds the colour and style, and `Path` the outline of a star. The attributes and a default style have to exist first:
 
-### 5 · Example
+```xml
+<!-- res/values/attrs.xml -->
+<resources>
+    <declare-styleable name="StarRatingView">
+        <attr name="starCount" format="integer" />
+        <attr name="starColor" format="color" />
+        <attr name="rating" format="integer" />
+    </declare-styleable>
+
+    <!-- Values used when neither the layout nor the theme sets them. parent="" is needed:
+         otherwise the dots in the name make it look for a style called Widget.App. -->
+    <style name="Widget.App.StarRating" parent="">
+        <item name="starColor">#FFC107</item>
+    </style>
+</resources>
+```
+
+In the class, `Paint` and `Path` are created once, because `onDraw` may run 120 times a second. The long part at the end saves the rating. The view only shows a rating; it does not react to touch, and a finished version would also set a `contentDescription` such as "3 of 5 stars".
 
 ```kotlin
 class StarRatingView @JvmOverloads constructor(
@@ -653,6 +871,21 @@ class StarRatingView @JvmOverloads constructor(
     app:starCount="5" />
 ```
 
+### 4 · Why it was designed this way
+The framework needs to call *your* code at four points in a traversal it owns, so the design is **Template Method**: `View` implements `measure()`, `layout()`, and `draw()` (final or effectively final orchestration) and calls the overridable hooks `onMeasure()`, `onLayout()`, `onDraw()`. That is why `onMeasure` must call `setMeasuredDimension()` — the framework needs a result from a hook it cannot return a value from, and it throws `IllegalStateException` if you forget.
+
+State saving is keyed by `android:id` because `dispatchSaveInstanceState` writes into a `SparseArray<Parcelable>` indexed by view id, then walks children. There is no other stable identity a view has across process death — object identity is gone, and position in the tree is not stable across configuration changes.
+
+`obtainStyledAttributes` returns a **pooled** `TypedArray` because attribute resolution happens for every view of every inflated layout; allocating one per view was measurable in 2010 and is still measurable in a `RecyclerView` that inflates 30 rows.
+
+### 5 · 🏗️ How it works internally
+
+- **Constructor chain.** `LayoutInflater` calls the `(Context, AttributeSet)` constructor via reflection. The 3-arg `(Context, AttributeSet, int defStyleAttr)` and 4-arg `(…, int defStyleRes)` forms exist for style resolution. `obtainStyledAttributes(attrs, styleable, defStyleAttr, defStyleRes)` resolves in precedence: **direct XML attribute → `style="…"` on the tag → the theme style named by `defStyleAttr` → `defStyleRes` → base theme values**. If none supplies an attribute, the fallback argument to `TypedArray.get*()` applies; `<declare-styleable>` itself does not define runtime defaults. `@JvmOverloads` generates the 1- and 2-arg forms.
+- **Measurement helpers.** `resolveSize(size, spec)` implements the standard contract: `EXACTLY` → return the spec size; `AT_MOST` → return `min(size, specSize)`; `UNSPECIFIED` → return `size`. `resolveSizeAndState` additionally sets `MEASURED_STATE_TOO_SMALL` so parents can react. `getSuggestedMinimumWidth()` folds in `android:minWidth` and the background drawable's intrinsic width.
+- **State persistence.** `View.saveHierarchyState` → `dispatchSaveInstanceState(container)` → `onSaveInstanceState()`. The result is stored as `container.put(mID, state)`. Three conditions must all hold: the view has an id, saving is enabled (`android:saveEnabled`), and the returned `Parcelable` is non-null. `BaseSavedState.EMPTY_STATE` is a valid stored value. `BaseSavedState` exists to chain the superclass's state — failing to wrap and restore `superState` silently drops `TextView`'s text selection, `View`'s focus, and everything else up the hierarchy.
+- **Compound `ViewGroup` child ID collisions.** For a compound custom `ViewGroup` whose children have ids (e.g. an internal `EditText` reused in three places on one screen), the child ids collide in the single `SparseArray`. `dispatchFreezeSelfOnly()`/`dispatchThawSelfOnly()` restrict saving to the container itself, which then persists its children's state inside its own parcel.
+- **Drawing order.** `draw()` runs: background → (optional `saveLayer` for fading edges) → `onDraw()` → `dispatchDraw()` (children) → decorations (scrollbars, foreground). Overriding `onDraw` in a `ViewGroup` works only if `setWillNotDraw(false)` — `ViewGroup` sets `WILL_NOT_DRAW` by default.
+
 ### 6 · ⚠️ Caveats & gotchas
 - Forgetting `setMeasuredDimension()` in `onMeasure` throws `IllegalStateException: onMeasure() did not set the measured dimension` — but only when that branch executes, so a conditional early return ships fine and crashes in one locale.
 - Ignoring `MeasureSpec` and always calling `setMeasuredDimension(desired, desired)` produces a view that overflows its parent, breaks `wrap_content` parents, and looks correct only on the developer's device.
@@ -712,38 +945,23 @@ class StarRatingView @JvmOverloads constructor(
 ## Touch dispatch
 
 ### 1 · In one line
-`dispatchTouchEvent` recursively offers a `MotionEvent` to hit-tested children, while each `ViewGroup` may intercept and each dispatch level falls back to its own `onTouchEvent` when no child handles it.
+When a finger touches the screen, Android has to decide which of the views under it receives the movement. It offers the touch to the views from the top of the tree down, and a parent can still take it over later.
 
 ### 2 · The problem it solves
-A touch is a stream, not an isolated event: `DOWN`, many `MOVE`s, then `UP` or `CANCEL`. Initial touch targets are established on `DOWN`, but an ancestor may intercept later when movement reveals scrolling intent, cancelling the child target.
+A horizontal row of photos sits inside a page that scrolls vertically. You put a finger on a photo and move. Did you mean to scroll the photos or the page? At the moment of touching, nobody can know. It becomes clear only after the finger has moved a little.
 
-Without interception, a scrolling parent could not take over from a child that consumed `DOWN`. `requestDisallowInterceptTouchEvent` solves the opposite case: once a child has established that a gesture belongs to it, it can ask axis-aware ancestors not to steal later, especially on diagonal drags.
+A touch is therefore not one event but a stream: `DOWN`, then many `MOVE`s, then `UP`. If something interrupts it, `CANCEL` comes instead. (Each is a `MotionEvent`.) Three methods decide who gets it:
 
-### 3 · Why it was designed this way
-The chain is **Chain of Responsibility** with a twist: a normal chain passes a request along until someone handles it; Android's chain also lets an *upstream* node revoke a downstream handler mid-stream. That revocation is the `ACTION_CANCEL` event — the contract that lets a child clean up (release its pressed state, stop its fling) when a parent takes over.
+- **`dispatchTouchEvent`** passes the event on. You rarely change it.
+- **`onInterceptTouchEvent`**, only in containers, asks the parent: "do you want to take this over from your child?"
+- **`onTouchEvent`** is where a view uses the event. Returning `true` means "it is mine".
 
-`touchSlop` exists because human fingers do not hold still. If any movement counted as a drag, no tap would ever register. The threshold is device-specific (`ViewConfiguration.get(context).scaledTouchSlop`, ~8 dp) and must never be hardcoded.
+The rule for the start: a view that does not return `true` for `DOWN` receives nothing more of that gesture. The rule for later: when a parent takes over, the child receives one `CANCEL`, and should put itself back as if nothing had happened.
 
-### 4 · 🏗️ How it works internally
+The parent waits until the finger has moved a certain distance before deciding. That distance, the **touch slop**, exists because no finger keeps perfectly still, and without it no tap would ever be a tap.
 
-**Entry.** `InputDispatcher` → `ViewRootImpl.processPointerEvent` → `DecorView.dispatchTouchEvent` → `Activity.dispatchTouchEvent` → `Window.superDispatchTouchEvent` → the `ViewGroup` tree.
-
-**`ViewGroup.dispatchTouchEvent`, in order:**
-
-1. On `ACTION_DOWN`: `cancelAndClearTouchTargets()` + `resetTouchState()` — this clears `FLAG_DISALLOW_INTERCEPT` and the previous gesture's touch targets. **Every gesture starts from a clean slate.**
-2. Compute `intercepted`: on `DOWN`, or while a child touch target already exists, call `onInterceptTouchEvent(ev)` unless `FLAG_DISALLOW_INTERCEPT` is set. If a non-`DOWN` arrives with no child target, `intercepted = true` because the parent is already handling the stream.
-3. If not intercepted, a `DOWN` (and an eligible split `POINTER_DOWN`) searches children in **reverse draw order** (topmost first), hit-tests with `isTransformedTouchPointInView`, and calls `dispatchTransformedTouchEvent`. A child that handles the pointer is recorded as a `TouchTarget`; split multi-touch can produce several targets.
-4. If no child claimed the `DOWN`, the `ViewGroup` dispatches to **itself** — `super.dispatchTouchEvent` → its own `onTouchEvent`.
-5. For subsequent events, deliver to the recorded targets. If the parent now intercepts, it sends `ACTION_CANCEL` to the target and clears it, then handles the rest itself.
-6. On `ACTION_UP`/`ACTION_CANCEL`: `resetTouchState()` again.
-
-- **`View.dispatchTouchEvent`** checks in this order: `mOnTouchListener` (if the view is `ENABLED` and the listener returns `true`, the event is consumed and **`onTouchEvent` never runs**), then `onTouchEvent(ev)`. A consuming listener therefore prevents the view's normal touch handling from synthesizing a click for that stream.
-- **The `DOWN` commitment.** Returning `false` from `onTouchEvent` for `ACTION_DOWN` removes the view from the entire gesture — it will not receive `MOVE` or `UP`. This is the single most common custom-view touch bug.
-- **`requestDisallowInterceptTouchEvent(true)`** sets `FLAG_DISALLOW_INTERCEPT` on the parent and recurses to *its* parent, so the whole ancestor chain stops calling `onInterceptTouchEvent` for the rest of this stream. Cleared by `resetTouchState()` on `UP`/`CANCEL` and again on the next `DOWN`.
-- **`GestureDetector`** is a state machine over the raw stream: it tracks the down event, a `Handler` for `TAP`/`LONG_PRESS` timeouts (`ViewConfiguration.getTapTimeout()`, `getLongPressTimeout()` ≈ 500 ms, `getDoubleTapTimeout()` ≈ 300 ms), and a `VelocityTracker` for flings. Feed it every event from `onTouchEvent` and let it call back into `SimpleOnGestureListener`. The `androidx.core.view.GestureDetectorCompat` wrapper is no longer needed — use the platform `GestureDetector`.
-- **Nested scrolling** is the cooperative alternative to stealing. `NestedScrollingChild3`/`NestedScrollingParent3` let a child *offer* scroll deltas to its parent before consuming them (`dispatchNestedPreScroll`) and offer the leftovers afterwards (`dispatchNestedScroll`). `RecyclerView`, `NestedScrollView`, `SwipeRefreshLayout`, `MotionLayout`, and `CoordinatorLayout` behaviours all implement it. This is how a collapsing toolbar consumes the first 200 px of a list scroll without any interception at all.
-
-### 5 · Example
+### 3 · Example
+The photos inside the page, first as a table of events, then as a custom view that behaves correctly inside a scrolling parent. `requestDisallowInterceptTouchEvent(true)` is how a child tells its parents: "this one is mine now, do not take it".
 
 The scroll-inside-scroll conflict, traced and then fixed:
 
@@ -808,6 +1026,30 @@ class PannableTimelineView @JvmOverloads constructor(
 }
 ```
 
+### 4 · Why it was designed this way
+The chain is **Chain of Responsibility** with a twist: a normal chain passes a request along until someone handles it; Android's chain also lets an *upstream* node revoke a downstream handler mid-stream. That revocation is the `ACTION_CANCEL` event — the contract that lets a child clean up (release its pressed state, stop its fling) when a parent takes over.
+
+`touchSlop` exists because human fingers do not hold still. If any movement counted as a drag, no tap would ever register. The threshold is device-specific (`ViewConfiguration.get(context).scaledTouchSlop`, ~8 dp) and must never be hardcoded.
+
+### 5 · 🏗️ How it works internally
+
+**Entry.** `InputDispatcher` → `ViewRootImpl.processPointerEvent` → `DecorView.dispatchTouchEvent` → `Activity.dispatchTouchEvent` → `Window.superDispatchTouchEvent` → the `ViewGroup` tree.
+
+**`ViewGroup.dispatchTouchEvent`, in order:**
+
+1. On `ACTION_DOWN`: `cancelAndClearTouchTargets()` + `resetTouchState()` — this clears `FLAG_DISALLOW_INTERCEPT` and the previous gesture's touch targets. **Every gesture starts from a clean slate.**
+2. Compute `intercepted`: on `DOWN`, or while a child touch target already exists, call `onInterceptTouchEvent(ev)` unless `FLAG_DISALLOW_INTERCEPT` is set. If a non-`DOWN` arrives with no child target, `intercepted = true` because the parent is already handling the stream.
+3. If not intercepted, a `DOWN` (and an eligible split `POINTER_DOWN`) searches children in **reverse draw order** (topmost first), hit-tests with `isTransformedTouchPointInView`, and calls `dispatchTransformedTouchEvent`. A child that handles the pointer is recorded as a `TouchTarget`; split multi-touch can produce several targets.
+4. If no child claimed the `DOWN`, the `ViewGroup` dispatches to **itself** — `super.dispatchTouchEvent` → its own `onTouchEvent`.
+5. For subsequent events, deliver to the recorded targets. If the parent now intercepts, it sends `ACTION_CANCEL` to the target and clears it, then handles the rest itself.
+6. On `ACTION_UP`/`ACTION_CANCEL`: `resetTouchState()` again.
+
+- **`View.dispatchTouchEvent`** checks in this order: `mOnTouchListener` (if the view is `ENABLED` and the listener returns `true`, the event is consumed and **`onTouchEvent` never runs**), then `onTouchEvent(ev)`. A consuming listener therefore prevents the view's normal touch handling from synthesizing a click for that stream.
+- **The `DOWN` commitment.** Returning `false` from `onTouchEvent` for `ACTION_DOWN` removes the view from the entire gesture — it will not receive `MOVE` or `UP`. This is the single most common custom-view touch bug.
+- **`requestDisallowInterceptTouchEvent(true)`** sets `FLAG_DISALLOW_INTERCEPT` on the parent and recurses to *its* parent, so the whole ancestor chain stops calling `onInterceptTouchEvent` for the rest of this stream. Cleared by `resetTouchState()` on `UP`/`CANCEL` and again on the next `DOWN`.
+- **`GestureDetector`** is a state machine over the raw stream: it tracks the down event, a `Handler` for `TAP`/`LONG_PRESS` timeouts (`ViewConfiguration.getTapTimeout()`, `getLongPressTimeout()` ≈ 500 ms, `getDoubleTapTimeout()` ≈ 300 ms), and a `VelocityTracker` for flings. Feed it every event from `onTouchEvent` and let it call back into `SimpleOnGestureListener`. The `androidx.core.view.GestureDetectorCompat` wrapper is no longer needed — use the platform `GestureDetector`.
+- **Nested scrolling** is the cooperative alternative to stealing. `NestedScrollingChild3`/`NestedScrollingParent3` let a child *offer* scroll deltas to its parent before consuming them (`dispatchNestedPreScroll`) and offer the leftovers afterwards (`dispatchNestedScroll`). `RecyclerView`, `NestedScrollView`, `SwipeRefreshLayout`, `MotionLayout`, and `CoordinatorLayout` behaviours all implement it. This is how a collapsing toolbar consumes the first 200 px of a list scroll without any interception at all.
+
 ### 6 · ⚠️ Caveats & gotchas
 - Returning `false` for `ACTION_DOWN` opts out of the entire stream. Symptom: "`onTouchEvent` only ever sees `DOWN`."
 - `OnTouchListener` returning `true` suppresses `onTouchEvent`, including the touch-to-click synthesis for that stream. Prefer `OnClickListener` for taps and call `performClick()` from custom touch handlers; do not infer that accessibility actions are categorically disabled.
@@ -864,417 +1106,150 @@ class PannableTimelineView @JvmOverloads constructor(
 
 ---
 
-## View Binding
+## Hardware acceleration & `RenderNode`s
 
 ### 1 · In one line
-View Binding generates one type-safe, null-safe binding class per XML layout at build time, replacing every `findViewById` cast with a compiler-checked field.
+Views do not paint pixels. They record drawing commands, and another thread has the graphics chip carry them out. Moving or fading a view can therefore skip your drawing code altogether.
 
 ### 2 · The problem it solves
-`findViewById(R.id.title) as TextView` had four distinct failure modes, none caught by the compiler:
+A card slides across the screen in a quarter of a second. Its content does not change; only its position does. Early Android redrew the card's text and pictures on the main thread for every frame of that slide, and it was not smooth.
 
-1. **Wrong type** — `ClassCastException` at runtime.
-2. **Wrong layout** — `R.id.title` exists in a *different* layout, so the lookup returns `null` and you get an NPE somewhere unrelated.
-3. **Configuration divergence** — the id exists in `layout/` but not in `layout-land/`; the bug only appears in landscape.
-4. **Boilerplate** — a 12-widget screen meant 12 fields, 12 casts, and 12 lines of assignment.
+Suppose instead the card's drawing commands were written down once, in a **display list**. To move the card, you change one number, "x = 40", and play the same list again at the new place. Your `onDraw` does not run at all.
 
-ButterKnife solved (4) with annotation processing but not (2) or (3). Kotlin synthetics solved (4) with a global namespace that made (2) *worse*. View Binding solves all four because the generated class is derived from exactly one layout file.
+That is what Android does. Each view has a `RenderNode`, which holds its display list and a few properties beside it: position, scale, rotation, transparency. A separate thread, the **`RenderThread`**, plays the lists back on the graphics chip (the **GPU**).
 
-### 3 · Why it was designed this way
-The design constraint was **zero runtime cost and zero configuration**. So View Binding:
+So there are two kinds of change, and the difference decides whether an animation is smooth. Changing `translationX`, `scaleX`, `rotation` or `alpha` changes a number. Changing the text or the size means recording again, and perhaps a whole layout.
 
-- generates **plain Java classes** at build time from the merged resources — no annotation processor, no reflection, no runtime library beyond a tiny `ViewBinding` interface;
-- derives nullability from resource-qualifier analysis rather than from annotations, because that is the only source of truth for "does this id exist in every variant?";
-- deliberately does **not** provide an expression language, observability, or two-way binding. Those are Data Binding's job, and bundling them is exactly what made Data Binding expensive.
-
-The result is a feature you enable with one Gradle flag that costs a few generated classes and nothing at runtime.
-
-### 4 · 🏗️ How it works internally
-
-Enabling `buildFeatures { viewBinding = true }` makes AGP scan every layout in the module and emit one class per layout into the build directory, named by upper-camel-casing the file name plus `Binding` (`fragment_order_detail.xml` → `FragmentOrderDetailBinding`).
-
-Each generated class provides:
-
-| Member | Behaviour |
-|---|---|
-| `inflate(LayoutInflater)` | Inflates with no parent. **Not generated for `<merge>` roots.** |
-| `inflate(LayoutInflater, ViewGroup?, Boolean)` | Normal-layout overload that lets the caller choose attachment. It is not generated for a `<merge>` root. |
-| `inflate(LayoutInflater, ViewGroup)` | `<merge>`-root overload; requires a parent and attaches the inflated children to it. |
-| `bind(View)` | Binds an already-inflated hierarchy — the form to use with `Fragment(@LayoutRes)` and `RecyclerView` holders. |
-| `getRoot()` | The layout's root view. For a `<merge>` layout this is the *parent* you passed in. |
-| one field per `android:id` | Typed to the declared widget class. |
-
-**Nullability.** A view whose id appears in **every** configuration variant of the layout is generated as a non-null field. A view present in only some variants (e.g. a tablet-only side panel in `layout-sw600dp/`) is generated as `@Nullable`, so Kotlin forces you to handle its absence.
-
-**`<include>`.** An `<include>` **with** an `android:id` produces a nested field typed as the included layout's binding class, so `binding.toolbar.title` works. An `<include>` without an id produces no field at all.
-
-**Opting out.** `tools:viewBindingIgnore="true"` on a layout root skips generation for layouts that will never be bound (pure `<merge>` fragments used only as includes, design-time-only layouts).
-
-**The Fragment lifetime problem.** A `Fragment` object outlives its `View`. When a Fragment goes onto the back stack, `onDestroyView()` runs and the view hierarchy is released, but the Fragment instance stays alive in the `FragmentManager`. A binding field on the Fragment holds every view in that destroyed hierarchy — and each view holds a `Context`. That is the single most common leak in View-based Android code.
-
-### 5 · Example
+### 3 · Example
+Four short cases. A **layer** is a finished picture of a view kept in graphics memory. It is useful while a complicated view fades, and a waste at any other time.
 
 ```kotlin
-// ❌ Broken: the binding (and therefore the whole destroyed view tree) outlives onDestroyView().
-class OrderDetailFragment : Fragment(R.layout.fragment_order_detail) {
-
-    private lateinit var binding: FragmentOrderDetailBinding   // strong ref, never cleared
-
-    override fun onViewCreated(
-        view: View,
-        savedInstanceState: Bundle?,
-    ) {
-        binding = FragmentOrderDetailBinding.bind(view)
-        binding.title.text = "Order #1042"
-    }
-    // No onDestroyView -> after navigating forward, LeakCanary reports:
-    //   FragmentOrderDetailBinding -> MaterialTextView -> ContextThemeWrapper -> Activity
+// Cross-fading a complex header. The subtree is expensive to re-record, so promote it to a
+// hardware layer for the duration of the animation only.
+fun crossFadeHeader(header: ViewGroup) {
+    header.animate()
+        .alpha(0f)
+        .setDuration(200)
+        .withLayer()          // enables LAYER_TYPE_HARDWARE for the animation, then clears it
+        .start()
 }
-```
 
-```kotlin
-// ✅ Fixed: nullable backing field, cleared in onDestroyView; accessor fails loudly if misused.
-class OrderDetailFragment : Fragment(R.layout.fragment_order_detail) {
+// A row with NO background, whose children never overlap. (With a background, the children
+// lie on top of it, and fading them separately would look different.)
+class FlatRowView(context: Context, attrs: AttributeSet?) : LinearLayout(context, attrs) {
+    // Tells the framework it may apply alpha per-child without an off-screen saveLayer buffer.
+    override fun hasOverlappingRendering(): Boolean = false
+}
 
-    private var _binding: FragmentOrderDetailBinding? = null
-    private val binding get() = checkNotNull(_binding) {
-        "Binding accessed outside onViewCreated..onDestroyView"
-    }
+// ❌ Anti-pattern: a permanent hardware layer on a view whose content changes every frame.
+//    Every content change forces a full re-render into the layer texture *and* a re-composite.
+// scrollingList.setLayerType(View.LAYER_TYPE_HARDWARE, null)
 
-    override fun onViewCreated(
-        view: View,
-        savedInstanceState: Bundle?,
-    ) {
-        _binding = FragmentOrderDetailBinding.bind(view)
-
-        binding.title.text = "Order #1042"
-
-        // Collect on viewLifecycleOwner, NOT on the Fragment's own lifecycle: the Fragment
-        // lifecycle outlives the view, so a Fragment-scoped collector would touch a null binding.
-        viewLifecycleOwner.lifecycleScope.launch {
-            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.state.collect { binding.status.text = it.statusLabel }
-            }
-        }
-    }
-
-    override fun onDestroyView() {
-        _binding = null      // releases the entire destroyed view tree for GC
-        super.onDestroyView()
+// ✅ Removing theme overdraw: the window background is invisible behind an opaque root.
+class MainActivity : AppCompatActivity(R.layout.activity_main) {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.setBackgroundDrawable(null)   // one less full-screen fill per frame
     }
 }
 ```
 
-```kotlin
-// ViewHolder usage: bind() on an inflated row, and keep the binding on the holder,
-// whose lifetime is exactly the row view's lifetime.
-class OrderViewHolder(private val binding: ItemOrderBinding) :
-    RecyclerView.ViewHolder(binding.root) {
+### 4 · Why it was designed this way
+The constraint is that mobile GPUs are fast at compositing textured quads and slow at state changes and off-screen buffer switches. So the framework:
 
-    fun bind(order: Order) {
-        binding.title.text = order.title
-        binding.amount.text = order.formattedAmount
-    }
+- keeps a `RenderNode` per view so the *structure* mirrors the view tree and unchanged subtrees are simply replayed;
+- promotes the properties that animations mutate most (`translationX/Y/Z`, `scaleX/Y`, `rotation`, `alpha`, `elevation`, clip) into `RenderNode` fields the RenderThread can read directly;
+- moves replay to `RenderThread` (API 21+) so the UI thread can be busy without stalling an already-recorded frame — this is what makes `ViewPropertyAnimator` and `RippleDrawable` survive a janky UI thread.
 
-    companion object {
-        fun create(parent: ViewGroup) = OrderViewHolder(
-            ItemOrderBinding.inflate(LayoutInflater.from(parent.context), parent, false),
-        )
-    }
-}
-```
+The price is memory: every display list is retained, and every explicit layer is a real off-screen buffer.
+
+### 5 · 🏗️ How it works internally
+
+- **Recording.** `View.draw(Canvas)` under hardware acceleration is handed a `RecordingCanvas` obtained from the view's `RenderNode`. Every `drawRect`/`drawText`/`drawBitmap` appends to the display list rather than touching pixels. `ViewGroup.dispatchDraw` recurses; a child whose `PFLAG_DIRTY` is clear is **not** re-recorded — its existing display list is referenced by the parent's.
+- **Property vs content invalidation.** Setting `view.translationX = 40f` calls `RenderNode.setTranslationX()` and then `invalidateViewProperty()`, which marks the frame dirty **without** setting `PFLAG_INVALIDATED`. No `onDraw` runs. Setting `view.text = "…"` sets `PFLAG_DIRTY`, so `onDraw` re-records.
+- **Layers.** `setLayerType(LAYER_TYPE_HARDWARE, paint)` sets `RenderNode.setUseCompositingLayer(true)`: the subtree renders once into an FBO-backed texture of roughly `width × height × 4` bytes, and subsequent transform/alpha changes just re-composite that texture. That is a large win for a cross-fade of a complex subtree and a large loss if the content changes every frame — each change forces a full re-render into the layer. `ViewPropertyAnimator.withLayer()` exists precisely because the correct usage is "enable, animate, disable".
+- **Software layers.** `LAYER_TYPE_SOFTWARE` renders the subtree into a `Bitmap` on the UI thread and disables hardware acceleration for it — a legitimate escape hatch for unsupported canvas ops, and a common accidental cause of jank.
+- **Implicit layers.** `View.setAlpha()` on a view whose `hasOverlappingRendering()` returns `true` forces `Canvas.saveLayer()` — an off-screen buffer per frame — because drawing overlapping children at 50% alpha individually looks different from drawing the composed result at 50%. Overriding `hasOverlappingRendering()` to return `false` on a view you know has non-overlapping children removes that buffer entirely.
+- **Overdraw.** Each opaque draw over an already-written pixel is wasted fill-rate. The usual culprits are (1) the theme's `windowBackground` under an opaque root, (2) a container background under an item background under a text background, and (3) large translucent scrims.
 
 ### 6 · ⚠️ Caveats & gotchas
-- The leak above is the default outcome, not an edge case: any `lateinit var binding` on a Fragment leaks the moment the Fragment goes on the back stack.
-- Collecting flows or observing `LiveData` with the **Fragment's** `lifecycleScope` instead of `viewLifecycleOwner.lifecycleScope` produces a callback that fires after `onDestroyView` and throws on `binding`.
-- `<merge>`-rooted bindings have neither the one-argument nor the normal three-argument inflate overload. Use the generated `inflate(inflater, parent)`, which attaches the children.
-- View Binding generates a class for **every** layout in the module, including ones only ever used as `<include>` targets. On a large module that is real (if small) build output; use `tools:viewBindingIgnore` to trim it.
-- Ids that exist in only some configuration variants become nullable — a compile error that is *correct* and usually reveals a real landscape/tablet bug.
-- View Binding does not exist for dynamically created views. `addView`-built UI still needs manual references.
-- A binding is not a lifecycle owner. Clearing `_binding` does not cancel coroutines, image loads, or animations you started; do that separately.
+- A hardware layer is capped by the GPU's maximum texture size. A view larger than that (long scrolling content, very wide tables) silently falls back or renders incorrectly.
+- `LAYER_TYPE_HARDWARE` on a `RecyclerView` or `ScrollView` is almost always wrong: content changes every frame, so you pay for the layer *and* the re-render.
+- `Canvas.saveLayer()` inside `onDraw` introduces off-screen compositing for that draw. Keep its bounds tight and avoid it in hot paths when clipping or direct blend operations can produce the same result.
+- Software-only canvas ops force `LAYER_TYPE_SOFTWARE` on the subtree. Check the platform's hardware-acceleration support table before using an exotic op in a hot path.
+- `Bitmap.Config.HARDWARE` (API 26+) bitmaps live in graphics memory and have **no** `getPixels()`. Any code path that reads pixels (a blur, a palette extraction) must request a software bitmap.
+- Elevation/shadows are rendered by the RenderThread from the view's outline. A large `elevation` on a large view is real per-frame GPU work, not a static image.
 
 ### 7 · 🧠 Misconceptions
-- **"View Binding is Data Binding without the `<layout>` tag."** They share almost no machinery. View Binding is a code generator with no runtime; Data Binding has an expression compiler, a `ViewDataBinding` runtime, and dirty-flag invalidation.
-- **"View Binding slows the build."** It adds source generation, not annotation processing. The cost is closer to generating `R.java` than to running KAPT.
-- **"`lateinit` is fine if I'm careful."** The problem is not the null check, it is the *strong reference*. `lateinit` guarantees the leak; nullable + clear guarantees the fix.
-- **"Clearing the binding in `onDestroy()` is equivalent."** `onDestroy()` runs when the *Fragment* dies, which for a back-stack Fragment may be many screens later — that is exactly the leak window.
-- **"Generated fields are `findViewById` under the hood, so it's the same cost."** `bind()` runs `findViewById` once per id at bind time and then never again; the naive pattern re-looked-up on every access.
+- **"A display list is a cached bitmap."** It is a command list. Replaying it still rasterizes on the GPU; what is saved is the *recording*, not the fill.
+- **"`setLayerType(HARDWARE)` makes things faster."** It makes *re-compositing* faster and *content updates* slower. It is a trade, not an optimization.
+- **"Hardware acceleration means the UI thread is free."** The UI thread still runs measure, layout, and display-list recording. Only replay moved to `RenderThread`.
+- **"Overdraw shows up as high CPU."** It shows up as GPU fill-rate saturation — the `Execute` and GPU segments of `gfxinfo`, not the `Draw` segment.
+- **"Every view has a layer."** Every view has a `RenderNode`. Only views with `setLayerType` (or an implicit `saveLayer`) have a *layer*.
 
 ### 8 · ✅❌ Pros & cons
 
 | ✅ Pros | ❌ Cons |
 |---|---|
-| Compile-time type and null safety derived from the actual layout variants. | One generated class per layout: more build output and more classes in the dex. |
-| No annotation processor, no reflection, no measurable runtime cost. | No expressions, no observability — pure view references only. |
-| `<include>`/`<merge>` handled correctly, including nested binding fields. | `<merge>` layouts have a restricted API that surprises people. |
-| Enabled with a single Gradle flag; incremental adoption, no code migration required. | Does not solve the Fragment lifetime problem — it makes it *easier to hit*. |
-| Works identically in Activities, Fragments, `ViewHolder`s, and custom `ViewGroup`s. | Irrelevant to Compose, so effort here is not portable forward. |
+| Transform/alpha animations cost a property write, not a re-record. | GPU memory grows with retained display lists and every explicit layer (`w × h × 4` bytes). |
+| Unchanged subtrees can be replayed without UI-thread display-list re-recording. | Replay still consumes RenderThread/GPU time, and display-list memory appears as native/graphics memory. |
+| `RenderThread` insulates already-recorded frames from a busy UI thread. | Debugging a RenderThread stall requires Perfetto, not a Java stack trace. |
+| Shadows, ripples, and rounded clipping are GPU-side and cheap on the UI thread. | Fill-rate is finite: full-screen translucent scrims on a low-end GPU are a hard jank source. |
+| Escape hatch (`LAYER_TYPE_SOFTWARE`) keeps unsupported ops working. | That escape hatch silently returns a subtree to UI-thread rasterization. |
 
 ### 9 · 🎯 When to use / avoid
 
 | Situation | Do this | Instead of |
 |---|---|---|
-| Any View-based screen written today | View Binding | `findViewById`, ButterKnife, synthetics |
-| Fragment holding a binding | nullable field + `onDestroyView` clear, or a `viewLifecycleOwner`-aware delegate | `lateinit var binding` |
-| RecyclerView row | binding on the `ViewHolder` | binding on the adapter |
-| You need `@{viewModel.title}` expressions in XML | reconsider; set values in Kotlin | enabling Data Binding for this alone |
-| Layout used only as an `<include>` target | `tools:viewBindingIgnore="true"` | letting a class be generated |
-| Brand-new screen with no View constraint | Compose | View Binding |
+| Cross-fade / slide of a complex static subtree | `animate().withLayer()` | a permanent `setLayerType(HARDWARE)` |
+| Continuously changing content | leave layers off | any explicit layer |
+| Container with non-overlapping children that you fade | override `hasOverlappingRendering() = false` | accepting the implicit `saveLayer` |
+| 3–4× overdraw on the list background | remove `windowBackground` + redundant container backgrounds | tuning the item layout |
+| Need to read animation pixels (blur, palette) | software `Bitmap.Config.ARGB_8888` | `Config.HARDWARE` |
+| An op the GPU pipeline does not support | isolate it in the smallest possible view with `LAYER_TYPE_SOFTWARE` | putting the software layer on the screen root |
 
 ### 10 · 🔍 How to observe it
-- **LeakCanary** is the definitive check: navigate forward and back, and look for a retained `*Binding` in the leak trace. The trace names the exact field.
-- Inspect the generated source under `app/build/generated/data_binding_base_class_source_out/…` (View Binding shares this output tree) to confirm nullability decisions and `<include>` field types.
-- Android Studio's **Build → Analyze APK** shows how many `*Binding` classes made it into the dex.
-- Lint's `LifecycleOwner` / `FragmentLiveDataObserve` checks catch the "wrong lifecycle owner" variant of the bug statically.
-- **Don't keep activities** can stress activity/view recreation, but it is not a leak detector. Use LeakCanary and tests that deliver callbacks after `onDestroyView()` to verify binding access fails or is cancelled correctly.
+- **Developer Options → Debug GPU overdraw:** no tint = 1×, blue = 2×, green = 3×, pink = 4×, red = 5×+. Target blue/green for scrolling content.
+- **`adb shell dumpsys gfxinfo <package>`** reports total frames, jank statistics, and timing percentiles. With `framestats` it emits raw frame-timeline timestamp columns, from which stage durations can be calculated.
+- **Perfetto** with the `gfx` and `hwui` categories shows the `RenderThread` track, `DrawFrame` slices, and `syncFrameState` stalls.
+- **`adb shell setprop debug.hwui.profile true`** enables HWUI profiling data collection for `gfxinfo`.
+- Layout Inspector's 3D view makes stacked opaque backgrounds (the overdraw cause) visually obvious.
 
 ### 11 · 📚 References
-- <https://developer.android.com/topic/libraries/view-binding>
-- <https://developer.android.com/topic/libraries/view-binding/migration>
-- <https://developer.android.com/develop/ui/views/layout/improving-layouts/reusing-layouts>
-
----
-
-## Data Binding 🔵
-
-### 1 · In one line
-Data Binding compiles `@{}` expressions inside a `<layout>` root into a generated `ViewDataBinding` subclass that re-evaluates only the expressions whose dependencies changed — powerful, and now largely superseded.
-
-### 2 · The problem it solves
-In 2015 the MVVM story on Android was "write a presenter that calls 40 setters". Data Binding removed that layer: the layout declared what it displayed, the binding class wired it, and observable fields pushed updates automatically. It also gave `RecyclerView` rows a declarative binding path and made two-way form binding (`@={}`) a one-line affair instead of a `TextWatcher` per field.
-
-For its era it was a genuine advance. The problems that ended its recommendation were about **tooling**, not concept.
-
-### 3 · Why it was designed this way
-Two constraints shaped it:
-
-- **Expressions must be evaluated without reflection**, because reflection on every field read at 60 Hz is unacceptable. So the expressions are *compiled*: the annotation processor parses `@{user.firstName}` and emits Java that calls `user.getFirstName()` directly.
-- **A property change must not re-run every expression in the layout.** So the generated class keeps a `long mDirtyFlags` bitmask, one bit per binding expression dependency, and `executeBindings()` re-evaluates only the flagged expressions.
-
-That requires knowing the type of every variable at compile time, so Data Binding relies on AGP's generated-code pipeline rather than runtime reflection. It has not moved to KSP. On AGP 9's built-in Kotlin, do not apply the incompatible `org.jetbrains.kotlin.kapt` plugin merely because Data Binding is enabled; processors that independently still require KAPT use AGP's `com.android.legacy-kapt` compatibility plugin.
-
-### 4 · 🏗️ How it works internally
-
-**Layout compilation.** A layout whose root is `<layout>` is processed in two stages. AGP strips the `<data>` block and the `@{}` expressions, writes a plain layout with generated `android:tag` values identifying each bound view, and emits a "layout info" XML. The annotation processor then reads that info and generates `FragmentOrderBinding` extends `ViewDataBinding`, whose constructor uses `mapBindings()` to resolve every view from those tags in a single traversal.
-
-**Invalidation.** Each `<variable>` and each observable property gets a bit in `mDirtyFlags`. `setUser(user)` sets the variable's bit and calls `requestRebind()`, which posts a `Choreographer` frame callback (or a `Handler` message on older APIs). Multiple property changes in the same frame therefore coalesce into **one** `executeBindings()` call. `executeBindings()` tests each flag and calls only the affected setters.
-
-**Observability sources** — three, all funnelling into the same flags:
-
-| Source | Mechanism |
-|---|---|
-| `BaseObservable` + `@Bindable` | `notifyPropertyChanged(BR.firstName)` sets the matching bit |
-| `ObservableField<T>` / `ObservableInt` | the field itself is a `BaseObservable` |
-| `LiveData` / `StateFlow` via `binding.lifecycleOwner` | the binding registers as an observer and sets the bit on emission |
-
-**`@BindingAdapter`.** A `static`/top-level function annotated `@BindingAdapter("imageUrl")` claims the XML attribute `app:imageUrl` for the receiver view type. The generated code calls it directly. Multi-attribute adapters (`@BindingAdapter(value = ["imageUrl", "placeholder"], requireAll = false)`) let one adapter see several attributes at once.
-
-**Two-way binding (`@={}`)** needs a triple: a `@BindingAdapter` to write the view, an `@InverseBindingAdapter` to read it, and an `@InverseBindingMethod`/listener to know *when* it changed. For stock widgets the framework ships these; for custom views you write all three, and a mistake produces an infinite write→read→write loop.
-
-**Why Google's guidance moved on.** Honest reasons, in order of impact:
-
-1. **Generated-code cost.** Data Binding cannot use KSP, and its layout/expression compilation adds generated sources and build tasks. Measure the actual Data Binding tasks in your build rather than assuming that the ordinary Kotlin KAPT plugin was applied to the whole module. (Epoxy's KSP processor does not support its Data Binding-backed model path.)
-2. **Opaque errors.** A typo in an expression surfaces as a Java compile error inside generated code, pointing at a line number in a file you did not write.
-3. **Logic in XML.** `@{user.isPremium ? View.VISIBLE : View.GONE}` is untestable, unrefactorable, and invisible to your unit tests.
-4. **No null-safety.** Expressions are evaluated with Java semantics; Kotlin's type system does not extend into the XML.
-5. **Compose exists.** Everything Data Binding gave you — declarative UI as a function of observable state — Compose gives with a real type system and real tooling.
-
-### 5 · Example
-
-```kotlin
-// A BindingAdapter is the one part of Data Binding that ages well: it is just a typed
-// extension point for an XML attribute, and it is unit-testable.
-@BindingAdapter(value = ["imageUrl", "imagePlaceholder"], requireAll = false)
-fun ImageView.bindImageUrl(imageUrl: String?, placeholder: Drawable?) {
-    load(imageUrl) {                      // coil-kt
-        placeholder(placeholder)
-        crossfade(true)
-    }
-}
-
-// Two-way binding for a custom view needs all three pieces; getting one wrong loops forever.
-@BindingAdapter("rating")
-fun StarRatingView.setRatingValue(value: Int) {
-    if (rating != value) rating = value   // ← the guard that prevents the write/read/write loop
-}
-
-@InverseBindingAdapter(attribute = "rating", event = "ratingAttrChanged")
-fun StarRatingView.getRatingValue(): Int = rating
-
-@BindingAdapter("ratingAttrChanged")
-fun StarRatingView.setRatingListener(listener: InverseBindingListener?) {
-    onRatingChanged = listener?.let { inverse -> { _: Int -> inverse.onChange() } }
-}
-```
-
-```xml
-<!-- The layout root must be <layout>; everything else is the ordinary hierarchy. -->
-<layout xmlns:android="http://schemas.android.com/apk/res/android"
-        xmlns:app="http://schemas.android.com/apk/res-auto">
-
-    <data>
-        <import type="android.view.View" />
-        <variable name="review" type="com.example.reviews.ReviewUiState" />
-    </data>
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical">
-
-        <ImageView
-            android:layout_width="48dp"
-            android:layout_height="48dp"
-            app:imageUrl="@{review.avatarUrl}"
-            app:imagePlaceholder="@{@drawable/avatar_placeholder}" />
-
-        <!-- ❌ This is the pattern to avoid: presentation logic that no test can reach. -->
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:visibility="@{review.verified ? View.VISIBLE : View.GONE}"
-            android:text="@{review.body}" />
-    </LinearLayout>
-</layout>
-```
-
-```kotlin
-// ✅ The same decision, in Kotlin, where it is testable and refactorable.
-// UiState is produced by the ViewModel; the view only renders it.
-data class ReviewUiState(
-    val avatarUrl: String?,
-    val body: String,
-    val verified: Boolean,
-) {
-    val badgeVisible: Boolean get() = verified   // one place, unit-testable
-}
-
-binding.verifiedBadge.isVisible = state.badgeVisible
-```
-
-> 🔴 **Kotlin synthetics are gone.** `kotlin-android-extensions` (`import kotlinx.android.synthetic.main.activity_main.*`) was deprecated in Kotlin 1.4.20 and removed in Kotlin 1.8. Synthetic references were not lifecycle-aware and did not model layout-variant nullability safely. View Binding replaced them with a generated class scoped to one layout and its actual variants.
-
-### 6 · ⚠️ Caveats & gotchas
-- Forgetting `binding.lifecycleOwner = viewLifecycleOwner` means `LiveData` in expressions never updates — and there is no error, just a static UI.
-- Setting `binding.lifecycleOwner = this` in a **Fragment** (instead of `viewLifecycleOwner`) reintroduces the classic Fragment leak, this time inside the binding runtime.
-- Binding execution is normally scheduled. If `onBindViewHolder` must synchronously measure or otherwise inspect values just assigned through Data Binding, call `executePendingBindings()` first; it is not universally required for every row bind.
-- Expressions with side effects run on every rebind, including rebinds caused by unrelated flags.
-- `@BindingAdapter` attributes are visible across module dependencies. Overlapping names/signatures can make adapter selection ambiguous or bind to a more-specific overload than expected; namespace custom attributes deliberately.
-- Two-way binding without an equality guard in the setter produces an infinite rebind loop that presents as 100% main-thread CPU.
-- Data Binding and View Binding can coexist in one module. With AGP 9 built-in Kotlin, use `com.android.legacy-kapt` only for separate annotation processors that still need KAPT; enabling Data Binding alone is not a reason to apply it.
-
-### 7 · 🧠 Misconceptions
-- **"Data Binding uses reflection."** It does not. Expressions are compiled to direct calls; that is the whole point of the annotation processor.
-- **"Data Binding is deprecated."** It is not deprecated — it is *de-emphasised*. It still builds, still ships, still receives compatibility fixes. Google's guidance simply points new work elsewhere.
-- **"Two-way binding gives you MVVM."** It gives you a data path. Without a `ViewModel` that owns state, `@={}` just moves mutable state into the XML.
-- **"Every property change re-runs the whole layout."** The dirty-flag bitmask means only flagged expressions re-evaluate, and only once per frame.
-- **"You need `<layout>` to use `@BindingAdapter`."** True — binding adapters are only invoked by generated binding code. There is no way to use them from View Binding.
-- **"Migrating off Data Binding means rewriting the screen."** Usually it means deleting `<layout>`/`<data>`, moving expressions into Kotlin, and switching to View Binding — mechanical, and it can be done one layout at a time.
-
-### 8 · ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Compiled expressions: no reflection, direct setter calls. | No KSP path; layout/expression code generation adds opaque build work and generated sources. |
-| Dirty-flag invalidation coalesces N property changes into one binding pass per frame. | Errors surface inside generated Java, not your source. |
-| Two-way binding removes a `TextWatcher` per form field. | Two-way binding for custom views needs three coordinated annotations and loops if wrong. |
-| `@BindingAdapter` is a clean, testable extension point for XML attributes. | Adapters are globally scoped by attribute name; cross-module collisions are silent. |
-| Automatic `LiveData`/observable wiring removes manual observer boilerplate. | Wrong lifecycle owner reintroduces the Fragment view leak inside the runtime. |
-| Mature, stable, still supported. | Logic in XML is untestable and invisible to refactoring tools. |
-
-### 9 · 🎯 When to use / avoid
-
-| Situation | Do this | Instead of |
-|---|---|---|
-| New View-based screen | View Binding + Kotlin | enabling Data Binding |
-| New screen, no legacy constraint | Compose | Data Binding |
-| Existing app already fully on Data Binding | keep it; migrate opportunistically per layout | a big-bang rewrite |
-| You want a reusable XML attribute (`app:imageUrl`) | a custom view property, or set it in Kotlin | adopting Data Binding for one adapter |
-| Long forms with many two-way fields, already in Data Binding | keep `@={}` | hand-rolling `TextWatcher`s |
-| Module build time dominated by Data Binding tasks | migrate Data Binding layouts incrementally | guessing from aggregate KAPT time |
-| Any layout logic more complex than a null check | a `UiState` property in the ViewModel | a ternary in XML |
-
-### 10 · 🔍 How to observe it
-- Read the generated binding under `app/build/generated/data_binding_base_class_source_out/…` and the `executeBindings()` body — the `mDirtyFlags` tests show exactly which expressions re-run for a given property.
-- **`./gradlew assembleDebug --scan`** (or `--profile`) attributes time to the actual Data Binding and compilation tasks; compare the same module with and without representative Data Binding layouts instead of assuming a `kaptDebugKotlin` task exists.
-- An infinite two-way loop shows as a permanently busy main thread in the CPU profiler with `ViewDataBinding.executeBindings` on top of the stack.
-- Log inside a `@BindingAdapter` to confirm it is actually being invoked — a silently unused adapter usually means an attribute-name mismatch.
-- LeakCanary catches the `binding.lifecycleOwner = this` Fragment variant with `ViewDataBinding` in the retention path.
-
-### 11 · 📚 References
-- <https://developer.android.com/topic/libraries/data-binding>
-- <https://developer.android.com/topic/libraries/data-binding/binding-adapters>
-- <https://developer.android.com/topic/libraries/data-binding/two-way>
-- <https://developer.android.com/topic/libraries/view-binding/migration>
-- <https://developer.android.com/build/migrate-to-built-in-kotlin>
+- <https://developer.android.com/topic/performance/hardware-accel>
+- <https://developer.android.com/reference/android/graphics/RenderNode>
+- <https://developer.android.com/topic/performance/rendering/overdraw>
 
 ---
 
 ## RecyclerView architecture
 
 ### 1 · In one line
-`RecyclerView` is deliberately not a list widget — it is a coordinator that delegates data (`Adapter`), positioning (`LayoutManager`), view supply (`Recycler` + `RecycledViewPool`), change animation (`ItemAnimator`), and chrome (`ItemDecoration`) to five independently replaceable collaborators.
+`RecyclerView` shows a long list with a small number of row views. It only coordinates; other objects supply the rows, place them, animate them and decorate them.
 
 ### 2 · The problem it solves
-`ListView` conflated everything into one class, and each conflation produced a class of bug:
+The older widget, `ListView`, did all of this in one class. Each shortcut caused its own kind of bug:
 
 | `ListView` behaviour | Consequence |
 |---|---|
-| `getView(position, convertView, parent)` did creation *and* binding | The ViewHolder pattern was a blog-post convention, not enforced. Apps that skipped it called `findViewById` on every bind. |
-| `convertView` could be `null` at any time | Every adapter needed a null branch, and the "reuse" path was easy to break silently. |
-| One recycle bin, one dimension of reuse | Heterogeneous lists needed `getItemViewType` plus manual bookkeeping, and the bin was not shareable. |
-| `notifyDataSetChanged()` was effectively the only update API | Any change rebound visible rows and provided no granular information for structural animations. |
-| Layout was hard-coded vertical | Grids meant `GridView` — a different widget with a different adapter contract and no staggering. |
-| Dividers were a `ListView` attribute | Section headers, sticky headers, and per-item spacing needed hacks in `getView`. |
-| No animation API | Insert/remove/move produced instant, jarring jumps. |
+| `getView(position, convertView, parent)` both created *and* filled rows | Keeping the row's views in a holder was only a convention. Apps that skipped it searched for every view on every scroll. |
+| `convertView` could be `null` at any time | Every adapter needed two paths, and the reuse path was easy to break without noticing. |
+| One store of old rows | Lists with several kinds of row needed manual bookkeeping, and two lists could not share. |
+| `notifyDataSetChanged()` was in practice the only update call | Every visible row was filled again, with no idea what had changed. |
+| Vertical only | A grid meant another widget, `GridView`, with its own rules. |
+| Dividers were a property of the list | Headers and uneven spacing needed tricks. |
+| No animation | Rows appeared and vanished abruptly. |
 
-`RecyclerView` decomposes every one of these into a replaceable collaborator with an explicit contract.
+`RecyclerView` gives each job to a separate object that you can replace:
 
-### 3 · Why it was designed this way
-The organising principle is **Strategy everywhere, with `RecyclerView` as the context that owns the frame budget**. `RecyclerView` itself knows how to: run the two-phase layout, drive scrolling and flinging, dispatch nested scrolling, and hand views to and from the `Recycler`. It knows nothing about *where* items go (`LayoutManager`), *what* they show (`Adapter`), *how* changes animate (`ItemAnimator`), or *what* is drawn between them (`ItemDecoration`).
+- the **`Adapter`** knows the data, and creates and fills rows (you write this one);
+- the **`ViewHolder`** is one row with its views (you write this too);
+- the **`LayoutManager`** decides where rows go: a column, a grid;
+- the **`ItemAnimator`** animates changes, and **`ItemDecoration`**s draw dividers and spacing;
+- the **`Recycler`** keeps rows that have left the screen, for reuse.
 
-The mandatory `ViewHolder` is the other key decision. Separate `onCreateViewHolder` and `onBindViewHolder` methods make creation-versus-binding explicit and make the fast path easy to review. The API cannot stop application code from inflating inside `onBindViewHolder`, but doing so is a visible contract violation rather than the default shape.
-
-The cost of this decomposition is a much larger API surface and more required setup than `ListView` (which needed one `ArrayAdapter` line). That was judged worth it because the failure modes it removes are the ones that cause jank.
-
-### 4 · 🏗️ How it works internally
-
-**Collaborators and ownership:**
-
-```mermaid
-flowchart TD
-    RV[RecyclerView] --> A[Adapter]
-    RV --> LM[LayoutManager]
-    RV --> IA[ItemAnimator]
-    RV --> ID["ItemDecoration list"]
-    RV --> R[Recycler]
-    LM -->|asks for views by position| R
-    R --> S["mAttachedScrap / mChangedScrap"]
-    R --> C["mCachedViews"]
-    R --> E[ViewCacheExtension]
-    R --> P[RecycledViewPool]
-    R -->|creates / binds via| A
-    RV --> CH[ChildHelper]
-    RV --> AH[AdapterHelper]
-    RV --> GW[GapWorker]
-```
-
-- **`Adapter`** owns the data set and produces/binds holders. It notifies via `AdapterDataObserver`.
-- **`AdapterHelper`** batches, reorders, splits, and postpones pending `notifyItem*` operations while translating positions between pre-layout and post-layout coordinates; it does not promise a mathematically minimal edit script.
-- **`ChildHelper`** sits between `LayoutManager` and `RecyclerView.addView/removeView`, keeping "hidden" views (mid-animation) attached to the window but invisible to the `LayoutManager`'s index arithmetic.
-- **`Recycler`** is the view supply. `LayoutManager` never inflates; it calls `recycler.getViewForPosition(i)`.
-- **`GapWorker`** is a shared, per-thread prefetcher that fills idle time at the end of a frame.
-
-**The three-step layout.** `dispatchLayout()` runs:
-
-1. **`dispatchLayoutStep1` (pre-layout).** Processes pending adapter updates, and if predictive animations will run, lays out with the **old** item count and records an `ItemHolderInfo` (bounds) for every visible holder into `mViewInfoStore`.
-2. **`dispatchLayoutStep2` (real layout).** Calls `mLayout.onLayoutChildren(recycler, state)` with the new data set. The `LayoutManager` typically starts with `detachAndScrapAttachedViews(recycler)` — moving all current children into `mAttachedScrap` — then re-requests each position it wants.
-3. **`dispatchLayoutStep3` (post-layout).** Records the new bounds, diffs against the pre-layout info, and hands appear/disappear/persist/change triples to the `ItemAnimator`.
-
-This two-coordinate-space design is what makes *predictive* animations possible: an item inserted at position 0 can animate in from off-screen because step 1 knew where the old position 0 was.
-
-**`State`** carries the cross-step data: `itemCount`, `isPreLayout()`, `willRunPredictiveAnimations()`, and a `SparseArray` for `LayoutManager` scratch data.
-
-### 5 · Example
+### 3 · Example
+The adapter from the opening, as you would write it at work. It extends `ListAdapter`, which finds out by itself what changed between two lists; the comparison object `OrderDiff` is written like the one in [DiffUtil](#diffutil--listadapter). `Order` here is a `data class` with `id`, `title`, `formattedAmount`, `isRefund` and `thumbnailUrl`. `load` and `dispose` come from Coil, an image-loading library.
 
 ```kotlin
 // A minimal, correct adapter: creation and binding are structurally separated, and the
@@ -1331,6 +1306,51 @@ class OrderAdapter(
 }
 ```
 
+### 4 · Why it was designed this way
+The organising principle is **Strategy everywhere, with `RecyclerView` as the context that owns the frame budget**. `RecyclerView` itself knows how to: run the two-phase layout, drive scrolling and flinging, dispatch nested scrolling, and hand views to and from the `Recycler`. It knows nothing about *where* items go (`LayoutManager`), *what* they show (`Adapter`), *how* changes animate (`ItemAnimator`), or *what* is drawn between them (`ItemDecoration`).
+
+The mandatory `ViewHolder` is the other key decision. Separate `onCreateViewHolder` and `onBindViewHolder` methods make creation-versus-binding explicit and make the fast path easy to review. The API cannot stop application code from inflating inside `onBindViewHolder`, but doing so is a visible contract violation rather than the default shape.
+
+The cost of this decomposition is a much larger API surface and more required setup than `ListView` (which needed one `ArrayAdapter` line). That was judged worth it because the failure modes it removes are the ones that cause jank.
+
+### 5 · 🏗️ How it works internally
+
+**Collaborators and ownership:**
+
+```mermaid
+flowchart TD
+    RV[RecyclerView] --> A[Adapter]
+    RV --> LM[LayoutManager]
+    RV --> IA[ItemAnimator]
+    RV --> ID["ItemDecoration list"]
+    RV --> R[Recycler]
+    LM -->|asks for views by position| R
+    R --> S["mAttachedScrap / mChangedScrap"]
+    R --> C["mCachedViews"]
+    R --> E[ViewCacheExtension]
+    R --> P[RecycledViewPool]
+    R -->|creates / binds via| A
+    RV --> CH[ChildHelper]
+    RV --> AH[AdapterHelper]
+    RV --> GW[GapWorker]
+```
+
+- **`Adapter`** owns the data set and produces/binds holders. It notifies via `AdapterDataObserver`.
+- **`AdapterHelper`** batches, reorders, splits, and postpones pending `notifyItem*` operations while translating positions between pre-layout and post-layout coordinates; it does not promise a mathematically minimal edit script.
+- **`ChildHelper`** sits between `LayoutManager` and `RecyclerView.addView/removeView`, keeping "hidden" views (mid-animation) attached to the window but invisible to the `LayoutManager`'s index arithmetic.
+- **`Recycler`** is the view supply. `LayoutManager` never inflates; it calls `recycler.getViewForPosition(i)`.
+- **`GapWorker`** is a shared, per-thread prefetcher that fills idle time at the end of a frame.
+
+**The three-step layout.** `dispatchLayout()` runs:
+
+1. **`dispatchLayoutStep1` (pre-layout).** Processes pending adapter updates, and if predictive animations will run, lays out with the **old** item count and records an `ItemHolderInfo` (bounds) for every visible holder into `mViewInfoStore`.
+2. **`dispatchLayoutStep2` (real layout).** Calls `mLayout.onLayoutChildren(recycler, state)` with the new data set. The `LayoutManager` typically starts with `detachAndScrapAttachedViews(recycler)` — moving all current children into `mAttachedScrap` — then re-requests each position it wants.
+3. **`dispatchLayoutStep3` (post-layout).** Records the new bounds, diffs against the pre-layout info, and hands appear/disappear/persist/change triples to the `ItemAnimator`.
+
+This two-coordinate-space design is what makes *predictive* animations possible: an item inserted at position 0 can animate in from off-screen because step 1 knew where the old position 0 was.
+
+**`State`** carries the cross-step data: `itemCount`, `isPreLayout()`, `willRunPredictiveAnimations()`, and a `SparseArray` for `LayoutManager` scratch data.
+
 ### 6 · ⚠️ Caveats & gotchas
 - Attaching a click listener inside `onBindViewHolder` allocates a new lambda per bind and captures a **stale position**. Attach once in the holder's `init` and read `bindingAdapterPosition` at click time.
 - `bindingAdapterPosition` returns `NO_POSITION` (-1) between a `notifyItem*` call and the next layout pass. Every use must guard for it.
@@ -1339,6 +1359,7 @@ class OrderAdapter(
 - A full `notifyItemChanged(position)` may trigger `DefaultItemAnimator`'s change path and visible cross-fade during scrolling. A meaningful non-null payload lets the animator reuse the holder and supports a partial bind.
 - Calling `notifyDataSetChanged()` invalidates attached and cached holders and forces visible content to rebind. `mCachedViews` is cleared immediately when the adapter lacks stable IDs; with stable IDs, invalid cached holders may remain for ID-based reuse, but still require validation/rebinding.
 - A `ViewHolder` must not hold a reference to the `Adapter`'s data list; it holds views. Data lives in the adapter.
+- **The list jumps to the top after a rotation.** RecyclerView restores its scroll position at the first layout. If your data arrives a moment later, that first layout is empty and the position is lost. Set `adapter.stateRestorationPolicy = PREVENT_WHEN_EMPTY`, and it waits until there is at least one item.
 
 ### 7 · 🧠 Misconceptions
 - **"`RecyclerView.Adapter` is the GoF Adapter pattern."** It is not. It does not convert one interface into another expected interface; it is a **Factory Method** (`onCreateViewHolder`) plus a data source (`getItemCount`/`getItemViewType`/`getItemId`) plus a binder (`onBindViewHolder`).
@@ -1388,19 +1409,54 @@ class OrderAdapter(
 ## The four-level view cache
 
 ### 1 · In one line
-`Recycler` searches four tiers in a fixed order — scrap → `mCachedViews` → `ViewCacheExtension` → `RecycledViewPool` — preserving valid bound position hits while resetting and rebinding type-keyed pool hits before use.
+When RecyclerView needs a row it looks in several places, from "exactly this row, still filled in" to "any row of the right kind". Only if all of them are empty does it create a new one.
 
 ### 2 · The problem it solves
-"Reuse views" is not one problem, it is four:
+Scroll down one row and back up again. The row that left is wanted again at once, with the same content. Filling it a second time would be wasted work. Now scroll down a hundred rows. The rows that left will come back for *different* items, and there it is enough to have an empty form of the right kind.
 
-1. During a **layout pass**, detached views that may be requested again must remain eligible for reuse or rebinding rather than being destroyed and re-inflated. → *scrap*
-2. A view scrolled **just** off screen is extremely likely to come back with identical content. Rebinding it is pure waste. → *`mCachedViews`*
-3. Some apps have app-specific view-supply rules; RecyclerView still validates the returned holder and may bind it when required. → *`ViewCacheExtension`*
-4. A view scrolled **far** off screen will come back showing *different* data, and should be shared with other lists using the same row type. → *`RecycledViewPool`*
+So there are two different wishes, and one store cannot serve both:
 
-A single cache cannot serve all four, because the built-in scrap/cache fast paths prefer position or stable-ID identity, while the pool wants *type* identity (discard binding metadata, keep the inflated hierarchy). `ViewCacheExtension` is app-defined and does not inherit a blanket "never bind" rule.
+- "Give me *position 7* again, just as it was." Kept with its content, found by position. Small, because the content may include large images.
+- "Give me *any product row*." Content does not matter, found by kind of row (**view type**).
 
-### 3 · Why it was designed this way
+RecyclerView has four levels:
+
+1. **Scrap:** rows taken off for an instant during a layout and put straight back.
+2. **`mCachedViews`:** the last couple of rows to leave the screen (2 by default), still filled in.
+3. **`ViewCacheExtension`:** a hook for apps with special needs. Almost nobody uses it.
+4. **`RecycledViewPool`:** up to 5 rows of each view type, to be filled again. Several lists can share one pool.
+
+### 3 · Example
+This is the star bug again, in a list of orders. Notice *when* it shows. Scroll back one row and everything is right, because that row came from level 2. Scroll far and it goes wrong, because the row came from level 4. A bug that appears only after a long scroll is almost always this one.
+
+```kotlin
+// The bug this cache design produces, and its fix.
+
+// ❌ Broken: bind() only sets the badge when the item has one. A holder that comes from
+//    mCachedViews still shows its own old item (fine), but a holder from the POOL was last
+//    used by some other item, perhaps a refund, and still shows that badge.
+fun bindBroken(order: Order) {
+    binding.title.text = order.title
+    if (order.isRefund) {
+        binding.badge.isVisible = true
+        binding.badge.text = "REFUND"
+    }
+    // no else -> the recycled holder's stale badge survives
+}
+
+// ✅ Fixed: idempotent. Every mutable property is assigned unconditionally on every bind.
+fun bind(order: Order) {
+    binding.title.text = order.title
+    binding.badge.isVisible = order.isRefund
+    binding.badge.text = if (order.isRefund) "REFUND" else ""
+    binding.root.alpha = 1f                    // reset anything an animation may have changed
+    binding.checkbox.setOnCheckedChangeListener(null)   // detach before setting state...
+    binding.checkbox.isChecked = order.isSelected       // ...so the listener does not fire
+    binding.checkbox.setOnCheckedChangeListener { _, checked -> onToggle(order.id, checked) }
+}
+```
+
+### 4 · Why it was designed this way
 The two keys are the whole design:
 
 - **Position/ID-keyed, data-intact** (scrap and `mCachedViews`): a valid bound holder can skip `onBindViewHolder`. Update/invalid/unbound flags still force binding.
@@ -1408,7 +1464,7 @@ The two keys are the whole design:
 
 `mCachedViews` is small by default (**2**) because a cached holder retains its entire view tree *and* its bound data (bitmaps, strings, drawables). It is a memory-for-CPU trade, and 2 was chosen as the point where the trade is nearly always positive.
 
-### 4 · 🏗️ How it works internally
+### 5 · 🏗️ How it works internally
 
 `Recycler.tryGetViewHolderForPositionByDeadline(position, dryRun, deadlineNs)` searches in this exact order:
 
@@ -1438,14 +1494,6 @@ For transient state, `Adapter.onFailedToRecycleView()` can explicitly opt into r
 
 **`notifyDataSetChanged()`** calls `markKnownViewsInvalid()`, setting `FLAG_INVALID | FLAG_UPDATE` on attached and cached holders. If the adapter does **not** have stable IDs, `recycleAndClearCachedViews()` then empties `mCachedViews` into the pool. With stable IDs the invalid cached holders may remain available for ID-based matching, but invalid/update flags still require rebinding.
 
-### 5 · Example
-
-> 🌍 **Real-world analogy:** Think of `Recycler` as a **4-stage backstage wardrobe department** during a fast costume change:
-> 1. **Stage 1 — `mAttachedScrap` / `mChangedScrap` (The Dressing Room Hook):** At the start of a layout pass, the director temporarily unhooks all actors currently on stage (`detachAndScrapAttachedViews`). Seconds later inside the same layout pass, the same actors are put right back on stage in their existing costumes — zero tailoring (`onBindViewHolder` skipped).
-> 2. **Stage 2 — `mCachedViews` (The 2-Chair Wing Bench):** When an actor walks just off the top of the stage, they sit on a 2-chair bench right beside the curtain still wearing their exact character costume (keyed by `position`). If the user reverses scroll direction, that actor walks right back out in 0 ms without visiting wardrobe (`onBindViewHolder` skipped).
-> 3. **Stage 3 — `ViewCacheExtension` (The Custom VIP Trailer):** An optional app-controlled cache for rare custom views (like a live video texture) that you manage yourself.
-> 4. **Stage 4 — `RecycledViewPool` (The Costume Rack by Size/`viewType`):** When the 2-chair wing bench overflows, the oldest actor is stripped of their character name tag (`holder.resetInternal()`) and sent to the shared rack keyed only by `viewType`. When a new row at the bottom needs that `viewType`, an actor from the rack avoids being hired from scratch (`onCreateViewHolder` skipped), but **must** get dressed in the new character's outfit (`onBindViewHolder` runs).
-
 #### Step-by-Step Dry Run: 4-Level Cache Lookup (`Scrap` → `Cache` → `ViewCacheExtension` → `RecycledViewPool` → `onCreateViewHolder`)
 
 **Illustrative trace:** vertical `LinearLayoutManager`, ~8 rows visible (`positions 0..7`), requested cache size 2 (`mCachedViews` max = 2), single `viewType = 0`, no updates or stable IDs, and prefetch ignored so the tier transitions are visible:
@@ -1456,39 +1504,18 @@ For transient state, `Adapter.onFailedToRecycleView()` can explicitly opt into r
 | **2. Re-layout in place (e.g., child resize)** | `VH@0..VH@7` detached into `mAttachedScrap` | Empty | Empty | **Tier 1 (`mAttachedScrap`)** hits `pos 0..7` | ❌ | **❌ — skipped** (valid & bound) |
 | **3. Scroll down 1 row (`pos 0` exits, `pos 8` enters)** | Empty | `[pos 0: VH@0]` (1/2 full) | Empty | Misses Scrap, Cache, Extension, Pool → **Tier 7 (`createViewHolder`)** | ✅ ×1 (`VH@8`) | ✅ ×1 (binds `pos 8`) |
 | **4. Scroll back up 1 row (`pos 8` exits, `pos 0` returns)** | Empty | `[pos 8: VH@8]` (`VH@0` reclaimed!) | Empty | **Tier 3 (`mCachedViews`)** exact hit on `pos 0` (`VH@0`) | ❌ | **❌ — skipped** (`VH@0` still valid & bound to `pos 0`) |
-| **5. Scroll down 4 rows (`pos 0, 1, 2, 3` exit; `pos 8, 9, 10, 11` enter)** | Empty | Holds newest 2 off-screen: `[pos 2: VH@2, pos 3: VH@3]` | `VH@0` and `VH@1` evicted from cache → `resetInternal()` → Pool `[type 0: VH@0, VH@1]` | `pos 8`: **Tier 3 (`mCachedViews`)** hit (`VH@8`); `pos 9`: **Tier 7** create (`VH@9`); `pos 10, 11`: **Tier 6 (`RecycledViewPool`)** hits `VH@0, VH@1` | ✅ ×1 (`VH@9` only; `VH@0, VH@1` reused from pool!) | `pos 8`: ❌; `pos 9, 10, 11`: ✅ ×3 (pool hits have `FLAG_BOUND` cleared, so **must rebind**) |
+| **5. Scroll down 4 rows, one after another (`pos 8, 9, 10, 11` enter; `pos 0, 1, 2, 3` exit)** | Empty | Holds the newest 2 off-screen: `[pos 2: VH@2, pos 3: VH@3]` | `VH@0` goes in when `pos 2` leaves, and is taken out again for `pos 11`. `VH@1` goes in last: `[type 0: VH@1]` | `pos 8`: **Tier 3 (`mCachedViews`)** hit (`VH@8`); `pos 9` and `pos 10`: the pool is still empty, so **Tier 7** creates `VH@9` and `VH@10`; `pos 11`: **Tier 6 (`RecycledViewPool`)** hit `VH@0` | ✅ ×2 (`VH@9`, `VH@10`) | `pos 8`: ❌; `pos 9, 10, 11`: ✅ ×3 (a pool hit has `FLAG_BOUND` cleared, so it **must rebind**) |
 | **6. `notifyDataSetChanged()` called** | All attached marked `FLAG_INVALID \| FLAG_UPDATE` | Flushed into `RecycledViewPool` (no stable IDs) | Holds up to 5 flushed holders (`max = 5` per type; overflow holders are dropped!) | 5 visible rows pull from **Tier 6 (`RecycledViewPool`)**; remaining 3 fall through to **Tier 7 (`createViewHolder`)** | ✅ ×3 (pool overflowed at 5; 5 reused, 3 re-created!) | ✅ ×8 (every visible row rebinds) |
 
-```kotlin
-// The bug this cache design produces, and its fix.
+Count the holders after step 5: `VH@0` to `VH@10`, eleven in all, eight on the screen, two cached, one in the pool. From here, scrolling on in the same direction creates **no more**: every row that leaves pushes one into the pool, and every row that enters takes one out. That is the plateau you look for when you count `onCreateViewHolder` calls.
 
-// ❌ Broken: bind() only sets the badge when the item has one. A holder that comes from
-//    mCachedViews keeps its old data (fine), but a holder from the POOL was last used by a
-//    refund item and still shows that badge.
-fun bindBroken(order: Order) {
-    binding.title.text = order.title
-    if (order.isRefund) {
-        binding.badge.isVisible = true
-        binding.badge.text = "REFUND"
-    }
-    // no else -> the recycled holder's stale badge survives
-}
+#### Sharing a pool between lists
 
-// ✅ Fixed: idempotent. Every mutable property is assigned unconditionally on every bind.
-fun bind(order: Order) {
-    binding.title.text = order.title
-    binding.badge.isVisible = order.isRefund
-    binding.badge.text = if (order.isRefund) "REFUND" else ""
-    binding.root.alpha = 1f                    // reset anything an animation may have changed
-    binding.checkbox.setOnCheckedChangeListener(null)   // detach before setting state...
-    binding.checkbox.isChecked = order.isSelected       // ...so the listener does not fire
-    binding.checkbox.setOnCheckedChangeListener { _, checked -> onToggle(order.id, checked) }
-}
-```
+A page with twenty horizontal rows of products has twenty inner lists. Each has its own pool, so each creates its own rows. They can share one.
 
 ```kotlin
-// Sharing the pool across nested carousels. Both halves are required:
-// the shared pool, AND telling the inner LayoutManager to return children to it on detach.
+// Sharing the pool across nested carousels. The shared pool is what matters. Returning
+// children on detach makes rows of an off-screen carousel available to others at once.
 class CarouselRowViewHolder(
     private val binding: ItemCarouselBinding,
     sharedPool: RecyclerView.RecycledViewPool,
@@ -1561,41 +1588,204 @@ class CarouselRowViewHolder(
 
 ---
 
+## `DiffUtil` & `ListAdapter`
+
+### 1 · In one line
+`DiffUtil` compares an old list with a new one and works out what was added, removed, moved or changed. `ListAdapter` does this for you in the background and updates the screen.
+
+### 2 · The problem it solves
+Your order list refreshes. One order of 50 changed from "Packed" to "Shipped". You have two ways to tell RecyclerView:
+
+- **`notifyDataSetChanged()`**, "everything may be different". It is always correct, but every visible row is filled again, nothing is animated (unless the adapter has stable IDs), and the whole list may flicker.
+- **`notifyItemChanged(17)`**, "only this one". It is exact, but you have to work out the numbers yourself. One mistake, and the app crashes later with `Inconsistency detected. Invalid item position`, in code that is not yours.
+
+`DiffUtil` works out the numbers. You hand over the new list and answer two questions about any pair of items: *is it the same order?* and *does it look the same?*
+
+### 3 · Example
+Two updates that silently do nothing, then the one that works. The reason is the same in both: `DiffUtil` compares *old* with *new*, and if you change the old object itself, there is no old left to compare with. The second block is the comparison object.
+
+```kotlin
+// ❌ Broken #1: mutating the item instance. Old and new snapshots reference the SAME object.
+data class MutableShipment(val id: String, var status: String)   // ← 'var' is the smell
+
+fun markShippedBroken(
+    adapter: ListAdapter<MutableShipment, *>,
+    orderId: String,
+) {
+    val updated = adapter.currentList.toMutableList() // new List, SAME element objects
+    updated.first { it.id == orderId }.status = "SHIPPED"
+    adapter.submitList(updated)
+    // areContentsTheSame(old[i], new[i]) -> old[i] === new[i] -> true -> nothing dispatched.
+}
+
+// Immutable production model used below.
+data class Shipment(
+    val id: String,
+    val status: String,
+    val createdAtEpochMillis: Long,
+)
+
+// ❌ Broken #2: submitting the same list instance. AsyncListDiffer short-circuits on identity.
+// Assume `shipments` was submitted previously and retained by the caller.
+fun refreshBroken(
+    adapter: ListAdapter<Shipment, *>,
+    shipments: MutableList<Shipment>,
+) {
+    shipments.sortBy { it.createdAtEpochMillis } // mutates the list the adapter already holds
+    adapter.submitList(shipments)            // newList === currentList -> no diff at all
+}
+
+// ✅ Fixed: immutable items, a genuinely new list, new element instances for changed rows.
+fun markShipped(
+    adapter: ListAdapter<Shipment, *>,
+    orderId: String,
+) {
+    val updated = adapter.currentList.map { order ->
+        if (order.id == orderId) order.copy(status = "SHIPPED") else order
+    }
+    adapter.submitList(updated)
+    // areItemsTheSame(id == id) -> true
+    // areContentsTheSame("PENDING" != "SHIPPED") -> false
+    // getChangePayload -> PAYLOAD_STATUS -> notifyItemChanged(i, PAYLOAD_STATUS) -> partial bind
+}
+```
+
+```kotlin
+private const val PAYLOAD_STATUS = "status"
+
+object ShipmentDiff : DiffUtil.ItemCallback<Shipment>() {
+
+    // Identity: the durable key, never the content, never the position.
+    override fun areItemsTheSame(oldItem: Shipment, newItem: Shipment): Boolean =
+        oldItem.id == newItem.id
+
+    // Visual equality. Safe here ONLY because Shipment is a data class of value types.
+    // If Shipment held a lambda or a non-data class, `==` would be identity and always false.
+    override fun areContentsTheSame(oldItem: Shipment, newItem: Shipment): Boolean =
+        oldItem == newItem
+
+    override fun getChangePayload(oldItem: Shipment, newItem: Shipment): Any? = when {
+        oldItem.copy(status = newItem.status) == newItem -> PAYLOAD_STATUS
+        else -> null                    // null = full rebind, which is the safe default
+    }
+}
+
+// Custom executor when diffing large lists, so the default shared background thread
+// is not monopolised by one screen.
+private val differConfig = AsyncDifferConfig.Builder(ShipmentDiff)
+    .setBackgroundThreadExecutor(Dispatchers.Default.asExecutor())
+    .build()
+
+abstract class ShipmentAdapter<VH : RecyclerView.ViewHolder> :
+    ListAdapter<Shipment, VH>(differConfig)
+```
+
+### 4 · Why it was designed this way
+Myers' algorithm finds the shortest edit script between two sequences in **O(N + D²)** time, where N is the total length and D is the length of the edit script, using O(N) space. That complexity profile is the reason it was chosen: for the common case where a list changes a little (D is small), it is close to linear. For the pathological case where everything changed, D approaches N and the cost approaches O(N²) — which is why diffing must not run on the main thread.
+
+Move detection is optional (`calculateDiff(cb, detectMoves = true)`) because it adds an O(MN) pass over the M added and N removed items.
+
+The three-callback split exists because the questions are genuinely different:
+
+| Callback | Question | Consequence of a wrong answer |
+|---|---|---|
+| `areItemsTheSame` | "Are these the same *entity*?" | Wrong → items are removed+inserted instead of updated; animations look like the list churned. |
+| `areContentsTheSame` | "Does it *look* identical?" | Wrong (always true) → updates never show. Wrong (always false) → everything rebinds. |
+| `getChangePayload` | "*What* changed?" | Returning `null` → full rebind and a cross-fade instead of a partial update. |
+
+`ListAdapter` wraps `AsyncListDiffer`, which owns the snapshot discipline: it captures the old and new list references, runs the diff on a background executor, and posts the result back — but only if no newer `submitList` has superseded it.
+
+### 5 · 🏗️ How it works internally
+
+`submitList(newList)` in `AsyncListDiffer`:
+
+1. Increments a generation counter. Any in-flight diff whose generation no longer matches is discarded on completion — this is what makes rapid successive submissions safe.
+2. **Short-circuits if `newList === currentList`** (the same object identity). No diff runs, no updates dispatch, the commit callback fires immediately.
+3. Handles the trivial cases directly: null → list is `notifyItemRangeInserted`; list → null is `notifyItemRangeRemoved`.
+4. Otherwise posts to the background executor: `DiffUtil.calculateDiff(callback)` builds a `DiffResult` holding the edit script plus a status array.
+5. Posts back to the main thread and calls `diffResult.dispatchUpdatesTo(adapterListUpdateCallback)`, which turns the script into `notifyItemRangeInserted/Removed/Moved/Changed` calls — the `Changed` calls carrying whatever `getChangePayload` returned.
+
+`currentList` returns an **unmodifiable** view of the last submitted list. `getItem(position)` reads from it. Because the differ swaps `currentList` on the main thread at dispatch time, `getItem` is always consistent with what the adapter has told `RecyclerView`.
+
+**Why in-place mutation breaks it.** The diff compares the *old snapshot reference* with the *new list reference*. If both contain the **same object instance** and you mutated that instance, then `areContentsTheSame(old[i], new[i])` compares an object with itself: always equal, so no update is dispatched, and the row on screen keeps whatever it was last bound with.
+
+### 6 · ⚠️ Caveats & gotchas
+- `submitList(sameInstance)` is a **no-op**. If you keep your own mutable list, submit it, sort it and submit it again, nothing happens. (`currentList` itself is unmodifiable; trying to sort it throws.)
+- `currentList` is unmodifiable; `toMutableList()` gives a new list but **the same element objects**. Only `copy()` on the changed elements makes the diff work.
+- `areContentsTheSame` using `==` on a class that is not a `data class` (or holds a lambda, a `Bitmap`, or a `Flow`) falls back to identity and returns `false` for every item — a full rebind disguised as a diff.
+- `getItemCount()` reflects `currentList`, which changes **after** the background diff completes. Code that submits a list and immediately reads `itemCount` sees the old value; use the `submitList(list, commitCallback)` overload.
+- Diffing a 10,000-item list where everything changed is O(N²)-ish and will visibly lag behind user input even on a background thread. That is Paging 3's domain.
+- `detectMoves = true` (used by `AsyncListDiffer`/`ListAdapter`) adds an O(MN) pass over additions and removals; for very large, pre-sorted lists, a custom differ that disables move detection can be cheaper.
+- `ItemTouchHelper` drag-and-drop fights `ListAdapter`: the helper moves views immediately while the differ dispatches asynchronously. Update your source list on drop and submit once, or suppress the differ during the drag.
+- A `ViewHolder` click listener that captured `getItem(position)` at bind time holds a stale item after a diff. Capture the id, re-read at click time.
+
+### 7 · 🧠 Misconceptions
+- **"`DiffUtil` needs stable ids."** It needs `areItemsTheSame`. Stable ids are a separate, `RecyclerView`-level mechanism.
+- **"`areItemsTheSame` should compare contents."** No — that is `areContentsTheSame`'s job. Comparing contents in `areItemsTheSame` turns every edit into a remove+insert.
+- **"`ListAdapter` diffs on the main thread."** It diffs on a background executor and only *dispatches* on the main thread.
+- **"Myers is O(N)."** It is O(N + D²) time / O(N) space, degrading toward quadratic as the edit script grows. It is fast because real lists change little, not because the algorithm is linear.
+- **"`data class` equality is always right for `areContentsTheSame`."** Only if every property is a value type that affects rendering. A `timestamp` field that changes every second makes every item unequal; a lambda property makes every item unequal forever.
+- **"If the row didn't update, `DiffUtil` is buggy."** In practice it is always one of: same list instance, same element instance, or `areContentsTheSame` returning `true` for a real change.
+
+### 8 · ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Correct granular updates without hand-written index bookkeeping. | Requires a discipline (immutable items, new lists) the type system does not enforce. |
+| Diff runs off the main thread; only dispatch touches the UI thread. | Large or fully-changed lists still cost O(N²)-ish work and lag behind input. |
+| Free insert/remove/move animations, and scroll position is preserved. | Move detection adds O(MN) work over added and removed items. |
+| Payload support gives partial binds and removes update flicker. | `getChangePayload` is easy to get subtly wrong, and a wrong answer means no update. |
+| Generation counting makes rapid successive submissions safe. | Rapid submissions also mean the UI may be one generation behind what you just set. |
+| `AsyncDifferConfig` lets you control the executor. | Default shared executor is per-process, so several busy lists contend. |
+
+### 9 · 🎯 When to use / avoid
+
+| Situation | Do this | Instead of |
+|---|---|---|
+| Any list backed by an in-memory collection | `ListAdapter` + `DiffUtil.ItemCallback` | `RecyclerView.Adapter` + `notifyDataSetChanged()` |
+| Need diffing on a non-`ListAdapter` adapter | `AsyncListDiffer` directly | `DiffUtil.calculateDiff` on the main thread |
+| Paged/remote data, unbounded size | Paging 3 `PagingDataAdapter` (diffs internally) | `ListAdapter` over an ever-growing list |
+| Single field ticking frequently | `getChangePayload` + 3-arg bind | full-item equality |
+| Data classes with a volatile field (e.g. `lastSeenAt`) | exclude it from `areContentsTheSame` | plain `==` |
+| Drag-and-drop reordering | update the source list on drop, then `submitList` once | per-`onMove` `submitList` calls |
+| Compose list | `LazyColumn` with a stable `key` | any of the above |
+
+### 10 · 🔍 How to observe it
+- Use the `submitList(list, commitCallback)` overload and log in the callback — it fires once the submission has been handled. It does not prove that a diff ran: for the same list instance, or to and from null, it fires without one.
+- Log inside `areItemsTheSame`/`areContentsTheSame`. Zero invocations means the identity short-circuit fired (same list instance). Invocations with `areContentsTheSame == true` for a row you changed means in-place mutation.
+- **Perfetto**: the diff appears on the differ's background executor; `dispatchUpdatesTo` and resulting `RV onBindViewHolder type=0x…` slices appear on the main thread.
+- Enable `DefaultItemAnimator` briefly: correct diffs produce clean insert/remove/move animations. A "whole list flashes" animation means `areItemsTheSame` is comparing contents.
+- Macrobenchmark the update path (`FrameTimingMetric` around a data refresh) to catch a regression from `notifyDataSetChanged()` sneaking back in.
+
+### 11 · 📚 References
+- <https://developer.android.com/reference/androidx/recyclerview/widget/DiffUtil>
+- <https://developer.android.com/reference/androidx/recyclerview/widget/ListAdapter>
+- <https://developer.android.com/reference/androidx/recyclerview/widget/AsyncListDiffer>
+
+---
+
 ## RecyclerView performance
 
 ### 1 · In one line
-Common RecyclerView jank sources are creation/inflation during scroll, expensive or redundant binds, coarse updates, blocked recycling, and unbounded measurement.
+A list stutters when too much happens between two frames. Usually it is one of these: creating rows while scrolling, slow filling, filling too many rows, or a list that has been told to be endlessly tall.
 
 ### 2 · The problem it solves
-The frame budget is 16.6 ms at 60 Hz and **8.3 ms at 120 Hz**, and during a scroll that budget must cover: the `LayoutManager`'s layout of newly-visible rows, `onCreateViewHolder` for anything not cached, `onBindViewHolder` for everything from the pool, `ItemDecoration.getItemOffsets` for every child, the draw pass, and whatever else the app is doing. A single 12 ms inflate in the middle of that drops a frame that the user perceives as a stutter exactly when their finger is on the screen.
+At 60 Hz there are 16.6 ms for a frame, and at 120 Hz 8.3 ms. While the user scrolls, that time has to cover placing the new row, creating it if none can be reused, filling it, measuring it, drawing, and everything else your app is doing. One layout that takes 12 ms to inflate is enough for a visible stutter, just when the finger is on the screen.
 
-Every tuning knob below exists to move work **out** of that window — either by not doing it (payloads, caches) or by doing it earlier (prefetch).
+There are only two remedies. **Do less:** fill only the part that changed, reuse more, prepare text and dates beforehand. Or **do it earlier:** RecyclerView already uses the spare time at the end of one frame to prepare the rows for the next, and calls it **prefetch**.
 
-### 3 · Why it was designed this way
-`GapWorker` is the most interesting piece. Its premise: after a scroll frame's traversal finishes, there is usually **leftover time** before the next vsync — and the app knows which items are about to become visible. So RecyclerView posts a `Runnable` that, before the deadline, creates and binds the *next* holders and parks them in the cache/pool. When those items actually scroll in, the work is already done.
-
-The pool tracks running-average create and bind times per view type so deadline-bound prefetch can avoid work unlikely to fit before `deadlineNs`. This is not a no-jank guarantee: tasks marked "immediate" (needed for the next frame) are passed `FOREVER_NS` and may perform create/bind work even when it exceeds the remaining gap.
-
-Payloads exist for a different reason: a "like count changed" update should not re-decode an avatar. Passing a payload both skips the full bind *and* tells `ItemAnimator` to reuse the same holder instead of cross-fading two — which is why payloads also eliminate the update flicker.
-
-### 4 · 🏗️ How it works internally
-
-- **Payloads.** `notifyItemChanged(position, payload)` adds the payload to the holder's payload list. `RecyclerView` then calls the 3-arg `onBindViewHolder(holder, position, payloads)`; the base implementation ignores payloads and delegates to the 2-arg form, so you must override the 3-arg version. Separately, `ItemAnimator.canReuseUpdatedViewHolder(holder, payloads)` returns `true` when the payload list is non-empty, so the animator updates the existing view in place instead of running a change animation between an old and a new holder.
-- **`setHasStableIds(true)`.** Makes `Recycler` fall back to an `itemId`-keyed lookup in `mAttachedScrap` and `mCachedViews` when the position lookup misses. It lets `DefaultItemAnimator` recognise moves across a `notifyDataSetChanged`. It requires `getItemId()` to return a value that is unique **and** stable for the item's lifetime — `position.toLong()` is the classic wrong answer and is strictly worse than no stable ids.
-- **`getItemViewType`.** The pool's key. Too many types fragments the pool (each type has its own 5-slot bucket); too few forces conditional binding that is harder to keep idempotent.
-- **`setHasFixedSize(true)`.** Tells `RecyclerView` that adapter content changes cannot change the RecyclerView's own bounds, allowing an update fast path. Use it only when the parent/layout contract fixes those bounds; do not use it for a `wrap_content` dimension that genuinely depends on adapter content.
-- **`GapWorker`.** A thread-local `Runnable` posted during scrolling. It collects targets from `LayoutManager.collectAdjacentPrefetchPositions(dx, dy, state, registry)`, plus `collectInitialPrefetchPositions` for nested RecyclerViews about to appear. Its task comparator puts non-null tasks first, then immediate tasks, then higher view velocity, then shorter item distance. Non-immediate work is deadline-checked using pool timing averages; immediate work uses `FOREVER_NS`. Prefetched holders land in `mCachedViews` or the pool.
-- **`setInitialPrefetchItemCount(n)`** on a nested `LinearLayoutManager` tells `GapWorker` how many of the inner list's items to prefetch when the outer row is about to appear. Set it to roughly the number of inner items visible at once.
-
-> ⚠️ **The trap — 🔴 `RecyclerView` inside a `ScrollView`/`NestedScrollView` with `wrap_content`:** The parent measures the `RecyclerView` with an `UNSPECIFIED` height spec, which means "how tall are you if unconstrained?". `LinearLayoutManager` answers by laying out and measuring **every item in the adapter**. Recycling is completely defeated: a 500-item list inflates 500 rows at once. `nestedScrollingEnabled="false"` makes the scroll *feel* right, which is why the anti-pattern survives — it hides the symptom while the cost remains.
-
-### 5 · Example
+### 3 · Example
+A "like" counter that changes often should not reload the author's picture. The **payload** says "only the likes changed". Then the settings for a busy list, and finally the most expensive mistake of all: a list inside a scrolling page, with the correct structure below it.
 
 ```kotlin
 // Payload-based partial bind: a like-count tick must not re-decode the avatar.
 private const val PAYLOAD_LIKES = "likes"
 
 class PostAdapter : ListAdapter<Post, PostViewHolder>(PostDiff) {
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) = PostViewHolder(
+        ItemPostBinding.inflate(LayoutInflater.from(parent.context), parent, false),
+    )
 
     override fun onBindViewHolder(holder: PostViewHolder, position: Int) =
         holder.bindFull(getItem(position))                    // full bind: images, text, state
@@ -1667,6 +1857,24 @@ recyclerView.layoutManager = LinearLayoutManager(this)
 recyclerView.adapter = ConcatAdapter(ProfileHeaderAdapter(profile), postAdapter)
 ```
 
+### 4 · Why it was designed this way
+`GapWorker` is the most interesting piece. Its premise: after a scroll frame's traversal finishes, there is usually **leftover time** before the next vsync — and the app knows which items are about to become visible. So RecyclerView posts a `Runnable` that, before the deadline, creates and binds the *next* holders and parks them in the cache/pool. When those items actually scroll in, the work is already done.
+
+The pool tracks running-average create and bind times per view type so deadline-bound prefetch can avoid work unlikely to fit before `deadlineNs`. This is not a no-jank guarantee: tasks marked "immediate" (needed for the next frame) are passed `FOREVER_NS` and may perform create/bind work even when it exceeds the remaining gap.
+
+Payloads exist for a different reason: a "like count changed" update should not re-decode an avatar. Passing a payload both skips the full bind *and* tells `ItemAnimator` to reuse the same holder instead of cross-fading two — which is why payloads also eliminate the update flicker.
+
+### 5 · 🏗️ How it works internally
+
+- **Payloads.** `notifyItemChanged(position, payload)` adds the payload to the holder's payload list. `RecyclerView` then calls the 3-arg `onBindViewHolder(holder, position, payloads)`; the base implementation ignores payloads and delegates to the 2-arg form, so you must override the 3-arg version. Separately, `ItemAnimator.canReuseUpdatedViewHolder(holder, payloads)` returns `true` when the payload list is non-empty, so the animator updates the existing view in place instead of running a change animation between an old and a new holder.
+- **`setHasStableIds(true)`.** Makes `Recycler` fall back to an `itemId`-keyed lookup in `mAttachedScrap` and `mCachedViews` when the position lookup misses. It lets `DefaultItemAnimator` recognise moves across a `notifyDataSetChanged`. It requires `getItemId()` to return a value that is unique **and** stable for the item's lifetime — `position.toLong()` is the classic wrong answer and is strictly worse than no stable ids.
+- **`getItemViewType`.** The pool's key. Too many types fragments the pool (each type has its own 5-slot bucket); too few forces conditional binding that is harder to keep idempotent.
+- **`setHasFixedSize(true)`.** Tells `RecyclerView` that adapter content changes cannot change the RecyclerView's own bounds, allowing an update fast path. Use it only when the parent/layout contract fixes those bounds; do not use it for a `wrap_content` dimension that genuinely depends on adapter content.
+- **`GapWorker`.** A thread-local `Runnable` posted during scrolling. It collects targets from `LayoutManager.collectAdjacentPrefetchPositions(dx, dy, state, registry)`, plus `collectInitialPrefetchPositions` for nested RecyclerViews about to appear. Its task comparator puts non-null tasks first, then immediate tasks, then higher view velocity, then shorter item distance. Non-immediate work is deadline-checked using pool timing averages; immediate work uses `FOREVER_NS`. Prefetched holders land in `mCachedViews` or the pool.
+- **`setInitialPrefetchItemCount(n)`** on a nested `LinearLayoutManager` tells `GapWorker` how many of the inner list's items to prefetch when the outer row is about to appear. Set it to roughly the number of inner items visible at once.
+
+> ⚠️ **The trap — 🔴 `RecyclerView` inside a `ScrollView`/`NestedScrollView` with `wrap_content`:** The parent measures the `RecyclerView` with an `UNSPECIFIED` height spec, which means "how tall are you if unconstrained?". `LinearLayoutManager` answers by laying out and measuring **every item in the adapter**. Recycling is completely defeated: a 500-item list inflates 500 rows at once. `nestedScrollingEnabled="false"` makes the scroll *feel* right, which is why the anti-pattern survives — it hides the symptom while the cost remains.
+
 ### 6 · ⚠️ Caveats & gotchas
 - The 3-arg `onBindViewHolder` **must** call `super` (or the 2-arg form) when `payloads` is empty, or full binds silently stop happening.
 - `getChangePayload` is only consulted when `areItemsTheSame` is `true` **and** `areContentsTheSame` is `false`. If `areContentsTheSame` is wrong, payloads never fire.
@@ -1726,239 +1934,24 @@ recyclerView.adapter = ConcatAdapter(ProfileHeaderAdapter(profile), postAdapter)
 
 ---
 
-## `DiffUtil` & `ListAdapter`
-
-### 1 · In one line
-`DiffUtil` computes a minimal edit script between two list snapshots using Myers' difference algorithm, and `ListAdapter` runs it on a background thread and dispatches the result as granular `notifyItem*` calls.
-
-### 2 · The problem it solves
-Before `DiffUtil`, updating a list meant choosing between two bad options:
-
-- **`notifyDataSetChanged()`** — correct and trivial, but discards granular change information: visible holders rebind, structural animations are unavailable without stable-ID synthesis, and the item-view cache is flushed when stable IDs are absent.
-- **Hand-written `notifyItemInserted`/`Removed`/`Moved`** — correct only if your bookkeeping is perfect. A single mistake throws `IndexOutOfBoundsException: Inconsistency detected. Invalid item position …` from deep inside the layout manager, usually on a device you do not have.
-
-`DiffUtil` computes the granular calls *for* you from before/after snapshots, which is both correct and animation-friendly.
-
-### 3 · Why it was designed this way
-Myers' algorithm finds the shortest edit script between two sequences in **O(N + D²)** time, where N is the total length and D is the length of the edit script, using O(N) space. That complexity profile is the reason it was chosen: for the common case where a list changes a little (D is small), it is close to linear. For the pathological case where everything changed, D approaches N and the cost approaches O(N²) — which is why diffing must not run on the main thread.
-
-Move detection is optional (`calculateDiff(cb, detectMoves = true)`) because it adds an O(MN) pass over the M added and N removed items.
-
-The three-callback split exists because the questions are genuinely different:
-
-| Callback | Question | Consequence of a wrong answer |
-|---|---|---|
-| `areItemsTheSame` | "Are these the same *entity*?" | Wrong → items are removed+inserted instead of updated; animations look like the list churned. |
-| `areContentsTheSame` | "Does it *look* identical?" | Wrong (always true) → updates never show. Wrong (always false) → everything rebinds. |
-| `getChangePayload` | "*What* changed?" | Returning `null` → full rebind and a cross-fade instead of a partial update. |
-
-`ListAdapter` wraps `AsyncListDiffer`, which owns the snapshot discipline: it captures the old and new list references, runs the diff on a background executor, and posts the result back — but only if no newer `submitList` has superseded it.
-
-### 4 · 🏗️ How it works internally
-
-`submitList(newList)` in `AsyncListDiffer`:
-
-1. Increments a generation counter. Any in-flight diff whose generation no longer matches is discarded on completion — this is what makes rapid successive submissions safe.
-2. **Short-circuits if `newList === currentList`** (the same object identity). No diff runs, no updates dispatch, the commit callback fires immediately.
-3. Handles the trivial cases directly: null → list is `notifyItemRangeInserted`; list → null is `notifyItemRangeRemoved`.
-4. Otherwise posts to the background executor: `DiffUtil.calculateDiff(callback)` builds a `DiffResult` holding the edit script plus a status array.
-5. Posts back to the main thread and calls `diffResult.dispatchUpdatesTo(adapterListUpdateCallback)`, which turns the script into `notifyItemRangeInserted/Removed/Moved/Changed` calls — the `Changed` calls carrying whatever `getChangePayload` returned.
-
-`currentList` returns an **unmodifiable** view of the last submitted list. `getItem(position)` reads from it. Because the differ swaps `currentList` on the main thread at dispatch time, `getItem` is always consistent with what the adapter has told `RecyclerView`.
-
-**Why in-place mutation breaks it.** The diff compares the *old snapshot reference* with the *new list reference*. If both contain the **same object instance** and you mutated that instance, then `areContentsTheSame(old[i], new[i])` compares an object with itself: always equal, so no update is dispatched, and the row on screen keeps whatever it was last bound with.
-
-### 5 · Example
-
-```kotlin
-// ❌ Broken #1: mutating the item instance. Old and new snapshots reference the SAME object.
-data class MutableOrder(val id: String, var status: String)   // ← 'var' is the smell
-
-fun markShippedBroken(
-    adapter: ListAdapter<MutableOrder, *>,
-    orderId: String,
-) {
-    val updated = adapter.currentList.toMutableList() // new List, SAME element objects
-    updated.first { it.id == orderId }.status = "SHIPPED"
-    adapter.submitList(updated)
-    // areContentsTheSame(old[i], new[i]) -> old[i] === new[i] -> true -> nothing dispatched.
-}
-
-// Immutable production model used below.
-data class Order(
-    val id: String,
-    val status: String,
-    val createdAtEpochMillis: Long,
-)
-
-// ❌ Broken #2: submitting the same list instance. AsyncListDiffer short-circuits on identity.
-// Assume `orders` was submitted previously and retained by the caller.
-fun refreshBroken(
-    adapter: ListAdapter<Order, *>,
-    orders: MutableList<Order>,
-) {
-    orders.sortBy { it.createdAtEpochMillis } // mutates the list the adapter already holds
-    adapter.submitList(orders)            // newList === currentList -> no diff at all
-}
-
-// ✅ Fixed: immutable items, a genuinely new list, new element instances for changed rows.
-fun markShipped(
-    adapter: ListAdapter<Order, *>,
-    orderId: String,
-) {
-    val updated = adapter.currentList.map { order ->
-        if (order.id == orderId) order.copy(status = "SHIPPED") else order
-    }
-    adapter.submitList(updated)
-    // areItemsTheSame(id == id) -> true
-    // areContentsTheSame("PENDING" != "SHIPPED") -> false
-    // getChangePayload -> PAYLOAD_STATUS -> notifyItemChanged(i, PAYLOAD_STATUS) -> partial bind
-}
-```
-
-```kotlin
-private const val PAYLOAD_STATUS = "status"
-
-object OrderDiff : DiffUtil.ItemCallback<Order>() {
-
-    // Identity: the durable key, never the content, never the position.
-    override fun areItemsTheSame(oldItem: Order, newItem: Order): Boolean =
-        oldItem.id == newItem.id
-
-    // Visual equality. Safe here ONLY because Order is a data class of value types.
-    // If Order held a lambda or a non-data class, `==` would be identity and always false.
-    override fun areContentsTheSame(oldItem: Order, newItem: Order): Boolean =
-        oldItem == newItem
-
-    override fun getChangePayload(oldItem: Order, newItem: Order): Any? = when {
-        oldItem.copy(status = newItem.status) == newItem -> PAYLOAD_STATUS
-        else -> null                    // null = full rebind, which is the safe default
-    }
-}
-
-// Custom executor when diffing large lists, so the default shared background thread
-// is not monopolised by one screen.
-private val differConfig = AsyncDifferConfig.Builder(OrderDiff)
-    .setBackgroundThreadExecutor(Dispatchers.Default.asExecutor())
-    .build()
-
-abstract class OrderAdapter<VH : RecyclerView.ViewHolder> :
-    ListAdapter<Order, VH>(differConfig)
-```
-
-### 6 · ⚠️ Caveats & gotchas
-- `submitList(sameInstance)` is a **no-op**. Sorting or filtering `currentList` in place and resubmitting it does nothing at all.
-- `currentList` is unmodifiable; `toMutableList()` gives a new list but **the same element objects**. Only `copy()` on the changed elements makes the diff work.
-- `areContentsTheSame` using `==` on a class that is not a `data class` (or holds a lambda, a `Bitmap`, or a `Flow`) falls back to identity and returns `false` for every item — a full rebind disguised as a diff.
-- `getItemCount()` reflects `currentList`, which changes **after** the background diff completes. Code that submits a list and immediately reads `itemCount` sees the old value; use the `submitList(list, commitCallback)` overload.
-- Diffing a 10,000-item list where everything changed is O(N²)-ish and will visibly lag behind user input even on a background thread. That is Paging 3's domain.
-- `detectMoves = true` (used by `AsyncListDiffer`/`ListAdapter`) adds an O(MN) pass over additions and removals; for very large, pre-sorted lists, a custom differ that disables move detection can be cheaper.
-- `ItemTouchHelper` drag-and-drop fights `ListAdapter`: the helper moves views immediately while the differ dispatches asynchronously. Update your source list on drop and submit once, or suppress the differ during the drag.
-- A `ViewHolder` click listener that captured `getItem(position)` at bind time holds a stale item after a diff. Capture the id, re-read at click time.
-
-### 7 · 🧠 Misconceptions
-- **"`DiffUtil` needs stable ids."** It needs `areItemsTheSame`. Stable ids are a separate, `RecyclerView`-level mechanism.
-- **"`areItemsTheSame` should compare contents."** No — that is `areContentsTheSame`'s job. Comparing contents in `areItemsTheSame` turns every edit into a remove+insert.
-- **"`ListAdapter` diffs on the main thread."** It diffs on a background executor and only *dispatches* on the main thread.
-- **"Myers is O(N)."** It is O(N + D²) time / O(N) space, degrading toward quadratic as the edit script grows. It is fast because real lists change little, not because the algorithm is linear.
-- **"`data class` equality is always right for `areContentsTheSame`."** Only if every property is a value type that affects rendering. A `timestamp` field that changes every second makes every item unequal; a lambda property makes every item unequal forever.
-- **"If the row didn't update, `DiffUtil` is buggy."** In practice it is always one of: same list instance, same element instance, or `areContentsTheSame` returning `true` for a real change.
-
-### 8 · ✅❌ Pros & cons
-
-| ✅ Pros | ❌ Cons |
-|---|---|
-| Correct granular updates without hand-written index bookkeeping. | Requires a discipline (immutable items, new lists) the type system does not enforce. |
-| Diff runs off the main thread; only dispatch touches the UI thread. | Large or fully-changed lists still cost O(N²)-ish work and lag behind input. |
-| Free insert/remove/move animations, and scroll position is preserved. | Move detection adds O(MN) work over added and removed items. |
-| Payload support gives partial binds and removes update flicker. | `getChangePayload` is easy to get subtly wrong, and a wrong answer means no update. |
-| Generation counting makes rapid successive submissions safe. | Rapid submissions also mean the UI may be one generation behind what you just set. |
-| `AsyncDifferConfig` lets you control the executor. | Default shared executor is per-process, so several busy lists contend. |
-
-### 9 · 🎯 When to use / avoid
-
-| Situation | Do this | Instead of |
-|---|---|---|
-| Any list backed by an in-memory collection | `ListAdapter` + `DiffUtil.ItemCallback` | `RecyclerView.Adapter` + `notifyDataSetChanged()` |
-| Need diffing on a non-`ListAdapter` adapter | `AsyncListDiffer` directly | `DiffUtil.calculateDiff` on the main thread |
-| Paged/remote data, unbounded size | Paging 3 `PagingDataAdapter` (diffs internally) | `ListAdapter` over an ever-growing list |
-| Single field ticking frequently | `getChangePayload` + 3-arg bind | full-item equality |
-| Data classes with a volatile field (e.g. `lastSeenAt`) | exclude it from `areContentsTheSame` | plain `==` |
-| Drag-and-drop reordering | update the source list on drop, then `submitList` once | per-`onMove` `submitList` calls |
-| Compose list | `LazyColumn` with a stable `key` | any of the above |
-
-### 10 · 🔍 How to observe it
-- Use the `submitList(list, commitCallback)` overload and log in the callback — it fires after the diff has been applied, so it tells you the diff actually ran and completed.
-- Log inside `areItemsTheSame`/`areContentsTheSame`. Zero invocations means the identity short-circuit fired (same list instance). Invocations with `areContentsTheSame == true` for a row you changed means in-place mutation.
-- **Perfetto**: the diff appears on the differ's background executor; `dispatchUpdatesTo` and resulting `RV onBindViewHolder type=0x…` slices appear on the main thread.
-- Enable `DefaultItemAnimator` briefly: correct diffs produce clean insert/remove/move animations. A "whole list flashes" animation means `areItemsTheSame` is comparing contents.
-- Macrobenchmark the update path (`FrameTimingMetric` around a data refresh) to catch a regression from `notifyDataSetChanged()` sneaking back in.
-
-### 11 · 📚 References
-- <https://developer.android.com/reference/androidx/recyclerview/widget/DiffUtil>
-- <https://developer.android.com/reference/androidx/recyclerview/widget/ListAdapter>
-- <https://developer.android.com/reference/androidx/recyclerview/widget/AsyncListDiffer>
-
----
-
 ## LayoutManagers & helpers
 
 ### 1 · In one line
-
-`LayoutManager` owns *where* children go and *when* they are recycled; `SnapHelper`, `ItemTouchHelper`, `ItemDecoration` and `ConcatAdapter` are the four bolt-on collaborators that let you change scrolling, gestures, chrome and adapter composition without ever subclassing `RecyclerView`.
+The `LayoutManager` decides where rows go, so the same list can be a column, a grid or a wall of uneven tiles. Four helpers add spacing, swiping, snapping and joined lists.
 
 ### 2 · The problem it solves
+The designer wants invoices in a grid of three, a header across the full width, equal gaps, a "loading" row at the end, and swipe to archive.
 
-`ListView` hard-coded one layout: a vertical stack. Anything else — a grid, a Pinterest-style staggered wall, a horizontal carousel, a snapping pager — required a different widget class (`GridView`, `Gallery`, `ViewPager`), each with its own recycling implementation, its own bugs, and no shared API. And anything that *decorated* the list — dividers, section headers, swipe-to-delete, drag-to-reorder — had to be faked by wrapping items in extra layouts or by inserting fake data rows into the adapter, which corrupted your positions.
+With older widgets, each of these was a different class or a trick, such as putting a fake "header" item into your data, after which every position was off by one. With RecyclerView they are separate objects that you attach:
 
-RecyclerView's answer is to strip layout out of the widget entirely. The widget owns recycling and the child-view lifecycle; a pluggable `LayoutManager` owns geometry. Then four extension points cover the rest: `ItemDecoration` for chrome drawn around/behind/over items, `ItemAnimator` for change animations, `SnapHelper` for scroll-settling behaviour, `ItemTouchHelper` for swipe/drag gestures. Each is a separate object you attach, and they compose.
+- **`GridLayoutManager`** makes the grid, and lets some items span several columns.
+- **`ItemDecoration`** adds gaps, lines or anything else drawn around items.
+- **`ItemTouchHelper`** handles swiping and dragging.
+- **`SnapHelper`** makes a scroll stop neatly on an item.
+- **`ConcatAdapter`** joins several adapters into one list, so the header has an adapter of its own and your data stays clean.
 
-### 3 · Why it was designed this way
-
-Composition over inheritance, applied ruthlessly. The team had watched `ListView` become unextendable: every feature request meant another protected method or another boolean flag, and subclasses broke on every platform release because they depended on internal layout ordering.
-
-The `LayoutManager` contract is deliberately *imperative*, not declarative. It is handed a `Recycler` and told "fill the visible area"; it calls `getViewForPosition()`, measures, lays out, and calls `recycleView()` on anything it no longer wants. That is much harder to implement than a declarative "here is where item N goes" API — but it is the only shape that supports infinite lists, variable item sizes, and sideways/circular/curved layouts without the framework knowing anything about them.
-
-The helpers use public RecyclerView extension points rather than subclassing the widget. `SnapHelper` installs an `OnFlingListener` plus a scroll listener. `ItemTouchHelper` is an `ItemDecoration` and registers its own internal `OnItemTouchListener`. `ConcatAdapter` (originally `MergeAdapter`) came much later, in 2020, after many home-grown adapter-composition implementations.
-
-### 4 · 🏗️ How it works internally
-
-**The three shipped LayoutManagers**
-
-| Manager | Geometry | Notable machinery |
-| --- | --- | --- |
-| `LinearLayoutManager` | One row or column | `reverseLayout`, `stackFromEnd`, `findFirst/LastVisibleItemPosition()`, `findFirst/LastCompletelyVisibleItemPosition()`; `AnchorInfo` chooses the pivot child to lay out from after a data change |
-| `GridLayoutManager` | Extends `LinearLayoutManager`; fixed span count | `SpanSizeLookup` maps position → span size (that is how a full-width header lives in a 3-column grid); set `setSpanIndexCacheEnabled(true)` or the lookup is re-run for every position on every pass |
-| `StaggeredGridLayoutManager` | N lanes, independent item heights | Tracks per-lane offsets; `setGapStrategy(GAP_HANDLING_MOVE_ITEMS_BETWEEN_SPANS)` re-shuffles items to close holes after a removal; `LayoutParams.setFullSpan(true)` makes one item cross all lanes |
-
-The `LayoutManager` API you actually implement when writing your own is small and brutal: `onLayoutChildren(Recycler, State)`, `canScrollVertically()/canScrollHorizontally()`, `scrollVerticallyBy()/scrollHorizontallyBy()`, `generateDefaultLayoutParams()`. Inside `scrollVerticallyBy()` you are expected to `offsetChildrenVertical()`, then add newly-revealed views from the `Recycler` and recycle the ones that scrolled off. Nothing does it for you.
-
-**`SnapHelper`** attaches via `attachToRecyclerView()`, which registers an `OnFlingListener` and a scroll listener. Three methods drive it:
-
-- `findSnapView(LayoutManager)` — which child is the current snap target?
-- `calculateDistanceToFinalSnap(LayoutManager, View)` — returns `int[2]` (dx, dy) to smooth-scroll by.
-- `findTargetSnapPosition(LayoutManager, velocityX, velocityY)` — where should a *fling* land?
-
-`LinearSnapHelper` snaps the child nearest the container centre and lets a fling travel multiple items. `PagerSnapHelper` snaps the same way but clamps a fling to exactly one item — that is the entire difference, and it is why `ViewPager2` uses `PagerSnapHelper`.
-
-**`ItemTouchHelper`** extends `ItemDecoration` and owns an internal `OnItemTouchListener`. Your `ItemTouchHelper.Callback` returns movement flags per view holder (`makeMovementFlags(dragDirs, swipeDirs)`); the helper intercepts through that listener, elevates/draws the selected child, and calls `onMove()` (drag) and `onSwiped()` (swipe). `onMove()` fires continuously during a drag, so a manually-managed adapter updates its working order there; `ListAdapter` needs the coordinated snapshot approach described below.
-
-**`ItemDecoration`** has three hooks:
-
-| Hook | When | Use for |
-| --- | --- | --- |
-| `getItemOffsets()` | During measure/layout — the returned `Rect` becomes extra insets around the child | Spacing, gutters, reserving room for a sticky header |
-| `onDraw()` | Before children are drawn | Backgrounds, dividers, zebra striping |
-| `onDrawOver()` | After children are drawn | Sticky headers, swipe-reveal backgrounds, scroll indicators |
-
-**`ConcatAdapter`** wraps N adapters and presents them as one. Two configuration knobs matter:
-
-- `isolateViewTypes` (default `true`) — each wrapped adapter's local type is remapped into a distinct global type and therefore a distinct pool bucket, so two local `viewType = 0` values do not collide. Set it to `false` only when adapters deliberately use compatible shared types.
-- `stableIdMode` — `NO_STABLE_IDS` (default), `ISOLATED_STABLE_IDS`, or `SHARED_STABLE_IDS`. You cannot get stable-ID animations across a `ConcatAdapter` unless you opt in.
-
-Because a wrapped adapter no longer knows its offset in the merged list, `ViewHolder` exposes two positions: `bindingAdapterPosition` (position within *your* adapter — the one you index your list with) and `absoluteAdapterPosition` (position within the whole `ConcatAdapter`). Using the wrong one is the number-one `ConcatAdapter` bug.
-
-### 5 · Example
+### 3 · Example
+That invoice screen. The detail to watch is *position*. In a joined list each item has two: its place in the whole list, and its place in its own adapter.
 
 ```kotlin
 class InvoiceListFragment : Fragment(R.layout.fragment_invoice_list) {
@@ -2022,7 +2015,10 @@ private class GutterDecoration(private val spacingPx: Int) : RecyclerView.ItemDe
         parent: RecyclerView,
         state: RecyclerView.State,
     ) {
-        outRect.set(spacingPx, spacingPx, spacingPx, spacingPx)
+        // Half on each side, so two neighbours together make one full gap. Give the list
+        // itself the other half as padding, and the outer edges match.
+        val half = spacingPx / 2
+        outRect.set(half, half, half, half)
     }
 }
 
@@ -2052,12 +2048,57 @@ private class ArchiveSwipeCallback(
 }
 ```
 
+### 4 · Why it was designed this way
+
+Composition over inheritance, applied ruthlessly. The team had watched `ListView` become unextendable: every feature request meant another protected method or another boolean flag, and subclasses broke on every platform release because they depended on internal layout ordering.
+
+The `LayoutManager` contract is deliberately *imperative*, not declarative. It is handed a `Recycler` and told "fill the visible area"; it calls `getViewForPosition()`, measures, lays out, and calls `recycleView()` on anything it no longer wants. That is much harder to implement than a declarative "here is where item N goes" API — but it is the only shape that supports infinite lists, variable item sizes, and sideways/circular/curved layouts without the framework knowing anything about them.
+
+The helpers use public RecyclerView extension points rather than subclassing the widget. `SnapHelper` installs an `OnFlingListener` plus a scroll listener. `ItemTouchHelper` is an `ItemDecoration` and registers its own internal `OnItemTouchListener`. `ConcatAdapter` (originally `MergeAdapter`) came much later, in 2020, after many home-grown adapter-composition implementations.
+
+### 5 · 🏗️ How it works internally
+
+**The three shipped LayoutManagers**
+
+| Manager | Geometry | Notable machinery |
+| --- | --- | --- |
+| `LinearLayoutManager` | One row or column | `reverseLayout`, `stackFromEnd`, `findFirst/LastVisibleItemPosition()`, `findFirst/LastCompletelyVisibleItemPosition()`; `AnchorInfo` chooses the pivot child to lay out from after a data change |
+| `GridLayoutManager` | Extends `LinearLayoutManager`; fixed span count | `SpanSizeLookup` maps position → span size (that is how a full-width header lives in a 3-column grid); set `setSpanIndexCacheEnabled(true)` or the lookup is re-run for every position on every pass |
+| `StaggeredGridLayoutManager` | N lanes, independent item heights | Tracks per-lane offsets; `setGapStrategy(GAP_HANDLING_MOVE_ITEMS_BETWEEN_SPANS)` re-shuffles items to close holes after a removal; `LayoutParams.setFullSpan(true)` makes one item cross all lanes |
+
+The `LayoutManager` API you actually implement when writing your own is small and brutal: `onLayoutChildren(Recycler, State)`, `canScrollVertically()/canScrollHorizontally()`, `scrollVerticallyBy()/scrollHorizontallyBy()`, `generateDefaultLayoutParams()`. Inside `scrollVerticallyBy()` you are expected to `offsetChildrenVertical()`, then add newly-revealed views from the `Recycler` and recycle the ones that scrolled off. Nothing does it for you.
+
+**`SnapHelper`** attaches via `attachToRecyclerView()`, which registers an `OnFlingListener` and a scroll listener. Three methods drive it:
+
+- `findSnapView(LayoutManager)` — which child is the current snap target?
+- `calculateDistanceToFinalSnap(LayoutManager, View)` — returns `int[2]` (dx, dy) to smooth-scroll by.
+- `findTargetSnapPosition(LayoutManager, velocityX, velocityY)` — where should a *fling* land?
+
+`LinearSnapHelper` snaps the child nearest the container centre and lets a fling travel multiple items. `PagerSnapHelper` snaps the same way but clamps a fling to exactly one item — that is the entire difference, and it is why `ViewPager2` uses `PagerSnapHelper`.
+
+**`ItemTouchHelper`** extends `ItemDecoration` and owns an internal `OnItemTouchListener`. Your `ItemTouchHelper.Callback` returns movement flags per view holder (`makeMovementFlags(dragDirs, swipeDirs)`); the helper intercepts through that listener, elevates/draws the selected child, and calls `onMove()` (drag) and `onSwiped()` (swipe). `onMove()` fires continuously during a drag, so a manually-managed adapter updates its working order there; `ListAdapter` needs the coordinated snapshot approach described below.
+
+**`ItemDecoration`** has three hooks:
+
+| Hook | When | Use for |
+| --- | --- | --- |
+| `getItemOffsets()` | During measure/layout — the returned `Rect` becomes extra insets around the child | Spacing, gutters, reserving room for a sticky header |
+| `onDraw()` | Before children are drawn | Backgrounds, dividers, zebra striping |
+| `onDrawOver()` | After children are drawn | Sticky headers, swipe-reveal backgrounds, scroll indicators |
+
+**`ConcatAdapter`** wraps N adapters and presents them as one. Two configuration knobs matter:
+
+- `isolateViewTypes` (default `true`) — each wrapped adapter's local type is remapped into a distinct global type and therefore a distinct pool bucket, so two local `viewType = 0` values do not collide. Set it to `false` only when adapters deliberately use compatible shared types.
+- `stableIdMode` — `NO_STABLE_IDS` (default), `ISOLATED_STABLE_IDS`, or `SHARED_STABLE_IDS`. You cannot get stable-ID animations across a `ConcatAdapter` unless you opt in.
+
+Because a wrapped adapter no longer knows its offset in the merged list, `ViewHolder` exposes two positions: `bindingAdapterPosition` (position within *your* adapter — the one you index your list with) and `absoluteAdapterPosition` (position within the whole `ConcatAdapter`). Using the wrong one is the number-one `ConcatAdapter` bug.
+
 ### 6 · ⚠️ Caveats & gotchas
 
 - **`bindingAdapterPosition` vs `absoluteAdapterPosition`.** Inside a `ConcatAdapter`, `absoluteAdapterPosition` is the merged index and `bindingAdapterPosition` is the local one. Indexing `currentList` with the absolute position silently archives the wrong invoice as soon as a header exists. Both can return `NO_POSITION` (-1) during a pending layout — always guard.
 - **Movement flags apply to every holder unless filtered.** A `SimpleCallback` constructed with `swipeDirs = END` also enables headers and footers. Override `getSwipeDirs()`/`getMovementFlags()` and check `viewHolder.bindingAdapter` or holder type before indexing a child adapter.
 - **`GridLayoutManager.SpanSizeLookup` is not cached by default.** Every layout pass calls `getSpanSize()` and `getSpanIndex()` for every position from 0 up to the target. On a 5,000-item grid with an expensive lookup that is measurably slow. `isSpanIndexCacheEnabled = true` fixes it, but you must then invalidate the cache (`invalidateSpanIndexCache()`) whenever spans change.
-- **`ItemTouchHelper` + `ListAdapter` fight each other.** During a drag, `onMove()` calls `notifyItemMoved()` — a synchronous, manual notification. `ListAdapter`'s `AsyncListDiffer` knows nothing about it, so the next `submitList()` diffs from a stale snapshot and either reverts the move or animates a phantom. The fix is to keep the drag in a local mutable list, suppress `submitList()` while a drag is in flight, and only submit the final order on `clearView()`.
+- **`ItemTouchHelper` + `ListAdapter` fight each other.** During a drag the helper calls your `onMove()` again and again, and expects *you* to move the item and call `notifyItemMoved()`. With a `ListAdapter` the data belongs to `AsyncListDiffer`, which knows nothing of your manual call, so the next `submitList()` compares with an old list and either undoes the move or animates one that never happened. For a list that can be reordered, the simplest answer is a plain `RecyclerView.Adapter` that owns a mutable list: swap the two items in it and call `notifyItemMoved()` in `onMove()`, hold back updates from outside while a drag is in progress, and save the final order once in `clearView()`.
 - **`ItemDecoration.getItemOffsets()` runs on every measure of every child.** Allocating a `Paint`, a `Rect`, or reading a dimension resource in there costs you frames. Hoist everything into the decoration's constructor.
 - **`StaggeredGridLayoutManager` re-shuffles.** With `GAP_HANDLING_MOVE_ITEMS_BETWEEN_SPANS`, items visibly jump lanes after a removal or a rotation. It is not a bug; it is the gap strategy doing its job. If the jumping is unacceptable, use `GAP_HANDLING_NONE` and accept the holes.
 - **Nested `RecyclerView`s do not share a pool automatically.** Give compatible inner lists the same `RecycledViewPool`. `ConcatAdapter.isolateViewTypes` prevents collisions among children of one ConcatAdapter, but it does not create a process-wide type namespace across separate adapters sharing a pool; the emitted numeric types must still map to compatible holders.
@@ -2119,419 +2160,22 @@ private class ArchiveSwipeCallback(
 
 ---
 
-## Airbnb Epoxy 🔵
-
-### 1 · In one line
-
-Epoxy is Airbnb's mature declarative wrapper over RecyclerView: `buildModels()` describes the desired list, and generated models plus automatic diffing turn it into granular adapter updates; Compose is usually the simpler choice for a new screen.
-
-### 2 · The problem it solves
-
-A complex screen — a listing page with a photo carousel, a title, a host block, an amenities grid, a review list and a map — is a *heterogeneous* list. In raw RecyclerView that means: an integer view type per section, a `when` in `getItemViewType()`, a `when` in `onCreateViewHolder()`, a `when` in `onBindViewHolder()` with unchecked casts, a hand-rolled sealed class for the item model, and a hand-written `DiffUtil.ItemCallback` that must correctly compare every variant. Add a section and you edit five places. Airbnb had hundreds of such screens.
-
-Epoxy collapses all of that. Each UI unit becomes an `EpoxyModel` — a small class that knows its layout, its data, and its equality. You then declare the screen as a sequence of models, and Epoxy computes the diff between the previous sequence and the new one. Adding a section becomes: write a model, add one line to `buildModels()`.
-
-### 3 · Why it was designed this way
-
-Three deliberate decisions:
-
-**Models are value objects with generated `equals`/`hashCode`.** Diffing only works if "is this model unchanged?" is cheap and correct. Rather than trusting developers to write `equals`, Epoxy's annotation processor generates it from `@EpoxyAttribute`-marked fields. This is the load-bearing design choice: correct diffing falls out of codegen instead of discipline.
-
-**`buildModels()` is a re-run, not a mutation.** The controller re-declares the whole list on every state change, and Epoxy diffs. That is a declarative UI model built on an imperative widget — years before Compose. It trades CPU (rebuilding model objects) for correctness (you can never forget a `notifyItemChanged`).
-
-**Codegen over reflection.** Every alternative that reached for reflection paid for it at runtime on Android's constrained devices. Epoxy pays at build time instead — which is also its biggest cost today.
-
-### 4 · 🏗️ How it works internally
-
-**The model layer.** Two authoring styles:
-
-- `@EpoxyModelClass` on an abstract `EpoxyModel<V>` subclass, with `@EpoxyAttribute` on each data field. The processor generates a concrete `<Name>Model_` with fluent setters, `equals`, `hashCode`, and a generated extension function for the DSL.
-- `@ModelView` on a custom `View` subclass, with `@ModelProp` on setter methods and `@CallbackProp` on nullable listener setters. The processor synthesises the model class from the view — no model class written by hand at all.
-
-Key runtime and build mechanics:
-
-- **Generated naming.** Generated classes are named with a trailing underscore (`headerModel_`, `PhotoCarouselViewModel_`) precisely so the DSL reads as a builder call.
-- **The controller.** `EpoxyController.buildModels()` is your declaration site. You never call it directly; you call `requestModelBuild()` and the controller schedules it. `TypedEpoxyController<T>` (and its 2- and 3-argument variants) adds `setData(...)`, which stores the data and requests a build in one step.
-- **The diffing pipeline.** After `buildModels()` produces a new list, the controller compares it with the previous list. Models are matched by their stable `id` (assigned explicitly via `id(...)` or derived from the data); content equality comes from the generated `equals`. The result is dispatched as granular `notifyItemInserted/Removed/Moved/Changed` calls to the internal adapter. Epoxy also supports moving both the model-building and the diffing work off the main thread by supplying background handlers to the controller — configured through the async-utility helpers rather than by overriding anything.
-- **View types come from layout resources.** `getItemViewType()` returns the model's layout resource id, so two models sharing a layout automatically share pool entries. No integer constants, no collisions.
-- **`EpoxyRecyclerView`** is a `RecyclerView` subclass with Airbnb-oriented defaults: a shared (unbounded by default) `RecycledViewPool` across instances in the same activity, automatic adapter removal after detach by default, a `withModels { }` convenience DSL, and item-spacing helpers. The shared pool is cleared when the activity is destroyed, not on every detach. `Carousel` extends it for horizontal rows and exposes `numViewsToShowOnScreen`.
-- **`EpoxyVisibilityTracker`** attaches to a RecyclerView and delivers percentage-visibility callbacks per model — the impression-tracking primitive Airbnb needed for analytics.
-- **KSP vs KAPT.** Epoxy supports KSP, and 5.2.0 added KSP2 support; 5.2.1 fixed multiple-processing-round issues in that KSP2 path. One documented gap remains: Epoxy models backed by Android Data Binding are not supported by Epoxy's KSP processor. Such models need Epoxy's KAPT path (with `com.android.legacy-kapt` under AGP 9 built-in Kotlin), while non-Data-Binding models can use KSP.
-
-### 5 · Example
-
-```kotlin
-@EpoxyModelClass(layout = R.layout.item_listing_header)
-abstract class ListingHeaderModel : EpoxyModelWithHolder<ListingHeaderModel.Holder>() {
-
-    @EpoxyAttribute lateinit var title: String
-    @EpoxyAttribute var superhost: Boolean = false
-
-    // Listeners must be marked DoNotHash, or a new lambda instance on every
-    // buildModels() would make equals() false and force a needless rebind.
-    @EpoxyAttribute(EpoxyAttribute.Option.DoNotHash)
-    var onShareClicked: (() -> Unit)? = null
-
-    override fun bind(holder: Holder) {
-        holder.title.text = title
-        holder.badge.isVisible = superhost
-        holder.share.setOnClickListener { onShareClicked?.invoke() }
-    }
-
-    override fun unbind(holder: Holder) {
-        holder.share.setOnClickListener(null)
-    }
-
-    class Holder : EpoxyHolder() {
-        lateinit var title: TextView
-        lateinit var badge: ImageView
-        lateinit var share: Button
-        override fun bindView(itemView: View) {
-            title = itemView.findViewById(R.id.title)
-            badge = itemView.findViewById(R.id.superhost_badge)
-            share = itemView.findViewById(R.id.share)
-        }
-    }
-}
-
-class ListingController(
-    private val onShare: () -> Unit,
-    private val onReviewClicked: (String) -> Unit,
-) : TypedEpoxyController<ListingUiState>() {
-
-    override fun buildModels(state: ListingUiState) {
-        listingHeader {
-            id("header", state.listingId)
-            title(state.title)
-            superhost(state.isSuperhost)
-            onShareClicked(onShare)
-        }
-
-        carousel {
-            id("photos", state.listingId)
-            models(state.photos.map { photo ->
-                ListingPhotoModel_().id(photo.id).url(photo.url)
-            })
-        }
-
-        state.reviews.forEach { review ->
-            reviewRow {
-                id(review.id)
-                author(review.author)
-                body(review.body)
-                onClick { _ -> onReviewClicked(review.id) }
-            }
-        }
-
-        if (state.isLoadingMore) {
-            loadingRow { id("loading") }
-        }
-    }
-}
-
-// In the fragment:
-// epoxyRecyclerView.setController(controller)
-// controller.setData(uiState)
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **Every model needs a stable, unique id.** Duplicate ids throw during a model build (`IllegalStateException`); position-derived ids make identity shift on insertion. Use a domain id, optionally namespaced with `id(prefix, entityId)`.
-- **Lambdas break `equals` unless marked `DoNotHash`.** A `{ onShare() }` literal is a fresh instance on every `buildModels()`, so the generated `equals` returns false and every model rebinds on every state change. This is the single most common Epoxy performance bug.
-- **`buildModels()` runs a lot.** It must be pure and cheap: no I/O, no formatting-heavy work, no allocation of large objects. Any expensive derivation belongs in the ViewModel, before `setData()`.
-- **Build-time cost is real.** Epoxy generates code across the model layer. Its KAPT path incurs stub-generation overhead; KSP/KSP2 avoids that path for supported model styles, but not for Epoxy's Data Binding-backed models.
-- **Epoxy Data Binding models are not supported by its KSP processor.** If those models remain, keep the compatible KAPT path for them or replace the model style before completing a KSP-only migration.
-- **`unbind()` is not guaranteed to be symmetric with `bind()` in every recycling path.** Treat it as a best-effort cleanup hook: clear listeners and cancel image loads there, but do not put correctness-critical state teardown in it alone.
-- **Nested carousels need pool sharing.** `EpoxyRecyclerView` shares a pool by activity context; plain nested `RecyclerView`s inside Epoxy models do not. Mixing the two silently loses the sharing.
-- **Project status.** The GitHub repository is not archived. Release 5.2.0 added KSP2 support in November 2025 and 5.2.1 fixed KSP2 processing-round issues in January 2026. Release cadence is modest, but the public evidence does not support labelling it "maintenance mode" or abandoned.
-
-### 7 · 🧠 Misconceptions
-
-- **"Epoxy replaces RecyclerView."** It *wraps* it. Underneath is a normal `RecyclerView`, a normal adapter, a normal `RecycledViewPool`. Every performance rule from the cache and performance sections still applies — Epoxy just generates the boilerplate.
-- **"Epoxy is slow simply because it rebuilds models."** Pure model construction is usually cheaper than inflation/binding, but it is not free and depends on the work inside `buildModels()`. Broken equality that causes unnecessary rebinding is often the larger runtime cost.
-- **"Epoxy does its own diffing algorithm."** It does its own *matching* by model id and equality, then dispatches standard granular notifications. It is a diff, not a rendering engine.
-- **"It is archived or abandoned."** It is neither: the repository is not archived and shipped 5.2.1 in January 2026. The concrete limitation to plan around is the unsupported Data Binding model path in Epoxy's KSP processor, not an invented project-status label.
-- **"Groupie is the modern alternative."** Groupie is a lighter, runtime-only (no codegen) library for the same problem — `Item`/`Group` classes registered with a `GroupieAdapter`. It is simpler to adopt and has no build-time cost, but you write `equals`/`getId` yourself, and it is likewise a View-system solution in a Compose world. It is a reasonable choice if you need heterogeneous lists *today* in a View codebase and cannot afford annotation processing.
-
-### 8 · ✅❌ Pros & cons
-
-| ✅ Advantage | ❌ Real cost |
-| --- | --- |
-| Heterogeneous lists without hand-written view types, casts or `when` chains | Code generation across the model layer — measurable build-time tax |
-| Generated `equals`/`hashCode` makes correct diffing the default | Silent correctness cliff when a field is a lambda and `DoNotHash` is forgotten |
-| Declarative `buildModels()` — add a section in one line | New DSL, new lifecycle (`bind`/`unbind`/`onViewAttached`), new mental model to teach |
-| `@ModelView` generates models from plain custom views | Two authoring styles in one codebase unless you standardise |
-| Built-in visibility tracking for impressions | Non-trivial API surface for something Compose does with `onGloballyPositioned` |
-| Shared pools and carousel support out of the box | `EpoxyRecyclerView`'s implicit activity-scoped pool sharing is surprising when it misfires |
-| Battle-tested at Airbnb scale; repository active through 5.2.1 | Data Binding-backed models block a KSP-only Epoxy processor setup |
-
-### 9 · 🎯 When to use / avoid
-
-| Situation | Verdict | Alternative if avoiding |
-| --- | --- | --- |
-| Existing Airbnb-style codebase already on Epoxy | ✅ Keep it; migrate screen-by-screen to Compose | — |
-| New heterogeneous screen in a View-only codebase, annotation processing acceptable | 🟡 Defensible | `ConcatAdapter` + a sealed-class adapter; or Groupie for zero build cost |
-| New project in 2026 | ❌ Avoid | `LazyColumn` — declarative lists are native now |
-| Module you are actively migrating to KSP2 | ❌ Avoid if models use Data Binding | Rewrite those models without `<layout>`, or move the screen to Compose |
-| Build times already a pain point | ❌ Avoid | Groupie (runtime-only) or plain RecyclerView |
-| You need impression/visibility analytics on a View list | 🟡 `EpoxyVisibilityTracker` is genuinely convenient | A custom `OnScrollListener` computing visible rects |
-| Simple homogeneous list | ❌ Overkill | `ListAdapter` + `DiffUtil` |
-
-### 10 · 🔍 How to observe it
-
-- Log inside `bind()`/`unbind()` with the model id. Bind calls firing on models whose data did not change is the `DoNotHash` bug, visible in one scroll.
-- Enable Epoxy's debug logging on the controller (`setDebugLoggingEnabled(true)` in debug builds) to print the diff operations — insertions, removals, moves and changes — per build.
-- Perfetto: trace `buildModels()` explicitly if needed, then correlate updates with `RV onBindViewHolder type=0x…` slices to see whether the diff avoided rebinds.
-- Build-time impact: run `./gradlew assembleDebug --scan` or `--profile` and compare the Epoxy KSP/KAPT task duration for the UI module.
-- Generated sources land in the module's build output under the KSP/KAPT generated directory — read the generated `*Model_` to confirm which fields participate in `equals`.
-
-### 11 · 📚 References
-
-- <https://github.com/airbnb/epoxy>
-- <https://github.com/airbnb/epoxy/releases/tag/5.2.1>
-- <https://github.com/airbnb/epoxy/wiki>
-- <https://github.com/airbnb/epoxy/wiki/Configuration>
-- <https://github.com/lisawray/groupie>
-- <https://developer.android.com/develop/ui/views/layout/recyclerview>
-
----
-
-## Lottie ✅
-
-### 1 · In one line
-
-Lottie takes an After Effects animation exported as JSON by the Bodymovin plugin, rebuilds it in memory as a tree of layers, shapes and keyframes, and replays it on an Android `Canvas` — so designers ship motion as an asset instead of engineers reimplementing it in code.
-
-### 2 · The problem it solves
-
-Before Lottie, a designer's After Effects composition reached Android in one of three degraded forms: a video (huge, opaque background, no interactivity), a GIF or frame-by-frame PNG sequence (enormous APK cost, no scaling, banded colours), or a hand-reimplementation by an engineer (days of work, never quite matching, re-done for every tweak). `AnimatedVectorDrawable` could express vector motion but authoring it meant writing XML path data and object animators by hand — no designer tool exported to it usefully.
-
-Lottie removes most hand-translation. Bodymovin exports the `.aep` composition to a description of layers, shapes, transforms, keyframes, and optional image/font assets. Vector-only exports scale cleanly and are often small; embedded raster assets and excessive keyframes remove those advantages. Playback remains scrubbable, reversible, loopable, and state-driven.
-
-### 3 · Why it was designed this way
-
-- **JSON, not a binary format.** Bodymovin's output is a plain, versioned, human-inspectable description. That made cross-platform parity feasible — the same file drives Android, iOS, Web and React Native — and let the format evolve without a compiler toolchain.
-- **Runtime interpretation, not codegen.** Lottie could have generated Kotlin drawing code at build time. It does not, because the whole value proposition is that a designer can drop in a new JSON file and ship it — including over the network, from a CDN, without an app release.
-- **Rendering onto `Canvas` with the standard 2D primitives.** Using `Path`, `Paint`, `Matrix`, `saveLayer` and friends means Lottie inherits hardware acceleration and works on every API level the library supports, rather than requiring a custom GPU pipeline.
-- **A separate Compose artifact.** `lottie-compose` is not a wrapper around `LottieAnimationView`; it is a Compose-idiomatic API over the same composition/drawable core, so state hoisting and recomposition work naturally.
-
-> 💡 **Project maintenance note:** As stated in the project's own README, Lottie for Android is maintained on nights and weekends. It is widely used and stable, but you should not expect enterprise-grade response times on issues.
-
-### 4 · 🏗️ How it works internally
-
-**The pipeline**
-
-```mermaid
-flowchart LR
-    AE["After Effects composition"] -->|Bodymovin export| JSON["animation.json / .lottie"]
-    JSON -->|LottieCompositionFactory parse| COMP["LottieComposition<br/>layers · shapes · masks · keyframes"]
-    COMP --> DRAW["LottieDrawable"]
-    DRAW -->|"Canvas ops: Path, Paint, Matrix, saveLayer"| SURF["View / Compose canvas"]
-    DRAW -->|frame ticks| ANIM["ValueAnimator-driven progress 0f..1f"]
-    ANIM --> DRAW
-```
-
-- **Parsing.** `LottieCompositionFactory` reads the JSON (from `res/raw`, `assets`, a `URL`, an `InputStream` or a `.lottie` zip) and produces a `LottieComposition`: the frame rate, start/end frame, bounds, and a list of layer models. Parsing is off the main thread and returns a `LottieTask` you observe; the Compose API wraps this as `rememberLottieComposition(LottieCompositionSpec.RawRes(...))`.
-- **The layer model.** Bodymovin emits several layer kinds — shape layers (the common case), image layers, text layers, solid layers, null layers used purely as transform parents, and precomps (a composition nested inside another). Each layer carries a transform (anchor, position, scale, rotation, opacity), an in/out frame range, an optional parent index, optional masks, and an optional matte relationship with the layer below.
-- **Shapes and keyframes.** A shape layer contains shape groups: paths (`ShapePath`), primitives (rectangle, ellipse, polystar), fills, strokes, gradients, trim paths, and transform modifiers. Every animatable property is stored as either a static value or a keyframe list with interpolators. At draw time Lottie evaluates each property at the current frame, builds the `Path`, applies the accumulated `Matrix` from the layer's parent chain, and issues `canvas.drawPath(path, paint)`.
-- **Masks and mattes** are implemented with `canvas.saveLayer()` plus `PorterDuffXfermode` — the same technique you would use by hand, and the same cost: an off-screen buffer per masked layer.
-- **Animation driving.** `LottieDrawable` owns a `ValueAnimator` producing a normalised progress in `0f..1f`, mapped to a frame. `LottieAnimationView` is a thin `AppCompatImageView` subclass that hosts the drawable and exposes XML attributes (`lottie_rawRes`, `lottie_autoPlay`, `lottie_loop`, `lottie_speed`). In Compose, `animateLottieCompositionAsState` produces the progress and `LottieAnimation(composition, progress)` draws it — progress is hoisted state, so you can drive it from a gesture or a transition.
-- **Caching.** `LottieCompositionFactory` keeps a small in-memory LRU of parsed compositions keyed by the string you supply (`rawRes_123`, an asset name, or a URL). Network animations additionally use a disk cache. `LottieCompositionFactory.clearCache(context)` empties it. Re-parsing a large composition is the expensive part; the cache is what makes repeated use cheap.
-- **Dynamic properties.** `KeyPath` + `addValueCallback` lets you retarget a named layer's colour, opacity or transform at runtime — the mechanism behind "tint this animation to the user's theme colour" without a new export.
-
-### 5 · Example
-
-```kotlin
-// View system
-class CheckoutSuccessFragment : Fragment(R.layout.fragment_checkout_success) {
-
-    override fun onViewCreated(
-        view: View,
-        savedInstanceState: Bundle?,
-    ) {
-        val binding = FragmentCheckoutSuccessBinding.bind(view)
-
-        with(binding.successAnimation) {
-            setAnimation(R.raw.checkout_success)
-            repeatCount = 0
-            // Retint the tick to the app's brand colour without a new export.
-            addValueCallback(
-                KeyPath("Tick", "**"),
-                LottieProperty.COLOR_FILTER,
-            ) { SimpleColorFilter(requireContext().getColor(R.color.brand_green)) }
-
-            addAnimatorListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    findNavController().navigate(CheckoutSuccessFragmentDirections.toOrder())
-                }
-            })
-            playAnimation()
-        }
-    }
-}
-
-// Compose
-@Composable
-fun CheckoutSuccessAnimation(
-    modifier: Modifier = Modifier,
-    onFinished: () -> Unit,
-) {
-    val composition by rememberLottieComposition(
-        LottieCompositionSpec.RawRes(R.raw.checkout_success),
-    )
-    val progress by animateLottieCompositionAsState(
-        composition = composition,
-        iterations = 1,
-    )
-    val currentOnFinished by rememberUpdatedState(onFinished)
-
-    LaunchedEffect(progress) {
-        if (progress >= 1f) currentOnFinished()
-    }
-
-    LottieAnimation(
-        composition = composition,
-        progress = { progress },
-        modifier = modifier.size(160.dp),
-    )
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **JSON size is APK size and parse time.** A carelessly exported composition can be megabytes: designers leave in hidden layers, uncompressed embedded bitmaps, and thousands of auto-generated keyframes from a converted raster sequence. Always inspect the file size and layer count before shipping; ask for a re-export rather than accepting a 3 MB "animation".
-- **Layer and path complexity drive per-frame cost, not file size alone.** Static geometry can be cached, but animated properties/paths must be evaluated and visible content still produces Canvas work each frame.
-- **Masks and mattes use off-screen layer compositing.** Their buffers/blends add fill and memory cost over the affected bounds, so several large masked or matted layers can miss frame budget despite simple-looking artwork.
-- **Hardware vs software is composition- and device-dependent.** Hardware is generally faster. Software mode rasterises through Lottie's bitmap path and can win for some mask/matte-heavy compositions, but an animation still redraws as progress changes — the work is not done "once." `RenderMode.AUTOMATIC` uses heuristics (including mask/matte count and old-API limitations); benchmark before overriding it.
-- **Merge paths are experimental and off by default.** They use API-19+ path operations and are not restricted to software rendering. In Views call `enableMergePathsForKitKatAndAbove(true)` (or the corresponding XML attribute); in Compose pass `enableMergePaths = true` to `LottieAnimation`. Enable them only for assets that need them and verify the output.
-- **Infinite background animations are a battery and jank tax.** A looping animation keeps a `Choreographer` callback and the whole draw pipeline awake indefinitely. Pause it when the view is not visible — and in a RecyclerView item, pause in `onViewDetachedFromWindow`.
-- **After Effects support is not complete.** Expressions, some effects, and certain text/3D features may be omitted or differ. Lottie Android 6.7.0 added **initial** 3D-animation support, so neither "all 3D works" nor "3D is unsupported" is accurate. Review the exported asset on target devices.
-- **Text layers need font mapping.** Fonts referenced by the composition must be provided via `setFontAssetDelegate`/`fontMap`, or Lottie falls back and the layout shifts.
-- **Cache keys are yours to manage.** Loading the same URL with different cache keys parses twice; loading different content with the same key serves stale animation.
-- **In lists, Lottie animations must be cancelled on recycle.** An animating drawable held by a recycled view holder keeps ticking and keeps a reference to the item.
-
-### 7 · 🧠 Misconceptions
-
-- **"Lottie renders a video."** It evaluates a composition and issues Canvas drawing operations each frame; image layers may still draw decoded bitmaps. It does not decode a video frame stream, and only the vector portions scale losslessly.
-- **"Lottie is always cheaper than a GIF."** Cheaper in *bytes*, usually. Not necessarily cheaper in *CPU/GPU per frame* — a complex composition with mattes can cost far more per frame than blitting decoded bitmaps.
-- **"It runs on the GPU, so it's free."** Path rasterisation is real work, and every mask/matte adds an off-screen layer. Hardware acceleration changes where the work happens, not whether it happens.
-- **"`AnimatedVectorDrawable` is obsolete."** For a small, engineer-authored, state-driven icon transition (play↔pause, hamburger↔back, checkbox tick), AVD is smaller, has zero dependencies, integrates with drawable state and is cheaper per frame. Lottie wins when a *designer* authors the motion and it is non-trivial.
-- **"`rememberLottieComposition` blocks."** It returns a `LottieCompositionResult` immediately with a `null` composition and updates when parsing finishes. Rendering `LottieAnimation` with a null composition simply draws nothing — handle the empty state rather than assuming it is ready.
-- **"Setting `progress` manually and running the animator can be combined."** They fight: the animator overwrites your value on the next tick. Drive it one way or the other.
-
-### 8 · ✅❌ Pros & cons
-
-| ✅ Advantage | ❌ Real cost |
-| --- | --- |
-| Designer-authored motion ships as an asset — no engineer reimplementation | Quality depends entirely on export hygiene; a bad export is a performance incident |
-| Vector-only exports can be compact, scalable, and alpha-preserving | Embedded images/keyframe bloat erase the size benefit; path cost scales with complexity |
-| Same JSON on Android, iOS, Web — one source of truth | Feature gaps remain; 3D support is explicitly initial rather than complete |
-| Scrubbable, reversible, speed-controllable, state-drivable | Mixing manual `progress` with the animator produces fighting updates |
-| Runtime tinting/retargeting via `KeyPath` + `addValueCallback` | `KeyPath` strings are stringly-typed against the designer's layer names — renames break silently |
-| Animations can be updated over the network without an app release | Introduces caching, versioning and failure-mode handling you must design |
-| First-class Compose artifact (`lottie-compose`) | Two APIs to keep straight in a mixed codebase |
-| Mature, widely deployed | Maintained "nights and weekends" — no SLA on issues |
-
-### 9 · 🎯 When to use / avoid
-
-| Situation | Verdict | Alternative if avoiding |
-| --- | --- | --- |
-| Designer-authored celebration, onboarding illustration, empty-state motion | ✅ Lottie | Static illustration if motion is decorative only |
-| Small state-driven icon morph (play↔pause, check tick) | ❌ Avoid | `AnimatedVectorDrawable`, or `animate*AsState` in Compose |
-| Simple fade / slide / scale of existing UI | ❌ Avoid | `ViewPropertyAnimator`, `MotionLayout`, or Compose transitions |
-| Animation that must change without an app release | ✅ Lottie from a CDN with a disk cache | Remote-config-driven static assets |
-| Animation inside every RecyclerView row | 🟡 Only if tiny, and pause on detach | A static drawable; animate only the focused row |
-| Continuous background/ambient animation | ❌ Avoid | A short loop played on interaction, or a static asset |
-| Complex composition with many mattes on low-end devices | 🟡 Measure both render modes first | Ask for a simplified re-export |
-| Compose-only codebase | ✅ `lottie-compose` | Compose's own animation APIs for anything an engineer can express |
-
-### 10 · 🔍 How to observe it
-
-- Check the raw asset first: file size on disk, and open the JSON to count entries in the `layers` array. That two-minute check catches most Lottie performance incidents before they ship.
-- Perfetto/`Choreographer` trace during playback: look for `draw` slices growing while the animation runs. `saveLayer` pressure shows up as a spike in GPU work per frame.
-- `adb shell dumpsys gfxinfo <package> framestats` before/during the animation gives you a direct frame-time comparison.
-- GPU overdraw debug (Developer options → Debug GPU overdraw) reveals mattes and stacked semi-transparent layers.
-- A/B `RenderMode.HARDWARE` vs `RenderMode.SOFTWARE` on the target low-end device and measure — the answer is composition-specific and counter-intuitive often enough to be worth the test.
-- Log `composition.duration`, `composition.bounds` and layer count after parsing to confirm you loaded the asset you think you did.
-
-### 11 · 📚 References
-
-- <https://github.com/airbnb/lottie-android>
-- <https://github.com/airbnb/lottie-android/releases/tag/v6.7.0>
-- <https://airbnb.io/lottie/>
-- <https://airbnb.io/lottie/#/android>
-- <https://airbnb.io/lottie/#/android-compose>
-- <https://developer.android.com/reference/android/graphics/drawable/AnimatedVectorDrawable>
-- <https://developer.android.com/develop/ui/views/graphics/vector-drawable-resources>
-
----
-
 ## Other View-world essentials
 
 ### 1 · In one line
-
-Four widgets you will still meet in any mature View codebase — `ViewPager2` for paging, `MotionLayout` for choreographed motion, `CoordinatorLayout` + `Behavior` for inter-view dependencies, and `WebView` for embedded web content, which is also the single largest attack surface in the View system.
+Five things you will meet in almost any established app: `ViewPager2` for swiping between pages, `MotionLayout` for designed motion, `CoordinatorLayout` for views that react to one another, window insets for the system bars, and `WebView` for web pages, which needs the most care.
 
 ### 2 · The problem it solves
+Each exists because doing it by hand was a page of arithmetic, or a risk:
 
-Each of these exists because a common UI pattern was otherwise a pile of manual scroll maths:
+- **Swiping between tabs** needs pages created and destroyed at the right time, and a swipe that settles on exactly one of them.
+- **A header that shrinks into a small bar as you scroll** changes several properties together, in step with the finger.
+- **A button that moves up when a message appears at the bottom** depends on a view that is not its parent.
+- **The status bar and the keyboard cover part of your window**, and your content has to move out of the way.
+- **A help page or terms of use is a web page.** Showing it inside your app is easy. Four wrong lines of settings let a web page read your app's files or call your code.
 
-- **Paging.** Swiping between full-screen pages needs offscreen page management, fragment lifecycle handling, and settling physics. `ViewPager` (2011) did it with a bespoke recycling implementation and a `PagerAdapter` contract that could not express RTL, vertical paging, or `DiffUtil`-style updates.
-- **Choreographed motion.** Collapsing headers, parallax, and multi-property transitions used to be hundreds of lines of listener arithmetic. `MotionLayout` moves the whole choreography into XML.
-- **Inter-view dependencies.** "When the app bar collapses, move the FAB; when a snackbar appears, lift the FAB" is not a layout relationship any container expressed. `CoordinatorLayout` + `Behavior` makes it one.
-- **Embedded web.** Rendering HTML in-app is unavoidable for help pages, OAuth flows, and legal text — but a `WebView` with the wrong four lines of configuration hands an attacker a bridge into your app process.
-
-### 3 · Why it was designed this way
-
-- **`ViewPager2` is built on RecyclerView.** Its internal RecyclerView, layout manager, and snap helper provide RTL/vertical orientation, recycling, and granular adapter updates without a separate pager engine. `FragmentStateAdapter` replaces `FragmentStatePagerAdapter` and caps non-primary fragments below `RESUMED`.
-- **`MotionLayout` extends `ConstraintLayout`** because the whole idea is to interpolate between two `ConstraintSet`s. Motion becomes "the layout at 0% and the layout at 100%, plus optional `KeyFrame`s in between" — a declaration, not a script.
-- **`Behavior` is attached to the *child*, not the parent.** `CoordinatorLayout` delegates measurement, layout, nested-scroll and dependency handling to a `Behavior` object set on a child's `LayoutParams`. That inverts the usual container relationship so a widget can bring its own coordination logic (which is how `BottomSheetBehavior`, `AppBarLayout.Behavior` and `FloatingActionButton.Behavior` ship as self-contained pieces).
-- **`WebView` is deliberately locked down by default** — JavaScript off, file access restricted, no JS bridge — because every one of those defaults exists in response to a real CVE class. `androidx.webkit` then adds forward-compatible features with runtime capability checks, because `WebView` updates independently of the OS via Play.
-
-### 4 · 🏗️ How it works internally
-
-#### `ViewPager2`
-
-| Piece | Role |
-| --- | --- |
-| Internal `RecyclerView` | Owns recycling and scrolling |
-| `LinearLayoutManager` | Horizontal or vertical page stacking |
-| `PagerSnapHelper` | Clamps a fling to exactly one page |
-| `FragmentStateAdapter` | Creates fragments per position, saves/restores their state, drives lifecycle |
-| `TabLayoutMediator` | Two-way sync with a Material `TabLayout` (you must call `attach()`) |
-| `registerOnPageChangeCallback` | `onPageScrolled` / `onPageSelected` / `onPageScrollStateChanged` |
-| `setPageTransformer` | Per-page transform callback, given `position` in page units |
-
-`offscreenPageLimit` defaults to `OFFSCREEN_PAGE_LIMIT_DEFAULT`, meaning "let RecyclerView decide" — pages are recycled normally. Setting it to a positive number forces that many pages to stay alive on each side, which is occasionally necessary (a page with an expensive `WebView`) and usually a memory mistake.
-
-#### `MotionLayout`
-
-A `MotionScene` XML file declares one or more `<Transition>` elements. Each transition names a `constraintSetStart`, a `constraintSetEnd`, a duration, optional `<OnSwipe>`/`<OnClick>` triggers, and `<KeyFrameSet>` entries. `KeyPosition` moves a view along a non-linear path at a given progress; `KeyAttribute` animates alpha/rotation/scale/elevation at a progress point; `KeyCycle` adds oscillation. At runtime `MotionLayout` interpolates every constrained attribute between the two `ConstraintSet`s, driven either by an animation (`transitionToEnd()`) or directly by touch (`<OnSwipe>`) with `progress` in `0f..1f`. `app:motionDebug="SHOW_PATH"` draws the computed motion paths on screen.
-
-#### `CoordinatorLayout` + `Behavior`
-
-Two mechanisms, often confused:
-
-1. **Dependency** — `Behavior.layoutDependsOn(parent, child, dependency)` returns true for views this child cares about; `onDependentViewChanged()` then fires whenever that view moves or resizes, and you reposition the child. This is how a FAB rides up above a snackbar.
-2. **Nested scroll** — `onStartNestedScroll` / `onNestedPreScroll` / `onNestedScroll` let a `Behavior` consume scroll deltas from a scrolling child before or after the child does. This is how `AppBarLayout` collapses as a `RecyclerView` scrolls (via `scrollFlags` on the collapsing child and `app:layout_behavior="@string/appbar_scrolling_view_behavior"` on the list).
-
-`BottomSheetBehavior` is a `Behavior` that owns a `ViewDragHelper`, a set of states (`STATE_COLLAPSED/EXPANDED/HALF_EXPANDED/HIDDEN/DRAGGING/SETTLING`), and the peek-height logic.
-
-#### `WebView` security surface
-
-| Setting | Default | Risk when enabled |
-| --- | --- | --- |
-| `javaScriptEnabled` | `false` | Required for most real content; enables every XSS-derived attack path |
-| `addJavascriptInterface(obj, name)` | none | Exposes annotated `@JavascriptInterface` methods to *any* page loaded — including one reached by an open redirect |
-| `allowFileAccess` / `allowFileAccessFromFileURLs` / `allowUniversalAccessFromFileURLs` | restricted on modern API levels | A `file://` page reading your app's private storage, or making cross-origin requests |
-| `allowContentAccess` | `true` | `content://` provider access from web content |
-| `mixedContentMode` | `MIXED_CONTENT_NEVER_ALLOW` on modern targets | HTTP subresources on an HTTPS page |
-| `setWebContentsDebuggingEnabled(true)` | `false` | Full remote DevTools access to the WebView in release builds |
-| Safe Browsing | on by default via manifest | Disabling removes malicious-URL interception |
-
-`WebViewAssetLoader` is the correct way to serve local assets: it maps a path under an `https://appassets.androidplatform.net/` origin to your `assets`/`res` directories, so local content runs under a real HTTPS origin with normal same-origin rules instead of `file://`. `WebViewFeature.isFeatureSupported(...)` gates `androidx.webkit` APIs, because the WebView implementation updates through Play independently of the OS version.
-
-### 5 · Example
+### 3 · Example
+A help screen with swipeable tabs and one web view, set up defensively: it shows only files shipped inside the app, sends every other link to the browser, and gives the page no way to call your code. (Insets have an example of their own under the internals.)
 
 ```kotlin
 class HelpCentreActivity : AppCompatActivity() {
@@ -2621,6 +2265,93 @@ class HelpSectionAdapter(activity: FragmentActivity) : FragmentStateAdapter(acti
 }
 ```
 
+### 4 · Why it was designed this way
+
+- **`ViewPager2` is built on RecyclerView.** Its internal RecyclerView, layout manager, and snap helper provide RTL/vertical orientation, recycling, and granular adapter updates without a separate pager engine. `FragmentStateAdapter` replaces `FragmentStatePagerAdapter` and caps non-primary fragments below `RESUMED`.
+- **`MotionLayout` extends `ConstraintLayout`** because the whole idea is to interpolate between two `ConstraintSet`s. Motion becomes "the layout at 0% and the layout at 100%, plus optional `KeyFrame`s in between" — a declaration, not a script.
+- **`Behavior` is attached to the *child*, not the parent.** `CoordinatorLayout` delegates measurement, layout, nested-scroll and dependency handling to a `Behavior` object set on a child's `LayoutParams`. That inverts the usual container relationship so a widget can bring its own coordination logic (which is how `BottomSheetBehavior`, `AppBarLayout.Behavior` and `FloatingActionButton.Behavior` ship as self-contained pieces).
+- **`WebView` is deliberately locked down by default** — JavaScript off, file access restricted, no JS bridge — because every one of those defaults exists in response to a real CVE class. `androidx.webkit` then adds forward-compatible features with runtime capability checks, because `WebView` updates independently of the OS via Play.
+
+### 5 · 🏗️ How it works internally
+
+#### `ViewPager2`
+
+| Piece | Role |
+| --- | --- |
+| Internal `RecyclerView` | Owns recycling and scrolling |
+| `LinearLayoutManager` | Horizontal or vertical page stacking |
+| `PagerSnapHelper` | Clamps a fling to exactly one page |
+| `FragmentStateAdapter` | Creates fragments per position, saves/restores their state, drives lifecycle |
+| `TabLayoutMediator` | Two-way sync with a Material `TabLayout` (you must call `attach()`) |
+| `registerOnPageChangeCallback` | `onPageScrolled` / `onPageSelected` / `onPageScrollStateChanged` |
+| `setPageTransformer` | Per-page transform callback, given `position` in page units |
+
+`offscreenPageLimit` defaults to `OFFSCREEN_PAGE_LIMIT_DEFAULT`, meaning "let RecyclerView decide" — pages are recycled normally. Setting it to a positive number forces that many pages to stay alive on each side, which is occasionally necessary (a page with an expensive `WebView`) and usually a memory mistake.
+
+#### `MotionLayout`
+
+A `MotionScene` XML file declares one or more `<Transition>` elements. Each transition names a `constraintSetStart`, a `constraintSetEnd`, a duration, optional `<OnSwipe>`/`<OnClick>` triggers, and `<KeyFrameSet>` entries. `KeyPosition` moves a view along a non-linear path at a given progress; `KeyAttribute` animates alpha/rotation/scale/elevation at a progress point; `KeyCycle` adds oscillation. At runtime `MotionLayout` interpolates every constrained attribute between the two `ConstraintSet`s, driven either by an animation (`transitionToEnd()`) or directly by touch (`<OnSwipe>`) with `progress` in `0f..1f`. `app:motionDebug="SHOW_PATH"` draws the computed motion paths on screen.
+
+#### `CoordinatorLayout` + `Behavior`
+
+Two mechanisms, often confused:
+
+1. **Dependency** — `Behavior.layoutDependsOn(parent, child, dependency)` returns true for views this child cares about; `onDependentViewChanged()` then fires whenever that view moves or resizes, and you reposition the child. This is how a FAB rides up above a snackbar.
+2. **Nested scroll** — `onStartNestedScroll` / `onNestedPreScroll` / `onNestedScroll` let a `Behavior` consume scroll deltas from a scrolling child before or after the child does. This is how `AppBarLayout` collapses as a `RecyclerView` scrolls (via `scrollFlags` on the collapsing child and `app:layout_behavior="@string/appbar_scrolling_view_behavior"` on the list).
+
+`BottomSheetBehavior` is a `Behavior` that owns a `ViewDragHelper`, a set of states (`STATE_COLLAPSED/EXPANDED/HALF_EXPANDED/HIDDEN/DRAGGING/SETTLING`), and the peek-height logic.
+
+#### Window insets: the status bar, the navigation bar and the keyboard
+
+An app that targets API 35 or higher draws **edge to edge** on Android 15 and later: its window covers the whole screen, including the area behind the status bar and the navigation bar. For apps that target API 36, on Android 16 and later, there is no way to opt out. If you do nothing, your toolbar sits under the clock and your last list item under the navigation bar.
+
+The system tells your views how much of each edge is covered. Those distances are the **window insets**. They travel down the view tree, and you decide which view makes room:
+
+```kotlin
+class MessagesActivity : AppCompatActivity(R.layout.activity_messages) {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()                       // the same behaviour on older versions too
+        super.onCreate(savedInstanceState)
+
+        val list = findViewById<RecyclerView>(R.id.messages)
+        list.clipToPadding = false               // rows may scroll through the padding
+        val own = Insets.of(                     // androidx.core.graphics.Insets: the XML's padding
+            list.paddingLeft, list.paddingTop, list.paddingRight, list.paddingBottom,
+        )
+        ViewCompat.setOnApplyWindowInsetsListener(list) { view, insets ->
+            val covered = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or    // the camera hole
+                    WindowInsetsCompat.Type.ime()                 // the keyboard
+            )
+            view.updatePadding(
+                own.left + covered.left, own.top + covered.top,
+                own.right + covered.right, own.bottom + covered.bottom,
+            )
+            insets                               // pass them on unchanged
+        }
+    }
+}
+```
+
+`or` takes the larger of the values on each edge, so when the keyboard opens the bottom padding grows from the height of the navigation bar to the height of the keyboard. With `clipToPadding = false` the rows still slide behind the bars while scrolling, but the last one can be scrolled clear of them.
+
+Three mistakes are common. *Adding* the inset to the current padding makes it grow each time the listener runs; always calculate from the original value, as `own` does here. Returning `WindowInsetsCompat.CONSUMED` stops the insets, so views further down never hear of them. And `android:fitsSystemWindows="true"`, the older switch, makes a plain view replace its own padding with the insets, so the padding from your XML disappears. Material's `BottomNavigationView` makes room for the navigation bar by itself. `AppBarLayout` does so for the status bar only if you set `android:fitsSystemWindows="true"` on it; it is built to handle that switch.
+
+#### `WebView` security surface
+
+| Setting | Default | Risk when enabled |
+| --- | --- | --- |
+| `javaScriptEnabled` | `false` | Required for most real content; enables every XSS-derived attack path |
+| `addJavascriptInterface(obj, name)` | none | Exposes annotated `@JavascriptInterface` methods to *any* page loaded — including one reached by an open redirect |
+| `allowFileAccess` / `allowFileAccessFromFileURLs` / `allowUniversalAccessFromFileURLs` | restricted on modern API levels | A `file://` page reading your app's private storage, or making cross-origin requests |
+| `allowContentAccess` | `true` | `content://` provider access from web content |
+| `mixedContentMode` | `MIXED_CONTENT_NEVER_ALLOW` on modern targets | HTTP subresources on an HTTPS page |
+| `setWebContentsDebuggingEnabled(true)` | `false` | Full remote DevTools access to the WebView in release builds |
+| Safe Browsing | on by default via manifest | Disabling removes malicious-URL interception |
+
+`WebViewAssetLoader` is the correct way to serve local assets: it maps a path under an `https://appassets.androidplatform.net/` origin to your `assets`/`res` directories, so local content runs under a real HTTPS origin with normal same-origin rules instead of `file://`. `WebViewFeature.isFeatureSupported(...)` gates `androidx.webkit` APIs, because the WebView implementation updates through Play independently of the OS version.
+
 ### 6 · ⚠️ Caveats & gotchas
 
 - **`TabLayoutMediator` does nothing until you call `attach()`.** Forgetting it produces an empty `TabLayout` with no error.
@@ -2698,61 +2429,15 @@ See `18-security-and-privacy.md` for the full `WebView` threat model and Custom 
 ## Compose ↔ View interop
 
 ### 1 · In one line
-
-`ComposeView` puts a composition inside a `ViewGroup` and `AndroidView` puts a `View` inside a composition; `ViewCompositionStrategy` defines the disposal boundary, affecting retained references, saved state, and RecyclerView reuse.
+You can put Compose inside a View (`ComposeView`) and a View inside Compose (`AndroidView`), so an old app can move to Compose one piece at a time.
 
 ### 2 · The problem it solves
+Your app has 80 screens in XML. Rewriting them all before the next release is impossible, and a half-finished rewrite cannot be released. You want to write *one new card* in Compose today, inside an old screen, and carry on tomorrow. And when a screen is entirely Compose, it may still need a map or a camera preview that exists only as a View.
 
-No real app rewrites its UI in one release. A migration needs both systems alive in the same process, the same window, the same view hierarchy — sharing state, theme, navigation and lifecycle — for months or years. Without interop you would need a hard cutover per screen, which means no incremental delivery, no A/B comparison, and no way to adopt Compose for a single new widget in an old screen.
+Both directions work, and both sides can share one `ViewModel`. There is one question the two worlds answer differently: **when is it over?** Compose holds remembered values and running effects, and must know when to let go of them. Inside a Compose app, the parent composable decides. Inside a view tree nobody does, so you have to say. That setting is the `ViewCompositionStrategy`, and in a Fragment the default is not the right one.
 
-The interop layer makes the boundary bidirectional and cheap in both directions, so a team can migrate leaf-first (a widget, then a row, then a screen body, then navigation) with every step shippable.
-
-### 3 · Why it was designed this way
-
-**Compositions need a lifecycle owner, and Views do not have one intrinsically.** A composition holds coroutines (`LaunchedEffect`), remembered state, and subscriptions. Something must decide when to tear all of that down. In pure Compose, the composition's parent decides. Inside a View hierarchy there is no such parent — so `ComposeView` needs an explicit policy, and that is `ViewCompositionStrategy`.
-
-**The default is safe for most hosts, not lifecycle-exact for Fragments.** `DisposeOnDetachedFromWindowOrReleasedFromPool` disposes when the view detaches unless it belongs to a pooling container; pooled content is disposed when the container releases it. Fragment view-lifecycle destruction does not necessarily have the same timing as window detach, so official guidance uses `DisposeOnViewTreeLifecycleDestroyed`.
-
-**`AndroidView` is a controlled bridge, not an escape hatch.** `factory` runs once per hosted View instance; `update` reruns when observed state changes; `onReset` enables reuse and `onRelease` handles final teardown. That separates creation from state application.
-
-**`ViewTree*Owner` propagation.** `ComposeView` reads `ViewTreeLifecycleOwner`, `ViewTreeViewModelStoreOwner` and `ViewTreeSavedStateRegistryOwner` off its parent view tree. That is why a `ComposeView` in a Fragment "just works" with `viewModel()` — and why one added to a raw `WindowManager`-added view does not.
-
-### 4 · 🏗️ How it works internally
-
-**Compose inside a View**
-
-`AbstractComposeView` is the base; `ComposeView` is the concrete subclass with a `setContent { }` method. On attach it locates or creates a `Recomposer` for the window (the `WindowRecomposer`), creates a `Composition` parented to it, and composes your content. Layout and draw are then delegated: the `AbstractComposeView`'s `onMeasure`/`onLayout`/`draw` drive the Compose layout and drawing of the subtree, so the composition participates in the normal View measure/layout/draw pass described at the top of this chapter.
-
-`ViewCompositionStrategy` options:
-
-| Strategy | Disposes when | Use for |
-| --- | --- | --- |
-| `DisposeOnDetachedFromWindowOrReleasedFromPool` (default) | View detaches from window, *or* is released from a pooling container | Almost everything, including RecyclerView items |
-| `DisposeOnDetachedFromWindow` | View detaches from window | Legacy behaviour; wrong inside pooling containers |
-| `DisposeOnLifecycleDestroyed(lifecycle)` / `DisposeOnViewTreeLifecycleDestroyed` | The (view tree) `Lifecycle` reaches `DESTROYED` | **Fragments** |
-
-**The Fragment lifecycle mismatch.** A window-detach strategy can dispose earlier than the Fragment view lifecycle and recreate composition state on reattach. Conversely, if view-lifecycle destruction precedes detach in a particular transaction/container path, disposal can be later than the desired boundary and retain references longer. `DisposeOnViewTreeLifecycleDestroyed` deterministically ties disposal to the Fragment's view lifecycle; the default is not a guarantee of a leak, but it is the wrong boundary to rely on here.
-
-**The RecyclerView case.** Under `DisposeOnDetachedFromWindow`, temporary detach/recycling can dispose item compositions and force setup again. The pooling-container mechanism (`androidx.customview:customview-poolingcontainer`) lets RecyclerView preserve a composition while its item remains pooled and dispose it when the item is actually released. The default strategy honours this. A custom pooling container sets `isPoolingContainer = true` and must call `callPoolingContainerOnRelease()` when it permanently discards children.
-
-**Views inside Compose**
-
-`AndroidView` takes four relevant lambdas:
-
-| Parameter | Runs | Purpose |
-| --- | --- | --- |
-| `factory` | Once when a hosted View instance is created | Construct the `View` |
-| `update` | On every recomposition that reads changed state | Push state into the view's setters |
-| `onReset` | When the node is reused in a lazy list | Return the view to a neutral state |
-| `onRelease` | When the node leaves the composition | Cancel, unregister, null out references |
-
-`AndroidViewBinding` does the same thing for an inflated View Binding layout, which is the fastest way to embed an existing XML screen fragment inside a Compose screen.
-
-A Compose scrollable hosted under a cooperating View parent (such as `CoordinatorLayout`) needs `Modifier.nestedScroll(rememberNestedScrollInteropConnection())` to bridge Compose deltas into the View nested-scrolling protocol. Do not generalise that requirement to every `AndroidView`; the needed direction and host determine the interop hook.
-
-**Theme and resources** cross the boundary through `LocalContext`; a Compose theme does not automatically match the View theme, so a migrating app usually needs a bridged theme (values duplicated in both, or generated from a common token source). The Accompanist theme adapters that used to do this are 🔴 deprecated.
-
-### 5 · Example
+### 3 · Example
+A Fragment whose whole content is Compose, then a composable that wraps an old map view. In `AndroidView`, `factory` creates the view once, `update` runs when state changes, and `onRelease` cleans up.
 
 ```kotlin
 class OrderSummaryFragment : Fragment() {
@@ -2801,6 +2486,51 @@ fun DeliveryMap(
     )
 }
 ```
+
+### 4 · Why it was designed this way
+
+**Compositions need a lifecycle owner, and Views do not have one intrinsically.** A composition holds coroutines (`LaunchedEffect`), remembered state, and subscriptions. Something must decide when to tear all of that down. In pure Compose, the composition's parent decides. Inside a View hierarchy there is no such parent — so `ComposeView` needs an explicit policy, and that is `ViewCompositionStrategy`.
+
+**The default is safe for most hosts, not lifecycle-exact for Fragments.** `DisposeOnDetachedFromWindowOrReleasedFromPool` disposes when the view detaches unless it belongs to a pooling container; pooled content is disposed when the container releases it. Fragment view-lifecycle destruction does not necessarily have the same timing as window detach, so official guidance uses `DisposeOnViewTreeLifecycleDestroyed`.
+
+**`AndroidView` is a controlled bridge, not an escape hatch.** `factory` runs once per hosted View instance; `update` reruns when observed state changes; `onReset` enables reuse and `onRelease` handles final teardown. That separates creation from state application.
+
+**`ViewTree*Owner` propagation.** `ComposeView` reads `ViewTreeLifecycleOwner`, `ViewTreeViewModelStoreOwner` and `ViewTreeSavedStateRegistryOwner` off its parent view tree. That is why a `ComposeView` in a Fragment "just works" with `viewModel()` — and why one added to a raw `WindowManager`-added view does not.
+
+### 5 · 🏗️ How it works internally
+
+**Compose inside a View**
+
+`AbstractComposeView` is the base; `ComposeView` is the concrete subclass with a `setContent { }` method. On attach it locates or creates a `Recomposer` for the window (the `WindowRecomposer`), creates a `Composition` parented to it, and composes your content. Layout and draw are then delegated: the `AbstractComposeView`'s `onMeasure`/`onLayout`/`draw` drive the Compose layout and drawing of the subtree, so the composition participates in the normal View measure/layout/draw pass described at the top of this chapter.
+
+`ViewCompositionStrategy` options:
+
+| Strategy | Disposes when | Use for |
+| --- | --- | --- |
+| `DisposeOnDetachedFromWindowOrReleasedFromPool` (default) | View detaches from window, *or* is released from a pooling container | Almost everything, including RecyclerView items |
+| `DisposeOnDetachedFromWindow` | View detaches from window | Legacy behaviour; wrong inside pooling containers |
+| `DisposeOnLifecycleDestroyed(lifecycle)` / `DisposeOnViewTreeLifecycleDestroyed` | The (view tree) `Lifecycle` reaches `DESTROYED` | **Fragments** |
+
+**The Fragment lifecycle mismatch.** A window-detach strategy can dispose earlier than the Fragment view lifecycle and recreate composition state on reattach. Conversely, if view-lifecycle destruction precedes detach in a particular transaction/container path, disposal can be later than the desired boundary and retain references longer. `DisposeOnViewTreeLifecycleDestroyed` deterministically ties disposal to the Fragment's view lifecycle; the default is not a guarantee of a leak, but it is the wrong boundary to rely on here.
+
+**The RecyclerView case.** Under `DisposeOnDetachedFromWindow`, temporary detach/recycling can dispose item compositions and force setup again. The pooling-container mechanism (`androidx.customview:customview-poolingcontainer`) lets RecyclerView preserve a composition while its item remains pooled and dispose it when the item is actually released. The default strategy honours this. A custom pooling container sets `isPoolingContainer = true` and must call `callPoolingContainerOnRelease()` when it permanently discards children.
+
+**Views inside Compose**
+
+`AndroidView` takes four relevant lambdas:
+
+| Parameter | Runs | Purpose |
+| --- | --- | --- |
+| `factory` | Once when a hosted View instance is created | Construct the `View` |
+| `update` | On every recomposition that reads changed state | Push state into the view's setters |
+| `onReset` | When the node is reused in a lazy list | Return the view to a neutral state |
+| `onRelease` | When the node leaves the composition | Cancel, unregister, null out references |
+
+`AndroidViewBinding` does the same thing for an inflated View Binding layout, which is the fastest way to embed an existing XML screen fragment inside a Compose screen.
+
+A Compose scrollable hosted under a cooperating View parent (such as `CoordinatorLayout`) needs `Modifier.nestedScroll(rememberNestedScrollInteropConnection())` to bridge Compose deltas into the View nested-scrolling protocol. Do not generalise that requirement to every `AndroidView`; the needed direction and host determine the interop hook.
+
+**Theme and resources** cross the boundary through `LocalContext`; a Compose theme does not automatically match the View theme, so a migrating app usually needs a bridged theme (values duplicated in both, or generated from a common token source). The Accompanist theme adapters that used to do this are 🔴 deprecated.
 
 ### 6 · ⚠️ Caveats & gotchas
 
@@ -2864,6 +2594,701 @@ See `04-compose-internals-and-state.md` for what happens inside the composition 
 - <https://developer.android.com/develop/ui/compose/migrate/interoperability-apis/views-in-compose>
 - <https://developer.android.com/reference/kotlin/androidx/compose/ui/platform/ViewCompositionStrategy>
 - <https://developer.android.com/develop/ui/compose/migrate/strategy>
+
+---
+
+## Data Binding 🔵
+
+### 1 · In one line
+Data Binding lets you write small expressions in the XML, such as `android:text="@{order.title}"`, and updates the view when the value changes. It is still supported, but not recommended for new screens.
+
+### 2 · The problem it solves
+In 2015 a screen with 40 views needed 40 lines of `titleView.text = order.title`, and again on every update. Data Binding moved them into the layout: the layout says what it shows, and generated code keeps it current. A form field could even write back into your object, with `@={}`.
+
+It was a real step forward. What went wrong was not the idea but working with it. Mistakes in an expression are reported in generated code, logic hidden in XML cannot be tested, and builds became slower. Compose later offered the same idea in Kotlin, with a compiler that understands it.
+
+You will need this section when you inherit an app that uses it.
+
+### 3 · Example
+Three pieces: functions that teach the XML new attributes, a layout that uses them, and the same decision moved out of the XML into Kotlin, where a test can reach it. `StarRatingView` is the custom view from earlier in the chapter.
+
+```kotlin
+// A BindingAdapter is the one part of Data Binding that ages well: it is just a typed
+// extension point for an XML attribute, and it is unit-testable.
+@BindingAdapter(value = ["imageUrl", "imagePlaceholder"], requireAll = false)
+fun ImageView.bindImageUrl(imageUrl: String?, placeholder: Drawable?) {
+    load(imageUrl) {                      // coil-kt
+        placeholder(placeholder)
+        crossfade(true)
+    }
+}
+
+// Two-way binding for a custom view needs all three pieces; getting one wrong loops forever.
+@BindingAdapter("rating")
+fun StarRatingView.setRatingValue(value: Int) {
+    if (rating != value) rating = value   // ← the guard that prevents the write/read/write loop
+}
+
+@InverseBindingAdapter(attribute = "rating", event = "ratingAttrChanged")
+fun StarRatingView.getRatingValue(): Int = rating
+
+@BindingAdapter("ratingAttrChanged")
+fun StarRatingView.setRatingListener(listener: InverseBindingListener?) {
+    onRatingChanged = listener?.let { inverse -> { _: Int -> inverse.onChange() } }
+}
+```
+
+```xml
+<!-- The layout root must be <layout>; everything else is the ordinary hierarchy. -->
+<layout xmlns:android="http://schemas.android.com/apk/res/android"
+        xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <data>
+        <import type="android.view.View" />
+        <variable name="review" type="com.example.reviews.ReviewUiState" />
+    </data>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <ImageView
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            app:imageUrl="@{review.avatarUrl}"
+            app:imagePlaceholder="@{@drawable/avatar_placeholder}" />
+
+        <!-- ❌ This is the pattern to avoid: presentation logic that no test can reach. -->
+        <TextView
+            android:id="@+id/verified_badge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:visibility="@{review.verified ? View.VISIBLE : View.GONE}"
+            android:text="@string/verified" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@{review.body}" />
+    </LinearLayout>
+</layout>
+```
+
+```kotlin
+// ✅ The same decision, in Kotlin, where it is testable and refactorable.
+// UiState is produced by the ViewModel; the view only renders it. Remove the
+// android:visibility expression from the XML when you do this.
+data class ReviewUiState(
+    val avatarUrl: String?,
+    val body: String,
+    val verified: Boolean,
+) {
+    val badgeVisible: Boolean get() = verified   // one place, unit-testable
+}
+
+binding.verifiedBadge.isVisible = state.badgeVisible
+```
+
+> 🔴 **Kotlin synthetics are gone.** `kotlin-android-extensions` (`import kotlinx.android.synthetic.main.activity_main.*`) was deprecated in Kotlin 1.4.20 and removed in Kotlin 1.8. Synthetic references were not lifecycle-aware and did not model layout-variant nullability safely. View Binding replaced them with a generated class scoped to one layout and its actual variants.
+
+### 4 · Why it was designed this way
+Two constraints shaped it:
+
+- **Expressions must be evaluated without reflection**, because reflection on every field read at 60 Hz is unacceptable. So the expressions are *compiled*: the annotation processor parses `@{user.firstName}` and emits Java that calls `user.getFirstName()` directly.
+- **A property change must not re-run every expression in the layout.** So the generated class keeps a `long mDirtyFlags` bitmask, one bit per binding expression dependency, and `executeBindings()` re-evaluates only the flagged expressions.
+
+That requires knowing the type of every variable at compile time, so Data Binding relies on AGP's generated-code pipeline rather than runtime reflection. It has not moved to KSP. On AGP 9's built-in Kotlin, do not apply the incompatible `org.jetbrains.kotlin.kapt` plugin merely because Data Binding is enabled; processors that independently still require KAPT use AGP's `com.android.legacy-kapt` compatibility plugin.
+
+### 5 · 🏗️ How it works internally
+
+**Layout compilation.** A layout whose root is `<layout>` is processed in two stages. AGP strips the `<data>` block and the `@{}` expressions, writes a plain layout with generated `android:tag` values identifying each bound view, and emits a "layout info" XML. The annotation processor then reads that info and generates `FragmentOrderBinding` extends `ViewDataBinding`, whose constructor uses `mapBindings()` to resolve every view from those tags in a single traversal.
+
+**Invalidation.** Each `<variable>` and each observable property gets a bit in `mDirtyFlags`. `setUser(user)` sets the variable's bit and calls `requestRebind()`, which posts a `Choreographer` frame callback (or a `Handler` message on older APIs). Multiple property changes in the same frame therefore coalesce into **one** `executeBindings()` call. `executeBindings()` tests each flag and calls only the affected setters.
+
+**Observability sources** — three, all funnelling into the same flags:
+
+| Source | Mechanism |
+|---|---|
+| `BaseObservable` + `@Bindable` | `notifyPropertyChanged(BR.firstName)` sets the matching bit |
+| `ObservableField<T>` / `ObservableInt` | the field itself is a `BaseObservable` |
+| `LiveData` / `StateFlow` via `binding.lifecycleOwner` | the binding registers as an observer and sets the bit on emission |
+
+**`@BindingAdapter`.** A `static`/top-level function annotated `@BindingAdapter("imageUrl")` claims the XML attribute `app:imageUrl` for the receiver view type. The generated code calls it directly. Multi-attribute adapters (`@BindingAdapter(value = ["imageUrl", "placeholder"], requireAll = false)`) let one adapter see several attributes at once.
+
+**Two-way binding (`@={}`)** needs a triple: a `@BindingAdapter` to write the view, an `@InverseBindingAdapter` to read it, and an `@InverseBindingMethod`/listener to know *when* it changed. For stock widgets the framework ships these; for custom views you write all three, and a mistake produces an infinite write→read→write loop.
+
+**Why Google's guidance moved on.** Honest reasons, in order of impact:
+
+1. **Generated-code cost.** Data Binding cannot use KSP, and its layout/expression compilation adds generated sources and build tasks. Measure the actual Data Binding tasks in your build rather than assuming that the ordinary Kotlin KAPT plugin was applied to the whole module. (Epoxy's KSP processor does not support its Data Binding-backed model path.)
+2. **Opaque errors.** A typo in an expression surfaces as a Java compile error inside generated code, pointing at a line number in a file you did not write.
+3. **Logic in XML.** `@{user.isPremium ? View.VISIBLE : View.GONE}` is untestable, unrefactorable, and invisible to your unit tests.
+4. **No null-safety.** Expressions are evaluated with Java semantics; Kotlin's type system does not extend into the XML.
+5. **Compose exists.** Everything Data Binding gave you — declarative UI as a function of observable state — Compose gives with a real type system and real tooling.
+
+### 6 · ⚠️ Caveats & gotchas
+- Forgetting `binding.lifecycleOwner = viewLifecycleOwner` means `LiveData` in expressions never updates — and there is no error, just a static UI.
+- Setting `binding.lifecycleOwner = this` in a **Fragment** (instead of `viewLifecycleOwner`) reintroduces the classic Fragment leak, this time inside the binding runtime.
+- Binding execution is normally scheduled. If `onBindViewHolder` must synchronously measure or otherwise inspect values just assigned through Data Binding, call `executePendingBindings()` first; it is not universally required for every row bind.
+- Expressions with side effects run on every rebind, including rebinds caused by unrelated flags.
+- `@BindingAdapter` attributes are visible across module dependencies. Overlapping names/signatures can make adapter selection ambiguous or bind to a more-specific overload than expected; namespace custom attributes deliberately.
+- Two-way binding without an equality guard in the setter produces an infinite rebind loop that presents as 100% main-thread CPU.
+- Data Binding and View Binding can coexist in one module. With AGP 9 built-in Kotlin, use `com.android.legacy-kapt` only for separate annotation processors that still need KAPT; enabling Data Binding alone is not a reason to apply it.
+
+### 7 · 🧠 Misconceptions
+- **"Data Binding uses reflection."** It does not. Expressions are compiled to direct calls; that is the whole point of the annotation processor.
+- **"Data Binding is deprecated."** It is not deprecated — it is *de-emphasised*. It still builds, still ships, still receives compatibility fixes. Google's guidance simply points new work elsewhere.
+- **"Two-way binding gives you MVVM."** It gives you a data path. Without a `ViewModel` that owns state, `@={}` just moves mutable state into the XML.
+- **"Every property change re-runs the whole layout."** The dirty-flag bitmask means only flagged expressions re-evaluate, and only once per frame.
+- **"You need `<layout>` to use `@BindingAdapter`."** True — binding adapters are only invoked by generated binding code. There is no way to use them from View Binding.
+- **"Migrating off Data Binding means rewriting the screen."** Usually it means deleting `<layout>`/`<data>`, moving expressions into Kotlin, and switching to View Binding — mechanical, and it can be done one layout at a time.
+
+### 8 · ✅❌ Pros & cons
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Compiled expressions: no reflection, direct setter calls. | No KSP path; layout/expression code generation adds opaque build work and generated sources. |
+| Dirty-flag invalidation coalesces N property changes into one binding pass per frame. | Errors surface inside generated Java, not your source. |
+| Two-way binding removes a `TextWatcher` per form field. | Two-way binding for custom views needs three coordinated annotations and loops if wrong. |
+| `@BindingAdapter` is a clean, testable extension point for XML attributes. | Adapters are globally scoped by attribute name; cross-module collisions are silent. |
+| Automatic `LiveData`/observable wiring removes manual observer boilerplate. | Wrong lifecycle owner reintroduces the Fragment view leak inside the runtime. |
+| Mature, stable, still supported. | Logic in XML is untestable and invisible to refactoring tools. |
+
+### 9 · 🎯 When to use / avoid
+
+| Situation | Do this | Instead of |
+|---|---|---|
+| New View-based screen | View Binding + Kotlin | enabling Data Binding |
+| New screen, no legacy constraint | Compose | Data Binding |
+| Existing app already fully on Data Binding | keep it; migrate opportunistically per layout | a big-bang rewrite |
+| You want a reusable XML attribute (`app:imageUrl`) | a custom view property, or set it in Kotlin | adopting Data Binding for one adapter |
+| Long forms with many two-way fields, already in Data Binding | keep `@={}` | hand-rolling `TextWatcher`s |
+| Module build time dominated by Data Binding tasks | migrate Data Binding layouts incrementally | guessing from aggregate KAPT time |
+| Any layout logic more complex than a null check | a `UiState` property in the ViewModel | a ternary in XML |
+
+### 10 · 🔍 How to observe it
+- Read the generated binding under `app/build/generated/data_binding_base_class_source_out/…` and the `executeBindings()` body — the `mDirtyFlags` tests show exactly which expressions re-run for a given property.
+- **`./gradlew assembleDebug --scan`** (or `--profile`) attributes time to the actual Data Binding and compilation tasks; compare the same module with and without representative Data Binding layouts instead of assuming a `kaptDebugKotlin` task exists.
+- An infinite two-way loop shows as a permanently busy main thread in the CPU profiler with `ViewDataBinding.executeBindings` on top of the stack.
+- Log inside a `@BindingAdapter` to confirm it is actually being invoked — a silently unused adapter usually means an attribute-name mismatch.
+- LeakCanary catches the `binding.lifecycleOwner = this` Fragment variant with `ViewDataBinding` in the retention path.
+
+### 11 · 📚 References
+- <https://developer.android.com/topic/libraries/data-binding>
+- <https://developer.android.com/topic/libraries/data-binding/binding-adapters>
+- <https://developer.android.com/topic/libraries/data-binding/two-way>
+- <https://developer.android.com/topic/libraries/view-binding/migration>
+- <https://developer.android.com/build/migrate-to-built-in-kotlin>
+
+---
+
+## Airbnb Epoxy 🔵
+
+### 1 · In one line
+Epoxy is a library on top of RecyclerView. You list the pieces of a screen in one function, `buildModels()`, and it works out the row types and the changes. For new screens, Compose is usually simpler.
+
+### 2 · The problem it solves
+A holiday listing shows photos, a title, the host, a grid of amenities, reviews and a map, all in one scrolling page. In plain RecyclerView each kind of piece needs a number, a branch when a row is created, a branch when it is filled, and a rule for comparing it. Adding one piece means editing five places. Airbnb had hundreds of such screens.
+
+With Epoxy each piece is a small class, a **model**, that knows its layout and its data. The screen is a function that lists models in order. When the data changes, the function runs again, and Epoxy compares the new list of models with the old one. If that reminds you of Compose, it should. It is the same idea, some years earlier, built on Views.
+
+### 3 · Example
+One model, and the controller that lists the screen. `listingHeader`, `reviewRow` and `loadingRow` are functions that Epoxy generates from your models. `id(…)` gives each piece an identity, like `key` in Compose. The models for the photos, reviews and loading row are written in the same way and left out here.
+
+```kotlin
+@EpoxyModelClass(layout = R.layout.item_listing_header)
+abstract class ListingHeaderModel : EpoxyModelWithHolder<ListingHeaderModel.Holder>() {
+
+    @EpoxyAttribute lateinit var title: String
+    @EpoxyAttribute var superhost: Boolean = false
+
+    // Listeners must be marked DoNotHash, or a new lambda instance on every
+    // buildModels() would make equals() false and force a needless rebind.
+    @EpoxyAttribute(EpoxyAttribute.Option.DoNotHash)
+    var onShareClicked: (() -> Unit)? = null
+
+    override fun bind(holder: Holder) {
+        holder.title.text = title
+        holder.badge.isVisible = superhost
+        holder.share.setOnClickListener { onShareClicked?.invoke() }
+    }
+
+    override fun unbind(holder: Holder) {
+        holder.share.setOnClickListener(null)
+    }
+
+    class Holder : EpoxyHolder() {
+        lateinit var title: TextView
+        lateinit var badge: ImageView
+        lateinit var share: Button
+        override fun bindView(itemView: View) {
+            title = itemView.findViewById(R.id.title)
+            badge = itemView.findViewById(R.id.superhost_badge)
+            share = itemView.findViewById(R.id.share)
+        }
+    }
+}
+
+class ListingController(
+    private val onShare: () -> Unit,
+    private val onReviewClicked: (String) -> Unit,
+) : TypedEpoxyController<ListingUiState>() {
+
+    override fun buildModels(state: ListingUiState) {
+        listingHeader {
+            id("header", state.listingId)
+            title(state.title)
+            superhost(state.isSuperhost)
+            onShareClicked(onShare)
+        }
+
+        carousel {
+            id("photos", state.listingId)
+            models(state.photos.map { photo ->
+                ListingPhotoModel_().id(photo.id).url(photo.url)
+            })
+        }
+
+        state.reviews.forEach { review ->
+            reviewRow {
+                id(review.id)
+                author(review.author)
+                body(review.body)
+                onClick { _ -> onReviewClicked(review.id) }
+            }
+        }
+
+        if (state.isLoadingMore) {
+            loadingRow { id("loading") }
+        }
+    }
+}
+
+// In the fragment:
+// epoxyRecyclerView.setController(controller)
+// controller.setData(uiState)
+```
+
+### 4 · Why it was designed this way
+
+Three deliberate decisions:
+
+**Models are value objects with generated `equals`/`hashCode`.** Diffing only works if "is this model unchanged?" is cheap and correct. Rather than trusting developers to write `equals`, Epoxy's annotation processor generates it from `@EpoxyAttribute`-marked fields. This is the load-bearing design choice: correct diffing falls out of codegen instead of discipline.
+
+**`buildModels()` is a re-run, not a mutation.** The controller re-declares the whole list on every state change, and Epoxy diffs. That is a declarative UI model built on an imperative widget — years before Compose. It trades CPU (rebuilding model objects) for correctness (you can never forget a `notifyItemChanged`).
+
+**Codegen over reflection.** Every alternative that reached for reflection paid for it at runtime on Android's constrained devices. Epoxy pays at build time instead — which is also its biggest cost today.
+
+### 5 · 🏗️ How it works internally
+
+**The model layer.** Two authoring styles:
+
+- `@EpoxyModelClass` on an abstract `EpoxyModel<V>` subclass, with `@EpoxyAttribute` on each data field. The processor generates a concrete `<Name>Model_` with fluent setters, `equals`, `hashCode`, and a generated extension function for the DSL.
+- `@ModelView` on a custom `View` subclass, with `@ModelProp` on setter methods and `@CallbackProp` on nullable listener setters. The processor synthesises the model class from the view — no model class written by hand at all.
+
+Key runtime and build mechanics:
+
+- **Generated naming.** Generated classes are named with a trailing underscore (`headerModel_`, `PhotoCarouselViewModel_`) precisely so the DSL reads as a builder call.
+- **The controller.** `EpoxyController.buildModels()` is your declaration site. You never call it directly; you call `requestModelBuild()` and the controller schedules it. `TypedEpoxyController<T>` (and its 2- and 3-argument variants) adds `setData(...)`, which stores the data and requests a build in one step.
+- **The diffing pipeline.** After `buildModels()` produces a new list, the controller compares it with the previous list. Models are matched by their stable `id` (assigned explicitly via `id(...)` or derived from the data); content equality comes from the generated `equals`. The result is dispatched as granular `notifyItemInserted/Removed/Moved/Changed` calls to the internal adapter. Epoxy also supports moving both the model-building and the diffing work off the main thread by supplying background handlers to the controller — configured through the async-utility helpers rather than by overriding anything.
+- **View types come from layout resources.** `getItemViewType()` returns the model's layout resource id, so two models sharing a layout automatically share pool entries. No integer constants, no collisions.
+- **`EpoxyRecyclerView`** is a `RecyclerView` subclass with Airbnb-oriented defaults: a shared (unbounded by default) `RecycledViewPool` across instances in the same activity, automatic adapter removal after detach by default, a `withModels { }` convenience DSL, and item-spacing helpers. The shared pool is cleared when the activity is destroyed, not on every detach. `Carousel` extends it for horizontal rows and exposes `numViewsToShowOnScreen`.
+- **`EpoxyVisibilityTracker`** attaches to a RecyclerView and delivers percentage-visibility callbacks per model — the impression-tracking primitive Airbnb needed for analytics.
+- **KSP vs KAPT.** Epoxy supports KSP, and 5.2.0 added KSP2 support; 5.2.1 fixed multiple-processing-round issues in that KSP2 path. One documented gap remains: Epoxy models backed by Android Data Binding are not supported by Epoxy's KSP processor. Such models need Epoxy's KAPT path (with `com.android.legacy-kapt` under AGP 9 built-in Kotlin), while non-Data-Binding models can use KSP.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **Every model needs a stable, unique id.** Duplicate ids throw during a model build (`IllegalStateException`); position-derived ids make identity shift on insertion. Use a domain id, optionally namespaced with `id(prefix, entityId)`.
+- **Lambdas break `equals` unless marked `DoNotHash`.** A `{ onShare() }` literal is a fresh instance on every `buildModels()`, so the generated `equals` returns false and every model rebinds on every state change. This is the single most common Epoxy performance bug.
+- **`buildModels()` runs a lot.** It must be pure and cheap: no I/O, no formatting-heavy work, no allocation of large objects. Any expensive derivation belongs in the ViewModel, before `setData()`.
+- **Build-time cost is real.** Epoxy generates code across the model layer. Its KAPT path incurs stub-generation overhead; KSP/KSP2 avoids that path for supported model styles, but not for Epoxy's Data Binding-backed models.
+- **Epoxy Data Binding models are not supported by its KSP processor.** If those models remain, keep the compatible KAPT path for them or replace the model style before completing a KSP-only migration.
+- **`unbind()` is not guaranteed to be symmetric with `bind()` in every recycling path.** Treat it as a best-effort cleanup hook: clear listeners and cancel image loads there, but do not put correctness-critical state teardown in it alone.
+- **Nested carousels need pool sharing.** `EpoxyRecyclerView` shares a pool by activity context; plain nested `RecyclerView`s inside Epoxy models do not. Mixing the two silently loses the sharing.
+- **Project status.** The GitHub repository is not archived. Release 5.2.0 added KSP2 support in November 2025 and 5.2.1 fixed KSP2 processing-round issues in January 2026. Release cadence is modest, but the public evidence does not support labelling it "maintenance mode" or abandoned.
+
+### 7 · 🧠 Misconceptions
+
+- **"Epoxy replaces RecyclerView."** It *wraps* it. Underneath is a normal `RecyclerView`, a normal adapter, a normal `RecycledViewPool`. Every performance rule from the cache and performance sections still applies — Epoxy just generates the boilerplate.
+- **"Epoxy is slow simply because it rebuilds models."** Pure model construction is usually cheaper than inflation/binding, but it is not free and depends on the work inside `buildModels()`. Broken equality that causes unnecessary rebinding is often the larger runtime cost.
+- **"Epoxy does its own diffing algorithm."** It does its own *matching* by model id and equality, then dispatches standard granular notifications. It is a diff, not a rendering engine.
+- **"It is archived or abandoned."** It is neither: the repository is not archived and shipped 5.2.1 in January 2026. The concrete limitation to plan around is the unsupported Data Binding model path in Epoxy's KSP processor, not an invented project-status label.
+- **"Groupie is the modern alternative."** Groupie is a lighter, runtime-only (no codegen) library for the same problem — `Item`/`Group` classes registered with a `GroupieAdapter`. It is simpler to adopt and has no build-time cost, but you write `equals`/`getId` yourself, and it is likewise a View-system solution in a Compose world. It is a reasonable choice if you need heterogeneous lists *today* in a View codebase and cannot afford annotation processing.
+
+### 8 · ✅❌ Pros & cons
+
+| ✅ Advantage | ❌ Real cost |
+| --- | --- |
+| Heterogeneous lists without hand-written view types, casts or `when` chains | Code generation across the model layer — measurable build-time tax |
+| Generated `equals`/`hashCode` makes correct diffing the default | Silent correctness cliff when a field is a lambda and `DoNotHash` is forgotten |
+| Declarative `buildModels()` — add a section in one line | New DSL, new lifecycle (`bind`/`unbind`/`onViewAttached`), new mental model to teach |
+| `@ModelView` generates models from plain custom views | Two authoring styles in one codebase unless you standardise |
+| Built-in visibility tracking for impressions | Non-trivial API surface for something Compose does with `onGloballyPositioned` |
+| Shared pools and carousel support out of the box | `EpoxyRecyclerView`'s implicit activity-scoped pool sharing is surprising when it misfires |
+| Battle-tested at Airbnb scale; repository active through 5.2.1 | Data Binding-backed models block a KSP-only Epoxy processor setup |
+
+### 9 · 🎯 When to use / avoid
+
+| Situation | Verdict | Alternative if avoiding |
+| --- | --- | --- |
+| Existing Airbnb-style codebase already on Epoxy | ✅ Keep it; migrate screen-by-screen to Compose | — |
+| New heterogeneous screen in a View-only codebase, annotation processing acceptable | 🟡 Defensible | `ConcatAdapter` + a sealed-class adapter; or Groupie for zero build cost |
+| New project in 2026 | ❌ Avoid | `LazyColumn` — declarative lists are native now |
+| Module you are actively migrating to KSP2 | ❌ Avoid if models use Data Binding | Rewrite those models without `<layout>`, or move the screen to Compose |
+| Build times already a pain point | ❌ Avoid | Groupie (runtime-only) or plain RecyclerView |
+| You need impression/visibility analytics on a View list | 🟡 `EpoxyVisibilityTracker` is genuinely convenient | A custom `OnScrollListener` computing visible rects |
+| Simple homogeneous list | ❌ Overkill | `ListAdapter` + `DiffUtil` |
+
+### 10 · 🔍 How to observe it
+
+- Log inside `bind()`/`unbind()` with the model id. Bind calls firing on models whose data did not change is the `DoNotHash` bug, visible in one scroll.
+- Enable Epoxy's debug logging on the controller (`setDebugLoggingEnabled(true)` in debug builds) to print the diff operations — insertions, removals, moves and changes — per build.
+- Perfetto: trace `buildModels()` explicitly if needed, then correlate updates with `RV onBindViewHolder type=0x…` slices to see whether the diff avoided rebinds.
+- Build-time impact: run `./gradlew assembleDebug --scan` or `--profile` and compare the Epoxy KSP/KAPT task duration for the UI module.
+- Generated sources land in the module's build output under the KSP/KAPT generated directory — read the generated `*Model_` to confirm which fields participate in `equals`.
+
+### 11 · 📚 References
+
+- <https://github.com/airbnb/epoxy>
+- <https://github.com/airbnb/epoxy/releases/tag/5.2.1>
+- <https://github.com/airbnb/epoxy/wiki>
+- <https://github.com/airbnb/epoxy/wiki/Configuration>
+- <https://github.com/lisawray/groupie>
+- <https://developer.android.com/develop/ui/views/layout/recyclerview>
+
+---
+
+## Lottie ✅
+
+### 1 · In one line
+Lottie plays animations that a designer made in Adobe After Effects. The animation is a data file, not a video.
+
+### 2 · The problem it solves
+The designer has made a lovely two-second tick for "Payment successful". How do you get it into the app?
+
+As a video it is large and has a solid background. As a series of images it is larger still, and blurred on some screens. Rebuilt by hand in code, it takes days, never quite matches, and must be done again when the designer changes it. Android's own `AnimatedVectorDrawable` could play it, but no design tool exported to it in a useful way.
+
+Lottie takes the middle road. A plug-in called Bodymovin exports the animation as a **description**: these shapes, these colours, at these moments. The library reads the description and draws it on the screen, sharp at any size. You can pause it, reverse it, or tie it to a finger. Pictures or masses of recorded movement in the file take most of those advantages away.
+
+### 3 · Example
+The tick, first in a View screen and then in Compose. `R.raw.checkout_success` is the exported file in `res/raw/`.
+
+```kotlin
+// View system
+class CheckoutSuccessFragment : Fragment(R.layout.fragment_checkout_success) {
+
+    override fun onViewCreated(
+        view: View,
+        savedInstanceState: Bundle?,
+    ) {
+        val binding = FragmentCheckoutSuccessBinding.bind(view)
+
+        with(binding.successAnimation) {
+            setAnimation(R.raw.checkout_success)
+            repeatCount = 0
+            // Retint the tick to the app's brand colour without a new export.
+            addValueCallback(
+                KeyPath("Tick", "**"),
+                LottieProperty.COLOR_FILTER,
+            ) { SimpleColorFilter(requireContext().getColor(R.color.brand_green)) }
+
+            addAnimatorListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    findNavController().navigate(CheckoutSuccessFragmentDirections.toOrder())
+                }
+            })
+            playAnimation()
+        }
+    }
+}
+
+// Compose
+@Composable
+fun CheckoutSuccessAnimation(
+    modifier: Modifier = Modifier,
+    onFinished: () -> Unit,
+) {
+    val composition by rememberLottieComposition(
+        LottieCompositionSpec.RawRes(R.raw.checkout_success),
+    )
+    val progress by animateLottieCompositionAsState(
+        composition = composition,
+        iterations = 1,
+    )
+    val currentOnFinished by rememberUpdatedState(onFinished)
+
+    // Wait once for the end, instead of restarting an effect on every frame.
+    LaunchedEffect(Unit) {
+        snapshotFlow { progress }.first { it >= 1f }
+        currentOnFinished()
+    }
+
+    LottieAnimation(
+        composition = composition,
+        progress = { progress },
+        modifier = modifier.size(160.dp),
+    )
+}
+```
+
+### 4 · Why it was designed this way
+
+- **JSON, not a binary format.** Bodymovin's output is a plain, versioned, human-inspectable description. That made cross-platform parity feasible — the same file drives Android, iOS, Web and React Native — and let the format evolve without a compiler toolchain.
+- **Runtime interpretation, not codegen.** Lottie could have generated Kotlin drawing code at build time. It does not, because the whole value proposition is that a designer can drop in a new JSON file and ship it — including over the network, from a CDN, without an app release.
+- **Rendering onto `Canvas` with the standard 2D primitives.** Using `Path`, `Paint`, `Matrix`, `saveLayer` and friends means Lottie inherits hardware acceleration and works on every API level the library supports, rather than requiring a custom GPU pipeline.
+- **A separate Compose artifact.** `lottie-compose` is not a wrapper around `LottieAnimationView`; it is a Compose-idiomatic API over the same composition/drawable core, so state hoisting and recomposition work naturally.
+
+> 💡 **Project maintenance note:** As stated in the project's own README, Lottie for Android is maintained on nights and weekends. It is widely used and stable, but you should not expect enterprise-grade response times on issues.
+
+### 5 · 🏗️ How it works internally
+
+**The pipeline**
+
+```mermaid
+flowchart LR
+    AE["After Effects composition"] -->|Bodymovin export| JSON["animation.json / .lottie"]
+    JSON -->|LottieCompositionFactory parse| COMP["LottieComposition<br/>layers · shapes · masks · keyframes"]
+    COMP --> DRAW["LottieDrawable"]
+    DRAW -->|"Canvas ops: Path, Paint, Matrix, saveLayer"| SURF["View / Compose canvas"]
+    DRAW -->|frame ticks| ANIM["ValueAnimator-driven progress 0f..1f"]
+    ANIM --> DRAW
+```
+
+- **Parsing.** `LottieCompositionFactory` reads the JSON (from `res/raw`, `assets`, a `URL`, an `InputStream` or a `.lottie` zip) and produces a `LottieComposition`: the frame rate, start/end frame, bounds, and a list of layer models. Parsing is off the main thread and returns a `LottieTask` you observe; the Compose API wraps this as `rememberLottieComposition(LottieCompositionSpec.RawRes(...))`.
+- **The layer model.** Bodymovin emits several layer kinds — shape layers (the common case), image layers, text layers, solid layers, null layers used purely as transform parents, and precomps (a composition nested inside another). Each layer carries a transform (anchor, position, scale, rotation, opacity), an in/out frame range, an optional parent index, optional masks, and an optional matte relationship with the layer below.
+- **Shapes and keyframes.** A shape layer contains shape groups: paths (`ShapePath`), primitives (rectangle, ellipse, polystar), fills, strokes, gradients, trim paths, and transform modifiers. Every animatable property is stored as either a static value or a keyframe list with interpolators. At draw time Lottie evaluates each property at the current frame, builds the `Path`, applies the accumulated `Matrix` from the layer's parent chain, and issues `canvas.drawPath(path, paint)`.
+- **Masks and mattes** are implemented with `canvas.saveLayer()` plus `PorterDuffXfermode` — the same technique you would use by hand, and the same cost: an off-screen buffer per masked layer.
+- **Animation driving.** `LottieDrawable` owns a `ValueAnimator` producing a normalised progress in `0f..1f`, mapped to a frame. `LottieAnimationView` is a thin `AppCompatImageView` subclass that hosts the drawable and exposes XML attributes (`lottie_rawRes`, `lottie_autoPlay`, `lottie_loop`, `lottie_speed`). In Compose, `animateLottieCompositionAsState` produces the progress and `LottieAnimation(composition, progress)` draws it — progress is hoisted state, so you can drive it from a gesture or a transition.
+- **Caching.** `LottieCompositionFactory` keeps a small in-memory LRU of parsed compositions keyed by the string you supply (`rawRes_123`, an asset name, or a URL). Network animations additionally use a disk cache. `LottieCompositionFactory.clearCache(context)` empties it. Re-parsing a large composition is the expensive part; the cache is what makes repeated use cheap.
+- **Dynamic properties.** `KeyPath` + `addValueCallback` lets you retarget a named layer's colour, opacity or transform at runtime — the mechanism behind "tint this animation to the user's theme colour" without a new export.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **JSON size is APK size and parse time.** A carelessly exported composition can be megabytes: designers leave in hidden layers, uncompressed embedded bitmaps, and thousands of auto-generated keyframes from a converted raster sequence. Always inspect the file size and layer count before shipping; ask for a re-export rather than accepting a 3 MB "animation".
+- **Layer and path complexity drive per-frame cost, not file size alone.** Static geometry can be cached, but animated properties/paths must be evaluated and visible content still produces Canvas work each frame.
+- **Masks and mattes use off-screen layer compositing.** Their buffers/blends add fill and memory cost over the affected bounds, so several large masked or matted layers can miss frame budget despite simple-looking artwork.
+- **Hardware vs software is composition- and device-dependent.** Hardware is generally faster. Software mode rasterises through Lottie's bitmap path and can win for some mask/matte-heavy compositions, but an animation still redraws as progress changes — the work is not done "once." `RenderMode.AUTOMATIC` uses heuristics (including mask/matte count and old-API limitations); benchmark before overriding it.
+- **Merge paths are experimental and off by default.** They use API-19+ path operations and are not restricted to software rendering. In Views call `enableMergePathsForKitKatAndAbove(true)` (or the corresponding XML attribute); in Compose pass `enableMergePaths = true` to `LottieAnimation`. Enable them only for assets that need them and verify the output.
+- **Infinite background animations are a battery and jank tax.** A looping animation keeps a `Choreographer` callback and the whole draw pipeline awake indefinitely. Pause it when the view is not visible — and in a RecyclerView item, pause in `onViewDetachedFromWindow`.
+- **After Effects support is not complete.** Expressions, some effects, and certain text/3D features may be omitted or differ. Lottie Android 6.7.0 added **initial** 3D-animation support, so neither "all 3D works" nor "3D is unsupported" is accurate. Review the exported asset on target devices.
+- **Text layers need font mapping.** Fonts referenced by the composition must be provided via `setFontAssetDelegate`/`fontMap`, or Lottie falls back and the layout shifts.
+- **Cache keys are yours to manage.** Loading the same URL with different cache keys parses twice; loading different content with the same key serves stale animation.
+- **In lists, Lottie animations must be cancelled on recycle.** An animating drawable held by a recycled view holder keeps ticking and keeps a reference to the item.
+
+### 7 · 🧠 Misconceptions
+
+- **"Lottie renders a video."** It evaluates a composition and issues Canvas drawing operations each frame; image layers may still draw decoded bitmaps. It does not decode a video frame stream, and only the vector portions scale losslessly.
+- **"Lottie is always cheaper than a GIF."** Cheaper in *bytes*, usually. Not necessarily cheaper in *CPU/GPU per frame* — a complex composition with mattes can cost far more per frame than blitting decoded bitmaps.
+- **"It runs on the GPU, so it's free."** Path rasterisation is real work, and every mask/matte adds an off-screen layer. Hardware acceleration changes where the work happens, not whether it happens.
+- **"`AnimatedVectorDrawable` is obsolete."** For a small, engineer-authored, state-driven icon transition (play↔pause, hamburger↔back, checkbox tick), AVD is smaller, has zero dependencies, integrates with drawable state and is cheaper per frame. Lottie wins when a *designer* authors the motion and it is non-trivial.
+- **"`rememberLottieComposition` blocks."** It returns a `LottieCompositionResult` immediately with a `null` composition and updates when parsing finishes. Rendering `LottieAnimation` with a null composition simply draws nothing — handle the empty state rather than assuming it is ready.
+- **"Setting `progress` manually and running the animator can be combined."** They fight: the animator overwrites your value on the next tick. Drive it one way or the other.
+
+### 8 · ✅❌ Pros & cons
+
+| ✅ Advantage | ❌ Real cost |
+| --- | --- |
+| Designer-authored motion ships as an asset — no engineer reimplementation | Quality depends entirely on export hygiene; a bad export is a performance incident |
+| Vector-only exports can be compact, scalable, and alpha-preserving | Embedded images/keyframe bloat erase the size benefit; path cost scales with complexity |
+| Same JSON on Android, iOS, Web — one source of truth | Feature gaps remain; 3D support is explicitly initial rather than complete |
+| Scrubbable, reversible, speed-controllable, state-drivable | Mixing manual `progress` with the animator produces fighting updates |
+| Runtime tinting/retargeting via `KeyPath` + `addValueCallback` | `KeyPath` strings are stringly-typed against the designer's layer names — renames break silently |
+| Animations can be updated over the network without an app release | Introduces caching, versioning and failure-mode handling you must design |
+| First-class Compose artifact (`lottie-compose`) | Two APIs to keep straight in a mixed codebase |
+| Mature, widely deployed | Maintained "nights and weekends" — no SLA on issues |
+
+### 9 · 🎯 When to use / avoid
+
+| Situation | Verdict | Alternative if avoiding |
+| --- | --- | --- |
+| Designer-authored celebration, onboarding illustration, empty-state motion | ✅ Lottie | Static illustration if motion is decorative only |
+| Small state-driven icon morph (play↔pause, check tick) | ❌ Avoid | `AnimatedVectorDrawable`, or `animate*AsState` in Compose |
+| Simple fade / slide / scale of existing UI | ❌ Avoid | `ViewPropertyAnimator`, `MotionLayout`, or Compose transitions |
+| Animation that must change without an app release | ✅ Lottie from a CDN with a disk cache | Remote-config-driven static assets |
+| Animation inside every RecyclerView row | 🟡 Only if tiny, and pause on detach | A static drawable; animate only the focused row |
+| Continuous background/ambient animation | ❌ Avoid | A short loop played on interaction, or a static asset |
+| Complex composition with many mattes on low-end devices | 🟡 Measure both render modes first | Ask for a simplified re-export |
+| Compose-only codebase | ✅ `lottie-compose` | Compose's own animation APIs for anything an engineer can express |
+
+### 10 · 🔍 How to observe it
+
+- Check the raw asset first: file size on disk, and open the JSON to count entries in the `layers` array. That two-minute check catches most Lottie performance incidents before they ship.
+- Perfetto/`Choreographer` trace during playback: look for `draw` slices growing while the animation runs. `saveLayer` pressure shows up as a spike in GPU work per frame.
+- `adb shell dumpsys gfxinfo <package> framestats` before/during the animation gives you a direct frame-time comparison.
+- GPU overdraw debug (Developer options → Debug GPU overdraw) reveals mattes and stacked semi-transparent layers.
+- A/B `RenderMode.HARDWARE` vs `RenderMode.SOFTWARE` on the target low-end device and measure — the answer is composition-specific and counter-intuitive often enough to be worth the test.
+- Log `composition.duration`, `composition.bounds` and layer count after parsing to confirm you loaded the asset you think you did.
+
+### 11 · 📚 References
+
+- <https://github.com/airbnb/lottie-android>
+- <https://github.com/airbnb/lottie-android/releases/tag/v6.7.0>
+- <https://airbnb.io/lottie/>
+- <https://airbnb.io/lottie/#/android>
+- <https://airbnb.io/lottie/#/android-compose>
+- <https://developer.android.com/reference/android/graphics/drawable/AnimatedVectorDrawable>
+- <https://developer.android.com/develop/ui/views/graphics/vector-drawable-resources>
+
+---
+
+## Exercises
+
+**1. Do the arithmetic.** A vertical `LinearLayout` is exactly 1000 px wide and at most 1600 px high, with 20 px padding on every side. Its children are an `ImageView`, `match_parent` × 300 px, and a `TextView`, `wrap_content` × `wrap_content`, whose text needs 640 × 90 px. Write the limits each child receives, and all three final rectangles, if the `LinearLayout` itself has `layout_height="wrap_content"` and is placed at (0, 0).
+
+**2. `invalidate()` or `requestLayout()`?** A custom chart view changes (a) the colour of its line; (b) its data, in the same area; (c) the size of its axis labels, in a view whose height is `wrap_content`; (d) its position during a slide-in animation.
+
+**3. Find three bugs.**
+
+```kotlin
+override fun onBindViewHolder(holder: TaskHolder, position: Int) {
+    val task = tasks[position]
+    holder.title.text = task.title
+    if (task.isLate) holder.title.setTextColor(Color.RED)
+    holder.done.setOnCheckedChangeListener { _, checked -> onDone(tasks[position], checked) }
+    holder.done.isChecked = task.isDone
+}
+```
+
+**4. Count the rows.** Ten rows fit on the screen. The adapter has 2,000 items of one view type. Roughly how many times is `onCreateViewHolder` called while scrolling from top to bottom, and how many times `onBindViewHolder`? What would the first number be if the `RecyclerView` were inside a `NestedScrollView` with `wrap_content` height?
+
+**5. Why does nothing change?** The user taps a heart. The heart does not fill until the phone is rotated.
+
+```kotlin
+fun onHeart(id: String) {
+    val item = adapter.currentList.first { it.id == id }
+    item.liked = !item.liked
+    adapter.submitList(adapter.currentList.toList())
+}
+```
+
+**6. Build it.** Write a screen with a `RecyclerView` of 200 generated names, a star that is tapped on and off, and a `ListAdapter`. Log every create and bind. Then check three things: the number of creates stops growing; one tap binds only that row; and after a rotation the list is where it was.
+
+<details>
+<summary>Answers</summary>
+
+**1.** The inside is 1000 − 40 = 960 wide and at most 1600 − 40 = 1560 high. The image receives *exactly 960* × *exactly 300*. The text receives *at most 960* × *at most 1560 − 300 = 1260*, and answers 640 × 90. The `LinearLayout` needs 20 + 300 + 90 + 20 = 430, which is below its limit, so it is (0, 0) to (1000, 430). The image is (20, 20) to (980, 320), and the text (20, 320) to (660, 410).
+
+**2.** (a) `invalidate()`. (b) `invalidate()`. (c) `requestLayout()`, because the height the view wants may change, and `invalidate()` as well, because a new layout does not promise a new drawing if the size turns out the same. (d) Neither; animate `translationX`, which is a property of the `RenderNode`.
+
+**3.** First, red is never undone, so recycled rows stay red; set the colour in both cases. Second, the listener is replaced *before* `isChecked` is set, but it is live when `isChecked` changes, so filling a recycled row reports a change the user never made. Set the listener to `null`, then the value, then the listener. Third, `position` is captured when the row is filled, and is wrong after items are inserted or removed above. Use `holder.bindingAdapterPosition` at the moment of the tap, and check for `NO_POSITION`.
+
+**4.** Creates: the ten visible rows plus a few for the cache, the pool and prefetch, so somewhere around 12 to 16, whatever the length of the list. Binds: about 2,000, one for each row that comes into view. Inside the `NestedScrollView`: all 2,000 created and bound before the first frame, because the list is asked how tall it would be without a limit.
+
+**5.** The item object is changed in place. The old and the new list contain the *same* object, so `DiffUtil` compares it with itself and finds no difference. Rotation fills every row again, which hides the bug. Make `liked` a `val`, and submit `currentList.map { if (it.id == id) it.copy(liked = !it.liked) else it }`.
+
+**6.** One solution. The layout is a `RecyclerView` with the id `people`, and a row has a `TextView` `name` and an `ImageView` `star`.
+
+```kotlin
+data class Friend(val id: Int, val name: String, val starred: Boolean)
+
+class FriendsViewModel : ViewModel() {
+    private val _friends = MutableStateFlow(List(200) { Friend(it, "Friend $it", false) })
+    val friends: StateFlow<List<Friend>> = _friends.asStateFlow()
+
+    // A new list, and a new object for the one that changed.
+    fun toggle(id: Int) = _friends.update { all ->
+        all.map { if (it.id == id) it.copy(starred = !it.starred) else it }
+    }
+}
+
+object FriendDiff : DiffUtil.ItemCallback<Friend>() {
+    override fun areItemsTheSame(oldItem: Friend, newItem: Friend) = oldItem.id == newItem.id
+    override fun areContentsTheSame(oldItem: Friend, newItem: Friend) = oldItem == newItem
+}
+
+class FriendsAdapter(private val onStar: (Int) -> Unit) :
+    ListAdapter<Friend, FriendsAdapter.Row>(FriendDiff) {
+
+    class Row(view: View) : RecyclerView.ViewHolder(view) {
+        val name: TextView = view.findViewById(R.id.name)
+        val star: ImageView = view.findViewById(R.id.star)
+    }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Row {
+        Log.d("List", "create")
+        val view = LayoutInflater.from(parent.context).inflate(R.layout.row_friend, parent, false)
+        return Row(view).also { row ->
+            row.star.setOnClickListener {
+                val position = row.bindingAdapterPosition
+                if (position != RecyclerView.NO_POSITION) onStar(getItem(position).id)
+            }
+        }
+    }
+
+    override fun onBindViewHolder(holder: Row, position: Int) {
+        Log.d("List", "bind $position")
+        val friend = getItem(position)
+        holder.name.text = friend.name
+        holder.star.alpha = if (friend.starred) 1f else 0.2f      // set in both cases
+    }
+}
+
+class FriendsActivity : AppCompatActivity(R.layout.activity_friends) {
+    private val viewModel: FriendsViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val friendsAdapter = FriendsAdapter(viewModel::toggle).apply {
+            stateRestorationPolicy = RecyclerView.Adapter.StateRestorationPolicy.PREVENT_WHEN_EMPTY
+        }
+        findViewById<RecyclerView>(R.id.people).apply {
+            layoutManager = LinearLayoutManager(this@FriendsActivity)
+            adapter = friendsAdapter
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.friends.collect(friendsAdapter::submitList)
+            }
+        }
+    }
+}
+```
+
+If a tap logs two binds for the same position, that is the default change animation, which fades from an old row to a new one. If creates keep growing, something prevents recycling; look for an animation still running on a row. If one tap binds every row, look at `areContentsTheSame`: the item is probably not a `data class`. If the position is lost, the data arrived after the first layout; set `stateRestorationPolicy = PREVENT_WHEN_EMPTY`, and keep the list in a `ViewModel`.
+
+</details>
+
+---
+
+## Precise definitions
+
+A reference list, to come back to. These words have exact meanings in the framework's source, and everyday use is often looser.
+
+**Measure pass.** Each parent turns its own limit into a `MeasureSpec` for each child, and each child reports the size it wants through `setMeasuredDimension()`. The result is `measuredWidth` and `measuredHeight`, not the final bounds.
+
+**Layout pass.** Parents assign the **final bounds** by calling `child.layout(l, t, r, b)`. The result is `left`, `top`, `width` and `height`. Often confused with measure.
+
+**Draw pass.** Drawing commands are recorded. With hardware acceleration they go into a `RenderNode`'s display list, and **no pixels are produced on the UI thread**.
+
+**`MeasureSpec`.** One 32-bit `Int` that holds a 2-bit mode (`UNSPECIFIED`, `EXACTLY`, `AT_MOST`) and a 30-bit size. It is a message from parent to child, not a property of the child.
+
+**`RenderNode`.** A native object that holds a View's recorded display list, plus its position, scale, rotation, alpha, clip and elevation. Those properties can change **without recording the list again**.
+
+**Display list.** The stored sequence of drawing commands produced by `View.draw()`. It is a list of instructions, not a picture.
+
+**Layer (`setLayerType`).** An off-screen picture (a GPU texture or a `Bitmap`) into which part of the tree is drawn. Every view has a `RenderNode`; only some have a layer.
+
+**Overdraw.** How many times one pixel is painted in a single frame. It is not the same as "too many views".
+
+**Scrap.** A `ViewHolder` detached for a moment **during a layout pass**, and normally put straight back. If nobody asks for it, it is recycled. It is kept in `mAttachedScrap` or `mChangedScrap`.
+
+**Cached (`mCachedViews`).** A `ViewHolder` that keeps its data and is found by adapter position. A valid hit normally skips `onBindViewHolder`; an update or invalid flag can force a bind.
+
+**Recycled.** A `ViewHolder` returned to the `RecycledViewPool`. Its internal record is cleared, it is found only by `viewType`, and it is always bound again. The *views* are not cleaned; your binding must overwrite them.
+
+**Idempotent bind.** `onBindViewHolder(holder, position)` gives the same look whatever the holder showed before. That needs every changeable property to be set, not only the ones that apply to this item.
+
+**Stable ID.** A `long` from the adapter that identifies an *item* through changes and reordering. It is not the position, nor a hash of the contents.
+
+**Payload.** An object passed through `notifyItemChanged(position, payload)` that says *which part* of an item changed. It reaches the three-argument `onBindViewHolder`.
+
+**Predictive item animation.** RecyclerView lays out twice, once with the old data and once with the new, so that `ItemAnimator` can move items to and from places that were never on the screen together.
+
+**Touch slop.** The distance in pixels a finger must move before the gesture counts as a drag and not a tap: `ViewConfiguration.scaledTouchSlop`, about 8 dp.
+
+**Vsync.** The signal that says the screen is ready for its next frame.
+
+**Jank.** A visible stutter, caused by one or more frames missing their deadline during motion: 16.6 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz.
 
 ---
 
@@ -2945,6 +3370,7 @@ Legend: ✅ textbook fit · 🟡 partial / pattern-shaped · ❌ commonly claime
 ## ✅ Best practices checklist
 
 - 🔴 Avoid nested weighted `LinearLayout`s where weighted children are measured in both passes (`AT_MOST`/`UNSPECIFIED` or non-zero base sizes); those calls multiply down the hierarchy.
+- 🔴 Handle window insets on every screen: at `targetSdk` 36 the app always draws behind the system bars.
 - 🔴 Never place a `RecyclerView` inside a `ScrollView`, and never give it `wrap_content` height under an unbounded parent — it measures every item and defeats recycling.
 - 🔴 Make `onBindViewHolder` **total and idempotent**: assign every mutable property on every bind, with no bare `if` and no `else`-less conditional state.
 - 🔴 Read `bindingAdapterPosition` (or `absoluteAdapterPosition` for a `ConcatAdapter`'s merged index) at click time; never capture the `position` parameter in a listener.
@@ -2964,7 +3390,7 @@ Legend: ✅ textbook fit · 🟡 partial / pattern-shaped · ❌ commonly claime
 - 🟠 Use `getChangePayload` for partial binds on rows where only one field changes frequently (a like count, a progress bar).
 - 🟠 Share a `RecycledViewPool` only across lists with compatible numeric view-type contracts; raise per-type limits only after measuring misses.
 - 🟠 Enable `isSpanIndexCacheEnabled` on any `GridLayoutManager` with a non-trivial `SpanSizeLookup`.
-- 🟠 Suppress `submitList` while an `ItemTouchHelper` drag is in flight, and submit the final order on `clearView`.
+- 🟠 For drag-to-reorder, let the adapter own the working order; hold back outside updates while a drag is in flight, and save the final order once on `clearView`.
 - 🟠 Set `setHasFixedSize(true)` only when the RecyclerView's own dimensions genuinely cannot change with content.
 - 🟠 Audit Lottie assets before shipping: check the file size and the layer count, and pause looping animations when the view is detached.
 - 🟠 Measure `RenderMode.HARDWARE` against `RenderMode.SOFTWARE` for any Lottie composition with masks or mattes; the winner is composition-specific.
@@ -2976,5 +3402,7 @@ Legend: ✅ textbook fit · 🟡 partial / pattern-shaped · ❌ commonly claime
 - 🟠 Verify layout and list changes with a trace (`Choreographer#doFrame`, `RV onBindViewHolder type=0x…`, `RV onCreateViewHolder type=0x…`) rather than by eye.
 
 ---
+
+You can now follow a change from `text = …` to pixels, write a list that neither lies nor stutters, and join old Views to new Compose code. If you came here from the screens stage of the [README's route](README.md), continue with [chapter 09](09-architecture-and-modularization.md), which asks how the code *behind* a screen should be divided, so that a growing app stays possible to change.
 
 **Previous:** [← 07 · Lifecycle, ViewModel, Navigation & Process Death](07-lifecycle-viewmodel-navigation.md) · **Index:** [README](README.md) · **Next:** [09 · App Architecture & Modularization →](09-architecture-and-modularization.md)
