@@ -2103,7 +2103,7 @@ gh run list --limit 30 --json name,createdAt,startedAt,updatedAt
 ### 11 · 📚 References
 - GitHub Docs: Actions Runner Controller (ARC) for Kubernetes — <https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners-with-actions-runner-controller/about-actions-runner-controller>
 - GitHub Docs: Security Hardening for Self-Hosted Runners — <https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/about-self-hosted-runners#self-hosted-runner-security>
-- Bitrise Android DevOps & Remote Build Cache Documentation — <https://devcenter.bitrise.io/en/builds/caching/gradle-remote-build-cache.html>
+- Bitrise Android DevOps & Remote Build Cache Documentation — <https://docs.bitrise.io/en/bitrise-build-cache/build-cache-for-gradle/configuring-the-build-cache-for-gradle-in-the-bitrise-ci-environment>
 - GitLab CI/CD Runner Architecture & Autoscaling — <https://docs.gitlab.com/runner/>
 
 ---
