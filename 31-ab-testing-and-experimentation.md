@@ -91,7 +91,7 @@ All four of these change what some users see, and teams mix them up daily.
 | **Feature flag** | Can we turn this on or off without a release? | Whoever the rule says | The code of the losing side is deleted |
 | **Staged rollout** | Does this *version* break something badly? | A growing share, 1% → 100% | Everybody has it |
 | **Kill switch** | Can we stop the damage now? | Everybody whose phone can be reached | When the code it protects is gone; until then it is rehearsed |
-| **A/B test** | Did this change *cause* a better or worse result? | A random share, **with an equal group kept back for comparison, in the same period** | The agreed day |
+| **A/B test** | Did this change *cause* a better or worse result? | A random share, **with a random control group of a fixed share, in the same period** | The agreed day |
 
 A flag is a mechanism: the A/B test and the kill switch are usually built on one. What makes something an experiment is the random control group and a decision rule that was written first.
 
@@ -124,7 +124,7 @@ The question is now clear. Before Imran writes any code, the team has to say exa
 
 > **Because** 24% of people leave between the address and the payment screen, and in interviews they say they did not know how many steps were left, **if** we put all three steps on one page, **then** the share of people who order within 24 hours of tapping "Checkout" will rise, **for** signed-in customers on app version 5.9 or newer.
 
-If orders do not rise, *this* page did not help. That does not prove that the number of steps never mattered: the new page may have removed one problem and added another.
+If we see no rise, the interval in section 4 will tell us how much improvement might still be hiding. And even a clear "no" is about *this* page. It would not prove that the number of steps never mattered, because the new page may have removed one problem and added another.
 
 Next to the hypothesis stands one number, the **planned gain**: 1.5 percentage points, from 60.0% to 61.5%. It is the improvement that Neha and Imran would be sorry to miss, and it decides how many people the test needs. Statisticians call the smallest effect that a test is built to find its **minimum detectable effect** (**MDE**). It is not a promise, and it is not the bar for shipping. The bar comes in a moment.
 
@@ -153,12 +153,12 @@ Each guardrail needs an exact definition, like the primary metric. Kirana Cart h
 | Guardrail | Exactly | Limit | Why this limit |
 |---|---|---|---|
 | Regret | Share of people who cancelled such an order within 48 hours of their first tap; source: server | +0.7 pp | It would eat about half of the planned gain |
-| Stability | Share of people whose app crashed or froze within 24 hours of the tap; source: the phone's own record, sent at the next start | +0.3 pp | Only severe damage can be seen in a test; single new crashes are caught earlier, by the ramp |
-| Speed | 90th percentile of the time from tap to usable page, for a third of the accounts chosen by a separate draw | +100 ms | Nobody had complained about differences of this size |
+| Stability | Share of people whose app crashed or froze within 24 hours of the tap; source: the phone's own record, sent at the next start. Whoever never starts the app again is judged by the worst case | +0.3 pp | Only severe damage can be seen in a test; single new crashes are caught by the rule for stopping |
+| Speed | 90th percentile of the time from tap to usable page, over all openings in the first 24 hours of a third of the accounts, chosen by a separate draw | +100 ms | Nobody had complained about differences of this size |
 
-(A frozen app is an **ANR**, "application not responding"; see [15](15-crash-anr-and-observability.md#anrs). The **90th percentile**, or p90, is the time that 90% of openings stay within. An opening that *never* becomes usable counts as slower than all others, so giving up cannot make a page look fast.)
+(A frozen app is an **ANR**, "application not responding"; see [15](15-crash-anr-and-observability.md#anrs). The **90th percentile**, or p90, is the time that 90% of openings stay within. An opening that is not usable after 3 seconds counts as endless, so giving up cannot make a page look fast. Each opening has its own record with a start and, if it came so far, an end, separate from the exposure.)
 
-Other numbers are **watched**: revenue per person, uninstalls, support messages. They are reported, and they do not decide. This is a real decision and not laziness. Section 4 shows that revenue is so noisy that this test could not judge it. A guardrail that you cannot measure would block good pages at random. **Secondary metrics**, such as the field at which people stop, are also only watched. They help you to understand.
+Other numbers are **watched**: revenue per person, uninstalls, support messages. They are reported, and they do not decide. This is a real decision and not laziness. Section 4 shows that revenue is so noisy that this test could not judge it. A guardrail that you cannot measure would block good pages at random. But "hard to measure" is not an excuse. The owner of the shop agreed beforehand to live with this uncertainty about revenue. If the possible harm were *not* acceptable, for example lost payments, the guardrail would have to stay, and the test would need more people or could not ship. **Secondary metrics**, such as the field at which people stop, are also only watched. They help you to understand.
 
 ### Ratio metrics can move for the wrong reason
 
@@ -192,21 +192,25 @@ WHO          Signed-in adults who agreed to analytics, app 5.9 or newer. Unit: a
 COUNTED      From a person's first tap on "Checkout" in this run, logged in both arms before
              anything loads. Whoever first tapped during the ramp is left out, in both arms.
 PRIMARY      Share of these people with an order accepted within 24 h of that tap.
-GUARDRAILS   Cancelled within 48 h: limit +0.7 pp.   Crash or freeze within 24 h: +0.3 pp.
+GUARDRAILS   Cancelled within 48 h: limit +0.7 pp.   Crash or freeze within 24 h: +0.3 pp,
+             also in the worst case for people we never hear from again.
              p90 from tap to usable: +100 ms.
 WATCHED      Revenue per person, uninstalls, support messages.
-SIZE         20,000 people per arm. If the gain is really +1.5 pp and nothing gets worse,
-             the rule below says SHIP in 84 % of cases. If nothing changes at all, in 2 to 3 %.
+SIZE         20,000 people per arm. If the gain is really +1.5 pp and nothing gets worse, the
+             test ends with SHIP in about 84 % of cases, daily stops for harm included. If
+             nothing changes at all, in 2 to 3 %. Both assume that the data is sound.
 TIME         Mon 6 Jul to Sun 9 Aug 2026, five whole weeks. Read on Fri 14 Aug, not before.
 
-FIRST        The data must be sound: arm sizes fit 50 / 50 (p > 0.001), nobody in two arms.
+FIRST        The data must be sound: arm sizes fit 50 / 50 (p ≥ 0.001), nobody in two arms.
              If not, there is no result.
 RULE         SHIP if  1. the 95 % interval of the primary metric lies entirely above 0, and
                       2. the 95 % interval of each guardrail lies entirely below its limit.
              In every other case KEEP THE OLD PAGE.
 
-STOP EARLY   Only for harm. Ramp: one double charge, or three people with the same new crash.
-             Main phase, checked daily: z above 3 for cancellations or for crashes and freezes.
+STOP EARLY   Only for harm. At any time: one double charge, or three people with the same new
+             crash. In the main phase also once a day, for cancellations and for crashes and
+             freezes: z above 3, counting only people whose 48 or 24 hours are over, and only
+             when each arm has at least 10 cases. Before that, read every single report.
 CLEAN-UP     Losing code and the flag deleted by 15 Oct 2026.
 ```
 
@@ -214,7 +218,7 @@ There is one rule and it has two answers. Everything else you say about the resu
 
 **Why "above 0" and not "above 1.5"?** Because at the end only *one* checkout is kept, and the new one costs no more to maintain than the old. So any real gain is worth taking, also half a point. The 1.5 tells you which gains the test will probably *notice*. If the new page had a lasting cost, for example a paid map service worth 0.4 points of orders, the bar would be "entirely above 0.4", and the test would need more people. Set the bar by asking what the change costs, and the planned gain by asking what you hope for. Then do not touch either.
 
-**Why these dates?** For a grocery shop in India, festival weeks are different. From mid-August, 2026 has hardly a quiet month: Independence Day sales, Onam and Milad (26 August), Raksha Bandhan (28 August), Janmashtami (4 September), Ganesh Chaturthi (14 September), then Navratri and Dussehra in October and Diwali on 8 November. The five weeks from 6 July lie between Muharram (26 June) and 15 August. Rath Yatra on 16 July falls inside; it is a large day in some regions, and both arms have it. If you cannot avoid a festival, the comparison is still fair, because both arms celebrate. Only say in the report that the size of the effect may belong to the season.
+**Why these dates?** For a grocery shop in India, festival weeks are different. From mid-August, 2026 has hardly a quiet month: Independence Day sales, Onam and Milad (26 August), Raksha Bandhan (28 August), Janmashtami (4 September), Ganesh Chaturthi (14 September), then Navratri and Dussehra in October and Diwali on 8 November. The five weeks from 6 July lie between Muharram (26 June) and 15 August. Rath Yatra on 16 July and the start of the Sawan pilgrimages at the end of July fall inside; both matter much in some regions, and both arms have them. If you cannot avoid a festival, the comparison is still fair, because both arms celebrate. Only say in the report that the size of the effect may belong to the season.
 
 The page says "account" and "50/50". The next question is how a phone tosses a coin so that the same person always gets the same side.
 
@@ -352,7 +356,7 @@ If you want to change the split between the arms, or repair a serious bug in the
 
 ### Several experiments at once
 
-Usually you can let experiments overlap. With independent salts, half of each arm of test 1 is in each arm of test 2, so test 2 shifts both sides alike and the comparison survives. The exception is when two changes strengthen or spoil each other. If you suspect it, compare the effect of test 1 inside each arm of test 2. Large companies run hundreds of tests on the same people like this.
+Usually you can let experiments overlap. With independent salts, about half of each arm of test 1 is in each arm of test 2, so test 2 shifts both sides alike and the comparison survives. The exception is when two changes strengthen or spoil each other. If you suspect it, compare the effect of test 1 inside each arm of test 2. Large companies run hundreds of tests on the same people like this.
 
 Sometimes two changes do not fit together: one test turns the checkout into one page, another adds a progress bar to the three screens. For these, put both into a **layer**. A layer is one more draw, with its own salt, shared by a group of experiments, and each experiment owns a range of its buckets:
 
@@ -361,7 +365,7 @@ bucket("checkout-layer", id)    0 … 4,999      → one_page_checkout
                                 5,000 … 9,999  → checkout_progress_bar
 ```
 
-Nobody can be in both. This is **mutual exclusion**. The price is traffic: each test gets half of the people, and needs more than twice the time, because new faces become fewer each week. So use a layer only where two tests touch the same screen.
+Nobody can be in both. This is **mutual exclusion**. The price is traffic: each test gets half of the people, and may need more than twice the time, if new faces become fewer each week. So use a layer only where two tests touch the same screen.
 
 A **holdout** is a group, say 5% of all people, who receive *none* of the new things for half a year: one more draw, such as `bucket("holdout-2026-h2", id) < 500`. It answers a different question: "What did all our experiments together bring?" That is often less than the sum of the single wins. The price is that 5% of your customers wait, and that *all* the old code must stay in the app until the holdout ends. So end it on a fixed date. Kirana Cart has none. Never keep security repairs from a holdout group.
 
@@ -418,7 +422,7 @@ And the assignment. Each reason for *not* taking part has a name, because you wi
 data class Decision<V : Variant>(val variant: V, val enrolled: Boolean, val reason: String)
 
 /** Looks at the WHOLE config. One fault, and nobody on this build takes part. */
-fun <V : Variant> isUsable(experiment: Experiment<V>, config: ExperimentConfig): Boolean {
+fun isUsable(experiment: Experiment<*>, config: ExperimentConfig): Boolean {
     val known = experiment.variants.map { it.key }
     val arms = config.weights.map { it.first }
     return config.key == experiment.key &&
@@ -427,7 +431,7 @@ fun <V : Variant> isUsable(experiment: Experiment<V>, config: ExperimentConfig):
         config.weights.all { it.second in 0..10_000 } &&
         config.weights.sumOf { it.second } == 10_000 &&
         config.ramp in 0..10_000 &&
-        config.layerSlots.first >= 0 && config.layerSlots.last <= 9_999 &&
+        config.layerSlots.first in 0..9_999 && config.layerSlots.last in config.layerSlots.first..9_999 &&
         (config.released == null || config.released in known)
 }
 
@@ -512,7 +516,7 @@ run   A orders   B orders   B minus A
 
 Look at run 6. "One page brings 17 more orders per 100 people!" In this little world the page does nothing, and we know it, because we wrote the program. Such a comparison of two identical versions is an **A/A test**, and it is the best teacher in this subject. Whenever you wonder what chance can do, let two identical things compete.
 
-So the question about the real result is never "is there a difference?" There always is. The question is: *is the difference larger than what chance alone usually produces?* For that we need a measure of "usually".
+So the question about the real result is never "is there a difference?" There almost always is. The question is: *is the difference larger than what chance alone usually produces?* For that we need a measure of "usually".
 
 ### How far one person is from the average
 
@@ -551,7 +555,7 @@ So a difference of 17 points, run 6, is about 2.5 standard errors. Rare, but we 
 
 ### The bell, and the number 1.96
 
-If you ran the A/A test thousands of times and drew how often each difference occurs, you would get a hill around zero: many small differences, few large ones. For averages of many independent people, this hill always has the same shape, the **normal distribution** or bell curve, whatever single people do. (The theorem behind it is the **central limit theorem**.) For this shape, the shares are known:
+If you ran the A/A test thousands of times and drew how often each difference occurs, you would get a hill around zero: many small differences, few large ones. For averages of many independent people, this hill has very nearly the same shape, the **normal distribution** or bell curve, almost whatever single people do. (The theorem behind it is the **central limit theorem**.) For this shape, the shares are known:
 
 - about 68% of the results lie within 1 standard error of the truth,
 - **95% within 1.96 standard errors**,
@@ -705,7 +709,7 @@ pilot, 1,000 per arm: 60.00% -> 63.00%, change +3.00 pp, 95% CI -1.26 to +7.26, 
 final result: 60.00% -> 61.70%, change +1.70 pp, 95% CI +0.76 to +2.65, z 3.53, p 0.0004
 ```
 
-The first two results you know. (`compare` uses the *common* rate of both arms for the p-value, since that calculation assumes they are equal, and the two separate rates for the interval. It hardly matters.) The third is the result of the five weeks. Do it by hand once: the SE is √(0.24/20,420 + 0.236/20,520) = 0.0048, or 0.48 points, and 1.70 ± 1.96 × 0.48 gives +0.76 to +2.65. The interval lies above zero. If the page did nothing, a difference like this would appear about once in 2,400 experiments.
+The first two results you know. (`compare` uses the *common* rate of both arms for the p-value, since that calculation assumes they are equal, and the two separate rates for the interval. It hardly matters.) The third is the result of the five weeks. Do it by hand once: the SE is √(0.24/20,420 + 0.236/20,520) = 0.0048, or 0.48 points, and 1.70 ± 1.96 × 0.48 gives +0.76 to +2.64 (+2.65 without rounding on the way). The interval lies above zero. If the page did nothing, a difference like this would appear about once in 2,400 experiments.
 
 The bell curve is an approximation, and it fails when there is almost nothing to count. With 0 crashes against 4, the formula gives nonsense. That is why `compare` refuses fewer than 10 cases. For such counts use an exact method such as Fisher's test, which any statistics package has, and do not call a feature safe because "0 of 200 crashed".
 
@@ -742,9 +746,17 @@ cancelled, limit 0.7 pp, no harm expected    15.7 × 0.03 × 0.97 ÷ 0.007²  �
 revenue, limit ₹6, no harm expected          15.7 × 345² ÷ 6²             ≈  51,900 per arm
 ```
 
-The first is comfortable. The second is more than twice the size of the whole test. This is why revenue is watched and does not block.
+The first is comfortable. The second is more than twice what the team can get per arm. This is why revenue is watched and does not block.
 
-One more step. To ship, *everything* has to go right at once: the primary metric must win **and** each guardrail must hold. Each has its own chance to fail by bad luck, and the failures add up. So calculate the chance for the whole rule. Let the computer run the planned test 20,000 times and apply the rule from the page:
+One more step. To ship, *everything* has to go right at once: the primary metric must win **and** each guardrail must hold. Each has its own chance to fail by bad luck, and the failures add up. So calculate the chance for all of it together. The best way is to let the computer run the planned test thousands of times, day by day, and apply the page.
+
+The script does not invent 20,000 single customers. It draws *counts*, in three steps:
+
+1. Of the people, 0.45% see a crash or freeze. Of these, 30% still order.
+2. The others order a little more often than 60%, so that the total is 60%: (0.60 − 0.0045 × 0.30) ÷ (1 − 0.0045) = 60.14%.
+3. Only buyers can cancel. 3% of all people are 3 ÷ 60 = 5% of the buyers.
+
+So the three numbers hang together, as in real life. The change of the p90 is drawn separately, with a standard error of 13 ms taken from last month. (`Z.cdf(x)` in the script is the share of the bell curve to the left of x. For a guardrail to hold, the measured harm must be below limit − 1.96 × SE; `passes` asks how often that happens.) These are assumptions. Put in your own numbers and look whether the decision changes.
 
 ```python
 # plan.py
@@ -754,6 +766,7 @@ from ab import Z
 
 random.seed(12)
 P90_SE = 13                                   # ms, from last month's measurements
+DAILY = [838] * 7 + [629] * 7 + [525] * 7 + [454] * 7 + [411] * 7     # adds up to 19,999
 
 
 def passes(limit, true_harm, se):
@@ -771,12 +784,12 @@ for n in (17_067, 20_000):
           f"revenue, if it had to stay above -6 rupees {passes(6, 0, 345 * sqrt(2 / n)):.0%}")
 
 
-def arm(n, order, cancel, trouble):
-    """Counts for one arm. People with a crash or ANR order less often: 30%."""
+def new_people(n, order, cancel):
+    """How many of n people order, cancel, and see a crash or ANR."""
     b = random.binomialvariate
-    unlucky = b(n, trouble)
-    orders = b(unlucky, 0.30) + b(n - unlucky, (order - trouble * 0.30) / (1 - trouble))
-    return orders, b(orders, cancel / order), unlucky
+    crash = b(n, 0.0045)
+    orders = b(crash, 0.30) + b(n - crash, (order - 0.0045 * 0.30) / (1 - 0.0045))
+    return orders, b(orders, cancel / order), crash
 
 
 def interval(a, b, n):
@@ -785,46 +798,63 @@ def interval(a, b, n):
     return pb - pa - half, pb - pa + half
 
 
-def ships(n, order, cancel, slower, trials=20_000):
+def alarm(a, b, n):
+    """Daily check for harm: at least 10 cases in each arm, and z above 3."""
+    p = (a + b) / (2 * n)
+    return min(a, b) >= 10 and (b - a) / n > 3 * sqrt(2 * p * (1 - p) / n)
+
+
+def ships(blocks, order, cancel, slower, trials=10_000):
+    """Count people block by block. One block: only the final checks. 35 blocks: every day."""
     yes = 0
     for _ in range(trials):
-        c, t = arm(n, 0.60, 0.03, 0.0045), arm(n, order, cancel, 0.0045)
-        yes += (interval(c[0], t[0], n)[0] > 0
+        c, t, n, stopped = [0, 0, 0], [0, 0, 0], 0, False
+        for people in blocks:
+            n += people
+            c = [x + y for x, y in zip(c, new_people(people, 0.60, 0.03))]
+            t = [x + y for x, y in zip(t, new_people(people, order, cancel))]
+            stopped = stopped or alarm(c[1], t[1], n) or alarm(c[2], t[2], n)
+        yes += (not stopped
+                and interval(c[0], t[0], n)[0] > 0
                 and interval(c[1], t[1], n)[1] < 0.007
                 and interval(c[2], t[2], n)[1] < 0.003
                 and random.gauss(slower, P90_SE) + 1.96 * P90_SE < 100)
     return yes / trials
 
 
-print("\nhow often the WHOLE rule says ship")
+print("\nhow often the test ends with SHIP          four final checks       with daily stop")
+print(f"{'people per arm':<43}{'17,067':>8}{'20,000':>9}{'20,000':>22}")
 for name, order, cancel, slower in (
         ("no difference anywhere", 0.600, 0.0300, 0),
         ("orders +1.5, nothing worse", 0.615, 0.0300, 0),
         ("orders +1.5, cancelled +0.1, p90 +25 ms", 0.615, 0.0310, 25),
         ("orders +1.5, cancelled +0.7 (at the limit)", 0.615, 0.0370, 0)):
-    print(f"{name:<44}{ships(17_067, order, cancel, slower):>7.1%} at 17,067"
-          f"{ships(20_000, order, cancel, slower):>8.1%} at 20,000")
+    print(f"{name:<43}{ships([17_067], order, cancel, slower):>8.1%}"
+          f"{ships([20_000], order, cancel, slower):>9.1%}{ships(DAILY, order, cancel, slower):>22.1%}")
 ```
 
 ```text
 17,067 per arm, nothing got worse:  primary finds +1.5 81% | cancelled 97% | crash or ANR 99% | p90 100% | revenue, if it had to stay above -6 rupees 36%
 20,000 per arm, nothing got worse:  primary finds +1.5 87% | cancelled 98% | crash or ANR 99% | p90 100% | revenue, if it had to stay above -6 rupees 41%
 
-how often the WHOLE rule says ship
-no difference anywhere                         2.2% at 17,067    2.6% at 20,000
-orders +1.5, nothing worse                    77.0% at 17,067   84.1% at 20,000
-orders +1.5, cancelled +0.1, p90 +25 ms       71.3% at 17,067   80.2% at 20,000
-orders +1.5, cancelled +0.7 (at the limit)     1.8% at 17,067    1.6% at 20,000
+how often the test ends with SHIP          four final checks       with daily stop
+people per arm                               17,067   20,000                20,000
+no difference anywhere                         2.0%     2.3%                  2.3%
+orders +1.5, nothing worse                    76.9%    84.5%                 83.9%
+orders +1.5, cancelled +0.1, p90 +25 ms       70.7%    79.9%                 78.7%
+orders +1.5, cancelled +0.7 (at the limit)     2.0%     2.0%                  1.8%
 ```
 
-Read the four rows as four worlds.
+Read the four rows as four worlds, and the last column as the test that is really run: it counts a "ship" only if no daily check for harm has stopped the test and all four final checks pass.
 
-- **Nothing differs.** The rule says "ship" in 2 to 3% of the tests; the small differences between the runs are chance. That is the false alarm that matters here. The guardrails cannot raise it, because more conditions make a "ship" rarer.
-- **The planned gain, and nothing gets worse.** With 17,067 people per arm, the number from the formula, the rule ships in only 77% of the tests, and not in the 80% you thought you had bought. With 20,000 it is 84%.
-- **The planned gain with small costs**, which is more realistic: a few more cancellations, simply because there are more orders, and 25 ms more loading time. With 20,000 people, still 80%.
-- **The planned gain, but the cancellations are really at the limit.** The rule lets this pass in fewer than 2.5% of the tests. That is what a guardrail is for.
+- **Nothing differs.** The test ends with "ship" in 2 to 3% of the cases. That is the false alarm that matters here. More conditions can only make it rarer.
+- **The planned gain, and nothing gets worse.** With 17,067 people per arm, the number from the formula, all four checks pass in only 77% of the tests, and not in the 80% you thought you had bought. With 20,000 it is about 84%. The daily check for harm costs less than one point, because it seldom stops a good page.
+- **The planned gain with small costs**, which is more realistic: a few more cancellations, simply because there are more orders, and 25 ms more loading time. With 20,000 people, 79%.
+- **The planned gain, but the cancellations are really at the limit.** This passes in about 2% of the tests. That is what a guardrail is for.
 
-So the team chose **20,000 per arm**. Had revenue been a fourth guardrail with a limit of ₹6, it alone would have failed a harmless page in 59% of the tests. If your rule comes out too low, you have four honest remedies: more people, a wider limit that you can defend, less noise ([CUPED](#cuped-use-what-you-already-knew)), or fewer blocking guardrails. Decide it now. After the result, each of them is an excuse.
+"100%" in the first lines is rounded and not a guarantee. And the script knows nothing about broken data or late reports. If the check of the data fails, there is no result at all, however good the plan was.
+
+So the team chose **20,000 per arm**. Had revenue been a fourth guardrail with a limit of ₹6, it alone would have failed a harmless page in 59% of the tests. If your chance comes out too low, you have four honest remedies: more people, a wider limit that you can defend, less noise ([CUPED](#cuped-use-what-you-already-knew)), or moving a guardrail to "watched", if everyone can live with not knowing. Decide it now. After the result, each of them is an excuse.
 
 ### How long: whole weeks, and new faces
 
@@ -838,7 +868,7 @@ Two arms of 20,000 are 40,000 people. "12,000 people tap Checkout every week, so
 | 4 | 12,000 | 6,500 | 35,000 |
 | 5 | 12,000 | 5,900 | 40,900 |
 
-So it takes five weeks. Get this table from last month's data before you promise a date, and count only people who *qualify*: signed in, on the new version, agreed to analytics, not already in the ramp. The number on the company dashboard is larger.
+So it takes five weeks. Get this table from the last five comparable weeks before you promise a date, and count only people who *qualify*: signed in, on the new version, agreed to analytics, not already in the ramp. The number on the company dashboard is larger.
 
 Run **whole weeks**, at the very least two unless you have a good reason. People who shop on a Sunday are different from people who shop on a Tuesday, and a test from Thursday to Monday contains the weekend but not the week. After the last day, wait until the slowest outcome is complete. Here that is the 48 hours for cancellations, and then two days for late events: Sunday 9 August becomes Friday 14 August.
 
@@ -854,87 +884,119 @@ An experiment in an app has a harder life than one on a web page. The process ca
 sequenceDiagram
     participant S as Server
     participant D as DataStore
-    participant H as ConfigHolder
+    participant H as ExperimentConfigs
     participant N as Session snapshot
     participant G as CheckoutGate
     participant O as Outbox on disk
     D->>H: at start: the config saved last time
     H->>N: create the snapshot, fixed for this session
-    S-->>H: new config, checked, for the NEXT snapshot
-    H-->>D: saved
+    S-->>H: new config, checked as a whole
+    H-->>D: saved, then used for the NEXT snapshot
     Note over N,G: the person shops, then taps "Checkout"
     G->>N: which layout? enrolled?
     G->>O: write the exposure, same step in both arms
     O-->>G: stored
-    G->>G: only now open the layout and load it
+    G->>G: still the same person? only then open the layout
     O-->>S: sent when there is a network
 ```
 
 ### From the saved config to the session
 
-Four small parts hand the config on. The first keeps the newest accepted version in memory, and refuses what would break a running experiment:
+Three small parts hand the config on. The first keeps the last good one, in memory and on disk, and refuses everything that would break a running experiment:
 
 ```kotlin
-/** The newest accepted configs, in memory. The store fills it from disk, then from the network. */
-class ConfigHolder {
+/** One complete download. A higher revision is newer. */
+data class ConfigSet(val revision: Long, val experiments: List<ExperimentConfig>)
+
+/** Keeps the last good configs. A download is accepted as a whole or not at all. */
+class ExperimentConfigs(
+    private val known: List<Experiment<*>>,
+    private val versionCode: Long,
+    private val decode: (String) -> ConfigSet,               // IllegalArgumentException if ANY entry is broken
+    private val read: suspend () -> String?,                 // from disk
+    private val write: suspend (String) -> Unit,             // to disk
+    private val fetch: suspend () -> String,                 // from the server
+) {
     @Volatile
     var latest: Map<String, ExperimentConfig> = emptyMap()
         private set
+    private var revision = -1L
+    private val oneAtATime = Mutex()
 
-    fun publish(incoming: List<ExperimentConfig>): Boolean {
-        if (incoming.distinctBy { it.key }.size != incoming.size) return false
-        if (incoming.any { !continues(latest[it.key], it) }) return false
-        latest = incoming.associateBy { it.key }
-        return true
+    suspend fun load() = oneAtATime.withLock {
+        val saved = read()?.let(::decodeOrNull)
+        if (saved != null && isAcceptable(saved)) publish(saved)
     }
 
-    /** Within one run, only the ramp may grow and a winner may be released. */
+    /** True if something new was accepted. A network or disk failure is thrown as an IOException. */
+    suspend fun refresh(): Boolean = oneAtATime.withLock {
+        val text = fetch()
+        val new = decodeOrNull(text)
+        if (new == null || !isAcceptable(new)) return false  // the last good set stays, here and on disk
+        write(text)                                          // disk first: a restart must not know less
+        publish(new)
+        true
+    }
+
+    private fun decodeOrNull(text: String): ConfigSet? =
+        try { decode(text) } catch (e: IllegalArgumentException) { null }        // report this
+
+    private fun publish(new: ConfigSet) {
+        revision = new.revision
+        latest = new.experiments.associateBy { it.key }
+    }
+
+    private fun isAcceptable(new: ConfigSet): Boolean {
+        val byKey = new.experiments.associateBy { it.key }
+        return new.revision > revision &&
+            byKey.size == new.experiments.size &&                                // no key twice
+            latest.values.all { it.key in byKey || it.released != null } &&      // no live run just vanishes
+            new.experiments.all { config ->
+                val experiment = known.firstOrNull { it.key == config.key }
+                val concernsThisBuild = experiment != null && versionCode >= config.minVersionCode
+                (!concernsThisBuild || isUsable(experiment, config)) && continues(latest[config.key], config)
+            }
+    }
+
+    /** Within one run, the ramp may only grow, and a winner may be released once. */
     private fun continues(old: ExperimentConfig?, new: ExperimentConfig): Boolean =
         old == null || old.runId != new.runId ||
-            (new.ramp >= old.ramp && new.copy(ramp = old.ramp, released = old.released) == old)
+            (new.ramp >= old.ramp &&
+                (old.released == null || new.released == old.released) &&
+                new.copy(ramp = old.ramp, released = old.released) == old)
 }
 ```
 
-`continues` is a lock against a well-meant edit in the server console. If somebody only *swaps the order* of the two arms in the list, everyone changes sides, and no error appears anywhere. So within one run nothing may change except the ramp, upwards, and the final release. For anything else, start a new run.
+(`Mutex` and `withLock` come from `kotlinx.coroutines.sync`. A **mutex** lets one coroutine at a time through; the others wait.)
 
-The second part reads and writes. It uses **DataStore**, so a start needs no network ([11](11-data-and-persistence.md#datastore-)):
+The class looks strict, and each rule answers a real accident:
+
+- **All or nothing.** If one entry is unreadable and you simply skip it, that experiment disappears. Its people fall back to the old checkout in the middle of the test, and the phone has forgotten what the run looked like.
+- **Within a run, nothing changes** except the ramp, upwards, and once the release of a winner. If somebody only *swaps the order* of the two arms in the server console, everyone changes sides, and no error appears anywhere. For any other change, start a new run.
+- **A live run cannot vanish.** It ends with `released`. After that, the entry may be removed.
+- **Only a newer revision counts, and one refresh at a time.** Otherwise a slow answer from earlier could overwrite a newer one.
+- **Disk first, then memory.** After a restart the phone must not know less than before.
+
+The price is that one bad entry stops *all* updates until the server is repaired. That is safer than changing half of them, but somebody has to notice, so report every refusal. Enforce the same rules on the server as well: a new installation has no earlier config to compare with.
+
+On Android, the four functions are short:
 
 ```kotlin
 // Android sample, not compiled for this chapter.
-class ExperimentConfigStore(
-    private val dataStore: DataStore<Preferences>,
-    private val api: ExperimentApi,
-    private val holder: ConfigHolder,
-    private val json: Json,                          // with ignoreUnknownKeys = true
-) {
-    private val key = stringPreferencesKey("experiments_v1")
-
-    suspend fun loadSaved() {
-        val text = try { dataStore.data.first()[key] } catch (e: IOException) { null }
-        if (text != null) decode(text)?.let(holder::publish)
-    }
-
-    /** The api reports every network failure as an IOException. The caller tries again later. */
-    suspend fun refresh() {
-        val text = api.experimentsAsJson()
-        val configs = decode(text) ?: return         // unreadable: keep the last good one
-        if (holder.publish(configs)) dataStore.edit { it[key] = text }
-    }
-
-    /** One broken entry must not switch off all the others. */
-    private suspend fun decode(text: String): List<ExperimentConfig>? = withContext(Dispatchers.Default) {
-        try {
-            json.parseToJsonElement(text).jsonArray.mapNotNull { entry ->
-                try {
-                    json.decodeFromJsonElement<ExperimentConfigDto>(entry).toModel()
-                } catch (e: IllegalArgumentException) { null }      // count and report these
-            }
-        } catch (e: IllegalArgumentException) { null }              // includes SerializationException
-    }
-}
+val saved = stringPreferencesKey("experiments_v1")
+val configs = ExperimentConfigs(
+    known = listOf(Experiments.Checkout),
+    versionCode = BuildConfig.VERSION_CODE.toLong(),
+    decode = { text -> json.decodeFromString<ConfigSetDto>(text).toModel() },    // strict: throws on one bad entry
+    read = { try { dataStore.data.first()[saved] } catch (e: IOException) { null } },
+    write = { text -> dataStore.edit { it[saved] = text } },
+    fetch = { api.experimentsAsJson() },             // reports every network failure as an IOException
+)
 ```
 
-The third is the **snapshot**. An answer must not change while somebody is looking. If the server ends the experiment while Asha types her address, her screen must stay as it is. So all answers are fixed when a session begins:
+DataStore reads and writes off the main thread, so a start needs no network and does not block ([11](11-data-and-persistence.md#datastore-)).
+
+The second part is the **snapshot**. An answer must not change while somebody is looking. If the server ends the experiment while Asha types her address, her screen must stay as it is. So all answers are fixed when a session begins:
 
 ```kotlin
 /** Every answer for one session and one person. Nothing in it changes after it is created. */
@@ -960,7 +1022,7 @@ class ExperimentSnapshot(
 class ExperimentSessions(
     private val timeoutMs: Long = 30 * 60_000,
     private val now: () -> Long,                             // elapsedRealtime() on Android
-    private val create: () -> ExperimentSnapshot,            // reads ConfigHolder.latest
+    private val create: () -> ExperimentSnapshot,            // reads ExperimentConfigs.latest
 ) {
     var current: ExperimentSnapshot = create()
         private set
@@ -990,37 +1052,35 @@ class ExperimentSessions(
 }
 ```
 
-What is a "session"? An Android process can live for days, so "until the process ends" is too long. Here, a new session begins when somebody returns after at least 30 minutes away. If the checkout is open, it waits until the checkout is closed. And it always begins when the person or their consent changes; the app closes an open checkout first. `now` should be `SystemClock.elapsedRealtime()`, which counts steadily, because the user can move the wall clock ([02](02-kotlin-stdlib-and-apis.md#the-three-android-clocks)).
+What is a "session"? An Android process can live for days, so "until the process ends" is too long. Here, a new session begins when somebody returns after at least 30 minutes away. If the checkout is open, it waits until the checkout is closed. And it always begins when the person or their consent changes; the app then closes an open checkout. `now` should be `SystemClock.elapsedRealtime()`, which counts steadily, because the user can move the wall clock ([02](02-kotlin-stdlib-and-apis.md#the-three-android-clocks)).
 
-The fourth part ties the others together at start:
+The third part ties them together at start:
 
 ```kotlin
 // Android sample, not compiled for this chapter. Started once from Application.onCreate.
 class ExperimentStartup(
-    private val store: ExperimentConfigStore,
-    private val holder: ConfigHolder,
+    private val configs: ExperimentConfigs,
     private val accounts: Accounts,                  // account id, consent and age of the current user
     private val appScope: CoroutineScope,            // Dispatchers.Main.immediate + SupervisorJob
 ) {
-    var sessions: ExperimentSessions? = null         // null for the first milliseconds
-        private set
+    val sessions = CompletableDeferred<ExperimentSessions>()      // whoever needs it early waits for it
 
     fun start() = appScope.launch {
-        store.loadSaved()                            // disk, off the main thread
-        sessions = ExperimentSessions(now = SystemClock::elapsedRealtime) {
+        configs.load()
+        sessions.complete(ExperimentSessions(now = SystemClock::elapsedRealtime) {
             ExperimentSnapshot(
                 sessionId = UUID.randomUUID().toString(),
                 subject = accounts.current(),        // null when signed out
                 versionCode = BuildConfig.VERSION_CODE.toLong(),
-                configs = holder.latest,             // whatever is newest at this moment
+                configs = configs.latest,            // whatever is newest at this moment
             )
-        }
-        try { store.refresh() } catch (e: IOException) { /* next start */ }
+        })
+        try { configs.refresh() } catch (e: IOException) { /* next session */ }
     }
 }
 ```
 
-`create` reads `holder.latest` each time. So a config that arrives in the middle of a session waits, and the next session has it. Call `refresh()` again whenever a new session begins, because a process can live for days.
+`create` reads `configs.latest` each time. So a config that arrives in the middle of a session waits, and the next session has it. Call `refresh()` again whenever a new session begins, because a process can live for days.
 
 **The first launch.** A new installation has no config. The answer is `no_config`: the old checkout, not enrolled. For Kirana Cart that is harmless. The config arrives while the person looks at groceries, and signing in calls `onSubjectChanged()`, which makes a new snapshot that already contains it. If the network is too slow even for that, the person takes part in the next session.
 
@@ -1034,11 +1094,11 @@ What you must not do is to show control when the config is late and *count it as
 
 ### One gate, at the tap
 
-Now the most important ten lines. Reading a flag is not **exposure**. The snapshot is made at start, also for people who never open the checkout. If you count them, you count thousands who could not be affected, and the effect drowns. The exposure is recorded where the paths *divide*, and Kirana Cart has exactly one such place: the tap on "Checkout" in the cart.
+Now the most important function. Reading a flag is not **exposure**. The snapshot is made at start, also for people who never open the checkout. If you count them, you count thousands who could not be affected, and the effect drowns. The exposure is recorded where the paths *divide*, and Kirana Cart has exactly one such place: the tap on "Checkout" in the cart.
 
 ```kotlin
 data class Exposure(
-    val eventId: String,                                     // same visit, same id: repeats are harmless
+    val eventId: String,                                     // a second try at sending has the same id
     val runId: String,
     val experiment: String,
     val variant: String,                                     // the arm that was DRAWN
@@ -1048,46 +1108,103 @@ data class Exposure(
     val tappedAtMs: Long,
 )
 
-/** Writes to disk before it returns. A second write with the same eventId changes nothing. */
+/** Writes to disk before it returns. Fails with an IOException, for example when the disk is full. */
 fun interface ExposureOutbox { suspend fun add(exposure: Exposure) }
+
+/** What the checkout screen needs. It belongs to one person. */
+data class CheckoutEntry(val layout: CheckoutLayout, val accountId: String?)
 
 /** The single way into the checkout. Call it when the person taps "Checkout". */
 class CheckoutGate(
-    private val sessions: () -> ExperimentSessions?,         // null while the first config is loading
+    private val sessions: suspend () -> ExperimentSessions,  // waits until the saved config is loaded
     private val outbox: ExposureOutbox,
     private val onePageSwitchedOff: () -> Boolean,           // the kill switch, read live
     private val wallClock: () -> Long,
 ) {
-    suspend fun open(): CheckoutLayout {
+    /** Null: the person changed while we were writing. Then nothing opens. */
+    suspend fun open(): CheckoutEntry? {
         val tappedAt = wallClock()
-        val snapshot = sessions()?.current ?: return CheckoutLayout.ThreeStep       // not enrolled
+        val sessions = sessions()
+        val snapshot = sessions.current
+        val account = snapshot.subject?.accountId
         val decision = snapshot[Experiments.Checkout]
-        val shown = if (onePageSwitchedOff()) CheckoutLayout.ThreeStep else decision.variant
-        if (!decision.enrolled) return shown
+        var layout = if (onePageSwitchedOff()) CheckoutLayout.ThreeStep else decision.variant
 
-        val account = snapshot.subject!!.accountId           // enrolled: both exist
-        val run = snapshot.runId(Experiments.Checkout)!!
-        try {
-            outbox.add(
-                Exposure("$run/$account/${snapshot.sessionId}", run, Experiments.Checkout.key,
-                    decision.variant.key, shown.key, account, snapshot.versionCode, tappedAt)
-            )
-        } catch (e: java.io.IOException) {                   // disk full: same answer for both arms
-            return CheckoutLayout.ThreeStep
+        if (decision.enrolled) {                             // so there is an account and a run
+            val run = snapshot.runId(Experiments.Checkout)!!
+            try {
+                outbox.add(
+                    Exposure("$run/$account/${snapshot.sessionId}", run, Experiments.Checkout.key,
+                        decision.variant.key, layout.key, account!!, snapshot.versionCode, tappedAt)
+                )
+            } catch (e: IOException) {
+                layout = CheckoutLayout.ThreeStep            // no record: the old checkout, in both arms
+            }
         }
-        return shown
+        if (sessions.current !== snapshot) return null       // signed out, or consent withdrawn, meanwhile
+        return CheckoutEntry(layout, account)
     }
 }
 ```
 
 Follow the order inside `open()`. The time of the tap is taken. The layout is looked up. The exposure is **written to disk**, with the same code for both arms. Only then does the function return, and only then does anything of the new or old checkout load. If the process dies a second later, or the person leaves for a UPI app and never returns, the record is safe.
 
-- **`variant` and `shown`** are different things. The first is the draw, and the analysis uses it. The second tells you what the kill switch did.
-- **`eventId`** is built from run, account and session. Two quick taps, a retry or a restart write the same id, and the second changes nothing. No list "already sent" has to be kept in memory.
-- **The account, the run and the version are copied at the tap.** If Asha signs out before the event is sent, it still belongs to her and not to Ravi.
-- **If the disk is full**, both arms get the old checkout and no record. That loses people, and it loses them equally.
+- **`variant` and `shown`** are different things. The first is the draw, and the analysis uses it. The second tells you what the kill switch did at this tap.
+- **`eventId`** is built from run, account and session. A second quick tap, or a second try at sending, has the same id, and the repeat changes nothing. After a restart there is a new session, so a new tap is a new row. That is harmless too, because the analysis uses only the first tap of each person.
+- **If the disk is full**, the old checkout opens in both arms, without a record. The path is the same for both, but do not assume that the losses are equal: compare with the server's list of taps, as in section 7.
+- **The person can change while the record is being written.** Asha taps, and in the same moment her session ends and Ravi signs in. Her record is correct, since she did tap. But the screen must not open for him. So the gate compares the snapshot again at the end, and returns `null` if there is a new one. For the same reason the answer contains the account it was made for.
 
-The outbox is a small Room table with `eventId` as its key and `@Insert(onConflict = OnConflictStrategy.IGNORE)`. WorkManager sends the rows in batches, the server ignores ids that it already has, and the app deletes a row when the server has confirmed it ([13](13-concurrency-and-background-work.md#workmanager)). If somebody withdraws consent, their unsent rows are deleted.
+The outbox is a small Room table with `eventId` as its key. WorkManager sends the rows in batches, the server ignores ids that it already has, and the app deletes a row when the server has confirmed it ([13](13-concurrency-and-background-work.md#workmanager)).
+
+<details>
+<summary>Production listing: the outbox with a full disk and a withdrawn consent</summary>
+
+Two accidents need care. The first: somebody withdraws consent while a row is being written. If the app deletes the rows first and the late write finishes afterwards, the row survives. So writing and forgetting take turns, and the consent is checked inside:
+
+```kotlin
+/** The table on disk. */
+interface ExposureTable {
+    suspend fun insertIfNew(exposure: Exposure)
+    suspend fun deleteAllOf(accountId: String)
+}
+
+/** Insert and withdrawal take turns, so a late insert cannot survive a withdrawal. */
+class ConsentAwareOutbox(
+    private val table: ExposureTable,
+    private val mayMeasure: (accountId: String) -> Boolean,  // the stored consent of this account
+) : ExposureOutbox {
+    private val takingTurns = Mutex()
+
+    override suspend fun add(exposure: Exposure) = takingTurns.withLock {
+        if (mayMeasure(exposure.accountId)) table.insertIfNew(exposure)
+    }
+
+    /** Call it AFTER the withdrawal has been stored, so that mayMeasure already says no. */
+    suspend fun forget(accountId: String) = takingTurns.withLock { table.deleteAllOf(accountId) }
+}
+```
+
+On withdrawal: store the "no", call `onSubjectChanged()`, then `forget(accountId)`. Before each upload, ask `mayMeasure` again.
+
+The second: Room reports a full disk as an `SQLiteFullException`. That is a `RuntimeException` and *not* an `IOException`, so the gate would not catch it, and the app would crash at the tap. The table translates it:
+
+```kotlin
+// Android sample, not compiled for this chapter.
+class RoomExposureTable(private val dao: ExposureDao) : ExposureTable {
+    override suspend fun insertIfNew(exposure: Exposure) {
+        try {
+            dao.insert(exposure.toEntity())          // @Insert(onConflict = OnConflictStrategy.IGNORE)
+        } catch (e: SQLiteFullException) {
+            throw IOException("exposure table: disk full", e)
+        }
+    }
+    override suspend fun deleteAllOf(accountId: String) = dao.deleteAllOf(accountId)
+}
+```
+
+This is the exception of Android's own SQLite. If you gave Room another SQLite driver, look up what that one throws. A test with a fake that throws an `IOException` proves nothing here; fill a real database once (`PRAGMA max_page_count` makes it small).
+
+</details>
 
 The rule that matters most is that the exposure is recorded **at the same place in both arms, and before the arms do anything different**. Kirana Cart broke it, and the story is worth telling now, because you will meet it again. In the first version, the one-page checkout logged its exposure when the page was *ready*, after the delivery quote had loaded. The three-screen checkout logged it at the first screen, which needs no quote. It looks harmless. But some people on slow networks gave up while the quote was loading. In control they were counted as "tapped, did not order". In treatment they were never counted. The treatment lost its failures and would have looked wonderful. Section 7 shows how a five-line check caught it.
 
@@ -1101,20 +1218,24 @@ The cart asks the gate and passes the answer on in the navigation route:
 
 ```kotlin
 // Android sample, not compiled for this chapter.
-@Serializable data class CheckoutRoute(val layout: String, val accountId: String)
+@Serializable data class CheckoutRoute(val layout: String, val accountId: String?)
 
 fun onCheckoutTapped() {                             // in the cart's ViewModel
     if (opening?.isActive == true) return            // a second tap
     opening = viewModelScope.launch {
-        val layout = gate.open()
-        startup.sessions?.onCheckoutOpened()
-        navigation.send(CheckoutRoute(layout.key, accountId))
+        val entry = gate.open() ?: return@launch     // the person changed: stay in the cart
+        startup.sessions.await().onCheckoutOpened()
+        navigation.send(CheckoutRoute(entry.layout.key, entry.accountId))
     }
 }
 
 @Composable
-fun Checkout(route: CheckoutRoute) {                 // the only place that knows both layouts
-    when (route.layout) {
+fun Checkout(route: CheckoutRoute, currentAccount: String?, close: () -> Unit) {
+    if (route.accountId != currentAccount) {         // also after a restart, before anything is shown
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    when (route.layout) {                            // the only place that knows both layouts
         CheckoutLayout.OnePage.key -> OnePageCheckout()
         else -> ThreeStepCheckout()
     }
@@ -1122,7 +1243,7 @@ fun Checkout(route: CheckoutRoute) {                 // the only place that know
 ```
 
 - **No flicker.** The layout is known before the checkout is composed. The common mistake is `val flag by flags.collectAsStateWithLifecycle(initialValue = false)`. Compose draws the old checkout first and replaces it a few frames later, *only in the treatment*. You would measure the jump along with the page. If you test a screen that is there from the start, show a neutral placeholder in both arms until the snapshot exists.
-- **Process death.** Android saves the route with the back stack ([07](07-lifecycle-viewmodel-navigation.md#savedstatehandle--process-death)). A restored checkout has the layout into which Asha had typed, also if the config has changed since. The gate does not run again, and it need not: the exposure was on disk before the screen opened. If the route's `accountId` is no longer the signed-in one, close the checkout.
+- **Process death.** Android saves the route with the back stack ([07](07-lifecycle-viewmodel-navigation.md#savedstatehandle--process-death)). A restored checkout has the layout into which Asha had typed, also if the config has changed since. The gate does not run again, and it need not: the exposure was on disk before the screen opened. The account in the route is compared with the signed-in one before anything is shown.
 - **Every way in** must go through the gate. A deep link to the checkout opens the cart first, or calls the gate itself, in both arms alike.
 - **Clean-up.** When the test ends, you delete one `when` and one package.
 
@@ -1134,18 +1255,22 @@ A config waits for the next session. A kill switch must not. So it is a separate
 
 What happens to somebody who is already on the one page when the switch is thrown? Decide it once. At Kirana Cart the page stays open, and the *server* refuses the order politely if the fault concerns payments. A person whose treatment was switched off still belongs to the treatment arm, since the coin was tossed. [Section 10](#everybody-assigned-or-only-the-exposed) explains why.
 
+The switch changes only what people see. To *end* the test, also set `released = "three_step"` on the server. From the next session with this config on, people get the old checkout, and nobody is enrolled. Setting the ramp back to 0 does not work, because phones refuse a smaller ramp within a run.
+
 ### See both arms, and test both arms
 
 QA must be able to choose an arm, and these people must never be counted. The snapshot has a `forced` map for this, filled only in internal builds from a debug screen. A forced decision has `enrolled = false`, so the gate records nothing. Leave the entry point out of the release build completely, or users will find it and share it. A debug screen that lists each experiment, the variant, the `reason` and the age of the config answers "why do I not see it?" in ten seconds.
 
-The whole path from holder to gate is plain Kotlin, so it can be tested without a phone. These are the checks behind the last line of the output in section 3. Copy the list:
+The whole path from config to gate is plain Kotlin, so it can be tested without a phone. These are the checks behind the last line of the output in section 3. Copy the list:
 
-- seven kinds of broken config, an old version, no config, no account and no consent all give "not enrolled",
-- a smaller ramp or reordered arms within a run are refused,
+- eight kinds of broken config, an old version, no config, no account and no consent all give "not enrolled",
+- a download with one unreadable entry, swapped arms, a smaller ramp, a vanished live run, or a release that changes or is taken back is refused, and the last good config stays, also after a restart,
+- of two refreshes at once, the one with the older content changes nothing,
 - the snapshot keeps its answer when the config changes; sign-in sees the new one,
 - a new session after 31 minutes away, none after 29, and none in an open checkout until it is closed,
-- **for one account of each arm**: the exposure is stored before `open()` returns; twice in one session is one row, also with a new gate as after a restart; a full disk gives the old checkout and no row,
-- after a change of account, the next row has the new account; without consent there is none; a forced variant leaves none,
+- **for one account of each arm**: the exposure is stored before `open()` returns; twice in one session is one row; after a restart a new tap is a second row with the same arm; a full disk gives the old checkout and no row,
+- while the write is still waiting, another account signs in: nothing opens, and the row belongs to the first person; or the consent is withdrawn: nothing opens, and no row is left,
+- a forced variant leaves no row,
 - with the kill switch on, `variant` is still the draw and `shown` is the old checkout.
 
 Then test the two *screens* with the same set of UI tests, once per layout. The control arm is also code that ships. Two experiments mean four combinations; test the ones that will be live together. Record the variant in your crash reporter as well ([15](15-crash-anr-and-observability.md#crash-reporting--crashlytics)), so that a crash can be traced to an arm.
@@ -1176,22 +1301,31 @@ In the app, the variant is an ordinary Remote Config parameter with a safe defau
 
 ```kotlin
 // Firebase sample, not compiled for this chapter.
-fun onConsentChanged(agreed: Boolean) =
-    Firebase.analytics.setAnalyticsCollectionEnabled(agreed)          // remembered across starts
+/** At start, and at EVERY change of account or consent. The library remembers the last setting. */
+fun onSubjectChanged(subject: Subject?) =
+    Firebase.analytics.setAnalyticsCollectionEnabled(subject?.mayTakePart == true)
 
-suspend fun layoutForThisSession(config: FirebaseRemoteConfig): CheckoutLayout {
-    config.setDefaultsAsync(mapOf("checkout_layout" to "three_step")).await()
-    config.activate().await()                // what the last run fetched becomes valid now
-    val key = config.getString("checkout_layout")
-    return CheckoutLayout.entries.firstOrNull { it.key == key } ?: CheckoutLayout.ThreeStep
+/** Null: may not take part, or the setup failed. Then the old layout is shown and nothing is counted. */
+suspend fun layoutForThisSession(config: FirebaseRemoteConfig, subject: Subject?): CheckoutLayout? {
+    if (subject?.mayTakePart != true) return null
+    return withTimeoutOrNull(2_000) {
+        try {
+            config.setDefaultsAsync(mapOf("checkout_layout" to "three_step")).await()
+            config.activate().await()        // what the last run fetched becomes valid now
+            val key = config.getString("checkout_layout")
+            CheckoutLayout.entries.firstOrNull { it.key == key }
+        } catch (e: FirebaseException) { null }
+    }
 }                                            // afterwards, fetch() in the background for next time
 
-fun onCheckoutTapped(mayTakePart: Boolean, layout: CheckoutLayout) {  // layout: fixed for the session
-    if (!mayTakePart) return openCheckout(CheckoutLayout.ThreeStep)   // no event, no new page
+fun onCheckoutTapped(layout: CheckoutLayout?) {      // the layout that was fixed for this session
+    if (layout == null) return openCheckout(CheckoutLayout.ThreeStep)
     Firebase.analytics.logEvent("checkout_opened", null)              // same place in both arms
     openCheckout(layout)
 }
 ```
+
+A failed setup must not be logged as "baseline". That would fill the baseline with bad networks.
 
 Then the console:
 
@@ -1214,7 +1348,7 @@ To see a layout on your own phone, do not use the experiment. Make a separate co
 | Staying in | An installation keeps its variant while the experiment runs, even if it no longer matches the targeting |
 | Membership | Analytics attaches it to the user as a property (`firebase_exp_<id>`); there is no separate exposure event |
 | Limits | 24 running experiments and rollouts together, 300 in total per project |
-| Time | At least two weeks are recommended. After **90 days** it stops, and phones get the ordinary values at their next fetch |
+| Time | At least two weeks are recommended. After **90 days** it stops, and phones get the ordinary values after their next fetch *and* activation |
 | Results | Refreshed once a day |
 | Statistics | The kind you learnt in section 4: a z-test for shares, a t-test (its close relative for averages) for amounts, and the limit 0.05 |
 
@@ -1255,7 +1389,7 @@ Whatever tool you use, the next part is yours.
 
 ### Before the real test: A against A
 
-Run the whole machinery once with two *identical* arms: both show three screens. This is the A/A test, for real. You know the answer, "no difference", so everything else that you find is a fault in the machinery. Check that the arms are the same size, that exposures arrive from both, and that the server's orders match.
+Run the whole machinery once with two *identical* arms: both show three screens. This is the A/A test, for real. You know that there is no true difference. The numbers will still not be identical, because chance is at work; the question is whether they fit chance. Check that the sizes of the arms do, that exposures arrive from both, and that the server's orders match.
 
 One A/A test may show p < 0.05 by bad luck; that happens in one of 20. If you can, calculate many on old data: draw the accounts with 500 different salts, compare last month's orders each time, and look at the p-values. About 5% should be below 0.05. If it is 20%, your formula is wrong for your data. The usual reason is [counting sessions as if they were people](#sessions-are-not-independent).
 
@@ -1289,7 +1423,7 @@ control 6,210      treatment 5,790      total 12,000
                                     chi-square = 14.70
 ```
 
-For two arms, chance gives more than 3.84 once in 20 times, more than 10.83 once in 1,000, and 14.70 about once in 8,000. It *could* be bad luck. A fault is far more likely.
+For two arms, chance gives more than 3.84 once in 20 times, more than 10.83 once in 1,000, and 14.70 about once in 8,000. That is rare enough to stop and look. It is not yet a proof of a fault, just as a p-value is not the probability of anything being true.
 
 ```python
 # srm.py
@@ -1316,11 +1450,11 @@ first attempt, week 1: 6210 / 5790, chi-square 14.70, p 0.00013 -> STOP
 second attempt, final: 20420 / 20520, chi-square 0.24, p 0.62115 -> fine
 ```
 
-This alarm is called a **sample ratio mismatch** (**SRM**), and it is the most useful check in the whole field. When it goes off, **do not read the result** until you have found the cause. The test says that something is wrong, and not what: one arm may have lost people, or the other may count some twice.
+This alarm is called a **sample ratio mismatch** (**SRM**), and it is the most useful check in the whole field. When it goes off, **do not read the result** until you have found the cause. The number tells you to look, and not what you will find: one arm may have lost people, the other may count some twice, or, rarely, it was chance after all.
 
-Imran compared with a second source. The cart service on the server notes each tap on "Checkout" as well. It knew 6,212 accounts in control and 6,208 in treatment. So the draw was fair, and 418 people of the treatment had tapped without leaving an exposure. Almost none of them had ordered: they had given up while the quote was loading.
+Imran compared with a second source. The cart service on the server notes each tap on "Checkout" as well. It knew 6,212 accounts in control and 6,208 in treatment. So 2 people were missing in control and 418 in treatment. *This* was the proof: they had tapped without leaving an exposure. Almost none of the 418 had ordered; they had given up while the quote was loading.
 
-What would the dashboard have said? Suppose that 61.7% of all 6,208 ordered. That is 3,830 orders. Divided by the 5,790 who were counted, it looks like 66.2%. It would have announced +6.2 points for a page that brings 1.7. "Correcting" such numbers with weights does not help, because the missing people are not like the others.
+What would the dashboard have said? Suppose that 61.7% of all 6,208 ordered. That is 3,830 orders. Divided by the 5,790 who were counted, it looks like about 66%. It would have announced 6 points more for a page that brings 1.7. "Correcting" such numbers with weights does not help, because the missing people are not like the others.
 
 Use a strict limit such as p < 0.001 for the total; Microsoft's platform uses 0.0005 and has reported that about 6% of its experiments failed the check ([Microsoft Research](https://www.microsoft.com/en-us/research/articles/diagnosing-sample-ratio-mismatch-in-a-b-testing/)). Look at versions and countries too, to *find* a cause. With 50 small groups, a few odd ones are normal. In Kotlin, for a monitoring job:
 
@@ -1346,7 +1480,7 @@ fun srmChiSquare(control: Long, treatment: Long): Double {
 
 **Passing the check proves less than failing it.** Suppose one arm loses 10 buyers and the other 10 non-buyers. The sizes are equal, and the rates are wrong. That is why you also compare with a second source, as Imran did, and why the exposure is recorded before the arms differ.
 
-He found his fault at number 1. The repair needed a new version, 5.9, with the gate at the tap. The team threw the first week away, chose a new run id and with it a new draw, waited until most customers had 5.9, and began again on 1 July. Some of those customers had seen the one page in June. The new draw spreads them over both arms.
+He found his fault at number 1. The repair needed a new version, 5.9, with the gate at the tap. The team threw the first week away, chose a new run id and with it a new draw, waited until enough customers had 5.9, and began again on 1 July. Some of those customers had seen the one page in June. The new draw spreads them over both arms.
 
 ### Do not stop when it looks good
 
@@ -1408,7 +1542,7 @@ With one look, 5.0% false alarms, as promised. With a look every day and "stop w
 
 Each line is one experiment without any effect. The red dots mark the first day on which somebody who looks daily would have shouted "significant". Early on, the lines jump about because few people have been counted.
 
-So the rule for a normal test is: **choose the end before the start, and decide only then.** You may look at the sizes of the arms every day. You may also look for *harm* every day, if the limit is high enough: with z > 3 for one metric, a harmless page is stopped by mistake in 1.1% of the tests, and for the two metrics on the page in about 2%. That is a price worth paying for being able to stop.
+So the rule for a normal test is: **choose the end before the start, and decide only then.** You may look at the sizes of the arms every day. You may also look for *harm* every day, if the limit is high enough. The line with z > 3 shows 1.1% false stops for one metric like orders. The page watches two others, cancellations and crashes, and `plan.py` has shown what that costs in total: less than one point of the chance to ship. That is a price worth paying for being able to stop.
 
 A related temptation is to *extend* a test that ended at p = 0.07 "until it is significant". That is one more look, with the same problem. The rule on the page already says what happens: the old page stays.
 
@@ -1460,7 +1594,7 @@ Four details make or break it.
 - **The ramp.** `ordered_taps` looks at the *whole* run, and the dates are applied afterwards to tap number 1. Put the dates into the first part, and people from the ramp slip in with their second visit.
 - **The run id** keeps the first attempt out. Its key was `one_page_checkout` too.
 - **The `LEFT JOIN`** keeps people *without* an order; an inner join would drop them, and both arms would show 100%.
-- **One clock.** The tap comes from a phone, the order from the server, and phone clocks are wrong. When a batch arrives, the server knows by how much: the phone says "sent at 10:07", and the server's clock says 10:02. It moves all times of that batch by the five minutes, and `time_ms` is the corrected one. As a check, count orders in the minutes *before* a first tap. There should be almost none.
+- **One clock.** The tap comes from a phone, the order from the server, and phone clocks are wrong. The cart service has noted the same tap with the *server's* time, so `time_ms` is that time wherever the two can be matched. For the rest, the phone's clock is only an estimate, and correcting it by the difference seen at upload is one too, because the user may have changed the clock in between. Mark these rows. If a tap lies near the border of the ramp, or an order just before "its" tap, check whether counting it the other way would change the result.
 
 The query was tested in SQLite with nine made-up exposures, among them a person from the ramp and one from the first attempt. It was not run on a data warehouse.
 
@@ -1479,6 +1613,7 @@ C, T = 20_420, 20_520                       # people who tapped "Checkout"
 show("PRIMARY  order in 24 h", 12_252, C, 12_661, T)
 show("GUARD    cancelled an order", 613, C, 636, T)
 show("GUARD    saw a crash or ANR", 92, C, 101, T)
+show("  the same, worst case", 92, C, 101 + 9, T)      # silent people, see below
 
 # revenue per person: a mean, so we need the standard deviation
 mc, mt, sd = 312.0, 318.0, 345.0
@@ -1506,6 +1641,7 @@ show("intention to treat", 12_252, 115_000, 12_661, 115_000)
 PRIMARY  order in 24 h: 60.00% -> 61.70%, change +1.70 pp, 95% CI +0.76 to +2.65, z 3.53, p 0.0004
 GUARD    cancelled an order: 3.00% -> 3.10%, change +0.10 pp, 95% CI -0.24 to +0.43, z 0.57, p 0.5664
 GUARD    saw a crash or ANR: 0.45% -> 0.49%, change +0.04 pp, 95% CI -0.09 to +0.17, z 0.62, p 0.5383
+  the same, worst case: 0.45% -> 0.54%, change +0.09 pp, 95% CI -0.05 to +0.22, z 1.23, p 0.2169
 WATCHED  revenue per person: 312 -> 318, change +6.0 rupees, 95% CI -0.7 to +12.7
 relative lift 2.8%, 95% CI 1.2% to 4.4%
 
@@ -1522,14 +1658,18 @@ intention to treat: 10.65% -> 11.01%, change +0.36 pp, 95% CI +0.10 to +0.61, z 
 |---|---:|---:|---|---|---|
 | Ordered within 24 h | 12,252 (60.0%) | 12,661 (61.7%) | +0.76 to +2.65 pp | above 0 | **Yes** |
 | Cancelled within 48 h | 613 (3.00%) | 636 (3.10%) | −0.24 to +0.43 pp | below +0.7 | **Yes** |
-| Crash or freeze within 24 h | 92 (0.45%) | 101 (0.49%) | −0.09 to +0.17 pp | below +0.3 | **Yes** |
+| Crash or freeze within 24 h | 92 (0.45%) | 101 (0.49%) | −0.09 to +0.17 pp | below +0.3 | **Yes**, but see below |
 | p90 from tap to usable | 1,093 ms | 1,126 ms | +6 to +58 ms | below +100 | **Yes** |
+
+**What about people we never heard from again?** A crash is reported at the next start of the app. In control 1,021 people did not start it again within the waiting time, and in treatment 1,026, about 5% in both. Equal shares are a good sign and no proof, because more of the silent ones could have crashed in one arm. If 25 more people in treatment had crashed without our knowing, the upper end would be above 0.3, and the guardrail would not hold.
+
+So the team looked at the server's list of requests. Most silent people had finished an order or had left calmly. In 9 cases in treatment and 8 in control, the requests broke off in the middle of the checkout, as after a crash. Now the worst case: count all 9 in treatment as crashes, and none of the 8 in control. That is the line "the same, worst case": +0.09 points, from −0.05 to +0.22. Still below 0.3. This rests on one assumption, that a crash leaves such a trace on the server, and the report says so. If the worst case had been above the limit, the old page would have stayed, because "probably fine" is not on the page.
 
 Both conditions are met: the rule says **ship**. (How the interval for the p90 is calculated is shown under [speed experiments](#speed-experiments).)
 
 Look at the last row. The page *is* slower; the whole interval lies above zero. It stays within what the team accepted in advance, so it does not block. It goes into the report, with a task to improve it. A guardrail that holds is not the same as good news.
 
-The watched number: revenue per person went from ₹312 to ₹318, with an interval from −₹0.7 to +₹12.7. So a loss of more than a rupee does not fit the data, and a gain is likely but not shown.
+The watched number: revenue per person went from ₹312 to ₹318, with an interval from −₹0.7 to +₹12.7. So a small loss remains possible, and a gain is not established.
 
 And the planned gain of 1.5? The interval contains it, along with 0.8 and 2.6. The team can say that the page helps. It cannot say that it helps by at least 1.5, and the rule did not ask for that.
 
@@ -1552,15 +1692,17 @@ It does *not* show whether the page keeps working when people know it. Everyone 
 ```text
 DECISION     Ship the one-page checkout.                      14 Aug 2026, Neha and Imran
 RULE         1. Orders within 24 h: 60.0 % → 61.7 %, +1.7 pp, interval +0.8 to +2.6: above 0.
-             2. Cancelled: up to +0.43 (limit 0.7). Crash or freeze: up to +0.17 (limit 0.3).
-                p90: up to +58 ms (limit 100). All hold.
+             2. Cancelled: up to +0.43 (limit 0.7). Crash or freeze: up to +0.17,
+                worst case +0.22 (limit 0.3). p90: up to +58 ms (limit 100). All hold.
 DATA         40,940 people, 6 Jul to 9 Aug, arm sizes sound (p = 0.62). Ramp left out.
 ALSO SEEN    The page is about 32 ms slower at p90: task CART-812. Revenue per person ₹312 → ₹318,
-             interval −0.7 to +12.7: no loss, gain not shown.
-WE DO NOT    know whether it stays this good in later visits or in a festival week, or for people
-KNOW         who refused analytics. We cannot say that the gain is at least 1.5.
+             interval −0.7 to +12.7: a small loss remains possible; a gain is not established.
+WE DO NOT    know whether it stays this good in later visits or in the main festival season, or
+KNOW         for people who refused analytics. We cannot say that the gain is at least 1.5.
+             The worst case for crashes assumes that a crash shows in the server's requests.
 HISTORY      First attempt (8 Jun) thrown away: exposure recorded too late in one arm.
-NEXT         Released to everybody on 17 Aug, watched until 31 Aug. Old code deleted by 15 Oct.
+NEXT         Released to everybody on 17 Aug, then watched for two weeks. These are festival
+             weeks: compare them with last year, not with July. Old code deleted by 15 Oct.
 ```
 
 When you plan with the result, take less than 1.7. Among tests that *win*, those that had luck on their side are over-represented. This is the **winner's curse**. You can watch it happen: give the page a true effect of 1.5 points, run the test many times, and average the lift of the *significant* runs only.
@@ -1613,13 +1755,13 @@ And one ending without a drawing: **the check of the data fails.** Then there is
 
 The experiment is not over when the decision is made. While both checkouts exist, each change must be made twice and tested twice.
 
-1. **Release.** On the server, `released = "one_page"`. From their next session on, phones with version 5.9 or newer show the one page to everybody, also to people who never took part. Nobody is enrolled any more, so no exposures are recorded. The kill switch still works, because the old checkout is still in the app.
-2. **Watch for two weeks**, as after any full release ([25](25-best-practices-and-design-process.md#team-conventions)).
+1. **Release.** On the server, `released = "one_page"`. A phone with version 5.9 or newer shows the one page to everybody, also to people who never took part, as soon as a session begins with this config. The first session after 17 August often still begins with the saved, older one, and may even record an exposure. That does no harm, because the period of the analysis is over. The kill switch still works, since the old checkout is still in the app.
+2. **Watch for two weeks**, counted from the day on which most active phones have the new config, as after any full release ([25](25-best-practices-and-design-process.md#team-conventions)).
 3. **Delete.** In the next version, delete `ThreeStepCheckout`, its tests, its strings, the `when` and the entry in `Experiments`. A nightly test that fails when `expiresOn` has passed makes sure that somebody does it. *This* kill switch goes too, since there is nothing left to switch back to. The permanent one, "ordering is paused, please try again later", stays.
 4. **Leave the server config** until hardly anyone uses versions that read it. If you remove it too early, those versions fall back to *their* default, the old checkout.
 5. **Keep the report** where the next team finds it. In a year somebody will suggest three screens.
 
-If the new page *loses*, delete the other package. This is harder, because somebody was proud of it. A test that prevented a bad release did its job.
+If the new page *loses*, set `released = "three_step"` on the same day, so that nobody stays on it, and delete the other package in the next version. This is harder, because somebody was proud of it. A test that prevented a bad release did its job.
 
 > **A first reading can stop here.** You can state a hypothesis, choose the numbers, size the whole rule, assign people, build both arms, check the data, and read a result without fooling yourself. The [checklist](#-before-you-launch-checklist) puts it on one page. Try exercises 1 to 5. Before your first real launch, read [consent](#consent-children-and-the-law) and [events that arrive late](#events-arrive-late-twice-or-never) in section 9. The rest is for your second visit.
 
@@ -1658,9 +1800,9 @@ A phone stores events and sends them when it suits the battery and the network. 
 - **A lost exposure** removes a person. If this hits both arms alike, by pure chance, the test gets weaker, and not wrong.
 - **A lost order** turns a buyer into a non-buyer. Even if both arms lose 10% of their orders, the measured lift shrinks with them, from 1.7 points to 1.5. So take orders from the server.
 - **Losses that differ between the arms** make the result wrong. An arm that crashes, or uses more memory and gets killed, loses its worst events. The size check finds many of these cases, and a second source finds more.
-- **People who never come back.** A crash is reported at the next start. Compare the share of people without any later start in both arms; if it differs, the crash numbers are not to be trusted.
+- **People who never come back.** A crash is reported at the next start, so theirs is missing. Compare their share in both arms, look for traces in a second source, and test the worst case, as in section 8.
 - **Wait before you read.** Look at how long your events usually take. Kirana Cart waits two days after the last 48 hours have ended.
-- **Remove duplicates** with the event id, and correct the phone's clock, as sections 5 and 8 show.
+- **Remove duplicates** with the event id, and prefer the server's time, as sections 5 and 8 show.
 
 Whatever is worth money should be counted on the server.
 
@@ -1734,7 +1876,7 @@ p90 change +32 ms, 95% CI +6 to +58
 
 The times are made up by the script. They stand for the third of the accounts, about 6,800 per arm, for whom Kirana Cart measured the checkout. A separate draw chose them, so the choice has nothing to do with the arm. The script made the treatment 25 ms slower for everyone. The measured change of the p90 is 32 ms (the two values above are rounded), and the interval, +6 to +58, contains the true value. Tools define a percentile in slightly different ways; use the same one for both arms.
 
-**Watch who is missing.** A person who gives up after 8 seconds never produces a "finished loading" time. If the slow arm makes more people leave, its *measured* times can look better. The script therefore counts an opening that never finished as endless. The p90 stays meaningful as long as fewer than 10% are endless. Report their number as well.
+**Watch who is missing.** A person who gives up never produces a "finished loading" time. If the slow arm makes more people leave, its *measured* times can look better. The script therefore counts an opening that never finished as endless. The p90 stays meaningful as long as clearly fewer than 10% are endless. If the p90 of an arm, or the upper end of the interval, comes out as endless, the guardrail does not hold. Report the number of endless openings as well.
 
 Benchmarks in the lab ([14](14-performance-and-memory.md#benchmarking)) tell you whether the code is faster. The experiment tells you whether people notice.
 
@@ -1767,7 +1909,7 @@ You have seen that daily looks raise the false alarms from 5% to 27%. Sometimes 
 
 Both kept the false alarms near 5% (4.8% and 4.7%). O'Brien–Fleming is a good habit for product teams: it costs almost nothing, and it catches the rare huge effect. The general idea is called **alpha spending**: you have 5% to spend on false alarms, and you decide how much each look may use.
 
-Careful with the calendar. These limits are correct only for *equal shares of the people*. At Kirana Cart, the weeks bring 29, 51, 70, 86 and 100% of them, so weekly looks need other limits, which a program for group sequential designs calculates. Two more things change: the test needs a few more people for the same power, and after an early stop the ordinary 95% interval is no longer right. Use the one that belongs to the method.
+Careful with the calendar. These limits are correct only for *equal shares of the information*, here about equal shares of the people whose 24 hours are over. At Kirana Cart, the weeks bring 29, 51, 70, 86 and 100% of them, so weekly looks need other limits, which a program for group sequential designs calculates. Two more things change: the test needs a few more people for the same power, and after an early stop the ordinary 95% interval is no longer right. Use the one that belongs to the method.
 
 **Looking whenever you like.** Other methods give a p-value or an interval that stays correct at *every* moment, called **always valid**. Several commercial tools use one, for example a *mixture sequential probability ratio test* (mSPRT). The price is a wider interval at the same number of people, so it needs longer to find an effect of the size you planned for.
 
@@ -1798,7 +1940,7 @@ treatment   x: −300 −100 +100 +300     y: −260 −130 +120 +270     sum of
 θ (theta) = (188,000 + 184,000) ÷ (200,000 + 200,000) = 0.93
 ```
 
-₹1 more before goes with ₹0.93 more during. Now correct each person: subtract 0.93 × (their "before" − the overall mean of 550). The first control person had 200, so 260 − 0.93 × (−350) = 586.
+₹1 more before goes with ₹0.93 more during. Now correct each person: subtract 0.93 × (their "before" − the overall mean of 550). The first control person had 200, so 260 − 0.93 × (−350) = 585.5, printed as 586.
 
 ```python
 # cuped.py
@@ -1845,9 +1987,9 @@ treatment  raw mean  650.0 variance    57267 | adjusted [622, 566, 630, 594] mea
 difference: raw 130, adjusted 37
 ```
 
-The difference shrinks from 130 to 130 − 0.93 × 100 = **₹37**. The variance within each arm falls from about 60,000 to about 1,000, so a much smaller effect becomes visible. (The script rounds the single values only for printing. Its `variance` divides by n − 1 and not by n, which is usual when the mean itself comes from the sample; with thousands of people it makes no difference.) Eight people prove nothing; they only show the steps. With real numbers, calculate the interval from the adjusted values as you would for revenue, or let a regression with "arm" and "spend before" do both at once.
+The difference shrinks from 130 to 130 − 0.93 × 100 = **₹37**. The variance within each arm falls from about 60,000 to about 1,000, so a much smaller effect becomes visible. (The script's `variance` divides by n − 1 and not by n, which is usual when the mean itself comes from the sample; with thousands of people it makes no difference.) Eight people prove nothing; they only show the steps. With real data, statistics packages do both steps at once: a regression of the outcome on "arm" and "spend before" gives the adjusted difference together with its standard error.
 
-In real data the gain is smaller. The variance is multiplied by 1 − ρ², where **ρ** (rho) is the correlation between before and during: at 0 a straight line through the points predicts nothing, at 1 it predicts perfectly. With ρ = 0.7 the factor is 0.51, and you need only half the people. Microsoft reported about 50% less variance for queries per user at Bing, and less than 5% for *revenue* per user, because earlier revenue predicted later revenue badly there ([Deng and others, 2013](https://ai.stanford.edu/~ronnyk/2013-02CUPEDImprovingSensitivityOfControlledExperiments.pdf)). Check your ρ before you promise a shorter test.
+In real data the gain is smaller. At best, the variance is multiplied by 1 − ρ², where **ρ** (rho) is the correlation between before and during: at 0 a straight line through the points predicts nothing, at 1 it predicts perfectly. With ρ = 0.7 the factor is 0.51, and you need only half the people. Microsoft reported about 50% less variance for queries per user at Bing, and less than 5% for *revenue* per user, because earlier revenue predicted later revenue badly there ([Deng and others, 2013](https://ai.stanford.edu/~ronnyk/2013-02CUPEDImprovingSensitivityOfControlledExperiments.pdf)). Check your ρ before you promise a shorter test.
 
 The one rule: the "before" value must come from before the exposure. If the treatment can influence it, you subtract part of the effect that you are looking for. New customers have no history; give them the average, and expect no gain from them.
 
@@ -1924,7 +2066,7 @@ SE of the rate            = 0.76 ÷ (8 ÷ 3 sessions per person) = 0.29
 eight "independent" ones: = √(0.5 × 0.5 ÷ 8) = 0.18, much too confident
 ```
 
-Do this for each arm, and combine the two as always. The bootstrap over persons gives the same answer without a formula.
+Do this for each arm, and combine the two as always. The bootstrap over persons is another way to the same goal, without a formula. With few people the two can differ noticeably; with thousands they agree closely.
 
 This is also why "crash-free *users*" is easier to test than "crash-free *sessions*".
 
@@ -1933,8 +2075,8 @@ This is also why "crash-free *users*" is easier to test than "crash-free *sessio
 Test 20 useless metrics at 5%. If they have nothing to do with each other, the chance that at least one is "significant" is 1 − 0.95²⁰ = 64%. Related metrics give fewer surprises, but still too many. If somebody tells you after a flat test that "at least time on the help page went up, p = 0.03", you know why.
 
 - **One primary metric** needs no correction. That is the main reason for having only one.
-- **Several primary metrics or several variants:** use the **Bonferroni correction**, and divide 0.05 by the number of comparisons. It is simple and a little strict. The **Holm** method is less strict and equally safe: sort the p-values, and compare the smallest with 0.05 ÷ 3, the next with 0.05 ÷ 2, the last with 0.05, and stop at the first that fails. With 0.012, 0.020 and 0.30, Holm accepts two and Bonferroni only one. Three new designs against one control means a limit of 0.05 ÷ 3 = 0.0167, and about a third more people *per arm*: 22,184 instead of 16,632 for Kirana Cart. With four arms that is 88,736 people instead of 33,264.
-- **A long list of secondary metrics:** control the **false discovery rate**, the share of false ones among those you call significant (the Benjamini–Hochberg method). Many tools do this for you. Treat what you find there as an idea for the next test.
+- **Several primary metrics or several variants:** use the **Bonferroni correction**, and divide 0.05 by the number of comparisons. It is simple and a little strict. The **Holm** method is less strict and equally safe: sort the p-values, and compare the smallest with 0.05 ÷ 3, the next with 0.05 ÷ 2, the last with 0.05, and stop at the first that fails. With 0.012, 0.020 and 0.30, Holm accepts two and Bonferroni only one. Three new designs against one control means a limit of 0.05 ÷ 3 = 0.0167, and about a third more people *per arm*: for the primary metric of Kirana Cart about 22,200 instead of 16,632, so nearly 89,000 people in four arms. That covers one comparison, without guardrails; for a real plan, simulate again.
+- **A long list of secondary metrics:** control the **false discovery rate**, the share of false ones among those you call significant, on average over many such lists (the Benjamini–Hochberg method). Many tools do this for you. Treat what you find there as an idea for the next test.
 - **Guardrails** all have to hold. This needs no correction, because it makes a false "ship" rarer. It makes a *true* one rarer as well, which is why section 4 sized the whole rule.
 
 ### Segments and Simpson's paradox
@@ -1965,7 +2107,7 @@ The remedy is to toss the coin for something larger that contains the interferen
 
 ### Everybody assigned, or only the exposed?
 
-In the five weeks, 115,000 qualifying accounts were drawn into each arm, and about 20,500 of each tapped "Checkout". Whom do you compare?
+In the five weeks, 115,000 qualifying accounts were drawn into each arm, and about 20,500 of each tapped "Checkout". (The exposures cannot tell you the first number, because people who never tap leave none. It comes from the server, which calculates the draw for every qualifying account and leaves out those from the ramp.) Whom do you compare?
 
 **Everybody drawn**, whether they saw anything or not, is called **intention to treat** (ITT). Each account needs an outcome: 1 if it tapped and had an order within 24 hours of the tap, and otherwise 0. The coin made these groups equal, so the comparison does not depend on who came as far as the checkout. Its weakness is noise. From the script of section 8:
 
@@ -1974,7 +2116,7 @@ all drawn:      10.65% → 11.01%,  +0.36 pp, interval +0.10 to +0.61,  z = 2.7
 tapped only:    60.00% → 61.70%,  +1.70 pp, interval +0.76 to +2.65,  z = 3.5
 ```
 
-(1.70 × 18% would be 0.30. The rest of the 0.36 comes from the 100 additional people who happened to tap in the treatment.) Both numbers are correct answers, to different questions. ITT does not cure everything: lost orders or arms that influence each other spoil it as well.
+(Treatment has 409 more people with an order. 349 of them are the 1.70 points applied to its 20,520 tappers. The other 60 come from the 100 additional people who happened to tap there. Divided by 115,000, that is 0.30 + 0.05 ≈ 0.36 points. This is arithmetic, and no sign that the page made more people tap.) Both numbers are correct answers, to different questions. ITT does not cure everything: lost orders or arms that influence each other spoil it as well.
 
 **Only the exposed**, also called **triggered analysis**, is stronger. It is valid *only if* the variant cannot influence who is exposed, and both arms record it alike. The tap on "Checkout" qualifies. The size test on the exposed people can show you a fault here; it cannot prove that there is none.
 
@@ -2077,7 +2219,7 @@ Working rules for a team:
 | "Not significant means no effect." | It may mean too few people. Look at which effects the interval still allows. |
 | "The two arms' intervals overlap, so there is no difference." | Look at the interval of the *difference*. 60.0% (59.3 to 60.7) and 61.2% (60.5 to 61.9) overlap, and yet the difference is +1.2 with an interval from +0.2 to +2.2. |
 | "It became significant on day 5, so we can stop." | With daily looks over five weeks, 27% of the useless changes become significant at some point. |
-| "51.75 to 48.25 is close enough to half." | With 12,000 people it happens about once in 8,000 times. Look for a fault before you look at the result. |
+| "51.75 to 48.25 is close enough to half." | With 12,000 people a fair split does this about once in 8,000 times. Look for a fault before you look at the result. |
 | "More data repairs a biased test." | It makes the wrong answer more precise. |
 | "The groups must be 50/50." | Any fixed split is valid. The SE is √(V/n₁ + V/n₂), so an even split needs the fewest people in total if both arms vary alike. 90/10 needs almost three times as many. |
 | "Random groups are identical." | They are alike *on average*. What remains is chance, and the interval includes it. |
@@ -2108,13 +2250,13 @@ Say your own answer aloud first.
    **A.** At the moment when the paths divide, in both arms at the same place, written to disk before anything of the variant loads. If I log at assignment, I count people who could not be affected, and the effect is diluted. If I log after the new screen has loaded, people who gave up are missing in one arm only, and the result is biased. It carries the run, the account, the version and the time of the tap, and an id that makes repeats harmless. The analysis uses the first one per person. My test for the placement: could the change influence whether this event is sent?
 
 5. **`[Senior]` How do you determine the sample size?**
-   **A.** I need today's rate, the gain I plan for, and the two error rates. The arms must be 2.8 standard errors apart: 1.96 for 5% false alarms and 0.84 for 80% power. This gives about 16 × p(1 − p) ÷ d² per arm, with d as an absolute difference. For 60% and 1.5 points that is about 17,000. But this is only the power of the primary metric. Each guardrail has to be ruled out up to its limit and needs its own number, and all must succeed together. So I simulate the whole decision rule. In our case it went from 77% at 17,000 to 84% at 20,000. A guardrail that would need far more people, such as revenue, I only watch. Then I look at how many *new* people arrive each week, because later weeks bring more and more of the same ones, and round up to whole weeks. If the answer is a year, I do not run the test.
+   **A.** I need today's rate, the gain I plan for, and the two error rates. The arms must be 2.8 standard errors apart: 1.96 for 5% false alarms and 0.84 for 80% power. This gives about 16 × p(1 − p) ÷ d² per arm, with d as an absolute difference. For 60% and 1.5 points that is about 17,000. But this is only the power of the primary metric. Each guardrail has to be ruled out up to its limit and needs its own number, and all must succeed together. So I simulate the whole procedure, daily stops for harm included. In our case the chance to ship went from 77% at 17,000 to 84% at 20,000. A guardrail that would need far more people, such as revenue, I only watch, if the business accepts the uncertainty. Then I look at how many *new* people arrive each week, because later weeks bring more and more of the same ones, and round up to whole weeks. If the answer is a year, I do not run the test.
 
 6. **`[Senior]` The product manager wants to stop on day 9 because p is 0.03.**
    **A.** That p-value is valid for one look on the planned day. With a look each day, a useless change becomes significant at some point in more than a quarter of the cases. I would show our simulation and not argue. If the team wants to stop early, we plan it: a few looks with O'Brien–Fleming limits calculated for the share of people at each look, or a tool with always-valid intervals. For harm we look daily, with a high limit such as z > 3.
 
 7. **`[Senior]` Your arms have 6,210 and 5,790 users. What do you do?**
-   **A.** Chi-square is 14.7, about one in 8,000 for a fair split. So this is a sample ratio mismatch: very likely a fault, and I do not read the result. I compare with a second source, such as the server's log of taps, and check whether the assigned counts are even. If they are, people were lost between the draw and the event: exposure at different places, a crash or process death in one arm, a version that lacks an arm. If not, I look at the hash, the salt and old configs. After the repair I start again with a new salt. I do not reweight, because the missing people are not random.
+   **A.** Chi-square is 14.7, about one in 8,000 for a fair split. So this is a sample ratio mismatch. It is rare enough that I do not read the result until I know the reason. I compare with a second source, such as the server's log of taps, which can prove what the test only suggests, and check whether the assigned counts are even. If they are, people were lost between the draw and the event: exposure at different places, a crash or process death in one arm, a version that lacks an arm. If not, I look at the hash, the salt and old configs. After the repair I start again with a new salt. I do not reweight, because the missing people are not random.
 
 8. **`[Senior]` The primary metric won, and one guardrail got worse. Do you ship?**
    **A.** I look at the rule we wrote. A guardrail has a margin, and the question is whether the interval rules out harm beyond it. If it does not, we do not ship. If the interval shows harm, we look for the cause and test a repaired version. If it is only too wide, the test was too small for this guardrail, and I say "not shown to be safe". If it is slower but clearly inside the limit, we ship and report the cost.
@@ -2129,7 +2271,7 @@ Say your own answer aloud first.
     **A.** I calculate what we can see. With 2,500 per arm in one week and a 20% rate, that is 2.8 × √(2 × 0.16 ÷ 2,500), about 3.2 points, or a relative change of 16%. So we test only bold changes, on frequent events near the change, with CUPED where the past predicts the future, and we run few tests for longer. For the rest: usability sessions, repairs without a test, staged rollouts with limits for harm. An underpowered test is worse than none, because the wins it reports are exaggerated.
 
 12. **`[Staff]` Design an experimentation platform for 30 teams and an app with 20 million users.**
-    **A.** I start with what must be impossible to get wrong. Assignment is a deterministic hash with a salt per experiment, the same library on Android, iOS and server, with shared test vectors. Configs are stored on the phone and never block the start, and within a run only the ramp may change. Experiments are typed in code with an owner and an end date, and an unknown arm switches the whole experiment off. Only people with consent are drawn. Exposure goes through one gate that writes to disk first. Layers exist for tests that touch the same screen; everything else overlaps, and a small global holdout measures the sum. In analysis, the size check blocks the result page. Metrics have one definition and are calculated per person, with a fixed reading day or sequential intervals. A planning page simulates the whole decision rule before the start. Guardrails such as crashes, ANRs and start-up time are attached to each test automatically. Around it: a page with hypothesis and rule before the start, a review for ethics and privacy, and a nightly test that fails on expired flags. I would buy the statistics and the config delivery if I could, and own the metric definitions.
+    **A.** I start with what must be impossible to get wrong. Assignment is a deterministic hash with a salt per experiment, the same library on Android, iOS and server, with shared test vectors. Configs are stored on the phone and never block the start. A download is accepted as a whole or not at all, and within a run only the ramp may grow. Experiments are typed in code with an owner and an end date, and an unknown arm switches the whole experiment off. Only people with consent are drawn. Exposure goes through one gate that writes to disk first. Layers exist for tests that touch the same screen; everything else overlaps, and a small global holdout measures the sum. In analysis, the size check blocks the result page. Metrics have one definition and are calculated per person, with a fixed reading day or sequential intervals. A planning page simulates the whole decision rule before the start. Guardrails such as crashes, ANRs and start-up time are attached to each test automatically. Around it: a page with hypothesis and rule before the start, a review for ethics and privacy, and a nightly test that fails on expired flags. I would buy the statistics and the config delivery if I could, and own the metric definitions.
 
 13. **`[Staff]` The sum of our winning tests is +20%, and the business grew by 5%. Why?**
     **A.** Several reasons can work together. Winners are exaggerated, because lucky ones are over-represented. Some wins are false: if one idea in ten is good, about a fifth of the winners are. Effects overlap, or fade as novelty wears off. Arms took customers or slots from each other. Tests covered only some users or versions. And the market moved. I would measure it with a holdout for half a year, repeat the largest wins, and plan with the lower half of the intervals.
@@ -2141,9 +2283,9 @@ Say your own answer aloud first.
 **On paper**
 - [ ] 🔴 The hypothesis names a reason, a change, a metric and the people. The planned gain is written next to it.
 - [ ] 🔴 There is one primary metric, per person, with the same time window for everyone.
-- [ ] 🔴 Each blocking guardrail has a source, a time window and a limit. What the test cannot judge is only watched.
+- [ ] 🔴 Each blocking guardrail has a source, a time window and a limit. If the possible harm is unacceptable, the guardrail stays, whatever it costs. Only what everyone agrees to leave uncertain is watched.
 - [ ] 🔴 One rule with two answers: ship, or keep the old version. Stopping for harm has its own limit and a name.
-- [ ] 🔴 People per arm calculated from an *absolute* effect, and the chance to ship calculated for the *whole* rule.
+- [ ] 🔴 People per arm calculated from an *absolute* effect, and the chance to ship calculated for *everything* that must go right.
 - [ ] 🔴 Weeks counted with *new, qualifying* people; whole weeks; festivals avoided or named in the report.
 - [ ] 🟠 No other test on the same screen, or both are in one layer.
 - [ ] 🔴 Nobody is deceived or endangered in either arm. Consent and children are considered.
@@ -2152,16 +2294,18 @@ Say your own answer aloud first.
 - [ ] 🔴 The unit fits the feature; a change of account makes a new draw.
 - [ ] 🔴 Own run id as salt; separate draws for ramp and arm; the test vectors pass on app and server.
 - [ ] 🔴 "Not enrolled" is different from "control", and is never counted.
-- [ ] 🔴 The answer is fixed for the session and survives process death; no flicker.
-- [ ] 🔴 Exposure at the fork, at the same place in both arms, on disk before anything loads, with run, account, version and time.
-- [ ] 🔴 Kill switch read live, and tried once.
+- [ ] 🔴 The answer is fixed for the session; an open checkout gets its layout and account back after process death; no flicker.
+- [ ] 🔴 Exposure at the fork, at the same place in both arms, on disk before anything loads, with run, account, version and time. A full disk and a change of person or consent during the write were tried.
+- [ ] 🔴 A broken download changes nothing: neither the running experiment nor the saved config.
+- [ ] 🔴 Kill switch read live, and tried once. Everyone on call knows how to end the run on the server.
 - [ ] 🟠 Both arms have the same tests. Forced variants exist only in internal builds and are never counted.
 - [ ] 🟠 Lowest version code set; the variant is recorded in crash reports.
 - [ ] 🟠 Owner and end date; the nightly test for expired flags is on.
 
 **Before you read the result**
 - [ ] 🔴 It is the agreed day, and late events have arrived.
-- [ ] 🔴 The arm sizes pass the check at p > 0.001, nobody is in two arms, and a second source agrees.
+- [ ] 🔴 The arm sizes pass the check at p ≥ 0.001, nobody is in two arms, and a second source agrees.
+- [ ] 🔴 People without a later report are counted, and the guardrails hold in the worst case.
 - [ ] 🔴 People from the ramp are treated as the plan says.
 - [ ] 🔴 Read in this order: data, the rule, then curiosity.
 - [ ] 🟠 The decision is written down with interval, limits and what you do not know.
@@ -2221,7 +2365,7 @@ It is still a problem, because you can see the mistake in the code. People who l
 
 </details>
 
-**5.** Write the decision. The rule is the one from section 2. 17,500 people per arm. Primary metric +1.4 points, interval +0.4 to +2.4. Crash guardrail: 0.30% → 0.41%, interval −0.01 to +0.23 points, limit +0.2. Somebody says: "The crash increase isn't significant, let's ship."
+**5.** Write the decision for another app. Its rule has the same two conditions as the one in section 2, but only one guardrail: people who saw a crash, limit +0.2 points. There were 17,500 people per arm. Primary metric +1.4 points, interval +0.4 to +2.4. Crashes: 0.30% → 0.41%, interval −0.01 to +0.23 points. Somebody says: "The crash increase isn't significant, let's ship."
 
 <details>
 <summary>Answer</summary>
@@ -2271,9 +2415,9 @@ Add `print(share(daily, lambda i, z: abs(z) > 3))`. A single look at |z| > 3 giv
 <details>
 <summary>Answer</summary>
 
-SE = √(2 × 0.02 × 0.98 ÷ 10,000) = 0.00198, or 0.198 points. The upper end of the interval is the measured difference + 1.96 × 0.198 = difference + 0.388. So the guardrail holds only if the measured difference is below 0.4 − 0.388 = 0.012 points. For a harmless change the measured difference is above or below zero with equal chance, so it passes in only about **52%** of the tests.
+SE = √(2 × 0.02 × 0.98 ÷ 10,000) = 0.00198, or 0.198 points. The upper end of the interval is the measured difference + 1.96 × 0.198 = difference + 0.388. So the guardrail holds only if the measured difference is below 0.4 − 0.388 = 0.012 points. For a harmless change, the measured differences form a bell curve around 0. The border lies 0.012 ÷ 0.198 = 0.06 standard errors to the right of the middle, so a little more than half of the curve is below it: `NormalDist().cdf(0.06)` gives about **52%**.
 
-For 80%: n ≈ 15.7 × 0.02 × 0.98 ÷ 0.004² = 0.3077 ÷ 0.000016 ≈ **19,200 per arm**. With 10,000 people, either choose a wider limit that you can defend, or only watch uninstalls. And add seven days to the waiting time before you read.
+For 80%: n ≈ 15.7 × 0.02 × 0.98 ÷ 0.004² = 0.3077 ÷ 0.000016 ≈ **19,200 per arm**. With 10,000 people you have three choices: get more people, choose a wider limit that you can defend, or only watch uninstalls, if the business can live with not knowing. If it cannot, do not ship on this test. And add seven days to the waiting time before you read.
 
 </details>
 
@@ -2284,7 +2428,7 @@ For 80%: n ≈ 15.7 × 0.02 × 0.98 ÷ 0.004² = 0.3077 ÷ 0.000016 ≈ **19,200
 
 Without: all three, but the chance of at least one false alarm is then higher than 5%. Bonferroni: the limit is 0.05 ÷ 3 = 0.0167, so only 0.014. Holm: sort them. 0.014 is below 0.0167, 0.020 is below 0.05 ÷ 2 = 0.025, and 0.030 is below 0.05, so all three.
 
-The cost is people. Each comparison needs about a third more per arm, and there are four arms and not two. For the numbers of Kirana Cart that was 88,736 people instead of 33,264. Often it is better to choose the best design with user interviews and test only that one.
+The cost is people. Each comparison needs about a third more per arm, and there are four arms and not two. With the numbers of Kirana Cart and Bonferroni, one comparison of the primary metric needs about 22,200 per arm instead of 16,632, so nearly 89,000 people in four arms. That still leaves out the guardrails, and it does not promise that *all* good designs are found. Often it is better to choose the best design with user interviews and test only that one.
 
 </details>
 
@@ -2320,7 +2464,7 @@ The cost is people. Each comparison needs about a third more per arm, and there 
 | **Primary metric** | The one number that decides |
 | **Run id** | The name of one attempt of an experiment; used as its salt |
 | **Randomisation unit** | What the coin is tossed for: account, installation, session |
-| **Sample ratio mismatch (SRM)** | Arm sizes that do not fit the intended split; a sign of a fault |
+| **Sample ratio mismatch (SRM)** | Arm sizes that chance seldom produces with the intended split; a reason to look for a fault |
 | **Sequential testing** | Methods that keep the false alarms under control with several looks |
 | **Simpson's paradox** | A result that turns round when unevenly mixed groups are added up |
 | **Standard deviation / standard error** | Typical distance of one person from the mean / of the estimate from the truth |
