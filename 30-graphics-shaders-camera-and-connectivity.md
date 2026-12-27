@@ -14,7 +14,7 @@ For looking things up later: [Exercises](#exercises) · [Precise definitions](#p
 
 **On a first reading**, do the opening and the exercises for the subject you came for. In the section itself read the problem, the example and the caveats, and leave the internals for a second visit.
 
-Checked in December 2026 with CameraX 1.7.0 and the documentation for Android 17. Cameras, radios and graphics chips differ between phones more than anything else in this guide, and the samples were checked by reading, not run on a device. Try them on two or three real phones before you rely on them.
+Checked in December 2026 with CameraX 1.7.0 and the documentation for Android 17. The complete Kotlin samples were compiled with Kotlin 2.5.0 against that release and the API 37 SDK, but not run on a device. Cameras, radios and graphics chips differ between phones more than anything else in this guide, so try the samples on two or three real phones before you rely on them.
 
 ---
 
@@ -190,7 +190,7 @@ class BatteryReader(private val context: Context, private val onLevel: (Int) -> 
     fun stop() {                                                  // call it when the screen closes, too
         stopped = true
         timer.removeCallbacksAndMessages(null)
-        scanner?.stopScan(scanCallback)
+        runCatching { scanner?.stopScan(scanCallback) }           // throws if Bluetooth was switched off
         gatt?.close()
         gatt = null
     }
@@ -555,7 +555,7 @@ fun LiquidShaderWaveCard(
 | Step | Event / VSYNC Tick | Main Thread Work (`LiquidShaderWaveCard`) | `RenderThread` & GPU Work | Allocations / Verdict |
 |---:|---|---|---|---|
 | **0** | Initial mount (`t = 0.0 ms`, `1080 × 540 px`) | Runs Composition (`1×`), Layout (`1×`), compiles `RuntimeShader` (`1×`), runs `drawWithCache` builder (`Path`, `Stroke`, `2× Brush`), records child `Text` + `onDrawBehind` into `RenderNode`. | Uploads glyph atlas & executes initial `DisplayList` + AGSL fragment shader across `583,200` pixels. | Cold setup complete; cached objects retained in DrawModifier node. |
-| **1** | Next VSYNC (`t = 8.33 ms`, `elapsedPhase = 0.021`) | **0 Recomposition, 0 Layout.** `graphicsLayer` updates 3 shader uniforms + `renderEffect`; outer `Box`'s `DisplayList` re-records its `onDrawBehind` backdrop (`cachedWavePath.rewind()` + `cubicTo()`), while **child `Text` is NOT recomposed, re-measured, or re-shaped.** | `syncFrameState` copies updated uniforms + backdrop commands; GPU runs `LIQUID_RIPPLE_AGSL` over the cached child layer. | **`0` `Path`/`Brush` allocations** (times in this table are illustrative; measure on your phone). |
+| **1** | Next VSYNC (`t = 8.33 ms`, `elapsedPhase = 0.022`) | **0 Recomposition, 0 Layout.** `graphicsLayer` updates 3 shader uniforms + `renderEffect`; outer `Box`'s `DisplayList` re-records its `onDrawBehind` backdrop (`cachedWavePath.rewind()` + `cubicTo()`), while **child `Text` is NOT recomposed, re-measured, or re-shaped.** | `syncFrameState` copies updated uniforms + backdrop commands; GPU runs `LIQUID_RIPPLE_AGSL` over the cached child layer. | **`0` `Path`/`Brush` allocations** (times in this table are illustrative; measure on your phone). |
 | **2** | User taps `(620f, 290f)` (`t = 16.66 ms`) | `touchOrigin` state updates; read only inside `graphicsLayer` (and fallback branch on `< 33`). Still **0 Recomposition** of `LiquidShaderWaveCard` or `Text`. | `touchCenter` uniform shifts to `(620, 290)`; GPU warps R/G/B sample coordinates around new center. | Instant `120 Hz` response with zero bitmap copy. |
 | **3** | Foldable pane resizes to `1600 × 540 px` | `size` changes -> invalidates `drawWithCache` builder once to recreate size-dependent gradients; `RuntimeShader` instance stays remembered. | Allocates resized offscreen layer texture once; resumes zero-alloc `120 Hz` loop. | Cache invalidates strictly on `size` boundary, never per tick. |
 
@@ -713,7 +713,7 @@ val buggyAnalyzer = ImageAnalysis.Analyzer { imageProxy ->
 
 ```kotlin
 // 🟢 Production-Safe CameraX Pipeline:
-// 1. Lifecycle-bound Preview + ImageAnalysis + optional Camera2Interop FPS target.
+// 1. Lifecycle-bound Preview + ImageAnalysis in one SessionConfig, with one raw Camera2 option.
 // 2. Guaranteed ImageProxy cleanup via .use { } (or addOnCompleteListener for async ML Kit).
 // 3. Hardware-stride-aware YUV_420_888 -> NV21 conversion with zero per-frame ByteArray churn,
 //    passing imageInfo.rotationDegrees as metadata instead of rotating pixels on the CPU!
@@ -721,17 +721,15 @@ package com.example.hardware.camera
 
 import android.content.Context
 import android.graphics.ImageFormat
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
-import android.util.Range
 import androidx.annotation.MainThread
-import androidx.annotation.OptIn
-import androidx.camera.camera2.interop.Camera2Interop
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.camera2.interop.camera2Interop
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
-import androidx.camera.core.UseCase
+import androidx.camera.core.SessionConfig
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.lifecycle.awaitInstance
 import androidx.lifecycle.LifecycleOwner
@@ -752,10 +750,9 @@ class SafeCameraAnalyzerPipeline(
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var reusableNv21Buffer: ByteArray = ByteArray(0)
     private var boundProvider: ProcessCameraProvider? = null
-    private var boundUseCases: List<UseCase> = emptyList()
+    private var boundSession: SessionConfig? = null
 
     /** Call from the main thread. */
-    @OptIn(ExperimentalCamera2Interop::class)
     suspend fun bindCamera(
         appContext: Context,
         lifecycleOwner: LifecycleOwner,
@@ -764,11 +761,7 @@ class SafeCameraAnalyzerPipeline(
         // CameraX 1.4+ suspending provider lookup (no ListenableFuture boilerplate)
         val cameraProvider = ProcessCameraProvider.awaitInstance(appContext)
 
-        val previewBuilder = Preview.Builder()
-        // Surgical Camera2Interop escape hatch when you need a low-level CaptureRequest knob
-        Camera2Interop.Extender(previewBuilder)
-            .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(30, 30))
-        val previewUseCase = previewBuilder.build().also { preview ->
+        val previewUseCase = Preview.Builder().build().also { preview ->
             preview.setSurfaceProvider(surfaceProvider)
         }
 
@@ -806,21 +799,27 @@ class SafeCameraAnalyzerPipeline(
                 }
             }
 
-        unbindCamera() // only our own use cases; unbindAll() would also stop another screen's camera
+        val session = SessionConfig.Builder(previewUseCase, analysisUseCase)
+            .camera2Interop {
+                // Escape hatch for a Camera2 option that CameraX has no method for. This one stops
+                // the dark bands that lamps on 50 Hz mains (India, Europe) draw across the picture.
+                setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                    CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ,
+                )
+            }
+            .build()
+
+        unbindCamera() // only our own session; unbindAll() would also stop another screen's camera
         boundProvider = cameraProvider
-        boundUseCases = listOf(previewUseCase, analysisUseCase)
-        cameraProvider.bindToLifecycle(
-            lifecycleOwner,
-            CameraSelector.DEFAULT_BACK_CAMERA,
-            previewUseCase,
-            analysisUseCase,
-        )
+        boundSession = session
+        cameraProvider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, session)
     }
 
     @MainThread
     private fun unbindCamera() {
-        boundProvider?.unbind(*boundUseCases.toTypedArray())
-        boundUseCases = emptyList()
+        boundSession?.let { boundProvider?.unbind(it) }
+        boundSession = null
     }
 
     @MainThread
@@ -925,8 +924,8 @@ Compare what happens inside `ImageAnalysisNonBlockingAnalyzer` when `isScanningA
 ### 6 · ⚠️ Caveats & gotchas
 - **Async ML Kit / TFLite handoff trap:** If you pass `frameProxy.image` (`android.media.Image`) into an asynchronous API like ML Kit's `BarcodeScanner.process(inputImage)`, **do NOT wrap `process()` inside `.use { }`**. `.use { }` will close the `ImageProxy` the microsecond `process()` returns a `Task`, while ML Kit's background worker is still reading native `YUV` pointers (`IllegalStateException: Image is already closed`). Instead, attach `.addOnCompleteListener { frameProxy.close() }` (which runs on success, failure, AND cancellation) and guard the setup code before `process()` with `try / catch { frameProxy.close(); throw e }`.
 - **Sensor orientation (`rotationDegrees = 90` or `270`):** Almost every smartphone mounts its physical CMOS sensor **landscape** relative to a portrait screen. When holding a phone upright in portrait, a `1920 × 1080` `ImageProxy` arrives with `width = 1920, height = 1080, rotationDegrees = 90`. Never allocate a second `1080 × 1920` `Bitmap` + `Matrix` on the CPU every frame just to rotate pixels; pass `rotationDegrees` directly to `InputImage.fromMediaImage(mediaImage, rotationDegrees)` or `ImageProcessOptions` in MediaPipe/LiteRT.
-- **Simultaneous `UseCase` hardware limits:** Binding `Preview` + `ImageCapture` + `ImageAnalysis` + `VideoCapture` (`4` simultaneous hardware streams) fails with `IllegalArgumentException` on `LIMITED`-level devices (which only guarantee up to `3` concurrent surfaces). CameraX can feed preview and video from one shared stream by itself when the hardware has too few (it calls this *stream sharing*). A `UseCaseGroup` is something else: it gives several use cases the same crop. Catch the exception, and bind fewer use cases on such phones. From CameraX 1.5 a `SessionConfig` groups the use cases of one session, and Google's current samples use it with `bindToLifecycle`.
-- **Compose camera preview:** Prefer **`CameraXViewfinder`** from `androidx.camera:camera-compose` in Compose screens, as in the opening. It uses a separate surface (`EXTERNAL`) where it can, and you choose `EMBEDDED` if you rotate, fade or clip the preview. From 1.7 it has tap-to-focus and pinch-to-zoom built in, or `AndroidView` wrapping `PreviewView` (`ImplementationMode.COMPATIBLE` uses `TextureView` for smooth Compose clipping/animations; `ImplementationMode.PERFORMANCE` uses `SurfaceView` for lowest-power Hardware Composer overlay).
+- **Simultaneous `UseCase` hardware limits:** Binding `Preview` + `ImageCapture` + `ImageAnalysis` + `VideoCapture` (`4` simultaneous hardware streams) fails with `IllegalArgumentException` on `LIMITED`-level devices (which only guarantee up to `3` concurrent surfaces). CameraX can feed preview and video from one shared stream by itself when the hardware has too few (it calls this *stream sharing*). A `UseCaseGroup` is something else: it gives several use cases the same crop. Catch the exception, and bind fewer use cases on such phones. From CameraX 1.5 a `SessionConfig` groups the use cases of one session, as in the sample above.
+- **Compose camera preview:** Prefer **`CameraXViewfinder`** from `androidx.camera:camera-compose` in Compose screens, as in the opening. It uses a separate surface (`EXTERNAL`) where it can, and you choose `EMBEDDED` if you rotate, fade or clip the preview. From 1.7 it can handle tap-to-focus and pinch-to-zoom for you; both are off until you pass `isTapToFocusEnabled = true` and `isPinchToZoomEnabled = true`. The older way is an `AndroidView` wrapping `PreviewView` (`ImplementationMode.COMPATIBLE` uses `TextureView` for smooth Compose clipping/animations; `ImplementationMode.PERFORMANCE` uses `SurfaceView` for lowest-power Hardware Composer overlay).
 
 ### 7 · 🧠 Misconceptions
 
@@ -934,7 +933,7 @@ Compare what happens inside `ImageAnalysisNonBlockingAnalyzer` when `isScanningA
 |---|---|
 | *"`STRATEGY_KEEP_ONLY_LATEST` drops frames automatically even if I forget `imageProxy.close()`."* | False. Inside `ImageAnalysisNonBlockingAnalyzer`, while an unclosed `mPostedImage` is held by your app, CameraX merely swaps/closes newer arrivals inside `mCachedImage` and **never calls `analyze()` again after Frame #1 leaks** (while `STRATEGY_BLOCK_PRODUCER` or raw `ImageReader.acquireLatestImage()` exhausts all `3–6` `maxImages` pool slots and stalls the producer). |
 | *"Choosing `OUTPUT_IMAGE_FORMAT_RGBA_8888` on `ImageAnalysis` gives free RGB straight from the camera sensor."* | Most Android camera HALs output native `YUV_420_888`; requesting `RGBA_8888` makes CameraX run a Color-Space conversion pass (`libyuv` / RenderScript replacement) and increases buffer footprint from **`1.5` bytes/pixel to `4` bytes/pixel (`2.67×` larger)**. |
-| *"I have to rewrite the whole feature in raw `Camera2` if I need manual exposure compensation or `60 fps`."* | CameraX provides `CameraControl.setExposureCompensationIndex()`, `FocusMeteringAction`, `ZoomState`, and `Camera2Interop` / `Camera2CameraControl` so you can set raw `CaptureRequest` keys while keeping CameraX's lifecycle and OEM quirk protections. |
+| *"I have to rewrite the whole feature in raw `Camera2` if I need manual exposure compensation or `60 fps`."* | CameraX provides `CameraControl.setExposureCompensationIndex()`, `FocusMeteringAction`, `ZoomState`, a frame rate request (`setTargetFrameRate`), and `camera2Interop { }` / `CameraControl.applyCamera2Interop { }` so you can set raw `CaptureRequest` keys while keeping CameraX's lifecycle and OEM quirk protections. |
 
 ### 8 · ✅❌ Pros & cons
 
@@ -943,16 +942,16 @@ Compare what happens inside `ImageAnalysisNonBlockingAnalyzer` when `isScanningA
 | **CameraX (`camera-camera2` + `camera-lifecycle`)** | Lifecycle-safe session binding, vast Google lab-tested OEM quirk table, `Preview` + `ImageAnalysis` + HDR/Night extensions in ~60 lines | Slight abstraction indirection when building exotic multi-camera RAW (`DNG`) computational photography pipelines |
 | **Raw `Camera2` API** | Direct per-frame `CaptureRequest` burst templates, `RAW_SENSOR` DNG readout, multi-physical-sensor sync | `800+` lines of error-prone callback state machines; you own every OEM `LEGACY`/`LIMITED` bug yourself |
 | **`PreviewView` `PERFORMANCE` (`SurfaceView`)** | Dedicated SurfaceFlinger hardware overlay plane -> lowest GPU & battery draw | Separate window layer makes rounded-corner Compose clipping or alpha fades trickier prior to modern API compositing |
-| **`CameraXViewfinder` in `EMBEDDED` mode / `PreviewView` `COMPATIBLE` (`TextureView`)** | Participates directly in the Compose `RenderNode` tree (clips, scales, and even takes AGSL `RenderEffect` shaders) | Extra GPU texture sampling pass (`~5–15%` higher GPU bandwidth than HWC overlay) |
+| **`CameraXViewfinder` in `EMBEDDED` mode / `PreviewView` `COMPATIBLE` (`TextureView`)** | Participates directly in the Compose `RenderNode` tree (clips, scales, and even takes AGSL `RenderEffect` shaders) | One extra GPU texture sampling pass per picture, which an HWC overlay does not need |
 
 ### 9 · 🎯 When to use / avoid
 - **✅ Use CameraX by default for:** `99%` of Android camera features — QR/document scanners, KYC selfie verification, social photo/video capture, real-time ML vision overlays, and foldable Tabletop mode.
-- **✅ Add `Camera2Interop` when:** locking frame rate (`CONTROL_AE_TARGET_FPS_RANGE`), toggling video stabilization, reading `TotalCaptureResult` sensor metadata (`SENSOR_EXPOSURE_TIME`, `SENSOR_SENSITIVITY`), or tuning autofocus modes.
+- **✅ Add `Camera2Interop` when:** CameraX has no method for the option you need: reading `TotalCaptureResult` sensor metadata (`SENSOR_EXPOSURE_TIME`, `SENSOR_SENSITIVITY`), choosing the anti-flicker mode, or tuning autofocus modes. Frame rate and stabilisation have methods of their own on `Preview.Builder` (`setTargetFrameRate`, `setPreviewStabilizationEnabled`). In CameraX 1.7 the older `Camera2Interop.Extender` is deprecated in favour of `camera2Interop { }`.
 - **🚫 Drop to raw `Camera2` only when:** building a pro manual RAW photography app (`ImageFormat.RAW_SENSOR` + custom ISP demosaicing) or custom multi-lens stereo depth capture not exposed by CameraX `ConcurrentCamera`.
 
 ### 10 · 🔍 How to observe it
 - **Inspect active streams, `ImageReader` queues, and HAL hardware level:** Run `adb shell dumpsys media.camera` while the camera screen is open — it prints the active `CameraDevice` ID, `ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL`, configured stream dimensions/formats (`0x23 = YUV_420_888`, `0x22 = IMPLEMENTATION_DEFINED`), and real-time frame drop counters.
-- **Detect leaked `ImageProxy` handles immediately in debug builds:** Enable `StrictMode.VmPolicy.Builder().detectLeakedClosableObjects().penaltyLog().build()` — if an `ImageProxy` / `ImageReader` buffer is garbage-collected without `close()`, StrictMode logs the exact allocation stack trace.
+- **Notice a leaked `ImageProxy` in debug builds:** StrictMode does not help here, because CameraX still holds the picture that you did not close, so it is never garbage-collected. Note the time of each call to your analyzer, and log a warning if the screen is visible and none has come for a second.
 - **Perfetto `camera` + `gfx` trace:** Record `camera gfx view sched` to watch ISP frame timestamps flow through `BufferQueue` into `SurfaceFlinger` and your `analysisExecutor` thread.
 
 ### 11 · 📚 References
@@ -1130,7 +1129,6 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 @SuppressLint("MissingPermission") // Caller verifies BLUETOOTH_CONNECT (API 31+) before invoking
@@ -1262,7 +1260,10 @@ class SerializedBleGattSession(
         activeGatt = initiatedGatt
 
         try {
-            val gatt = withTimeout(CONNECT_TIMEOUT_MS) { connectDeferred.await() }
+            // Not withTimeout: its exception is a CancellationException, so a caller's `launch`
+            // would end silently, as if the user had left, and never report the failure.
+            val gatt = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { connectDeferred.await() }
+                ?: throw IOException("No connection within $CONNECT_TIMEOUT_MS ms")
 
             // Step 1 (Serialized): Negotiate ATT MTU and WAIT for onMtuChanged.
             // (On Android 14+ the first request asks for 517 whatever value is passed, and later
@@ -1341,7 +1342,7 @@ class SerializedBleGattSession(
         descriptor.setValue(payload) && @Suppress("DEPRECATION") gatt.writeDescriptor(descriptor)
     }
 
-    private suspend fun <T> runGattStep(
+    private suspend fun <T : Any> runGattStep(
         assignSlot: (CompletableDeferred<T>) -> Unit,
         clearSlot: () -> Unit,
         trigger: () -> Boolean,
@@ -1352,7 +1353,8 @@ class SerializedBleGattSession(
             if (!trigger()) {
                 throw IOException("BluetoothGatt rejected command (device busy or disconnected)")
             }
-            return withTimeout(GATT_COMMAND_TIMEOUT_MS) { deferred.await() }
+            return withTimeoutOrNull(GATT_COMMAND_TIMEOUT_MS) { deferred.await() }
+                ?: throw IOException("No answer within $GATT_COMMAND_TIMEOUT_MS ms")
         } finally {
             clearSlot()
         }
@@ -1574,7 +1576,7 @@ sequenceDiagram
 | **Success Status (`SW1 SW2`)** | `90 00` | **OK (`SW_OK`)** — trailing `2`-byte status word appended to every valid response (`[payload \|\| 90 00]`, like HTTP `200 OK`). | `<8B phoneNonce> 90 00` · `<ECDSA sig> 90 00` |
 | **Error Statuses (`SW1 SW2`)** | `6A 82` · `69 85` · `6F 00` | **`6A 82`** = Not Found (unknown `AID`, like `404`); **`69 85`** = Conditions Not Satisfied (`SIGN` before `SELECT AID`, like `409`); **`6F 00`** = Internal Error (like `500`). | `6A 82` on wrong `AID`; `69 85` if `currentTapNonce == null`; `6F 00` on crypto error |
 
-A **nonce** is a random number used once. Each side sends one, and the phone signs both. A recording of an old conversation is then worthless, because next time the numbers differ.
+A **nonce** is a random number used once. Each side sends one, and the phone signs both. A recording of an old conversation is then worthless, because next time the numbers differ. One attack remains: a *relay*, in which two accomplices pass the live messages between the real door and the victim's phone. Signing does not stop it. Requiring an unlocked phone makes it much harder, and a strict time limit in the door helps.
 
 The door must be able to check the signature, so something has to happen *before* the first tap. When the user enrols, the app creates a key pair in the Android Keystore ([chapter 18](18-security-and-privacy.md)) and sends the **public** key to your server, which passes it to the doors. The private key never leaves the phone:
 
@@ -2016,7 +2018,7 @@ The words of this chapter together, each with its meaning and with what a profes
 
 **`CompanionDeviceManager`**. An Android system API (`API 26+`, enhanced in `API 31–34`) where the OS displays a single-device picker dialog on your app's behalf and associates the chosen BLE/Wi-Fi accessory.
 
-*In practice:* Eliminates scary `BLUETOOTH_SCAN` and GPS `ACCESS_FINE_LOCATION` permission prompts completely, and unlocks OS-managed presence callbacks (`CompanionDeviceService.onDeviceAppeared`) when the accessory comes in range.
+*In practice:* Eliminates scary `BLUETOOTH_SCAN` and GPS `ACCESS_FINE_LOCATION` permission prompts completely, and unlocks OS-managed presence callbacks when the accessory comes in range (`CompanionDeviceService.onDevicePresenceEvent` from Android 16, `onDeviceAppeared` before).
 
 **NFC `NDEF` vs `HCE` (`HostApduService`) & `APDU`**. **`NDEF`** (`NFC Data Exchange Format`) is passive structured data stored on stickers/tags (URLs, plain text, vCards). **`HCE`** (`Host Card Emulation`) lets the Android CPU impersonate an active smart card speaking **ISO-7816 `APDU`** byte commands (`SELECT AID` -> response + `90 00`).
 
@@ -2083,13 +2085,13 @@ flowchart TB
    **A.** (1) **Offline protocol & TEE Keystore latency:** Never make HTTP calls during a `~200 ms` physical tap; provision short-lived device certificates ahead of time and run an offline ISO-7816 challenge-response (`SELECT AID` returns badge cert ID + fresh phone nonce; terminal sends `SIGN_CHALLENGE` with terminal nonce; phone signs `phoneNonce || terminalNonce` using an ECDSA key in **TEE-backed Android Keystore (`~5–25 ms`)** rather than discrete StrongBox (`50–300 ms`), keeping total tap time well inside `< 200 ms`). (2) **Non-blocking Main Thread & session fencing:** `processCommandApdu()` runs on the Main Thread — return `null` immediately, sign on a background coroutine (re-throwing `CancellationException`), and guard `sendResponseApdu()` with a monotonic `tapGeneration` counter incremented on `SELECT AID` and `onDeactivated()` so an aborted tap never replies into a dead or subsequent session. (3) **Anti-skimming & anti-replay:** Set `android:requireDeviceUnlock="true"` in `apduservice.xml`, declare `category="other"` so Google Wallet does not preempt routing, and zero out `phoneNonce` inside `onDeactivated()`.
 
 10. **`[Staff]` Perfetto shows your Compose screen's Main Thread takes only `1.1 ms` per frame at `120 Hz`, yet Play Vitals reports high jank and `dumpsys meminfo` shows `Graphics: 420 MB`. Your screen uses `RenderEffect` frosted-glass AGSL shaders on every card inside a `LazyColumn`. Explain the root cause and fix.**
-    **A.** Main-thread recording is cheap because `RenderEffect` simply attaches a shader pointer to each card's `RenderNode`. The bottleneck moved to **`RenderThread` and GPU VRAM/fill-rate**: every card with a `RenderEffect` forces an offscreen FBO texture allocation (`cardWidth × cardHeight × 4..8` bytes) plus multi-tap texture sampling per pixel on the GPU. Twenty visible/prefetched cards easily consume `150–400 MB` of `Graphics` buffers and stall GPU fence waits past `8.33 ms`. Fix by applying a single shared backdrop shader container rather than per-row `RenderEffect` layers, disabling heavy shaders during fast fling velocity, or baking static blur/tint gradients into `drawWithCache` brushes.
+    **A.** Main-thread recording is cheap because `RenderEffect` simply attaches a shader pointer to each card's `RenderNode`. The bottleneck moved to **`RenderThread` and GPU VRAM/fill-rate**: every card with a `RenderEffect` forces an offscreen FBO texture allocation (`cardWidth × cardHeight × 4..8` bytes) plus multi-tap texture sampling per pixel on the GPU. Twenty visible/prefetched cards of `1,080 × 800` pixels need about `70 MB` at 4 bytes per pixel and `140 MB` at 8, and each intermediate picture that a blur uses adds to that, on top of what the window itself holds. The GPU then needs more than `8.33 ms` for a frame. Fix by applying a single shared backdrop shader container rather than per-row `RenderEffect` layers, disabling heavy shaders during fast fling velocity, or baking static blur/tint gradients into `drawWithCache` brushes.
 
 11. **`[Staff]` Why does `SensorManager.registerListener` take both `samplingPeriodUs` and `maxReportLatencyUs`, and why is `SensorEvent.timestamp` still accurate when events arrive `10` seconds late?**
     **A.** `samplingPeriodUs` asks for a sampling rate (a request: the system may deliver faster or somewhat slower), while `maxReportLatencyUs` allows the DSP to store samples inside its on-chip SRAM **hardware FIFO** (`Sensor.getFifoMaxEventCount()`) without waking the main Application Processor on every sample. Each sample's `event.timestamp` (`SystemClock.elapsedRealtimeNanos()` clock domain) is latched in hardware at the instant of physical measurement, so downstream signal-processing filters (`dt = (t_i - t_{i-1}) * 1e-9f`) remain mathematically exact even when `500` samples arrive in one burst `10` seconds later.
 
 12. **`[Staff]` Why does `PreviewView` offer both `ImplementationMode.PERFORMANCE` (`SurfaceView`) and `COMPATIBLE` (`TextureView`), and how does that choice interact with Compose clipping, animations, and battery?**
-    **A.** `PERFORMANCE` (`SurfaceView`) punches a transparent hole in the app window and routes camera `HardwareBuffer`s directly to **SurfaceFlinger / Hardware Composer (`HWC`)** as an independent hardware overlay plane — bypassing app GPU composition for the lowest latency and `15–25%` lower display pipeline power. `COMPATIBLE` (`TextureView`, or `EMBEDDED` for `CameraXViewfinder`) imports each camera buffer as a `GL_TEXTURE_EXTERNAL_OES` / Vulkan image inside your Compose `RenderNode` tree — paying one extra GPU sampling pass, in exchange for exact frame-synchronized Compose animations, rounded-corner clipping on older API levels, and even live AGSL `RenderEffect` shaders over the camera feed.
+    **A.** `PERFORMANCE` (`SurfaceView`) punches a transparent hole in the app window and routes camera `HardwareBuffer`s directly to **SurfaceFlinger / Hardware Composer (`HWC`)** as an independent hardware overlay plane — bypassing app GPU composition for the lowest latency and lower display power. `COMPATIBLE` (`TextureView`, or `EMBEDDED` for `CameraXViewfinder`) imports each camera buffer as a `GL_TEXTURE_EXTERNAL_OES` / Vulkan image inside your Compose `RenderNode` tree — paying one extra GPU sampling pass, in exchange for exact frame-synchronized Compose animations, rounded-corner clipping on older API levels, and even live AGSL `RenderEffect` shaders over the camera feed.
 
 ---
 
