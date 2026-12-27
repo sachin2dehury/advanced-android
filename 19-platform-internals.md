@@ -336,7 +336,7 @@ P -. "buffers + vsync/input channels" .-> N
 
 ### 6 · ⚠️ Caveats & gotchas
 - AOSP is the *reference*, not the device. OEM kernels, memory managers and power daemons diverge, and several of the most aggressive background-killing behaviours exist only downstream.
-- `/proc` is largely closed to apps since Android 9–10: you can read your own process, not other apps'. Code that scraped `/proc` for a process list silently returns just itself.
+- `/proc` is largely closed to apps: since Android 7 you can read your own process, not other apps', and since Android 10 not the network tables in `/proc/net` either. Code that scraped `/proc` for a process list silently returns just itself.
 - **Non-SDK interface restrictions** (Android 9+) block reflection into `frameworks/base` internals. Everything in this chapter is for *reasoning and diagnosis*; almost none of it is a supported app API.
 - A Mainline module update can change runtime behaviour on a device that never took a platform upgrade — so "Android 15 behaves like X" is a weaker statement than it used to be.
 
@@ -364,7 +364,7 @@ P -. "buffers + vsync/input channels" .-> N
 ### 10 · 🔍 How to observe it
 - `adb shell service list` — registered Binder services, including internal/non-SDK ones; presence is not an app API contract.
 - `adb shell ps -A -o PID,USER,NAME` — Zygote, `system_server`, daemons and every app process with its UID.
-- `adb shell getprop | grep -E "ro.build|dalvik.vm"` — platform build and runtime configuration in one shot.
+- `adb shell "getprop | grep -E 'ro.build|dalvik.vm'"` — platform build and runtime configuration in one shot.
 - Perfetto with the `sched`, `binder_driver`, `gfx`, `am` and `dalvik` categories shows all layers on one timeline.
 
 ### 11 · 📚 References
@@ -495,8 +495,8 @@ A **cold start** is a launch for which no process exists yet. The abbreviations 
 
 ### 10 · 🔍 How to observe it
 - `adb shell am start -W -n <pkg>/<activity>` — `TotalTime` / `WaitTime` for one launch.
-- `adb logcat -b events | grep -E "am_proc_start|am_proc_bound"` — the exact moment AMS asked for a process and when it bound.
-- `adb shell ps -A | grep zygote` — the active primary/secondary Zygotes and, when in use, the WebView Zygote.
+- `adb shell "logcat -b events | grep -E 'am_proc_start|am_proc_bound'"` — the exact moment AMS asked for a process and when it bound.
+- `adb shell "ps -A | grep zygote"` — the active primary/secondary Zygotes and, when in use, the WebView Zygote.
 - Perfetto with the `am` and `sched` categories: the fork, the specialisation, provider init and the first frame appear as adjacent slices.
 
 ### 11 · 📚 References
@@ -751,7 +751,8 @@ The button in our app ignored two things that happen in real life. The other pro
 
 ```kotlin
 // A bound-service client that can recover when the remote service process dies.
-// Call connect() in onStart and disconnect() in onStop.
+// Call connect() in onStart and disconnect() in onStop. The service belongs to another app, so
+// on Android 11+ name its package in <queries>, or bindService() returns false (chapter 18).
 class OrderServiceClient(private val context: Context) {
 
     @Volatile private var service: IOrderService? = null
@@ -908,7 +909,7 @@ The same call once more with the bytes counted, on a phone with 4 KB pages (`BC_
 | **4** | Target (`Binder:4110_3` pool thread) | Wakes on `BR_TRANSACTION`; inherits App's UI scheduling priority; runs `Stub.onTransact()` | Still blocked waiting on reply | `128 B` request slice remains pinned until `BC_FREE_BUFFER` | Priority inheritance prevents a background priority server thread from starving the caller's UI frame |
 | **5** | Target (`Binder:4110_3`) | Verifies `Binder.getCallingUid() == 10247`; writes `OrderSummary` (`512 B`) to reply `Parcel` | Woken when kernel posts `BR_REPLY` | Target frees `128 B` request slice; App's own `mmap` arena receives `512 B` reply copy | Caller unmarshals `OrderSummary`, frees its `512 B` reply buffer, and Target thread drops priority boost |
 
-**Why `onSaveInstanceState` is a common crime scene.** When an Activity is stopped, rotated or backgrounded, `ActivityThread` marshals its state to `system_server` for later restoration. A large bitmap/list can consume the shared transaction arena and be rejected, often far from the earlier `put...` call that built the Bundle.
+**Why `onSaveInstanceState` is a common crime scene.** When an Activity is stopped, `ActivityThread` marshals its state to `system_server`, which keeps it in case the process dies. (During a rotation the old state is handed to the new Activity inside the process, so testing rotation alone does not reveal the problem.) A large bitmap/list can consume the shared transaction arena and be rejected, often far from the earlier `put...` call that built the Bundle.
 
 **Oneway.** `flags = FLAG_ONEWAY` makes the call fire-and-forget: the caller returns once the driver accepts the transaction, and there is no reply. It is *not* delivery insurance — the target may be frozen, dead, or out of async allowance — and AIDL/Binder guarantees that asynchronous calls to the same node are delivered serially, so a slow handler backs up that node's queue.
 
@@ -968,7 +969,7 @@ sequenceDiagram
 
 ### 10 · 🔍 How to observe it
 - `adb shell dumpsys binder_calls_stats` 🟡 — per-UID/per-method call counts and latencies (detailed tracking may need `adb shell cmd binder_calls_stats --enable-detailed-tracking`; availability differs on user builds).
-- `adb logcat | grep -E "FAILED BINDER TRANSACTION|TransactionTooLarge"` — the marker that precedes the exception.
+- `adb shell "logcat | grep -E 'FAILED BINDER TRANSACTION|TransactionTooLarge'"` — the marker that precedes the exception.
 - Perfetto with the `binder_driver` category — client thread, driver, and the exact server thread that ran `onTransact`, on one timeline.
 - `adb shell service list` to see who exists; `/sys/kernel/debug/binder/` (root/`userdebug` only) for per-process buffer and thread statistics.
 - `adb shell dumpsys activity services <pkg>` for bound-service records and connections.
@@ -1011,7 +1012,7 @@ class AppListViewModel(private val pm: PackageManager) : ViewModel() {
         val snapshot = withContext(Dispatchers.IO) {
             // One logical query; BaseParceledListSlice may fetch it over several Binder
             // transactions. Keep all of this work and label loading off the main thread.
-            pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0))
+            pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0))   // API 33+
                 .map { AppRow(it.packageName, pm.getApplicationLabel(it).toString()) }
                 .sortedBy { it.label }
         }
@@ -1308,7 +1309,7 @@ The design separates **mechanism** (kernel: cgroups, PSI, zram, the cgroup freez
 | **PSS** | private pages + each shared page divided by the number of sharers | proportional attribution and diagnostics such as `dumpsys meminfo` |
 | **USS** | private resident pages only | an estimate of uniquely resident footprint, not an exact “bytes reclaimed on kill” value |
 
-Because app processes share Zygote/ART pages, summing their RSS double-counts shared residency. PSS divides shared pages for proportional attribution. Every kernel mapping, COW fault, and `.so` segment operates at **hardware virtual-memory page granularity** — historically `4 KB`, and **`16 KB`** on modern arm64 devices running a 16 KB kernel (required for Play submissions targeting API 35+; see [29 · NDK, JNI, Native C++ & 16 KB Memory Pages](29-ndk-jni-native-and-16kb-pages.md) for how page size changes `mmap` alignment, ELF `LOAD` padding, and native library compatibility).
+Because app processes share Zygote/ART pages, summing their RSS double-counts shared residency. PSS divides shared pages for proportional attribution. Every kernel mapping, COW fault, and `.so` segment operates at **hardware virtual-memory page granularity** — historically `4 KB`, and **`16 KB`** on modern arm64 devices running a 16 KB kernel (Google Play requires apps targeting API 35+ to support both sizes; see [29 · NDK, JNI, Native C++ & 16 KB Memory Pages](29-ndk-jni-native-and-16kb-pages.md) for how page size changes `mmap` alignment, ELF `LOAD` padding, and native library compatibility).
 
 **zram is swap.** Swap means moving memory that is not needed right now somewhere else. *Anonymous* pages are those your program filled itself, as opposed to pages read from a file, which can simply be dropped and read again. Anonymous pages that have not been used for a while can be compressed into a RAM-backed block device; compression ratio depends on the data and selected algorithm, so there is no portable “2–3×” figure. Faulting a zram page normally costs decompression; devices may additionally enable recompression or zram writeback, in which case I/O is possible. Clean file-backed pages can instead be dropped and later reread.
 
@@ -1398,7 +1399,7 @@ CACHED --> LMK["lmkd (PSI): choose an eligible high-adj victim"]
 - `adb shell cat /proc/<pid>/oom_score_adj` for one process; `adb shell dumpsys procstats --hours 3` for time-weighted history.
 - `adb logcat -b all -s lmkd` — kill lines with the score they were killed at.
 - `getHistoricalProcessExitReasons(...)` is the supported app API; `adb shell dumpsys activity exit-info <pkg>` is an unstable shell diagnostic whose subcommand/output can vary by release/build 🟡.
-- `adb shell cmd activity make-uid-idle <pkg>` and `am send-trim-memory <pid> RUNNING_CRITICAL` to rehearse pressure paths.
+- `adb shell cmd activity make-uid-idle <pkg>` and `adb shell am send-trim-memory <pid> HIDDEN` to rehearse what your app does with these signals. Real phones are quieter than that command: since API 34 the only levels delivered are `TRIM_MEMORY_UI_HIDDEN` and `TRIM_MEMORY_BACKGROUND`. The documentation says that `RUNNING_LOW` and `RUNNING_CRITICAL` return in API 38 with a new meaning, namely that your own app is close to its memory limit.
 
 ### 11 · 📚 References
 - <https://source.android.com/docs/core/perf/lmkd>
@@ -1478,7 +1479,7 @@ FIRST COLD START (no profile, no .odex)
 
 RUNNING (method becomes hot)
   The JIT compiles loadCart() into the in-process code cache; subsequent calls in
-  THIS process run native code. The profile daemon records the method as hot in
+  THIS process run native code. A profile-saver thread in the process records the method in
   /data/misc/profiles/cur/<userId>/<pkg>/primary.prof   (the current profile).
 
 BACKGROUND DEXOPT (under one common idle/charging policy)
@@ -1560,7 +1561,8 @@ class SparklineViewBad(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)      // new object every frame
         val path = Path()                             // and another
-        values.forEachIndexed { i, v -> path.lineTo(x(i), y(v)) }
+        paint.style = Paint.Style.STROKE
+        values.forEachIndexed { i, v -> if (i == 0) path.moveTo(x(i), y(v)) else path.lineTo(x(i), y(v)) }
         canvas.drawPath(path, paint)
     }
 }
@@ -1572,7 +1574,7 @@ class SparklineView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         path.rewind()                                 // reuse the same buffers
-        values.forEachIndexed { i, v -> path.lineTo(x(i), y(v)) }
+        values.forEachIndexed { i, v -> if (i == 0) path.moveTo(x(i), y(v)) else path.lineTo(x(i), y(v)) }
         canvas.drawPath(path, paint)
     }
 }
@@ -1766,7 +1768,7 @@ FBE (Android 7.0; **required on devices launching with Android 10+**) encrypts f
 
 ### 10 · 🔍 How to observe it
 - `adb shell run-as <pkg> ls -l /data/user/0/<pkg>` — your CE tree; add `/data/user_de/0/<pkg>` for DE.
-- `adb shell dumpsys package <pkg> | grep -E "dataDir|legacy"` — the resolved data directories.
+- `adb shell "dumpsys package <pkg> | grep -E 'dataDir|legacy'"` — the resolved data directories.
 - `adb shell dumpsys activity providers` and `dumpsys content` can expose provider/grant state; fields and permissions vary by build 🟡.
 - `adb shell sm list-volumes` for storage-volume state; MediaProvider package/service diagnostics vary by release and device.
 - Reboot without unlocking, then `adb logcat`, to test Direct Boot paths for real.
@@ -1804,6 +1806,8 @@ class OfflineExportWorker(
         var lastThermalSampleAtMs: Long? = null
         var headroom = Float.NaN
 
+        // After a retry doWork() begins again from the top. So chunks() must return only the
+        // pieces that are not finished, and encode() must record each finished one on disk.
         for (chunk in chunks()) {
             if (isStopped) return Result.retry()
 
@@ -1909,7 +1913,7 @@ Several independent guards stand one behind the other. The kernel separates apps
 Every app on the device is potentially hostile, may be updated by someone else's release process, and runs code you never reviewed. There is no administrator to consult, no per-app VM, and no acceptable per-call security interpreter budget. Enforcement must therefore be cheap, mandatory and impossible for the calling app to influence.
 
 ### 3 · Example
-This service lets a partner app export a receipt. Look at the order: may the caller do this at all, which app is it, and only then the work, done under our own identity. `clearCallingIdentity()` means "from here on I act as myself". It has to come after the checks, and it must be undone even if something fails.
+This service lets a partner app export a receipt. Look at the order: may the caller do this at all, which app is it, is the argument harmless, and only then the work, done under our own identity. `clearCallingIdentity()` means "from here on I act as myself". It has to come after the checks, and it must be undone even if something fails.
 
 ```kotlin
 // An exported bound service that authorises its callers. Everything here relies on the
@@ -1933,7 +1937,11 @@ class ReceiptService : Service() {
                 throw SecurityException("uid $callingUid is not signed by our partner")
             }
 
-            // 3. Only now drop to our own identity to touch our own files — and restore it.
+            // 3. A trusted caller can still send a bad argument. "../databases/orders.db" must
+            //    not become a path, so accept only what an order id can look like.
+            require(orderId.matches(Regex("[A-Za-z0-9-]{1,40}"))) { "malformed order id" }
+
+            // 4. Only now switch to our own identity to touch our own files — and restore it.
             val token = Binder.clearCallingIdentity()
             return try {
                 ParcelFileDescriptor.open(receiptFile(orderId), ParcelFileDescriptor.MODE_READ_ONLY)
@@ -2023,9 +2031,9 @@ Two framework-side rules follow from this, and both are routinely violated:
 ### 10 · 🔍 How to observe it
 - `adb shell dumpsys package <pkg>` — declared/granted permissions, appId, signatures, exported components.
 - `adb shell cmd appops get <pkg>` — the AppOps mode for every operation your app has touched.
-- `adb logcat | grep -i avc` — SELinux denials (`avc: denied { … } scontext=… tcontext=…`).
+- `adb shell "logcat | grep -i avc"` — SELinux denials (`avc: denied { … } scontext=… tcontext=…`).
 - `adb shell dumpsys package queries` 🟡 for package-visibility filtering decisions.
-- `adb shell ps -AZ | grep <pkg>` — the SELinux context your process actually runs in.
+- `adb shell "ps -AZ | grep <pkg>"` — the SELinux context your process actually runs in.
 
 ### 11 · 📚 References
 - AOSP *Security* documentation: application sandbox, SELinux, verified boot, and the Keystore/KeyMint guides — cited by name.
@@ -2131,6 +2139,7 @@ Splits move packaging decisions to **delivery time**: Play generates a device-sp
 ### 6 · ⚠️ Caveats & gotchas
 - **An update kills the process**, and `onDestroy` is not delivered. State that only exists in memory at that moment is lost — same design rule as low-memory kills.
 - Fresh install, update and backup-restore are three different states. Restore in particular can hand your app a database from an older schema on a device that never ran the old code.
+- After an on-demand install, its code and resources are reachable without restarting the app only if you turned on SplitCompat: `SplitCompatApplication` (or `SplitCompat.install(this)` in the Application's `attachBaseContext()`), and `SplitCompat.installActivity(this)` in `attachBaseContext()` of each Activity in the module.
 - Dynamic feature code is absent until installed, and the confirmation flow can require user interaction (large downloads over mobile data).
 - Package visibility (`<queries>`) filters what `PackageManager` will tell you; missing entries look like "the app is not installed".
 - `INSTALL_FAILED_UPDATE_INCOMPATIBLE` almost always means a signing-identity mismatch — a different keystore or a debug build over a release install.
@@ -2148,7 +2157,7 @@ Splits move packaging decisions to **delivery time**: Play generates a device-sp
 |---|---|
 | Splits cut download and install size substantially | "What the user actually installed" differs from what you build locally |
 | Sessions make install atomic and multi-APK-coherent | More moving parts to reason about when an install fails |
-| Signature and rotation rules make hijacking an installed app hard | Key management mistakes are unrecoverable |
+| Signature and rotation rules make hijacking an installed app hard | Losing the app signing key is final if you keep it yourself (with Play App Signing, a lost *upload* key can be replaced) |
 | A consumed Baseline Profile can compile critical paths before early launches | Timing depends on installer/platform; compilation costs time and profiles need maintenance |
 | Feature modules keep rarely used code off most devices | Every call site needs an availability path |
 
@@ -2229,13 +2238,12 @@ Android's diagnostic surface exists mostly for platform/device developers, so it
 
 **A useful default Perfetto capture** — app + framework + kernel in one file:
 
-```bash
-adb shell perfetto -o /data/misc/perfetto-traces/trace.pftrace -t 15s \
-  sched freq idle am wm gfx view binder_driver dalvik input res
+```text
+adb shell perfetto -o /data/misc/perfetto-traces/trace.pftrace -t 15s sched freq idle am wm gfx view binder_driver dalvik input res
 adb pull /data/misc/perfetto-traces/trace.pftrace
 ```
 
-**Reading AOSP.** On `cs.android.com` the four trees that answer most questions are: `frameworks/base` (the Java framework and `system_server`), `frameworks/native` (SurfaceFlinger, `libbinder`, `inputflinger`), `art/` (runtime, GC, `dex2oat`), and `system/core` (`init`, `libutils`, `lmkd`). Search by class name, then use the *blame* view — a commit message usually explains the constraint the code exists to satisfy far better than the code does.
+**Reading AOSP.** On `cs.android.com` the trees that answer most questions are: `frameworks/base` (the Java framework and `system_server`), `frameworks/native` (SurfaceFlinger, `libbinder`, `inputflinger`), `art/` (runtime, GC, `dex2oat`), `system/core` (`init`, `libutils`) and `system/memory/lmkd`. Search by class name, then use the *blame* view — a commit message usually explains the constraint the code exists to satisfy far better than the code does.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **`dumpsys` output is not an API.** Field names and formats change between releases; never parse it in shipping code.
@@ -2423,8 +2431,8 @@ classDiagram
 - **Q4 · A user reports "the app restarted itself" but there is no crash in Crashlytics. What happened and how do you prove it?**
   **A.** Do not infer a cause from the missing Java crash. The process may have been low-memory killed, signaled, updated, force-stopped, terminated natively, or lost with a reboot. Query `ActivityManager.getHistoricalProcessExitReasons(...)` on the next launch and inspect reason/description/trace and recorded PSS/RSS where available. Regardless, restore UI state from saved state and user-authored data from durable storage.
 
-- **Q5 · Production shows `TransactionTooLargeException` only during rotation and backgrounding. Diagnose it.**
-  **A.** `onSaveInstanceState`'s `Bundle` is marshalled through Binder to `system_server` for restoration state. The AOSP transaction mapping is **1 MiB minus two pages per process and shared by live allocations**, so failure can be intermittent; lifecycle transitions are a common point where oversized state is finally marshalled. Look for failed-Binder-transaction logs, then save identifiers/positions and rehydrate durable data.
+- **Q5 · Production shows `TransactionTooLargeException` only when users leave a screen or the app. Diagnose it.**
+  **A.** `onSaveInstanceState`'s `Bundle` is marshalled through Binder to `system_server` for restoration state. The AOSP transaction mapping is **1 MiB minus two pages per process and shared by live allocations**, so failure can be intermittent. The stop of an Activity is where oversized state is finally marshalled; opening another screen with large extras is the second common place. Look for failed-Binder-transaction logs, then save identifiers/positions and rehydrate durable data.
 
 - **Q6 · Perfetto shows dropped frames but the main thread looks idle. Where do you look?**
   **A.** At the other three stages. RenderThread may be blocked in `dequeueBuffer` (back-pressure from SurfaceFlinger), the GPU may be the bottleneck (long fence wait, expensive shaders, big texture uploads), or HWC may have fallen back to **client composition** because the layer stack got too complex — which shows up as a long SurfaceFlinger slice, not as app work. Check the Frame Timeline track for whether the app or SurfaceFlinger missed its deadline, then the `freq`/thermal tracks before concluding anything about app code.
@@ -2445,7 +2453,7 @@ classDiagram
   **A.** The process has old code/resources and in-memory package state. Even if old mapped files remain readable, continuing would mix two installed versions, so PackageManager kills the package and the next component starts against the new set. In-memory state, services and pending work disappear without `onDestroy`; durable state and idempotent restart behavior are required.
 
 - **Q12 · An exported bound service in your app is being used by another app you did not authorise. What went wrong and how do you fix it?**
-  **A.** The service was exported without a caller check. Binder *offers* the caller's UID, but nothing enforces that you look at it. Fix by declaring a `signature`-level permission and calling `checkCallingPermission()` in every method, verifying the calling package set with `getPackagesForUid()`, and only then using `clearCallingIdentity()`/`restoreCallingIdentity()` around your own privileged work — in that order. Clearing the identity before authorising is how you build a confused deputy that lends your permissions to every app on the device.
+  **A.** The service was exported without a caller check. Binder *offers* the caller's UID, but nothing enforces that you look at it. Fix by declaring a `signature`-level permission and calling `checkCallingPermission()` in every method, checking the caller's certificate with `hasSigningCertificate()` where a partner signed with another key must be let in, validating the arguments, and only then using `clearCallingIdentity()`/`restoreCallingIdentity()` around your own privileged work — in that order. Clearing the identity before authorising is how you build a confused deputy that lends your permissions to every app on the device.
 
 - **Q13 · Why did Android move from file paths to `content://` URIs for shared data?**
   **A.** A path cannot itself express “this document, for this app, revocably.” A content URI identifies provider-owned content and can be paired with a scoped grant, works across profiles/cloud providers and can be revoked. Scoped storage routes shared media through MediaStore permissions/policy and arbitrary documents through SAF/grants; direct-path exceptions do not restore the old ambient `/sdcard` authority model.
