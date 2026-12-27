@@ -155,7 +155,7 @@ The interface lists what a repository can do without saying how. That lets a tes
 
 ### Step 3: the ticks vanish overnight
 
-The user ticks an article, takes a phone call, and returns an hour later. Android stopped the app's process in the meantime, so the repository in memory is gone and so are the ticks. In a tunnel, without a network, the app shows nothing at all.
+The user ticks an article, takes a phone call, and returns an hour later. Android stopped the app's process in the meantime, so the repository in memory is gone and so are the ticks. In a tunnel it is worse. The download throws an `IOException`, nothing catches it, and the app crashes.
 
 Memory is the wrong home for something the user wants to keep. Put it in a database file on the phone. **Room** is the Android library for that; chapter 11 teaches it, and here you only need three facts. A class marked `@Entity` describes a table. An interface marked `@Dao` holds the queries, and Room writes the code for them. A query that returns a `Flow` runs again by itself whenever a table it reads has changed.
 
@@ -198,6 +198,20 @@ internal class RoomArticlesRepository(
 Follow a tick now. The screen calls the ViewModel, which calls `setSaved`, which writes one row. The write changes the `saved` table, so `observeAll()` runs again, and *both* screens receive the new list. Nobody told them to refresh.
 
 Follow a download too. The server's answer goes into the database and **not** to the screen. The screen always shows what the database holds, so it looks the same with a network, without one, or after the process was stopped. An app that reads this way is called **offline-first**.
+
+One fault is left: `refresh()` still throws when there is no network, and an exception that nobody catches inside `viewModelScope.launch` ends the app. The ViewModel has to expect it:
+
+```kotlin
+init {
+    viewModelScope.launch {
+        try {
+            repository.refresh()
+        } catch (e: IOException) {
+            // No connection. The stored list is still on screen; tell the user it may be old.
+        }
+    }
+}
+```
 
 *What you bought:* ticks that survive, and an app that opens in a tunnel. *What it cost:* a table design that you must now change carefully in later versions, and three classes for "article": the server's shape, the table's shape and the one your screens use. For data that nobody minds downloading again, such as a live price, stay with step 2.
 
@@ -264,7 +278,9 @@ dependencies {
 
 ```kotlin
 fun createArticlesRepository(context: Context): ArticlesRepository {
-    val db = Room.databaseBuilder(context.applicationContext, ArticleDatabase::class.java, "articles.db").build()
+    val db = Room.databaseBuilder<ArticleDatabase>(context.applicationContext, "articles.db")
+        .setDriver(BundledSQLiteDriver())     // the SQLite engine to use; Room 3 requires this line
+        .build()
     return RoomArticlesRepository(db.articles(), ArticlesApi())
 }
 ```
@@ -283,7 +299,7 @@ Modules also change what is compiled. After a small edit Gradle recompiles only 
 | Edit | Modules that compile again |
 |---|---|
 | Text in `FeedScreen` | `:feature:feed` |
-| The body of a function in `ArticlesRepository` | `:core:data` |
+| The body of a function in `RoomArticlesRepository` | `:core:data` |
 | A new parameter on a public repository function | all four |
 
 The second row is the interesting one. The features use the repository, yet they were not recompiled, because nothing they can see had changed. [Why modularize](#why-modularize) explains how Gradle knows that, and where it surprises people.
@@ -451,7 +467,7 @@ The unidirectional claim is now checkable: there is no path from step 8 back to 
 ### 10 · 🔍 How to observe it
 - **Process death:** `adb shell am kill <package>` while the app is backgrounded, then reopen it from Recents. Rotation tests a different path.
 - **Provoke it while you work:** Developer options → *Background process limit* → *No background processes* makes Android stop your app soon after you leave it. *Don't keep activities* is a different test: it destroys the Activity and keeps the process, so your ViewModels go and your singletons stay. Turn both off afterwards.
-- **See the invalidation path:** enable Room query logging via `RoomDatabase.Builder.setQueryCallback(...)` and log in `Flow.onEach` inside the repository — you should see the DAO query re-run *after* the write transaction commits, not before.
+- **See the invalidation path:** log in `Flow.onEach` inside the repository, and after the write. The new list should arrive *after* the write transaction commits, not before. In Room 2.x, `RoomDatabase.Builder.setQueryCallback(...)` also logs each query.
 - **Confirm nothing maps during composition:** Compose Layout Inspector's recomposition counts, or a `Trace.beginSection("map")` around the mapper; it must never appear inside a recomposition in a Perfetto trace, the recording tool from [chapter 14](14-performance-and-memory.md).
 
 ### 11 · 📚 References
@@ -543,7 +559,7 @@ class SearchViewModel(...) : ViewModel() {
 | Impossible state (`Failed` with results) | Possible | **Impossible** | Possible |
 | Stale data vanishes during refresh | **Prevented** (refresh is a separate field) | Prevented only if `refresh` lives inside `Content` | Prevented |
 | Mismatched snapshot across widgets | **Prevented** (one object) | **Prevented** | **Not prevented** |
-| Adding a phase forces every render site to update | No (silent `else`) | **Yes** (exhaustive `when`) | No |
+| Adding a phase forces every render site to update | Only where a `when` covers the phase type without `else` | **Yes** (exhaustive `when`) | No |
 
 > 🟢 **The practical answer for most screens:** Option A *with sum types for the phases* — a `data class` at the top so content survives refresh, sealed types for anything mutually exclusive. It keeps the list on screen during a refresh and allows far fewer nonsense states than three booleans. It does not forbid all of them: `firstLoad = Failed` with a full list can still be built. If that worries you, put the list *inside* the "loaded" phase, as option B does.
 
@@ -666,7 +682,7 @@ class FeedViewModel @Inject constructor(
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FeedUiState.Loading)
 
     fun onFilterChange(next: Filter) { savedState[KEY_FILTER] = next }
-    fun onRefresh() = viewModelScope.launch { repository.refresh() }
+    fun onRefresh() = viewModelScope.launch { repository.refresh() }   // real code: catch IOException
 
     private companion object { const val KEY_FILTER = "filter" }
 }
@@ -793,7 +809,7 @@ Try it as a message sent to whoever is listening. The user rotates the phone whi
 
 So the first version **repeats** and the second **loses**. Every technique in this section chooses between those faults, or pays extra to avoid both.
 
-Older code shows earlier attempts. `SingleLiveEvent`, a widely copied class from 2018, delivered to one observer only and broke with two. An `Event<T>` wrapper with a `hasBeenHandled` flag replaced it, and that is the acknowledged state shown below as (C).
+Older code shows earlier attempts. `SingleLiveEvent`, a widely copied class from Google's 2017 samples, delivered to one observer only and broke with two. An `Event<T>` wrapper with a `hasBeenHandled` flag replaced it, and that is the acknowledged state shown below as (C).
 
 ### 3 · Example — all three, on the same screen
 
@@ -974,7 +990,7 @@ class OfflineFirstArticlesRepository(
 
     // Writing: change the article AND note what to tell the server, or do neither.
     override suspend fun setBookmarked(id: ArticleId, bookmarked: Boolean) {
-        db.withTransaction {
+        db.withWriteTransaction {                  // Room 2.x: withTransaction
             val waiting = outboxDao.find(id.value)
             // If a change is already waiting, keep ITS old value: the last one the server confirmed.
             val previous = waiting?.previous ?: articleDao.isBookmarked(id.value)
@@ -985,7 +1001,7 @@ class OfflineFirstArticlesRepository(
     }
 
     // The background worker calls this after sending `sent`.
-    suspend fun onServerReply(sent: OutboxEntry, outcome: SyncOutcome) = db.withTransaction {
+    suspend fun onServerReply(sent: OutboxEntry, outcome: SyncOutcome) = db.withWriteTransaction {
         val current = outboxDao.find(sent.articleId)
         if (current?.idempotencyKey != sent.idempotencyKey) {
             // The user tapped again while we were sending. Do not touch the newer wish,
@@ -993,13 +1009,13 @@ class OfflineFirstArticlesRepository(
             if (outcome == SyncOutcome.Accepted && current != null) {
                 outboxDao.upsert(current.copy(previous = sent.desired))
             }
-            return@withTransaction
+            return@withWriteTransaction
         }
         when (outcome) {
             SyncOutcome.Accepted -> articleDao.setSyncState(sent.articleId, SyncState.SYNCED)
             SyncOutcome.Rejected ->
                 articleDao.setBookmarked(sent.articleId, sent.previous, SyncState.FAILED)
-            SyncOutcome.Retryable -> return@withTransaction     // keep the entry and try later
+            SyncOutcome.Retryable -> return@withWriteTransaction     // keep the entry and try later
         }
         outboxDao.delete(sent.articleId)
     }
@@ -1071,7 +1087,7 @@ The consequence people miss is that **the server's answer never goes to the scre
 If the network were asked first, the first frame would wait for it, sometimes until a 30-second timeout, before showing data that was on the phone all along.
 
 ### 5 · 🏗️ How it works internally
-🔵 In older code you may meet **`NetworkBoundResource`**, a base class from Google's 2018 architecture guide. It carried out these steps: `loadFromDb()` → `shouldFetch()` → `createCall()` → `saveCallResult()` → re-observe db. The idea is still right. The class itself caused trouble:
+🔵 In older code you may meet **`NetworkBoundResource`**, a base class from Google's 2017 architecture guide. It carried out these steps: `loadFromDb()` → `shouldFetch()` → `createCall()` → `saveCallResult()` → re-observe db. The idea is still right. The class itself caused trouble:
 
 - Watching and refreshing were one call, so you could not refresh unless something was watching.
 - `Resource.Loading/Success/Error` has one type for "the first load failed" and "a refresh failed, here is the old content", so each screen had to work out which it was.
@@ -1093,13 +1109,13 @@ An optimistic write is safe because **the local change and the outbox entry go i
 - **Rollback must be durable.** Keeping the "previous" value in memory means process death during sync leaves the optimistic value permanently. Store it in the outbox row.
 - **`WorkManager` `Data` is capped at ~10 KB** — pass the outbox row id, never the payload.
 - **Repository-per-screen is an anti-pattern.** Two repositories writing the same table are two sources of truth. Repositories are per *data type*.
-- **`withTransaction` belongs to the database object**, not to a DAO, and it must wrap *both* writes. With two separate writes, a crash in between loses the wish to sync.
-- **Room is main-safe.** Its `suspend` and `Flow` queries run on Room's own executor, so you need no `withContext(Dispatchers.IO)` around them. Heavy mapping of a long list is your own CPU work, and that is worth moving with `flowOn`.
+- **`withWriteTransaction` (`withTransaction` in Room 2.x) belongs to the database object**, not to a DAO, and it must wrap *both* writes. With two separate writes, a crash in between loses the wish to sync.
+- **Room is main-safe.** Its `suspend` and `Flow` queries run on Room's own background threads, so you need no `withContext(Dispatchers.IO)` around them. Heavy mapping of a long list is your own CPU work, and that is worth moving with `flowOn`.
 
 ### 7 · 🧠 Misconceptions
 - **"Offline-first means adding a cache."** It means inverting the read path. If any UI code path awaits the network before the first frame, it is not offline-first.
 - **"The repository should expose the API's model."** The repository exists precisely so a backend rename does not reach the UI. DTOs stay `internal` to the data module.
-- **"`NetworkBoundResource` is the recommended pattern."** It was a 2018 sample. 🔵 Its algorithm is still correct; its `LiveData`-based generic implementation is not what current guidance shows.
+- **"`NetworkBoundResource` is the recommended pattern."** It was a 2017 sample. 🔵 Its algorithm is still correct; its `LiveData`-based generic implementation is not what current guidance shows.
 - **"Optimistic updates need a special library."** They need a transaction, a pending flag, and a durable rollback value. All three are plain Room.
 - **"Room being the SSoT means the server isn't authoritative."** Room is the SSoT for **reads**. The server is usually authoritative for **writes**. These are different questions and conflating them produces the "why did my change come back" bug.
 
@@ -1125,7 +1141,7 @@ An optimistic write is safe because **the local change and the outbox entry go i
 
 ### 10 · 🔍 How to observe it
 - **Airplane-mode test:** enable airplane mode, cold-start the app. Everything previously loaded must render. If a spinner appears, you are cache-fallback, not offline-first.
-- **Room query logging:** `RoomDatabase.Builder.setQueryCallback({ sql, args -> Log.d("room", sql) }, executor)` shows whether a screen's refresh triggers one query or N.
+- **Room query logging:** in Room 2.x, `RoomDatabase.Builder.setQueryCallback({ sql, args -> Log.d("room", sql) }, executor)` shows whether a screen's refresh triggers one query or N. Room 3 has no such callback; count the emissions with `onEach` in the repository.
 - **Force sync failure:** `adb shell cmd jobscheduler run -f <package> <jobId>` with the API stubbed to 409, and confirm the UI shows the rolled-back value and a `FAILED` sync state.
 - **Kill during sync:** `adb shell am kill <package>` while the outbox worker is mid-flight; on relaunch the pending row must still be there and the work must re-enqueue.
 - **`adb shell dumpsys jobscheduler | grep <package>`** to confirm the sync job is scheduled with the constraints you think it has.
@@ -1189,7 +1205,7 @@ class CanStartCheckoutUseCase @Inject constructor(
 // 🟢 Right — a use case that owns CPU work therefore owns its dispatcher.
 class BuildAnnualReportUseCase @Inject constructor(
     private val transactions: TransactionRepository,
-    @Dispatcher(Default) private val default: CoroutineDispatcher,
+    @DefaultDispatcher private val default: CoroutineDispatcher,   // the label says which one; chapter 10
 ) {
     suspend operator fun invoke(year: Year): AnnualReport = withContext(default) {
         transactions.forYear(year).fold(AnnualReport.empty(), AnnualReport::accumulate)
@@ -1253,7 +1269,7 @@ There is no framework here — a use case is a class with a constructor and an `
 
 ### 11 · 📚 References
 - Domain layer: <https://developer.android.com/topic/architecture/domain-layer>
-- Architecture recommendations (domain layer is "optional"): <https://developer.android.com/topic/architecture/recommendations>
+- Architecture recommendations (domain layer "recommended in big apps"): <https://developer.android.com/topic/architecture/recommendations>
 - Introductory treatment: [sibling guide · Use Case (Interactor)](https://github.com/sachin2dehury/android-design-patterns/blob/main/06-architectural-patterns.md#use-case-interactor)
 
 ---
@@ -1478,7 +1494,9 @@ class FeedViewModelTest {
 ```kotlin
 // 🟢 Data layer: the real Room, kept in memory. This tests the queries and the re-emission.
 @Test fun `a bookmark is saved and leaves an entry to send`() = runTest {
-    val db = Room.inMemoryDatabaseBuilder(context, NewsDatabase::class.java).build()
+    val db = Room.inMemoryDatabaseBuilder<NewsDatabase>(context)
+        .setDriver(AndroidSQLiteDriver())        // Room 3 needs a driver; Room 2.x can do without
+        .build()
     db.articleDao().insert(ArticleEntity("1", "Hello", bookmarked = false, SyncState.SYNCED))
     val repository = OfflineFirstArticlesRepository(db, sync = { }, newKey = { "key-1" })
 
@@ -2148,8 +2166,9 @@ Modules recompiled: 1. Bug fixed in 1 of 3 copies. Drift.
 
 BY FEATURE + CORE
 :app → :feature:foryou:impl → :core:data, :core:ui
-Files touched: :core:network (dto), :core:database (entity), :core:model (field), :core:ui (card)
-Modules recompiled: those four + every module that can see :core:model
+Files touched: :core:network (dto), :core:database (entity), :core:model (field),
+               :core:data (mapper), :core:ui (card)
+Modules recompiled: those five + every module that can see :core:model
                     …but the feature modules recompile IN PARALLEL.
 PR reviewers: :core owners + the feature owner. Ownership is explicit.
 ```
@@ -2235,7 +2254,7 @@ Read from the repository in December 2026 (some of it is simplified in the pictu
 
 ### 6 · ⚠️ Caveats & gotchas
 - **`:core:common` becomes a junk drawer.** Everything lands there, everything depends on it, and it changes daily — putting it on the critical path of every build. Split by *capability* (`:core:datetime`, `:core:result`) and be willing to delete.
-- **The `:api`/`:impl` split doubles the module count.** Only worth it when cross-feature navigation is common. NIA does it because it has six features that all link to each other.
+- **The `:api`/`:impl` split doubles the module count.** Only worth it when cross-feature navigation is common. It suits NIA because several of its features open each other's screens.
 - **A feature `:api` module that grows beyond contracts defeats the purpose.** If `:feature:topic:api` gains a repository interface and models, it becomes a second implementation module and its ABI churns.
 - **`:core:ui` vs `:core:designsystem` confusion.** NIA separates them: `designsystem` is theme/atoms with no app knowledge; `ui` has composite components that know about app models. Merging them makes the design system depend on `:core:model`.
 - **`projects.core.data` instead of `project(":core:data")`** is a typed form that Gradle generates. It requires `enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")`; they are nicer but generate accessors for every project, so very large builds see a configuration cost.
@@ -2357,6 +2376,8 @@ fun NiaNavDisplay(entries: Set<@JvmSuppressWildcards FeatureEntries>, navigator:
 
 **Cost:** navigation becomes a runtime graph. If a feature forgets to add itself, the build succeeds, and opening its key throws `IllegalStateException: Unknown screen …`, which is what `entryProvider` does by default. The other two fixes have the same gap in a smaller form: `:app` can forget to call `itemEntry`. A test that opens every key closes it.
 
+This fix answers only *who installs the screens*. The search feature still writes `ItemDetailKey(it.id)`, so the key itself must be in a module that both can see. Keep the keys as in fix 1 or fix 3, and add this on top.
+
 **Fix 3 — a feature-owned `:api` module (Now in Android's approach).** Best for large apps.
 
 ```kotlin
@@ -2401,14 +2422,14 @@ Three shapes, in increasing order of decoupling:
 | Fix | Contract lives in | Resolution happens | Feature must know |
 |---|---|---|---|
 | **1. Core navigation contract** | `:core:navigation` (shared by all) | Compile time — the key type is directly referenced | The key type only |
-| **2. Collected by dependency injection** | An interface in `:core:navigation`; each feature adds itself to a set ([chapter 10](10-dependency-injection.md#multibindings)) | At run time, from the set | Nothing about other features |
+| **2. Collected by dependency injection** | An interface in `:core:navigation`; each feature adds itself to a set ([chapter 10](10-dependency-injection.md#multibindings)) | At run time, from the set | The keys it opens, kept as in fix 1 or 3 |
 | **3. Feature `:api` module** | `:feature:item:api` (owned by the item team) | Compile time — caller depends on the api module | That feature's api module |
 
 Fix 3 is what Now in Android does. The team that owns the item page also owns its key, and there is still no way to reach the screen itself.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **A one-way feature dependency is still wrong**, even though Gradle accepts it. It couples release cadence, test scope, and rebuild scope.
-- **`:core:navigation` becomes a bottleneck under Fix 1.** Every route addition changes its ABI and recompiles every feature. This is the reason NIA moved to per-feature `:api` modules.
+- **`:core:navigation` becomes a bottleneck under Fix 1.** Every route addition changes its ABI and recompiles every feature. Per-feature `:api` modules, as in Now in Android, limit that to the features that use the key.
 - **Multibindings hide missing registrations until runtime.** Mitigate with a startup assertion: `check(entries.size == expectedFeatureCount)` in debug builds.
 - **Deep links must be owned somewhere.** With Fix 3 the `:api` module is the natural home for the URI pattern *and* the key, so they cannot drift.
 - **Passing complex objects through routes is a mistake regardless of fix.** Pass an id; let the destination load. Route arguments end up in a `Bundle`/`SavedStateHandle` and hit Binder limits.
@@ -2427,9 +2448,9 @@ Fix 3 is what Now in Android does. The team that owns the item page also owns it
 |---|---|---|---|
 | Is a key you use known to exist? | ✅ Checked by the compiler | ✅ Checked by the compiler | ✅ Checked by the compiler |
 | Is its screen registered? | 🟠 Listed in `:app`, easy to see | ❌ Only known at run time | 🟠 Listed in `:app`, easy to see |
-| Module count | +1 | +0 | +1 per feature |
+| Module count | +1 | +0, besides the home of the keys | +1 per feature |
 | Contract ownership | Central team | Each feature | ✅ Each feature |
-| Rebuild scope on route change | 🔴 All features | ✅ One feature | ✅ Consumers of that one `:api` |
+| Rebuild scope on route change | 🔴 All features | 🟠 That of fix 1 or 3, wherever the keys are | ✅ Consumers of that one `:api` |
 | `:app` must enumerate features | Yes | ✅ No | Yes (to install entries) |
 | Debuggability | ✅ Easiest | 🟠 Hardest | ✅ Easy |
 | Best at | <10 features | Plugin/whitelabel architectures | Large multi-team apps |
@@ -2478,7 +2499,7 @@ plugins { id("myapp.android.library") }
 ### 3 · Example
 
 ```kotlin
-// build-logic/convention/src/main/kotlin/AndroidFeatureImplConventionPlugin.kt  (Now in Android)
+// build-logic/convention/src/main/kotlin/AndroidFeatureImplConventionPlugin.kt  (Now in Android, shortened)
 class AndroidFeatureImplConventionPlugin : Plugin<Project> {
     override fun apply(target: Project) = with(target) {
         apply(plugin = "nowinandroid.android.library")   // compose the base library convention
@@ -2937,7 +2958,7 @@ A dynamic feature module applies `com.android.dynamic-feature` and **depends on 
 
 At runtime:
 
-1. `SplitInstallManager.startInstall(request)` returns a session id; you observe a `SplitInstallStateUpdatedListener` for `PENDING → DOWNLOADING → INSTALLING → INSTALLED`, plus `REQUIRES_USER_CONFIRMATION` for large downloads on mobile data.
+1. `SplitInstallManager.startInstall(request)` returns a session id; you observe a `SplitInstallStateUpdatedListener` for `PENDING → DOWNLOADING → INSTALLING → INSTALLED`, plus `REQUIRES_USER_CONFIRMATION`, which according to the documentation is seen mostly when the app was not installed through Google Play.
 2. Play downloads the split and `PackageManager` adds it to the app's split list.
 3. **The already-running process does not automatically see the new code or resources.** `ClassLoader` and `Resources` were created at process start. `SplitCompat.install(context)` patches the running `ClassLoader`'s dex path and the `AssetManager` so newly-installed splits become visible without a restart. This takes two calls: one for the app (`SplitCompatApplication`, or `SplitCompat.install(this)` in your own `Application.attachBaseContext`), and `SplitCompat.installActivity(this)` in each Activity of the module.
 4. Only after that can you reflectively/indirectly reach the feature's entry point.
@@ -2950,13 +2971,14 @@ The `Context` split problem is the sharp edge: an `Activity` in a dynamically-in
 - **The name you request is the last part of the module's path.** For `:feature:ar_try_on` it is `ar_try_on`.
 - **Resources are the most common failure.** A layout inflating a drawable from the split, from a `Context` that was not patched, throws at runtime on a device where the module *is* installed.
 - **Dependency inversion is mandatory, not optional.** The base cannot reference the module's classes at compile time, so entry must go through reflection, an intent, or a DI-provided interface implemented by the split.
+- **Android does not take in everything at once.** For some time after the download (the documentation says days, in some cases) the system does not apply new manifest entries from the module, and system UI such as notifications cannot use its resources. Put a notification icon in the base module.
 - **Deferred installs are silent.** `deferredInstall` schedules for a later idle moment with no progress and no completion signal you can await.
 - **Uninstall is deferred too.** `deferredUninstall` does not free space immediately.
 - **Manifests are merged.** What a feature module declares, including permissions, ends up in the merged manifest of the app.
 - **Crash reporting and ANR attribution get harder** — stack traces reference classes not present in the base build's mapping unless you upload mappings for every split.
 
 ### 7 · 🧠 Misconceptions
-- **"Dynamic features reduce APK size."** They reduce the **initial download**. Total installed size is the same or larger. Measure with the Play Console's size report, not the AAB file size.
+- **"Dynamic features reduce APK size."** They reduce the **initial download**. For a user who later installs every module, the total is the same or larger. Measure with the Play Console's size report, not the AAB file size.
 - **"Modularization requires dynamic features."** Completely separate. A `com.android.library` feature module gives you all the build and ownership benefits with none of the runtime tax.
 - **"Install-time delivery is pointless."** It is the safe default and still allows `removable="true"` for later removal, and it lets you *start* with the module structure and switch to on-demand once the runtime path is proven.
 - **"Once installed, the module just works."** Not in the already-running process, without `SplitCompat`.
@@ -2966,7 +2988,7 @@ The `Context` split problem is the sharp edge: an `Activity` in a dynamically-in
 
 | Dimension | ✅ Benefit | ❌ Cost |
 |---|---|---|
-| Initial download | Genuinely smaller — the entire point | Total installed size unchanged or larger |
+| Initial download | Genuinely smaller — the entire point | No saving for users who install the module; the total may be larger |
 | Install conversion | Measurable for large apps | Irrelevant for a 15 MB app |
 | Build | Same as any module | 🟠 Reverse dependency (`:feature → :app`) blocks library reuse |
 | Runtime | Conditional delivery gates hardware features cleanly | Install API, listeners, error codes, user confirmation flow |
@@ -3171,7 +3193,7 @@ Circuit and Molecule take a different road. They have no reducer; a composable f
 - **Prove you have an ordering bug before adopting MVI:** log `(action, stateBefore, stateAfter, timestamp)` for a week and look for a state whose `after` is older data than its `before`. If you cannot find one, MVI is solving a problem you do not have.
 - **Property-test the reducer:** generate random action sequences, assert invariants (e.g. `refresh == Running` implies a pending effect exists).
 - **Detect impure reducers mechanically:** a Konsist/ArchUnit rule that files matching `*Reducer.kt` may not import `android.*`, `java.time.Clock`, `kotlin.random`, or your analytics package.
-- **Measure Molecule/Circuit overhead** with Compose's `RecompositionCountObserver` in a Macrobenchmark before rolling out.
+- **Measure Molecule/Circuit overhead** before rolling out: put `trace("present") { … }` around the presenter's work, read its count and duration with `TraceSectionMetric` in a Macrobenchmark, and look at frame times beside it ([chapter 14](14-performance-and-memory.md)).
 
 ### 11 · 📚 References
 - Orbit MVI: <https://orbit-mvi.org/>
@@ -3316,10 +3338,10 @@ Nobody designs these. They are what you get by always choosing the quickest way 
 
 ### 10 · 🔍 How to observe it
 - **Public mutable state:** `rg -n "val \w+\s*[:=].*MutableStateFlow" --glob '*.kt' | rg -v "private"` — every hit is a UDF violation. Promote it to a lint rule once the list is empty.
-- **God ViewModels:** `rg -c "" --glob '**/*ViewModel.kt' | Sort-Object` by line count; anything over ~250 lines deserves a look. Also count constructor parameters.
+- **God ViewModels:** `rg -c "" --glob '**/*ViewModel.kt' | Sort-Object { [int]($_ -split ':')[-1] } -Descending` (PowerShell) lists them by line count; anything over ~250 lines deserves a look. Also count constructor parameters.
 - **`Context` in domain:** the Konsist test in [Dependency direction](#dependency-direction-and-layering-rules).
 - **Feature cycles:** `./gradlew :app:dependencies` plus the Konsist cross-feature import test.
-- **Ambient singletons:** run the test suite in a randomised order (`testOptions { unitTests.all { it.jvmArgs("-Djunit.jupiter.execution.order.random.seed=…") } }` or JUnit's random orderer). Order-dependent failures mean shared mutable state.
+- **Ambient singletons:** run the test suite in a random order. For JUnit 5 tests, set the system properties `junit.jupiter.testclass.order.default` to `org.junit.jupiter.api.ClassOrderer$Random` and `junit.jupiter.testmethod.order.default` to `org.junit.jupiter.api.MethodOrderer$Random`; `junit.jupiter.execution.order.random.seed` repeats a particular order. JUnit 4 tests ignore them. Failures that depend on the order mean shared mutable state.
 - **`GlobalScope`:** it is flagged by the `GlobalCoroutineUsage` detekt rule and is trivially greppable — ban it in CI.
 
 ### 11 · 📚 References
@@ -3566,7 +3588,7 @@ Cross-links: [sibling guide · structural patterns](https://github.com/sachin2de
    Mocks remain right for third-party SDKs you do not own and for pure side effects with no observable state (an analytics call). The real risk with fakes is drift: give them explicit failure switches and test the failure paths, or add contract tests that run against both the fake and the real implementation.
 
 11. **`NetworkBoundResource` — what was it, why is it 🔵 historical, and what survived?**
-    It was the 2018 Architecture Components generic base class encoding `loadFromDb → shouldFetch → createCall → saveCallResult → re-observe db`, exposing `LiveData<Resource<T>>`. The **algorithm** survived and is still exactly right: the network writes to local storage, and the UI observes local storage.
+    It was the 2017 Architecture Components generic base class encoding `loadFromDb → shouldFetch → createCall → saveCallResult → re-observe db`, exposing `LiveData<Resource<T>>`. The **algorithm** survived and is still exactly right: the network writes to local storage, and the UI observes local storage.
 
    What did not survive is the packaging: it fused observation and refresh into one call (so you cannot refresh without an observer), `Resource.Loading/Success/Error` uses one type for "the first load failed" and "a refresh failed, here is the old content", and `shouldFetch` is a single boolean where real freshness policy needs per-entity timestamps and a force flag. Modern repositories split it into `observeX(): Flow<T>` and `suspend refreshX(force: Boolean)`.
 
