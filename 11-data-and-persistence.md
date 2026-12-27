@@ -403,7 +403,13 @@ object UserSettingsSerializer : Serializer<UserSettings> {
 
     // ignoreUnknownKeys is what makes a downgrade (or a staged rollout that
     // rolls back) survivable: an older build must tolerate newer fields.
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    // coerceInputValues does the same for an enum value it does not know: the property
+    // gets its default. Without it, one new theme would count as damage and reset ALL settings.
+    private val json = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+        encodeDefaults = true
+    }
 
     override suspend fun readFrom(input: InputStream): UserSettings =
         try {
@@ -518,6 +524,7 @@ The delegates `by preferencesDataStore(...)` and `by dataStore(...)` at the top 
 - **`data` is a cold `Flow` that can throw.** An `IOException` from the underlying read is delivered to the collector. Without `catch`, a transient read failure crashes the collecting scope.
 - **The whole value is rewritten on every update.** A `Set<String>` of 50,000 IDs means serialising 50,000 IDs to mute one thread. That is the boundary where you move to Room.
 - **Keep the function you pass to `updateData` short.** While it runs, every other update waits, so no network calls or database reads in it. Calling `updateData` on the same store from inside it throws `IllegalStateException` (early versions simply hung).
+- **An older build keeps the file readable but not complete.** `ignoreUnknownKeys` skips the fields it does not know, and its next `updateData` writes the file without them. Keep anything you cannot lose on a rollback in Room or on the server.
 - **Flush what you write.** In versions before 1.4, still in alpha as of December 2026, a serializer that wraps the stream in a buffered writer and does not call `flush()` can leave a file with missing bytes after a sudden power loss. The serializer above writes a byte array directly, so it is not affected.
 - **The class must really be immutable.** If it holds a `MutableList` and you change that list, the old value changes too. DataStore then compares it with itself, finds no difference, and writes nothing.
 - **`runBlocking { store.data.first() }` is a legacy bridge, not a read API.** It reintroduces exactly the main-thread block DataStore was built to remove.
@@ -906,6 +913,12 @@ data class NoteFts(val title: String, val body: String)
 suspend fun search(query: String): List<NoteSummary>
 ```
 
+`MATCH` has a small language of its own, so text typed by the user cannot go in as it is. A single `"` ends in `malformed MATCH expression`, and a word like `OR` or a `-` is taken as an operator. Remove the quotes and make the whole input one phrase. (This form is for FTS4. In FTS5 the star stands after the closing quote.)
+
+```kotlin
+fun ftsPhrase(input: String) = "\"" + input.replace("\"", " ").trim() + "*\""     // milk-sh  →  "milk-sh*"
+```
+
 ### 6 · ⚠️ Caveats & gotchas
 - **`@Relation` without `@Transaction` is a correctness bug, not a style issue.** Room warns; the warning means "these two queries can see two different databases".
 - **Foreign keys without a child index turn cascading deletes into table scans.** This is the most common Room performance bug that never shows up in a single-row benchmark.
@@ -1106,6 +1119,7 @@ Never paste user input into the SQL text. If the search box contains `' OR 1=1 -
 
 ### 6 · ⚠️ Caveats & gotchas
 - **`OnConflictStrategy.REPLACE` deletes the row.** Its children go with it, and if the primary key is not an `INTEGER`, the hidden `rowid` changes too, which breaks full-text tables that point to it. Use `@Upsert`.
+- **`@Upsert` looks at the primary key only.** Suppose `remote_id` has a unique index, and the server sends a row under a *new* primary key whose `remote_id` is already in the table. The insert fails, the update finds no row with that primary key, and up to Room 3.0 nothing is written and nothing is reported. Room 3.1 throws an `SQLiteException` instead (on SQLite 3.24 and newer). Look up the local id by `remote_id` first, or make the synced id the primary key.
 - **`@Update` writes the whole row.** With a background sync running, "read the row, change it, `@Update`" is the lost update from step 2 again. Write `UPDATE … SET read = 1` for the field you mean.
 - **`@RawQuery` cannot check `observedEntities` against your SQL.** If the query also reads a table you did not list, changes to that table go unnoticed. `@RawQuery` is for reading only; for dynamic writes use `useWriterConnection { }`.
 - **`IN (:list)` has a maximum length.** SQLite before 3.32 (Android 11 and older, unless you use the bundled driver) allows 999 values and newer versions 32,766. One more and the query fails with `too many SQL variables`. Split long lists with `chunked(900)` inside a transaction.
@@ -1492,7 +1506,7 @@ Room could open the old file and hope. A query for `folder_id` would then fail s
 
 | Option | When it deletes | Use it for |
 |---|---|---|
-| `fallbackToDestructiveMigration(dropAllTables = true)` | whenever a step is missing | 🔺 a database that is only a cache |
+| `fallbackToDestructiveMigration(dropAllTables = true)` | whenever a step is missing, and also on a downgrade | 🔺 a database that is only a cache |
 | `fallbackToDestructiveMigrationFrom(true, 1, 2)` | only when coming from the listed versions | 🟠 abandoning an early test version |
 | `fallbackToDestructiveMigrationOnDowngrade(true)` | when an older app opens a newer file | 🟠 caches; it is still a loss |
 
@@ -1505,6 +1519,8 @@ Room could open the old file and hope. A query for `folder_id` would then fail s
 - **`fallbackToDestructiveMigration()` added "to fix a crash"** works for testers and deletes the data of real users.
 - **Not committing the schema JSON is unrecoverable.** Once version 4 has shipped and its JSON is gone, you cannot construct a v4 database to test against; you can only guess.
 - **The right shape can hold the wrong data.** `runMigrationsAndValidate` checks tables and columns. Whether each note is in its own folder is for your test to check.
+- **Foreign keys are not enforced during a migration.** Room switches them on after the last step. A wrong copy can therefore leave notes that point to a folder that does not exist, and the check of tables and columns still passes. In the test, run `PRAGMA foreign_key_check`: every row it returns is an orphan.
+- **Check that every row arrived.** The `JOIN` in the copy step silently drops a note without a matching folder. Compare `COUNT(*)` before and after.
 - **Migrations run at the first query after the update.** Copying 200,000 rows takes seconds, and everything that needs the database waits. Show something on the screen meanwhile.
 - **Read the spec in code review.** A renamed column, and a deleted one with a new one beside it, look the same in the JSON difference. Only the spec shows which was meant.
 - **Downgrades happen** — staged rollouts get halted, users sideload older builds. Decide `fallbackToDestructiveMigrationOnDowngrade` deliberately rather than discovering it.
@@ -1584,6 +1600,7 @@ suspend fun importSlow(dao: NotesDao, notes: List<NoteEntity>) {
 suspend fun importFast(dao: NotesDao, notes: List<NoteEntity>) = dao.upsertAll(notes)
 
 // ✅ Several calls that belong together: make the transaction yourself.
+// Only for a table that is a mere copy of the server's: this also deletes unsent rows.
 suspend fun replaceEverything(db: AppDatabase, notes: List<NoteEntity>) {
     db.withWriteTransaction {          // Room 2.x: withTransaction
         db.notes().deleteAll()
@@ -1677,7 +1694,7 @@ An index on several columns works from the left, like a phone book sorted by sur
 - **Indices are not free.** Each one is written on every insert/update of the indexed columns and adds file size. Add them from measured query plans, not speculatively.
 - **Deleting rows does not shrink the file.** SQLite keeps the empty pages and reuses them. The command `VACUUM` writes a new, compact file. It takes time and needs about as much free space as the database, so run it rarely and never on the main thread.
 - **`SELECT *` with a `ByteArray` column pulls every byte** into the result even when nothing reads it.
-- **Room's suspend DAO functions are cancellable, but the SQLite statement in flight is not.** Cancelling a coroutine does not abort a running query.
+- **Cancelling a coroutine may not stop the query.** With a driver, which includes all of Room 3, a statement that is running finishes first. Room 2.x without a driver passes the cancellation on to SQLite for `suspend` queries. In neither case count on a cancelled *write* not having happened.
 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
@@ -2106,7 +2123,9 @@ class SyncWorker(
         sync.pull()
         if (allSent) Result.success() else Result.retry()
     } catch (e: IOException) {
-        Result.retry()                 // no connection or no reply: try again later
+        // No connection or no reply: try again later. `api` must also turn an HTTP 5xx or 429
+        // into an IOException. Any other exception ends this job as failed.
+        Result.retry()
     }
 }
 
@@ -2148,7 +2167,7 @@ I ran the DAO and `NotesSync` against a pretend server and provoked the awkward 
 
 The third row needs help from the server: when it receives exactly the text it already has, it must answer "accepted" and not "conflict".
 
-**Why `APPEND_OR_REPLACE`?** `KEEP` looks right, because you do not want ten syncs for ten edits. But with `KEEP` a request is ignored while a sync is *running*, and that sync may already have read its list of pending notes. Your last edit then waits until something else starts a sync. An appended sync that finds nothing to do ends in a moment.
+**Why `APPEND_OR_REPLACE`?** `KEEP` looks right, because you do not want ten syncs for ten edits. But with `KEEP` a request is ignored while a sync is *running*, and that sync may already have read its list of pending notes. Your last edit then waits until something else starts a sync. An appended sync that finds nothing to do ends in a moment. The price: appended work waits for the work before it, so while a failed sync sits out its waiting time, which can grow to five hours, a new edit waits too. For a "Sync now" button, call `push()` and `pull()` directly instead of queueing one more job, and guard them with a `Mutex` shared with the worker so that two syncs never overlap.
 
 ### 4 · Why it was designed this way
 Three ideas do the work.
@@ -2291,7 +2310,7 @@ SELECT id, preview FROM messages WHERE chat_id = ? AND read = 0 ORDER BY sent_at
 
 **3.** The first line: the index on `chat_id` finds the chat's messages, but SQLite must look at each one to check `read`. The second: the result has to be sorted. An index on `(chat_id, read, sent_at)` has the columns compared with `=` first and the sort column last, so it finds the unread ones directly and in order. Whether it is worth it depends on how long the chats are, since every insert now updates that index.
 
-**4.** No. Room can add and delete columns but cannot know how to split a name. Create the new table, copy with a rule for splitting, drop the old one, rename, recreate the indexes. SQL can do it with `instr` and `substr`, or read the rows and split them in Kotlin. Test rows that hurt: "Madonna" has no space, so splitting may produce `NULL`, which `NOT NULL` rejects, and the whole migration fails. Decide the rule beforehand, for instance an empty `last_name`. Also "Ana Maria de Souza" (where does the last name begin?) and an empty name.
+**4.** No. Room can add and delete columns but cannot know how to split a name. Create the new table, copy with a rule for splitting, drop the old one, rename, recreate the indexes. SQL can do it with `instr` and `substr`, or read the rows and split them in Kotlin. Test rows that hurt: "Madonna" has no space, so `instr` returns 0, and the obvious `substr(name, 1, instr(name, ' ') - 1)` gives an empty *first* name while the whole name lands in `last_name`. No error is reported. Decide the rule beforehand, for instance the name in `first_name` and an empty `last_name`. Also "Ana Maria de Souza" (where does the last name begin?) and an empty name.
 
 **5.** Backup copied the encrypted file to the new phone. The key stayed behind, because Keystore keys never leave the device. So the file cannot be decrypted. Where the app treats that as "no token", the user has to log in again. Where it lets the exception through, it crashes, and it will do so at each start. Exclude the file from cloud backup *and* device transfer, and handle a failed decryption as "logged out" in any case.
 
@@ -2399,10 +2418,11 @@ class MessagesRemoteMediator(
                 if (loadType == LoadType.REFRESH) {
                     db.messages().deleteForChat(chatId)
                     db.remoteKeys().clear(chatId)
+                    // Only a refresh makes the newest messages current. An append does not.
+                    db.syncState().touch(chatId, System.currentTimeMillis())
                 }
                 db.messages().upsertAll(page.items.map { it.toEntity() })
                 db.remoteKeys().save(RemoteKey(chatId, page.nextCursor))
-                db.syncState().touch(chatId, System.currentTimeMillis())
             }
             MediatorResult.Success(endOfPaginationReached = page.nextCursor == null)
         } catch (e: IOException) {
@@ -2545,14 +2565,16 @@ The words you need: **encrypting** turns readable data (**plaintext**) into unre
 data class Secrets(val refreshToken: String? = null)
 
 object SecretsSerializer : Serializer<Secrets> {
+    // Without this, going back to an older build would log the user out over one new field.
+    private val json = Json { ignoreUnknownKeys = true }
     override val defaultValue = Secrets()
     override suspend fun readFrom(input: InputStream): Secrets = try {
-        Json.decodeFromString(input.readBytes().decodeToString())
+        json.decodeFromString(input.readBytes().decodeToString())
     } catch (e: SerializationException) {
         throw CorruptionException("secrets are unreadable", e)
     }
     override suspend fun writeTo(t: Secrets, output: OutputStream) {
-        output.write(Json.encodeToString(t).encodeToByteArray())
+        output.write(json.encodeToString(t).encodeToByteArray())
     }
 }
 
@@ -2598,6 +2620,8 @@ The file lies in `noBackupFilesDir`, which is never copied to the cloud or to a 
     </device-transfer>
 </data-extraction-rules>
 ```
+
+Android 11 and older ignore this file. If your `minSdk` is 30 or lower, put the same `<exclude>` line into a second file whose root is `<full-backup-content>`, and name that one in `android:fullBackupContent`.
 
 This is what you will see in older apps. Do not start with it:
 
@@ -2963,8 +2987,11 @@ service cloud.firestore {
       allow create: if request.auth != null
                     && request.resource.data.userId == request.auth.uid
                     && request.resource.data.status == 'OPEN'
+                    && request.resource.data.createdAt == request.time   // serverTimestamp()
+                    // The phone chose this number. Never charge it: your server works out the price.
+                    && request.resource.data.total is number
                     && request.resource.data.keys().hasOnly(
-                         ['userId','status','createdAt','total','courierId']);
+                         ['userId','status','createdAt','total']);
 
       // List what MAY change. A list of what may not is out of date with the next new field.
       // The customer may cancel an open order, and nothing else.
@@ -3133,17 +3160,19 @@ SELECT * FROM note WHERE sync_state = 'PENDING';
 selectTitles:
 SELECT id, title FROM note ORDER BY updated_at DESC LIMIT :limit;
 
-upsert:
+-- For rows that come from the server. The WHERE at the end protects unsent local edits.
+upsertFromServer:
 INSERT INTO note(id, title, body, updated_at, sync_state)
-VALUES (?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, 'SYNCED')
 ON CONFLICT(id) DO UPDATE SET
     title = excluded.title,
     body = excluded.body,
     updated_at = excluded.updated_at,
-    sync_state = excluded.sync_state;
+    sync_state = excluded.sync_state
+WHERE note.sync_state = 'SYNCED';
 
-deleteById:
-DELETE FROM note WHERE id = ?;
+deleteIfSynced:
+DELETE FROM note WHERE id = ? AND sync_state = 'SYNCED';
 ```
 ```kotlin
 // Generated: NoteQueries, Note (data class), Database.
@@ -3159,10 +3188,12 @@ val notes: Flow<List<Note>> = db.noteQueries.selectAll()
 
 // Transactions are a driver-level block, not a DAO annotation.
 db.transaction {
-    delta.deletedIds.forEach { db.noteQueries.deleteById(it) }
-    delta.upserts.forEach { db.noteQueries.upsert(it.id, it.title, it.body, it.updatedAt, PENDING) }
+    delta.deletedIds.forEach { db.noteQueries.deleteIfSynced(it) }
+    delta.upserts.forEach { db.noteQueries.upsertFromServer(it.id, it.title, it.body, it.updatedAt) }
 }
 ```
+`ON CONFLICT … DO UPDATE` needs SQLite 3.24, and `AndroidSqliteDriver` uses the phone's own SQLite, which is older than that before Android 11 (API 30). With a lower `minSdk`, write an `UPDATE` followed by an `INSERT OR IGNORE` in one transaction.
+
 `asFlow` and `mapToList` come from the separate artifact `app.cash.sqldelight:coroutines-extensions`.
 
 ### 4 · Why it was designed this way
