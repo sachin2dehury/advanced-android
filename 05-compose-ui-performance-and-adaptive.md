@@ -1,552 +1,250 @@
 # 05 · Compose UI, Performance & Adaptive Design
 
-> Compose performance is not "fewer recompositions". It is **where state is read** (which phase),
-> **what shape state has** (stability), and **which build you measured** (release + R8 + Baseline
-> Profiles or nothing). Adaptive correctness is a separate axis that became non-optional at
-> `targetSdk` 36: edge-to-edge, predictive back, and ignored orientation locks are platform
-> contracts, not polish.
+> Chapter 04 explained when a composable runs. This chapter is about the result: screens that fit every window, respond to every kind of input, and are ready before the display asks for the next frame.
 
-**In this chapter:**
-[Precise definitions](#precise-definitions) ·
-[Diagnosing recomposition](#diagnosing-recomposition) ·
-[Common performance bugs](#common-performance-bugs) ·
-[Lazy layouts](#lazy-layouts) ·
-[Deferred reads & the phase model](#deferred-reads--the-phase-model) ·
-[The rendering path](#the-rendering-path) ·
-[Baseline & Startup Profiles](#baseline--startup-profiles-for-compose) ·
-[Animation](#animation) ·
-[Gestures & input](#gestures--input) ·
-[Theming & Material 3](#theming--material-3) ·
-[Edge-to-edge](#edge-to-edge-mandatory-at-targetsdk-36) ·
-[Predictive back](#predictive-back-mandatory-at-targetsdk-36) ·
-[Adaptive & large screens](#adaptive--large-screens) ·
-[Accessibility](#accessibility) ·
-[Text](#text) ·
-[Compose in a real app](#compose-in-a-real-app) ·
-[Design patterns](#-design-patterns-in-play) ·
-[Senior questions](#-senior-level-questions) ·
-[Best practices](#-best-practices-checklist)
+You need chapter 04 up to its exercises: state, recomposition, `remember` and `key`, effects, modifiers, and the three phases.
 
-Chapter 04 covers the runtime — snapshots, the slot table, `remember`, `RecomposeScope`
-invalidation. This chapter assumes all of that and asks a narrower question: *given a working
-Compose UI, why is it dropping frames, and why does it look wrong on a foldable?*
+1. **Start here:** [two bug reports](#-beginner-mental-model--60-second-intuition), one about time and one about space.
+2. **Build the screen:** [Layout constraints](#layout-constraints-and-custom-layouts) · [Lazy layouts](#lazy-layouts) · [Theming & Material 3](#theming--material-3) · [Text](#text) · [Accessibility](#accessibility) · [Edge-to-edge](#edge-to-edge-mandatory-at-targetsdk-36) · [Adaptive & large screens](#adaptive--large-screens) · [Gestures & input](#gestures--input) · [Animation](#animation) · [Predictive back](#predictive-back-mandatory-at-targetsdk-36)
+3. **Make it smooth:** [Deferred reads & the phase model](#deferred-reads--the-phase-model) · [Diagnosing recomposition](#diagnosing-recomposition) · [Common performance bugs](#common-performance-bugs) · [The rendering path](#the-rendering-path) · [Baseline & Startup Profiles](#baseline--startup-profiles-for-compose)
+4. **Put it together:** [Compose in a real app](#compose-in-a-real-app) · [Exercises](#exercises)
+
+For looking things up later: [Definitions](#precise-definitions) · [Design patterns](#-design-patterns-in-play) · [Senior questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+
+**On a first reading**, take parts 1 and 2 in order and stop at each section's example and caveats. Read part 3 when you have a screen that stutters; it works best with a real problem in front of you. "Under the hood" boxes can always wait.
+
+Platform rules and APIs were checked in December 2026 against Android 16 (API 36) and 17 (API 37), Compose 1.13.1 and Material 3 Adaptive 1.3.0.
 
 ---
 
 ## 🌱 Beginner Mental Model & 60-Second Intuition
 
-> 🌍 **Real-world analogy:** Think of a Compose frame as a **three-station restaurant kitchen** that has exactly **8.3 milliseconds** (at 120 Hz) to plate a dish:
-> 1. **Station 1 — The Menu Planner (`Composition`):** Decides *what* dishes are on the ticket (`LayoutNode` tree).
-> 2. **Station 2 — The Expediter (`Layout` — Measure & Place):** Decides *how big* each plate is and *where* it sits on the tray (`(x, y)` coordinates).
-> 3. **Station 3 — The Garnish & Heat Lamp (`Drawing` & `RenderNode`):** Paints the sauce and slides the finished tray to the runner (`RenderThread` → GPU).
->
-> The #1 beginner mistake in Compose performance is **sending a ticket all the way back to Station 1 (`Composition`) just to slide a plate two inches to the left**. When you read a changing scroll offset inside a `@Composable` function body, the Menu Planner rewrites the ticket, the Expediter re-measures the plates, and the Garnish station repaints from scratch on every single pixel of scroll. When you move that state read into a lambda (`Modifier.offset { }` or `Modifier.graphicsLayer { }`), only Station 2 or Station 3 wakes up—and Station 1 sleeps through the entire scroll gesture.
+Two bug reports arrive on the same day about the same photo app.
 
-### Compass: How to read this chapter if you're new
+> **Report 1:** "Scrolling is jerky on my phone."
+> **Report 2:** "On my tablet the photo is stretched across the whole screen, and the Save button is under the navigation bar."
 
-| Topic Area | Plain-English Goal | Where to Jump First |
-|---|---|---|
-| **The 3-Phase Pipeline** | Stop recomposing when you only meant to move or fade a node. | [Deferred reads & the phase model](#deferred-reads--the-phase-model) |
-| **Compiler & Skipping Diagnostics** | Read compiler reports + Layout Inspector to prove *why* a node recomposed. | [Diagnosing recomposition](#diagnosing-recomposition) |
-| **Lazy Lists & Rendering** | Keep `LazyColumn` smooth with stable `key`s, `contentType`, and zero draw allocations. | [Lazy layouts](#lazy-layouts) · [The rendering path](#the-rendering-path) |
-| **Android 16 (`targetSdk` 36) Contracts** | Handle mandatory edge-to-edge insets, predictive back, and adaptive window size classes. | [Edge-to-edge](#edge-to-edge-mandatory-at-targetsdk-36) · [Predictive back](#predictive-back-mandatory-at-targetsdk-36) · [Adaptive & large screens](#adaptive--large-screens) |
+The first is about **time**. The second is about **space**. Almost everything in this chapter serves one of the two.
 
----
+### Time: the display does not wait
 
-## Precise definitions
+A 120 Hz display shows a new picture 120 times a second, so there are 1000 ÷ 120 ≈ 8.3 ms between pictures. Each picture is a **frame**. The signal that starts each interval is called **vsync**. Your app has to run the three phases from chapter 04 on the main thread; then a second thread, the **RenderThread**, turns the drawing commands into work for the graphics chip (the **GPU**).
 
-Most Compose performance arguments are people using the same word for different things. These are
-the distinctions that decide whether your fix is aimed at the right phase.
-
-| Term | Precise meaning | What it is **not** |
-|---|---|---|
-| **Frame deadline** | **Plain English:** The strict countdown timer (8.3 ms at 120 Hz, 16.6 ms at 60 Hz) before the screen refreshes. Formally, the wall-clock budget per frame at the display's refresh rate: 16.6 ms @ 60 Hz, 11.1 ms @ 90 Hz, 8.3 ms @ 120 Hz. Includes UI thread *and* RenderThread work for that frame. | Not "how long `onDraw` took". A frame can miss the deadline with a 2 ms UI thread and a 30 ms GPU queue. |
-| **Dropped frame** | **Plain English:** A frame that missed the vsync bus, forcing the display to repeat the previous frame for one cycle. Formally, a frame that was not presented at its scheduled vsync because the pipeline was not finished. The previous frame is shown again. | Not automatically visible. A single dropped frame during a static screen is invisible. |
-| **Jank** | **Plain English:** A visible stutter or hitch the user actually notices during scrolling or animation. Formally, *user-perceptible* cadence disruption caused by dropped frames during motion. Perception needs motion plus enough consecutive/near misses. | Not a synonym for "dropped frame". Not a synonym for "slow". |
-| **Frozen frame** | **Plain English:** A catastrophic pause where the UI freezes for at least 700 ms. Formally, a frame that took **≥ ~700 ms** (Play Console / Android vitals threshold). The UI is visibly stuck. | Not an ANR. ANR is a *watchdog* verdict (5 s input dispatch); a frozen frame does not imply the main thread was unresponsive to input dispatch. |
-| **Recomposition** | **Plain English:** Re-running a `@Composable` function to update the `SlotTable` and node tree when state it read changes. Formally, re-running a `@Composable` function body for an invalidated `RecomposeScope` and writing the diff into the slot table. Produces a new/updated **node tree**. | Not redrawing. A recomposition that changes nothing measurable may not cause layout or draw at all. |
-| **Relayout** | **Plain English:** Re-measuring sizes or re-calculating `(x, y)` positions of nodes without re-running `@Composable` functions. Formally, re-running measure and/or placement for a `LayoutNode` subtree. Triggered by `invalidateMeasurement()` / `invalidatePlacement()` — including from a deferred read in a `Modifier.offset { }` lambda with **no** recomposition. | Not caused only by recomposition. |
-| **Redraw** | **Plain English:** Re-recording canvas drawing commands when visual appearance changes without changing size or position. Formally, re-recording a `LayoutNode`'s draw commands into its `RenderNode` display list, then re-rendering. Triggered by `invalidateDraw()`, `drawWithCache` invalidation, or a `graphicsLayer` lambda read. | Not the same as the GPU re-rasterising. `RenderNode` property changes (alpha, translation, scale) re-render **without** re-recording. |
-| **Stable (Compose)** | **Plain English:** A type whose changes Compose can track and whose `equals()` check is guaranteed trustworthy for skipping. Formally, the compiler can prove that `equals` is consistent with observable change, so `$composer.changed()` is a valid skip test. Marked by `@Stable`/`@Immutable`, inferred for primitives, `String`, function types, and all-stable data classes. | Not "immutable". `MutableState` is *stable* and very much mutable — it just notifies. |
-| **Immutable** | **Plain English:** An object whose public properties can never change after construction. Formally, no public property can change after construction, ever. `@Immutable` is a stronger promise than `@Stable`. | Not "declared with `val`". `val list: List<T>` may be backed by a `MutableList`. |
-| **Skippable** | **Plain English:** A composable the runtime can skip calling when its inputs match the previous pass. Formally, a composable whose parameters are all stable, so the runtime may skip the call entirely when no parameter changed. | Not the same as restartable. All `@Composable` functions returning `Unit` with no inline restriction are *restartable*; only some are *skippable*. |
-| **Deferred read** | **Plain English:** Delaying a state `.value` read until a layout or draw lambda so Compose skips earlier phases. Formally, reading snapshot state inside a lambda that the runtime invokes during layout or draw, so the read is recorded against *that* phase's observer instead of the composition observer. | Not laziness for its own sake — it moves the invalidation target, it does not remove work. |
-
-> 🟢 Rule of thumb: name the *phase* before proposing a fix. "The list janks" is not a diagnosis;
-> "placement re-runs 60×/s because the header reads `scrollState.value` in composition" is.
-
----
-
-## Diagnosing recomposition
-
-### 1 · In one line
-
-Use the Layout Inspector for *where*, the Compose compiler reports for *why not skippable*, and a
-release-mode Macrobenchmark for *whether it actually mattered*.
-
-### 2 · The problem it solves
-
-In the View system, the unit of "too much work" was visible in code: you could see
-`notifyDataSetChanged()`, you could breakpoint `onBindViewHolder`, you could count `requestLayout()`
-calls in a stack trace. In Compose, the equivalent work is generated by the compiler. Whether
-`MessageRow` skips depends on a stability inference you never wrote and cannot see in the source
-file. Before the compiler reports existed, the only tools were `println` in composables (which
-changes what you are measuring) and guessing. Teams routinely "fixed" recomposition by wrapping
-things in `remember` without ever confirming that recomposition was the cost.
-
-### 3 · Why it was designed this way
-
-Compose deliberately made skipping an *inference* rather than a declaration, because requiring
-`@Stable` on every type would have made adoption impossible and would have pushed a Compose
-annotation into pure-Kotlin domain modules. The cost of that choice is opacity — so the compiler
-was given an escape hatch that dumps its own inference to disk. It is a **compiler-report**
-design: the optimiser explains itself instead of the developer re-deriving it.
-
-The second design decision is that reports are **per module**. Stability inference for a class
-defined in another module is resolved from that module's compiled metadata, so a `:core:model`
-class compiled without the Compose compiler is inferred conservatively.
-
-### 4 · 🏗️ How it works internally
-
-Three independent instruments, measuring three different things:
-
-**Layout Inspector recomposition counts.** Android Studio attaches to a debuggable process and
-enables the runtime's recomposition-count instrumentation. Each composable node accumulates two
-counters: *recompositions* (the scope re-executed) and *skips* (the scope was invalidated or
-re-entered but all parameters compared equal, so the body was skipped). The counters are attributed
-to the composable's position in the tree, which is why a call site invoked from two places shows two
-entries.
-
-**Compose compiler reports.** Enabled through the Compose Compiler Gradle plugin's `composeCompiler`
-block. At compile time, after stability inference and before code generation, the plugin serialises
-its decisions into three files per module:
-
-| File | Contents | Read it for |
-|---|---|---|
-| `<module>-composables.txt` | Every `@Composable`, tagged `restartable` / `skippable`, with each parameter tagged `stable` / `unstable` | "Why does this never skip?" |
-| `<module>-classes.txt` | Every class, tagged `stable` / `unstable`, with per-field inference and a `<runtime stability>` verdict | "Which field poisoned my model?" |
-| `<module>-composables.csv` | Machine-readable form of the composables report | CI regression gates |
-
-The `<runtime stability>` line matters: a generic class can be `Stable` *if* its type argument is,
-so the compiler emits a runtime-parameterised verdict rather than a static one.
-
-**Strong skipping** (default since Kotlin 2.0.20) changes how you read those reports. With strong
-skipping on, a composable with unstable parameters is *still* generated as skippable — the runtime
-compares unstable parameters by **instance equality** (`===`) instead of `equals`. So `unstable` in
-the report no longer means "never skips"; it means "skips only if the caller passes the identical
-instance". Lambdas are also remembered automatically, which removes the old class of "the lambda
-allocates a new instance every recomposition" bug. This is exactly why the report must be read
-together with the Layout Inspector: the report tells you the *contract*, the inspector tells you the
-*observed* behaviour.
-
-**Release measurement.** Debug builds run Compose with tooling hooks, no R8, and a cold JIT.
-Macrobenchmark with `FrameTimingMetric` runs your flow on a real device against a
-release/`profileable` build and reports frame duration percentiles. Only this number is evidence.
-
-### 5 · Example
-
-A worked session. **Symptom:** typing in the reply field of a chat screen re-renders every message
-row; the Layout Inspector shows `MessageRow` recomposing on every keystroke with **zero** skips.
-
-**Step 1 — turn on the reports.** The property name matters; there is no `-Pcompose.metrics.*`
-Gradle property. Use the Compose Compiler Gradle plugin DSL:
-
-```kotlin
-// app/build.gradle.kts
-plugins {
-    alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
-    alias(libs.plugins.compose.compiler)   // org.jetbrains.kotlin.plugin.compose
-}
-
-android { /* ... */ }
-
-composeCompiler {
-    reportsDestination = layout.buildDirectory.dir("compose_compiler")
-    metricsDestination = layout.buildDirectory.dir("compose_compiler")
-    // Optional: declare third-party types stable without annotating them.
-    stabilityConfigurationFile =
-        rootProject.layout.projectDirectory.file("compose_stability.conf")
-}
-```
-
-**Step 2 — read `app_release-composables.txt`:**
+Here is a fast frame and a slow one:
 
 ```text
-restartable scheme("[androidx.compose.ui.UiComposable]") fun MessageRow(
-  stable message: Message
-  unstable thread: ChatThread        // <-- flagged
-  stable modifier: Modifier? = @static Companion
-)
+time (ms)     0        8.3       16.6      25
+display       | shows A | shows B | shows B | shows C
+                                    ↑ C was not ready: B is shown twice
+
+frame B       [compose 1][layout 1][draw 1][render 3]                 6 ms: in time
+frame C                 [compose 7       ][layout 2][draw 1][render 3]   13 ms: too late
 ```
 
-`MessageRow` is `restartable` but **not** `skippable`. Cross-referencing `app_release-classes.txt`:
+(Real devices prepare a frame or two ahead, which hides small delays. The principle is the same.)
 
-```text
-unstable class ChatThread {
-  stable val id: String
-  unstable val participants: List<User>
-  <runtime stability> = Unstable
-}
-```
+A frame that misses its moment is a **dropped frame**. One of them on a still screen is invisible. Several during a scroll are the jerkiness in report 1, called **jank**.
 
-`List<User>` is an *interface*. `val participants: List<User> = mutableListOf(...)` is legal, so the
-compiler cannot prove `equals` tracks change. `ChatThread` is unstable; `MessageRow` never skips;
-every keystroke invalidates the parent and therefore every row.
+You can fix a slow frame in only three ways: do less, do it earlier, or do it in a cheaper phase. In frame C the 7 ms of composition is the suspect. The mistake is usually one you saw in chapter 04: a scroll position read in the body of a composable, so that the whole screen runs again for each pixel.
 
-**Step 3 — fix.** Two options, both legitimate:
+### Space: the parent offers, the child chooses
 
-```kotlin
-// Option A — change the type so inference succeeds (preferred: the compiler stays honest).
-import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.toImmutableList
+Now report 2. In Compose no element simply *has* a size. The parent says "you may be between this small and this big", and the child picks a size within that range. A photo told to fill the width does exactly that, whether the window is 360 dp wide on a phone or 1,280 dp on a tablet.
 
-data class ChatThread(val id: String, val participants: ImmutableList<User>)
+(A **dp**, or density-independent pixel, is a unit that looks about the same size on every screen. 160 dp are roughly one inch.)
 
-// Option B — the class genuinely never mutates but lives in a module you cannot annotate.
-// Declare it in compose_stability.conf (one fully-qualified name per line):
-//   com.example.model.ChatThread
-```
+So a layout that is right on every device needs two decisions: how each element picks its size, and at which window width the design itself should change, for example from one column to two.
 
-> ⚠️ Option B is a **promise you make on the compiler's behalf**. If the class ever mutates in place,
-> Compose will silently render stale UI, and no tool will point at the config file.
+The Save button has a different cause. Since Android 15, apps draw behind the status bar and the navigation bar. The system tells you how much space the bars cover, and your layout must keep important things out of it.
 
-**Step 4 — re-measure.** Rebuild, re-read the report:
+### Where to go from here
 
-```text
-restartable skippable scheme("[androidx.compose.ui.UiComposable]") fun MessageRow(
-  stable message: Message
-  stable thread: ChatThread
-  stable modifier: Modifier? = @static Companion
-)
-```
-
-Layout Inspector now shows skips instead of recompositions on `MessageRow` during typing. The
-number that closes the ticket is the Macrobenchmark delta on a mid-tier device, not the report.
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **Reports are generated per variant and per module.** `app_debug-composables.txt` and
-  `app_release-composables.txt` can differ; a multi-module app produces one set per Compose module,
-  and a class from a non-Compose module is inferred from its bytecode only.
-- **The Layout Inspector's own instrumentation costs frames.** Never read frame timing while it is
-  attached; use it for counts only.
-- **Zero recompositions does not mean zero cost.** Layout, draw, text measurement, image decode and
-  GC are invisible to both instruments.
-- **Counts are per position, not per composable.** A shared row composable used in two lists shows
-  two independent counters, and "the recomposing one" may be the cheap one.
-- **`stabilityConfigurationFile` changes are not always picked up by incremental builds** — if a
-  report contradicts the config, do a clean build before filing a bug.
-
-### 7 · 🧠 Misconceptions
-
-- 🧠 *"`unstable` in the report means the composable never skips."* Under strong skipping (default
-  since Kotlin 2.0.20) it skips whenever the caller passes the **same instance**. The report shows
-  the compile-time contract, not the runtime outcome.
-- 🧠 *"High recomposition counts are the bug."* A composable that recomposes 120×/s and does
-  nothing but read an `Int` and update a `Text` is fine. The bug is *expensive* recomposition or
-  recomposition of a *large subtree*.
-- 🧠 *"`@Immutable` makes something fast."* It makes it *skippable*. If your `equals` walks a
-  10,000-element list, you replaced recomposition with a comparison that costs more.
-- 🧠 *"Profiling in debug is fine, the ratios hold."* They do not. R8 changes inlining and class
-  layout; unprofiled cold code runs interpreted. Debug regularly shows costs that vanish in release
-  and hides costs that only appear there.
-
-### 8 · ✅❌ Pros & cons
-
-| Instrument | ✅ What it proves | ❌ Real cost |
-|---|---|---|
-| Layout Inspector counts | Exact node, exact recompose/skip ratio, live | Requires debuggable build; instrumentation perturbs timing; no cost attribution |
-| Compiler reports | Root cause at the *type* level; diffable in CI | Adds a serialisation step to every Compose module's compile; three files per module per variant to store; needs a clean build after config edits |
-| Strong skipping | Removes a whole bug class (lambda identity) at zero source cost | Makes `unstable` less alarming, so teams stop fixing real stability problems |
-| Macrobenchmark `FrameTimingMetric` | Release-shaped truth, percentile distributions | Needs a physical device, a `benchmark` build type, and minutes per run — not an inner-loop tool |
-
-### 9 · 🎯 When to use / avoid
-
-| Use | Instead use / avoid |
+| The question | Section |
 |---|---|
-| Layout Inspector — to localise *which* node churns | Use Perfetto/Macrobenchmark when the symptom is dropped frames rather than churn |
-| Compiler reports — when a node churns and you need the type-level reason | Skip them entirely if recomposition counts are already low; the bug is in layout/draw |
-| `stabilityConfigurationFile` — third-party types you cannot annotate | Prefer `@Immutable`/`ImmutableList` for types you own; the config is unverified |
-| Macrobenchmark — to accept or reject a fix | Never use debug-build stopwatch numbers as evidence |
-| CI gate on `composables.csv` diff | Avoid gating on absolute skippability %; it drives cosmetic annotation churn |
-
-### 10 · 🔍 How to observe it
-
-```bash
-# 1. Generate reports (they are written on every Compose module compile once configured)
-./gradlew :app:assembleRelease
-ls app/build/compose_compiler/
-
-# 2. Find every non-skippable composable in the module
-grep -c "restartable skippable" app/build/compose_compiler/app_release-composables.txt
-grep -B1 "unstable " app/build/compose_compiler/app_release-classes.txt | head -40
-```
-
-Then: **Android Studio → Running Devices / Layout Inspector →** enable *Show Recomposition Counts*.
-For frame evidence, run a Macrobenchmark with `FrameTimingMetric` (see
-[14 · Performance & Memory](14-performance-and-memory.md)).
-
-### 11 · 📚 References
-
-- <https://developer.android.com/develop/ui/compose/performance/stability/diagnose>
-- <https://developer.android.com/develop/ui/compose/setup-compose-dependencies-and-compiler>
-- JetBrains Kotlin repo → `plugins/compose/design/compiler-metrics.md` — the authoritative
-  description of the report format and every enabling flag (not linked: not fetched here).
-- Cross-chapter: [04 · Compose Internals & State](04-compose-internals-and-state.md) for
-  `RecomposeScope` invalidation; [14 · Performance & Memory](14-performance-and-memory.md) for
-  Macrobenchmark setup.
+| Why is this element that big? | [Layout constraints](#layout-constraints-and-custom-layouts) |
+| How do I show 5,000 items? | [Lazy layouts](#lazy-layouts) |
+| Why is my button under the bar? | [Edge-to-edge](#edge-to-edge-mandatory-at-targetsdk-36) |
+| When should one column become two? | [Adaptive & large screens](#adaptive--large-screens) |
+| Which part of my frame is slow? | [Deferred reads](#deferred-reads--the-phase-model), then [Diagnosing recomposition](#diagnosing-recomposition) |
 
 ---
 
-## Common performance bugs
+## Layout constraints and custom layouts
 
 ### 1 · In one line
-
-Nine recurring Compose defects, each with the symptom you will actually observe, the mechanism that
-causes it, and the fix — including the two `derivedStateOf` failure modes that pull in opposite
-directions.
+Limits travel down the tree, sizes travel back up, and then each parent places its children.
 
 ### 2 · The problem it solves
+This square should be 50 dp, but it comes out at 100 dp:
 
-Compose replaced a *procedural* performance model with a *declarative* one, and in doing so moved
-the failure modes. Nobody ever accidentally called `onBindViewHolder` 60 times per second; but
-reading `scrollState.value` one composable too high does exactly that, and the code looks
-completely innocent. This section exists because the same nine bugs account for the overwhelming
-majority of real Compose performance tickets, and each has a *distinctive* symptom that lets you
-skip straight to the cause.
+```kotlin
+Box(Modifier.size(100.dp).size(50.dp).background(Color.Red))
+```
 
-### 3 · Why it was designed this way
+And this name pushes the time off the screen when it is long:
 
-None of these are bugs in Compose. They are the price of two deliberate trade-offs:
+```kotlin
+Row {
+    Text("Alexandria Constantinopoulos-Whitfield")
+    Text("10:42")
+}
+```
 
-1. **Automatic dependency tracking.** Compose records state reads implicitly, so you never wire an
-   observer manually — and equally, you never *see* how wide the dependency is. The invalidation
-   granularity is exactly the enclosing `RecomposeScope`, and the tree position of that scope is a
-   design decision you make by choosing where to read.
-2. **A single source language for three phases.** Composition, layout and draw are all written in
-   Kotlin inside the same function, so nothing syntactically stops you doing draw-shaped work in
-   composition. The phase model is a convention enforced by *which lambda you write in*, not by
-   the type system.
+Neither is a bug in Compose. Both become obvious once you can trace the limits.
 
-### 4 · 🏗️ How it works internally
+### 3 · Example — trace a row by hand
+**Constraints** are four numbers that a parent gives a child: minimum and maximum width, minimum and maximum height. Take a contact row in a window 360 dp wide:
 
-| # | Symptom you observe | Mechanism | Fix |
-|---|---|---|---|
-| 1 | Whole screen recomposes on every keystroke | Unstable parameter → `$composer.changed()` always true (pre-strong-skipping) or a **new instance** every frame (post) | Make the type stable; hoist the fast-changing state lower |
-| 2 | A composable recomposes even though "nothing changed" | Lambda captures an unstable value; the lambda's captured-value comparison fails | Strong skipping remembers lambdas automatically; if you must, `rememberUpdatedState(callback)` |
-| 3 | Typing in a field re-renders a list 300 rows long | State read **too high**: the `TextFieldState`/`String` is read in the screen-level composable that also emits the list | Pass a *lambda* (`() -> String`) or move the read into the leaf that renders it |
-| 4 | A "show scroll-to-top button" boolean flickers work on every scroll pixel | **`derivedStateOf` under-use**: `val show = state.firstVisibleItemIndex > 0` read in composition re-runs on every scroll tick | `val show by remember { derivedStateOf { state.firstVisibleItemIndex > 0 } }` — invalidates only when the boolean flips |
-| 5 | `derivedStateOf` present, no improvement, extra allocation | **`derivedStateOf` misuse**: wrapping a computation whose result changes as often as its input (`derivedStateOf { user.name }`), or forgetting `remember` so a new derived state is created every composition | Delete it. `derivedStateOf` pays only when output changes *strictly less often* than input |
-| 6 | Recomposition never settles; the frame loop pins a core | **Backwards write**: writing snapshot state during composition that a *already-composed* scope has read; the runtime schedules another pass to converge | Move the write into an event handler, `LaunchedEffect`, or `SideEffect` |
-| 7 | An expensive `remember` recomputes every frame | Unnecessary/unstable `remember` **key**: `remember(modifier)`, `remember(lambda)`, or a key that is a freshly-allocated object | Key on identity (`item.id`), or on nothing when the value is position-scoped |
-| 8 | Scrolling a "short" list is fine in dev, dies with real data | Non-lazy `Column(Modifier.verticalScroll())` composes and measures **all** children | `LazyColumn`; see [Lazy layouts](#lazy-layouts) |
-| 9 | Frame time spikes on first display of each item | Expensive work in composition: sorting, `SimpleDateFormat`, regex, `Bitmap` decode, JSON parse inside the composable body | Move to the ViewModel/repository; or `remember(key)` the result |
-| 10 | Steady scroll, sawtooth GC, jank every ~2 s | **Allocations in draw**: `Path()`, `Brush.linearGradient()`, `Paint()`, `TextLayoutResult` created inside `Modifier.drawBehind { }` — that lambda runs per frame | `Modifier.drawWithCache { onDrawBehind { } }`; `rememberTextMeasurer()` |
+```kotlin
+Row(
+    modifier = Modifier.fillMaxWidth().padding(16.dp),
+    horizontalArrangement = Arrangement.spacedBy(12.dp),
+) {
+    Box(Modifier.size(48.dp).background(Color.Gray, CircleShape))   // avatar
+    Text(name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    Text("10:42")
+}
+```
 
-Bug #6 deserves a mechanism note, because it is the one people cannot reproduce on demand. The
-snapshot system tracks, for each `RecomposeScope`, the set of state objects it read. If composition
-*writes* to a state object that a scope earlier in the same pass already read, the recorded read is
-now stale — the runtime cannot know the value converged, so it invalidates that scope and runs
-another composition pass. If the write is unconditional, the passes never stop. Compose does not
-throw; it just burns the frame budget.
+```mermaid
+flowchart TD
+    W["Window<br/>offers width 0 to 360"] --> F["fillMaxWidth<br/>insists on exactly 360"]
+    F --> P["padding 16<br/>keeps 32, passes on 328"]
+    P --> R["Row<br/>has 328 to share"]
+    R -->|"1. measured first"| A["avatar: 48"]
+    R -->|"2. measured next"| T["time: needs about 40"]
+    R -->|"3. gets what is left"| N["name with weight: 216"]
+```
 
-### 5 · Example
+The arithmetic for the name: 328 − 48 − 40 − 2 gaps of 12 = **216 dp**. A `Row` measures children without a weight first and then divides what remains among those with one. So the time always fits, and a long name is cut with "…". Without `weight`, the children are measured in order; the long name takes nearly everything, and the time is squeezed out. That was the second puzzle.
 
-Bug #4 and #5 side by side — the same API, opposite errors:
+The first puzzle is a chain. `size(100.dp)` tells everything inside it "exactly 100". `size(50.dp)` would like 50, but 50 is outside the limits, so it is pulled up to 100. A size modifier is a *wish within the limits it receives*. Two ways out:
+
+- `requiredSize(50.dp)` ignores the incoming limits. The parent still reserves its own idea of the space, so use it rarely.
+- `size(100.dp).wrapContentSize()` removes the minimum, so that content may be smaller than the box and is centred in it.
+
+### 4 · Why it was designed this way
+Each child is normally measured **once** per pass. A tree of 500 nodes then costs about 500 measurements, however deeply it is nested. In the older View system some parents measured their children twice, and nesting multiplied that. The price is that a parent cannot peek at a child's size, change its mind and measure again. When you truly need more information, there are special tools, listed below.
+
+### 5 · 🏗️ How it works internally
+For each node the layout phase does three things: **measure** the children with some constraints, **decide** its own size, and **place** the children at x and y positions. You can write this yourself. Here is a row of overlapping avatars, as an exercise (in real code, `Arrangement.spacedBy((-10).dp)` on a `Row` does it):
 
 ```kotlin
 @Composable
-fun ProductList(products: ImmutableList<Product>, state: LazyListState) {
-    // ❌ #4 UNDER-USE: this read makes ProductList recompose on every scroll pixel,
-    //    because firstVisibleItemIndex is snapshot state that changes continuously.
-    val showScrollToTop = state.firstVisibleItemIndex > 0
+fun OverlappingRow(
+    overlap: Dp,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Layout(content = content, modifier = modifier) { measurables, constraints ->
+        // 1. Measure. Children may be smaller than our own minimum.
+        val childConstraints = constraints.copy(minWidth = 0, minHeight = 0)
+        val placeables = measurables.map { it.measure(childConstraints) }
 
-    // ✅ FIX for #4: derivedStateOf absorbs the high-frequency input and only
-    //    invalidates readers when the Boolean actually flips (twice per session, not 600×).
-    val showScrollToTopFixed by remember {
-        derivedStateOf { state.firstVisibleItemIndex > 0 }
-    }
+        // 2. Decide our size, within the limits we were given.
+        val overlapPx = overlap.roundToPx()
+        val gaps = (placeables.size - 1).coerceAtLeast(0)
+        val width = constraints.constrainWidth(placeables.sumOf { it.width } - overlapPx * gaps)
+        val height = constraints.constrainHeight(placeables.maxOfOrNull { it.height } ?: 0)
 
-    // ❌ #5 MISUSE: the output changes exactly as often as the input. This adds a
-    //    DerivedSnapshotState object, a dependency record, and an extra read indirection
-    //    for zero benefit. Just write `products.size`.
-    val count by remember(products) { derivedStateOf { products.size } }
-
-    // ❌ #5 MISUSE (worse): no remember → a new DerivedSnapshotState every composition,
-    //    so the cached previous result is never reused. Strictly slower than no wrapper.
-    val total = derivedStateOf { products.sumOf { it.priceCents } }.value
-
-    Box {
-        LazyColumn(state = state) {
-            items(products, key = { it.id }) { ProductRow(it) }
+        // 3. Place.
+        layout(width, height) {
+            var x = 0
+            placeables.forEach { placeable ->
+                placeable.placeRelative(x, 0)      // mirrored automatically in right-to-left languages
+                x += placeable.width - overlapPx
+            }
         }
-        AnimatedVisibility(visible = showScrollToTopFixed) { ScrollToTopButton(state) }
     }
 }
 ```
 
-And bug #6, broken → fixed:
+With three avatars of 40 dp and an overlap of 10 dp, the width is 3 × 40 − 2 × 10 = **100 dp**, and the avatars start at 0, 30 and 60 dp. Calling `measure` twice on the same child throws an exception, which is how the "once" rule is enforced.
 
-```kotlin
-// ❌ Backwards write: `selected` is read by this scope (via the if) and written by it.
-@Composable
-fun FilterChips(filters: List<Filter>, selected: MutableState<Filter?>) {
-    if (selected.value == null) {
-        selected.value = filters.first()   // write during composition to a value read above
-    }
-    // ...
-}
+**When a parent needs to know more:**
 
-// ✅ Fixed: derive the effective value instead of mutating, and let the caller own defaults.
-@Composable
-fun FilterChips(filters: ImmutableList<Filter>, selected: Filter?, onSelect: (Filter) -> Unit) {
-    val effective = selected ?: filters.firstOrNull()
-    // If a real default must be *committed*, do it once, off the composition path:
-    LaunchedEffect(filters) {
-        if (selected == null) filters.firstOrNull()?.let(onSelect)
-    }
-    // ...
-}
-```
+| You need | Tool | Cost |
+|---|---|---|
+| Two columns as tall as the taller one | `Modifier.height(IntrinsicSize.Min)` on the `Row` | An extra question to every child before measuring |
+| Different content in a narrow space | `BoxWithConstraints { if (maxWidth < 400.dp) … }` | Its content is composed during layout |
+| To compose something only after measuring something else | `SubcomposeLayout` (lazy lists are built on it) | The most expensive; rarely needed directly |
+
+An **intrinsic size** answers "how tall would you be at this width?" without a real measurement. For a divider between two texts in a `Row`, `height(IntrinsicSize.Min)` asks both texts, takes the taller answer, and lets the divider fill it.
 
 ### 6 · ⚠️ Caveats & gotchas
-
-- **Strong skipping fixed bug #2 but not bug #3.** Automatic lambda memoisation removes the
-  identity problem; it does nothing about reading state at the wrong tree depth.
-- **`derivedStateOf` results are cached but recomputed lazily on read** — the computation runs on the
-  reading thread, inside whatever phase read it. A heavy derivation is still heavy.
-- **`remember` is not a cache with eviction.** A `remember` inside a `LazyColumn` item lives as long
-  as the item is composed, and dies when it scrolls out of the reuse window. Do not use it for
-  values you need to survive that.
-- **Bug #10 hides behind "the GPU is slow".** Allocation-driven jank shows as periodic spikes at a
-  fixed cadence, not as a uniformly slow frame. Check the memory profiler's allocation graph shape.
-- **Fixing #8 by adding `LazyColumn` inside another scrolling container** produces an infinite-height
-  constraint crash or silently composes everything. Only one scroller per axis.
+- **Endless space.** A vertically scrolling parent offers its children *infinite* height. `fillMaxHeight()` then has nothing to fill and does nothing, and a `LazyColumn` in there crashes, because it cannot tell how many items are visible.
+- **`fillMaxSize()` on a child** makes the child as large as the parent's *maximum*. In a parent that wraps its content, one such child stretches the parent as well.
+- **`weight` needs a limit.** In a horizontally scrolling `Row` there is no "remaining space" to divide.
+- **Right-to-left languages.** Use `start`/`end` padding and `placeRelative`, not left/right and `place`, unless the position really is physical.
+- **`offset` moves only the picture.** The space the element occupies stays where it was, so neighbours do not move.
 
 ### 7 · 🧠 Misconceptions
+| Myth | Reality |
+|---|---|
+| "`size(50.dp)` makes it 50 dp." | It asks for 50 within the limits it receives. |
+| "Deep nesting is slow in Compose." | Ordinary layouts measure each child once, so depth itself is cheap. Nested intrinsics or subcomposition can still add up. |
+| "Changing the size recomposes." | A new measurement needs no recomposition if only the layout phase read the value. |
 
-- 🧠 *"`derivedStateOf` is a performance win."* It is a *frequency reducer*. Applied where input and
-  output frequencies match, it is strictly a loss — an extra object, an extra dependency edge, and a
-  read indirection.
-- 🧠 *"Wrapping everything in `remember` makes it faster."* `remember` costs a slot-table entry and a
-  key comparison, and pins the value in memory for the scope's lifetime. `remember { 2 + 2 }` is
-  slower than `2 + 2`.
-- 🧠 *"Passing a lambda always causes recomposition."* Since strong skipping, lambdas that capture
-  only stable values are memoised by the compiler. Passing `onClick = { viewModel.select(id) }` is
-  no longer an automatic defect.
-- 🧠 *"An infinite recomposition loop throws or logs."* It does not. It looks like a hot core and a
-  warm phone. Only the Layout Inspector's ever-climbing counter reveals it.
-
-### 8 · ✅❌ Pros & cons
-
-| Fix | ✅ Gain | ❌ Cost |
+### 8 · 🎯 When to use / avoid
+| Situation | Use | Not |
 |---|---|---|
-| Stable types (`ImmutableList`) | Skippability across the whole call graph | `kotlinx-collections-immutable` dependency (~small, multiplatform); conversion allocations at the repository boundary |
-| Lambda-passing (`() -> String`) instead of value-passing | Moves the read to the leaf; parent stops recomposing | Slightly worse readability; a lambda parameter is stable, so the *skip* check gets weaker, not stronger |
-| `derivedStateOf` | Collapses N high-frequency ticks into M semantic changes | One `DerivedSnapshotState` object + dependency set per instance; useless or harmful when N ≈ M |
-| Hoisting work into the ViewModel | Composition stays cheap; work becomes cancellable and testable | Requires a stable UI-model type; risks re-deriving on every emission if not cached there too |
-| `drawWithCache` | Removes per-frame allocation; kills sawtooth GC | Cache is invalidated on size change; holding `Path`/`Brush` increases retained memory per node |
+| Side by side, one part flexible | `Row` with `weight(1f)` on that part | Fixed widths that add up on your own phone |
+| Limit line length on a wide screen | `Modifier.widthIn(max = 640.dp)` | `fillMaxWidth()` alone |
+| Items that wrap onto the next line | `FlowRow` | A custom layout |
+| Many constraints between siblings | `ConstraintLayout` for Compose, if nesting becomes unreadable | Using it for speed; Compose does not need that |
+| A placement rule nobody provides | `Layout { }` | Offsets computed from `onSizeChanged`, which arrive a frame late |
 
-### 9 · 🎯 When to use / avoid
+### 9 · 🔍 How to observe it
+Add `Modifier.border(1.dp, Color.Magenta)` at different points in the chain; each border shows the box at that point. To see the limits themselves, print them:
 
-| Situation | Do this | Not this |
-|---|---|---|
-| High-frequency source, low-frequency consumer (scroll → boolean) | `remember { derivedStateOf { } }` | Direct read in composition |
-| Same frequency in and out | Plain expression | `derivedStateOf` |
-| Value must survive config change / process death | ViewModel + `SavedStateHandle`, `rememberSaveable` | `remember` |
-| Expensive pure transform of a parameter | `remember(param) { transform(param) }` | Recomputing in the body, or hoisting into a ViewModel that then re-derives per emission |
-| Per-frame drawing objects | `drawWithCache` / `rememberTextMeasurer` | `drawBehind { Path() … }` |
-| Default selection for a nullable state | Derive locally, or commit in `LaunchedEffect` | Write during composition |
+```kotlin
+fun Modifier.logConstraints(tag: String) = layout { measurable, constraints ->
+    Log.d("layout", "$tag: $constraints")
+    val placeable = measurable.measure(constraints)
+    layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+}
+```
 
-### 10 · 🔍 How to observe it
+The numbers are pixels: on a screen of density 3, a width of 360 dp prints as 1080.
 
-| Bug class | Instrument | Signature in the tool |
-|---|---|---|
-| #1–#3, #7 | Layout Inspector recomposition counts | Counter climbs on an ancestor while leaves are stable |
-| #4, #5 | Compiler report + counts | Node recomposes at scroll frequency |
-| #6 | Layout Inspector | Counter climbs with **no user input** |
-| #9 | Android Studio CPU profiler, "Java/Kotlin Method Trace" during scroll | App frames dominated by non-Compose stack frames |
-| #10 | Memory profiler allocation graph, or Perfetto with `Modifier` trace markers enabled | Sawtooth allocation, periodic GC bars aligned with dropped frames |
-
-### 11 · 📚 References
-
-- <https://developer.android.com/develop/ui/compose/performance/stability/diagnose>
-- developer.android.com → *Compose performance* → "Follow best practices" and "Stability" pages
-  (not linked: not fetched here).
-- Cross-chapter: [04 · Compose Internals & State](04-compose-internals-and-state.md) — snapshot
-  read/write tracking and the backwards-write rule.
+### 10 · 📚 References
+- [Constraints and modifier order](https://developer.android.com/develop/ui/compose/layouts/constraints-modifiers)
+- [Custom layouts](https://developer.android.com/develop/ui/compose/layouts/custom)
+- [Intrinsic measurements](https://developer.android.com/develop/ui/compose/layouts/intrinsic-measurements)
 
 ---
+
 ## Lazy layouts
 
 ### 1 · In one line
-
-`LazyColumn`/`LazyRow`/`LazyVerticalGrid`/`LazyVerticalStaggeredGrid` compose only what is visible
-(plus a prefetch margin) on top of the shared `LazyLayout` primitive; `key` gives items identity and
-`contentType` gives them a reuse pool.
+A lazy list creates only the rows you can see, plus a few that are about to appear.
 
 ### 2 · The problem it solves
+A feed has 2,000 posts and the screen shows ten. `Column(Modifier.verticalScroll(…))` creates and measures all 2,000 before the first frame, although 1,990 are invisible. `LazyColumn` creates about a dozen:
 
-`Column(Modifier.verticalScroll())` composes, measures and places **every** child, because
-composition has no concept of visibility. A 2,000-row feed builds 2,000 subtrees of `LayoutNode`s
-before the first frame. `RecyclerView` solved this with view recycling, at the price of the
-`Adapter`/`ViewHolder`/`DiffUtil`/`ItemDecoration` ceremony, `notifyItemRangeChanged` payload
-plumbing, and the ever-present "view is recycled with stale state" bug.
+```kotlin
+LazyColumn {
+    item { Header() }
+    items(posts, key = { it.id }) { post -> PostRow(post) }
+}
+```
 
-Lazy layouts solve the same problem one level up: instead of recycling *views*, they recycle
-*composition slots*. There is no `ViewHolder` to bind, because the item lambda **is** the binding.
+```text
+        row 3   scrolled away, may be kept for reuse
+      ┌────────┐
+      │ row 4  │
+      │ row 5  │  visible: composed, measured, drawn
+      │ row 6  │
+      └────────┘
+        row 7   prepared early, in spare time
+        row 8   does not exist yet
+```
 
-### 3 · Why it was designed this way
+Two parameters matter more than the rest. **`key`** says which post a row is about, so that its remembered state moves with it (chapter 04). **`contentType`** says what *kind* of row it is. When a row scrolls away, its structure can be refilled for the next row of the same kind instead of being built again.
 
-Two constraints shaped the design:
+(`RecyclerView`, the View-system equivalent, reuses rows too, but needs an adapter and code to rebind each one. [Chapter 08](08-view-system-and-recyclerview.md) covers it.)
 
-- **Subcomposition must be able to run during measurement.** How many items fit is only known once
-  constraints are known, which is during layout — but composing an item is a *composition* activity.
-  `SubcomposeLayout` exists precisely to allow composition to be driven from inside a measure pass.
-  This is why lazy items cannot influence their parent's intrinsic size, and why
-  `LazyColumn` inside `Column(verticalScroll())` is illegal: an infinite max-height constraint gives
-  the measure policy no window to compute.
-- **Identity cannot be positional.** Composition state lives in the slot table keyed by call-site
-  position. If item identity were positional, every insert at the head would shift every remembered
-  value by one. `key` decouples slot identity from index; `contentType` decouples *reuse
-  compatibility* from identity.
-
-### 4 · 🏗️ How it works internally
-
-The scroll frame, end to end:
-
-1. **`LazyListState`** holds `firstVisibleItemIndex` and `firstVisibleItemScrollOffset` as snapshot
-   state. Scroll deltas from `Modifier.scrollable` update them.
-2. The **item provider** (`LazyLayoutItemProvider`) is built from your `LazyListScope` lambda
-   (`item {}` / `items(n) {}`). It is an *index → content* function plus `getKey(index)` and
-   `getContentType(index)`. Building it does **not** compose anything.
-3. The **measure policy** runs inside `SubcomposeLayout`. It walks forward from
-   `firstVisibleItemIndex`, subcomposing and measuring items until the viewport is filled, then
-   applies `beyondBoundsItemCount`/prefetch margins.
-4. **Slot matching by key.** A `key → previous index` map is maintained between passes. If the data
-   set reorders, the runtime finds each key's previous slot and *moves* it, preserving `remember`ed
-   state, rather than reusing the slot at that position.
-5. **Reuse by `contentType`.** When an item scrolls out, its composition is kept in a reuse pool
-   tagged by its content type. A new item of the same content type reuses that composition's node
-   structure (`ReusableComposeNode`), so the node tree is patched instead of rebuilt. A *different*
-   content type cannot reuse it and pays a full composition.
-6. **Prefetch.** `LazyLayoutPrefetchState` schedules composition and measurement of the next item
-   **during idle time before the frame it is needed**, via the frame clock. Nested lazy layouts
-   (a `LazyRow` inside a `LazyColumn` item) also participate, so a horizontal carousel does not
-   compose from scratch the moment it becomes visible.
-7. **Draw** records only the visible items' display lists.
-
-`LazyVerticalGrid` and `LazyVerticalStaggeredGrid` share this machinery, adding span resolution
-(`GridCells.Fixed`/`Adaptive`/`FixedSize`, `StaggeredGridCells`) and — for the staggered variant —
-per-lane offset bookkeeping, which is why staggered grids are more sensitive to unstable item
-heights.
-
-**Paging 3** plugs in at layer 2: `collectAsLazyPagingItems()` turns a `Flow<PagingData<T>>` into a
-`LazyPagingItems<T>` snapshot-state-backed list that also exposes `loadState`. Its `itemKey`/
-`itemContentType` helpers exist because placeholders (`null` items) have no domain key.
-
-### 5 · Example
+### 3 · Example
 
 The missing-key bug, with its real symptoms, then fixed:
 
@@ -563,13 +261,13 @@ fun ContactList(contacts: ImmutableList<Contact>) {
 }
 ```
 
-Observable failures — all three are the *same* bug and are routinely filed as three separate tickets:
+Three symptoms, which may arrive as three tickets, and one cause:
 
 | User action | What the user sees | Why |
 |---|---|---|
 | Expand Alice (index 2), then re-sort by "last active" so Bob lands at index 2 | **Bob's row is expanded, Alice's is collapsed** | `remember { mutableStateOf(false) }` lives in slot *position* 2 and is now read by Bob |
-| Delete the first contact | The row *below* the deleted one briefly shows the deleted row's expanded state / scroll offset | Every slot shifted up one; state did not move with the data |
-| Re-sort with `Modifier.animateItem()` on the row | Items **flash/cross-fade instead of sliding**; the wrong row animates | Without keys the animator cannot tell "moved" from "removed + inserted", so it plays a fade, not a placement animation |
+| Delete the first contact while it is expanded | The next contact, now first, appears expanded | The state stayed at position 0 when the data moved up |
+| Re-sort with `Modifier.animateItem()` on the row | Rows change their content without sliding | Without keys Compose cannot tell that a row moved |
 
 ```kotlin
 // ✅ FIXED: key ties slot identity to domain identity; contentType groups reuse pools.
@@ -593,7 +291,7 @@ fun ContactList(contacts: ImmutableList<Contact>, state: LazyListState = remembe
 }
 ```
 
-Paging 3 integration — note that `key`/`contentType` must tolerate `null` placeholders:
+**Paging** means loading a long list from the server page by page. The Paging 3 library does it for Compose lists; [chapter 11](11-data-and-persistence.md) covers the data side. An item is `null` while its page is still loading, so show a placeholder of the same height. The helpers `itemKey` and `itemContentType` also work for those `null` items:
 
 ```kotlin
 @Composable
@@ -621,13 +319,61 @@ fun FeedScreen(viewModel: FeedViewModel) {
 }
 ```
 
-> 🟡 *`Modifier.animateItem()` supersedes the older `Modifier.animateItemPlacement()`; confirm the
-> exact parameter names against the current Compose Foundation release notes before relying on the
-> spec overloads.*
+(`Modifier.animateItem()` replaced the older `animateItemPlacement()`.)
+
+### 4 · Why it was designed this way
+
+Two constraints shaped the design:
+
+- **How many rows fit is known only while measuring.** But making a row is composition, which
+  normally comes earlier. So a lazy list composes its rows *during* the layout phase, using
+  `SubcomposeLayout` from the previous section. It also explains why a `LazyColumn` inside a
+  vertically scrolling `Column` crashes: with endless height, "how many fit" has no answer.
+- **Position is a poor identity for data.** Without a key, inserting one post at the top moves every
+  remembered value to the wrong row. `key` answers "which one is this?" and `contentType` answers
+  "what shape is it?". They are separate questions.
+
+### 5 · 🏗️ How it works internally
+
+<details>
+<summary><b>Under the hood:</b> one scrolling frame from start to end</summary>
+
+1. **`LazyListState`** holds `firstVisibleItemIndex` and `firstVisibleItemScrollOffset` as snapshot
+   state. Scroll deltas from `Modifier.scrollable` update them.
+2. The **item provider** (`LazyLayoutItemProvider`) is built from your `LazyListScope` lambda
+   (`item {}` / `items(n) {}`). It is an *index → content* function plus `getKey(index)` and
+   `getContentType(index)`. Building it does **not** compose anything.
+3. The **measure policy** runs inside `SubcomposeLayout`. It walks forward from
+   `firstVisibleItemIndex`, subcomposing and measuring items until the visible area is filled.
+4. **Slot matching by key.** A `key → previous index` map is maintained between passes. If the data
+   set reorders, the runtime finds each key's previous slot and *moves* it, preserving `remember`ed
+   state, rather than reusing the slot at that position.
+5. **Reuse by `contentType`.** When an item scrolls out, its composition is kept in a reuse pool
+   tagged by its content type. A new item of the same content type reuses that composition's node
+   structure (`ReusableComposeNode`), so the node tree is patched instead of rebuilt. A *different*
+   content type cannot reuse it and pays a full composition.
+6. **Prefetch.** Upcoming rows are composed and measured **in spare time before they are needed**. How
+   far ahead is set by a *cache window*, by default a part of the visible area. If your rows are taller
+   than half the screen, pass a larger one: `LazyColumn(cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1f))`
+   (this parameter is stable since Compose 1.13; before that it belonged to the list state). Nested lazy layouts
+   (a `LazyRow` inside a `LazyColumn` item) also participate, so a horizontal carousel does not
+   compose from scratch the moment it becomes visible.
+7. **Draw** records commands for the visible items only.
+
+</details>
+
+`LazyVerticalGrid` and `LazyVerticalStaggeredGrid` share this machinery, adding span resolution
+(`GridCells.Fixed`/`Adaptive`/`FixedSize`, `StaggeredGridCells`) and — for the staggered variant —
+per-lane offset bookkeeping, which is why staggered grids are more sensitive to unstable item
+heights.
+
+**Paging 3** plugs in at layer 2: `collectAsLazyPagingItems()` turns a `Flow<PagingData<T>>` into a
+`LazyPagingItems<T>` snapshot-state-backed list that also exposes `loadState`. Its `itemKey`/
+`itemContentType` helpers exist because placeholders (`null` items) have no domain key.
 
 ### 6 · ⚠️ Caveats & gotchas
 
-- **Keys must be stable, unique and `Parcelable`-friendly.** Compose saves lazy item state keyed by
+- **Keys must be unique, unchanging and storable in a `Bundle`** (an `Int`, `Long` or `String` id). Compose saves lazy item state keyed by
   the item key, so a key that changes across process death loses that state. `hashCode()` of a
   data class is *not* a safe key — collisions are silent state bleed.
 - **A duplicate key throws.** Two items with the same key crash the lazy layout at runtime; this is
@@ -639,10 +385,10 @@ fun FeedScreen(viewModel: FeedViewModel) {
 - **Fixed-height items are cheaper than measured ones.** A staggered grid with unbounded item heights
   recalculates lane offsets and can produce visible re-layout on fling.
 - **`LazyListState.layoutInfo` is snapshot state that changes every scroll tick.** Reading it in
-  composition is bug #4 from the previous section.
-- **Reuse is not free of state.** A reused composition keeps its slot table shape; `remember`ed
-  values are reset for a *different* key, but a `DisposableEffect` cleanup ordering surprise is
-  possible if you hold external resources per item.
+  the body of a composable makes it run on every scrolled pixel. Read it in `derivedStateOf` or
+  `snapshotFlow`.
+- **Remembered state ends when a row goes far off screen.** Use `rememberSaveable` for an expanded row
+  that should still be expanded when the user scrolls back.
 
 ### 7 · 🧠 Misconceptions
 
@@ -653,8 +399,7 @@ fun FeedScreen(viewModel: FeedViewModel) {
   side-effect of correct identity.
 - 🧠 *"Adding `key` costs performance."* It costs a map lookup per item and saves a full
   re-composition on every reorder. It is effectively always a win for mutable data.
-- 🧠 *"Lazy layouts only compose visible items."* They compose visible items **plus** prefetch and
-  `beyondBoundsItemCount` items. Do not assert "invisible ⇒ not composed" in tests.
+- 🧠 *"Lazy layouts only compose visible items."* They also prepare items just outside the screen. Do not assert "invisible ⇒ not composed" in tests.
 - 🧠 *"Paging placeholders are free."* Each placeholder index is a real composed slot; give
   placeholders their own `contentType` so they never reuse a real row's node tree.
 
@@ -701,713 +446,1497 @@ shows up as full item composition on every reorder instead of a placement animat
 
 ### 11 · 📚 References
 
-- developer.android.com → *Lists and grids* (Compose) and *Lazy layout performance* (not linked:
-  not fetched here).
-- AndroidX Paging 3 documentation → `collectAsLazyPagingItems`, `itemKey`, `itemContentType`
-  (not linked: not fetched here).
+- [Lists and grids](https://developer.android.com/develop/ui/compose/lists), including item keys and cache windows
+- AndroidX Paging 3 documentation: `collectAsLazyPagingItems`, `itemKey`, `itemContentType`
 - Cross-chapter: [08 · View System & RecyclerView](08-view-system-and-recyclerview.md) for the
   `RecycledViewPool` comparison; [11 · Data & Persistence](11-data-and-persistence.md) for the
   Paging source side.
 
 ---
 
-## Deferred reads & the phase model
+## Theming & Material 3
 
 ### 1 · In one line
-
-Compose runs three phases per frame — composition, layout, draw — and a snapshot read is registered
-against whichever phase's observer is active, so moving a read into a `Modifier.offset { }` or
-`graphicsLayer { }` lambda downgrades a full recomposition to a placement or a layer-property update.
+Give colours, text styles and shapes names that describe their job, define them once, and let every component look them up.
 
 ### 2 · The problem it solves
+Someone writes `Text("Total", color = Color(0xFF1A1A1A))`. It looks fine. Three months later a user turns on dark mode and sees near-black text on a near-black background.
 
-A parallax header, a collapsing toolbar, a drag handle, a swipe-to-dismiss row — all read a
-continuously changing value (scroll offset, drag delta, animation progress) and turn it into a
-position or an alpha. Written naively, each of those reads sits in the composable body, so every
-pixel of movement invalidates a `RecomposeScope`, re-runs composition, then layout, then draw. At
-120 Hz that is 120 full pipeline passes per second for what is fundamentally a matrix translate that
-the RenderThread could do for free.
-
-In the View system the equivalent was obvious: `setTranslationY()` (RenderNode property, no layout)
-versus `setLayoutParams()` (full layout pass). Compose hides that distinction behind uniform-looking
-Kotlin, so it had to be re-exposed as *which lambda you write in*.
-
-### 3 · Why it was designed this way
-
-Compose could have made every modifier lazy. It did not, because lambda-based modifiers are strictly
-harder to reason about: the value is read at an unspecified later time, so anything captured must
-still be valid then. The design instead offers **paired overloads** — `Modifier.offset(x, y)` (value,
-read in composition) and `Modifier.offset { IntOffset }` (lambda, read in layout) — and makes the
-phase an explicit, opt-in decision at the call site.
-
-The deeper reason is that the three phases have genuinely different invalidation costs and different
-observers. `SnapshotStateObserver` is used with a different "scope" per phase; the layout and draw
-observers exist so that a read performed while executing a placement lambda invalidates only
-placement. Without separate observers, every read would have to conservatively invalidate
-composition.
-
-### 4 · 🏗️ How it works internally
-
-| Phase | Runs | Invalidation entry point | Reads registered when you write… |
-|---|---|---|---|
-| **Composition** | Composable function bodies; emits/updates the `LayoutNode` tree | `RecomposeScope.invalidate()` | any state read directly in a `@Composable` body |
-| **Layout — measure** | `MeasurePolicy.measure()`, modifier `LayoutModifierNode`s | `invalidateMeasurement()` | reads inside a `Modifier.layout { }` measure block |
-| **Layout — placement** | The `placementBlock` returned by `layout(w, h) { }` | `invalidatePlacement()` | reads inside `Modifier.offset { }`, `Modifier.padding` lambda forms, placement blocks |
-| **Draw** | `DrawModifierNode.draw()`, `graphicsLayer` property block | `invalidateDraw()` / layer property set | reads inside `Modifier.drawBehind { }`, `drawWithContent { }`, `graphicsLayer { }` |
-
-The critical asymmetry: **placement is cheap and draw is cheaper**. Re-running a placement block
-walks the already-measured children and assigns new positions — no re-measure, no re-composition.
-`graphicsLayer { }` is cheaper still: its block sets properties on the node's `RenderNode`
-(`translationX`, `alpha`, `scaleX`, `rotationZ`, `clip`, `renderEffect`). Changing a `RenderNode`
-property does **not** re-record the display list; the RenderThread re-renders the existing display
-list with a new transform. That is why alpha/translation animation via `graphicsLayer` can run at
-full frame rate while the UI thread is idle.
-
-Phases still run in order within a frame — you cannot read layout results during composition, which
-is why `onGloballyPositioned`/`onSizeChanged` deliver results *after* the fact and writing state from
-them can cause an extra frame.
-
-> 🌍 **Real-world analogy:** Think of `SnapshotStateObserver` as **four separate clipboard sign-in sheets**—one hung at the door of the Menu Planner (`Composition`), one at the Measuring Table (`Layout — measure`), one at the Plating Counter (`Layout — placement`), and one at the Heat Lamp (`Draw / RenderNode`). Whichever room is currently active when your code opens `scrollState.value` is the room where your name gets written down. Next frame, when `scrollState.value` changes, the kitchen manager only pages the room whose clipboard has your name on it.
-
-#### Step-by-Step Phase Trace: `Composition → Layout → Drawing` State-Read Matrix
-
-Suppose `scrollY` (`MutableIntState`) ticks from `100` to `104` during a 120 Hz fling. Here is the exact runtime trace depending on **where** `scrollY.intValue` is read:
-
-| Where `scrollY.intValue` is Read | Active Read Observer / Scope | Step 1: Composition (`RecomposeScope`) | Step 2a: Layout (`measure`) | Step 2b: Layout (`place`) | Step 3a: Draw (`Canvas` display list) | Step 3b: `RenderThread` (`RenderNode` props) | Typical CPU Cost per Frame |
-|---|---|---|---|---|---|---|---|
-| **`@Composable` body:** `Modifier.offset(y = scrollY.intValue.dp)` | Composition read observer (`Recomposer`) | 🔄 **Runs** (re-executes function, diffs `SlotTable`) | 🔄 **Runs** (if constraints/modifier changed) | 🔄 **Runs** | 🔄 **Runs** | 🔄 **Runs** | Highest (~0.5–3.0 ms illustrative) |
-| **Measure block:** `Modifier.layout { m, c -> val p = m.measure(c.offset(vertical = -scrollY.intValue)) ... }` | `onCommitAffectingMeasure` | ⏭️ **Skipped** (0 recompositions) | 🔄 **Runs** (`invalidateMeasurement()`) | 🔄 **Runs** (`invalidatePlacement()`) | ⏭️ **Skipped** (unless size changed) | 🔄 **Runs** | Medium |
-| **Placement lambda:** `Modifier.offset { IntOffset(0, -scrollY.intValue) }` | `onCommitAffectingLayoutModifier` | ⏭️ **Skipped** (0 recompositions) | ⏭️ **Skipped** (child size unchanged) | 🔄 **Runs** (`invalidatePlacement()`) | ⏭️ **Skipped** (display list reused) | 🔄 **Runs** | Low (~50–150 µs illustrative) |
-| **Draw block:** `Modifier.drawBehind { drawRect(..., topLeft = Offset(0f, -scrollY.intValue.toFloat())) }` | `onCommitAffectingDraw` | ⏭️ **Skipped** | ⏭️ **Skipped** | ⏭️ **Skipped** | 🔄 **Runs** (`invalidateDraw()`, re-records display list) | 🔄 **Runs** | Low |
-| **Layer block:** `Modifier.graphicsLayer { translationY = -scrollY.intValue.toFloat() }` | Layer property observer | ⏭️ **Skipped** | ⏭️ **Skipped** | ⏭️ **Skipped** | ⏭️ **Skipped** (existing display list kept!) | 🔄 **Updates `RenderNode` matrix only** | Near-zero UI thread cost |
-
-### 5 · Example
-
-A parallax header, before and after, with the measured consequence:
+The colour should have been described by its *job*: "text that sits on a surface". Material 3 calls that role `onSurface`, and the theme decides which colour it is today:
 
 ```kotlin
-// ❌ BEFORE — every read happens in composition.
-@Composable
-fun ParallaxHeader(scrollState: ScrollState, maxScroll: Float) {
-    val offset = scrollState.value                       // composition read: invalidates this scope
-    Box(
-        Modifier
-            .offset(y = (-offset * 0.5f).dp)             // value overload → composition read
-            .alpha(1f - offset / maxScroll)              // value overload → composition read
-    ) {
-        HeaderContent()                                  // recomposed on every scroll pixel
-    }
-}
-
-// ✅ AFTER — reads are deferred into the phases that actually need them.
-@Composable
-fun ParallaxHeader(scrollState: ScrollState, maxScroll: Float) {
-    Box(
-        Modifier
-            .offset {                                    // lambda overload → LAYOUT (placement)
-                IntOffset(x = 0, y = (-scrollState.value * 0.5f).roundToInt())
-            }
-            .graphicsLayer {                             // lambda → DRAW (RenderNode property)
-                alpha = 1f - scrollState.value / maxScroll
-            }
-    ) {
-        HeaderContent()                                  // never recomposed while scrolling
-    }
+Surface(color = MaterialTheme.colorScheme.surface) {
+    Text("Total", color = MaterialTheme.colorScheme.onSurface)
 }
 ```
 
-Per-phase consequence of one scroll event:
+Roles come in pairs. Whatever you draw on `primaryContainer` uses `onPrimaryContainer`, and the pair is chosen to be readable. Follow the pairs and dark mode, brand changes and wallpaper-based colours work without touching the component.
 
-| Version | Composition | Measure | Placement | Draw record | RenderNode re-render |
-|---|---|---|---|---|---|
-| Before (value overloads) | ✅ header subtree | ✅ | ✅ | ✅ | ✅ |
-| After — `offset { }` only | ❌ | ❌ | ✅ | ❌ | ✅ |
-| After — `graphicsLayer { }` only | ❌ | ❌ | ❌ | ❌ | ✅ |
+**Material 3** is Google's current design system and the library (`androidx.compose.material3`) that implements it. You can use it as it is, theme it, or build your own system by the same method.
 
-> ⚠️ The optimisation is **negated** if anything inside `HeaderContent()` also reads
-> `scrollState.value` in its own body. Deferral is a property of the *read site*, not of the modifier
-> chain. One stray composition read re-arms the whole subtree.
-
-Same principle, drag gesture:
+### 3 · Example
 
 ```kotlin
-// ✅ Offset lives in a plain mutable float; only the placement lambda reads it.
 @Composable
-fun DraggableCard(content: @Composable () -> Unit) {
-    var dragX by remember { mutableFloatStateOf(0f) }    // FloatState: no autoboxing
-    Box(
-        Modifier
-            .offset { IntOffset(dragX.roundToInt(), 0) }
-            .pointerInput(Unit) {
-                detectHorizontalDragGestures { _, delta -> dragX += delta }
-            },
-        content = { content() },
+fun AppTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    // 🟠 Judgement call: dynamic colour is great for consumer apps, wrong for
+    //    brand-critical ones. Make it a parameter, not a hard-coded policy.
+    dynamicColor: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val context = LocalContext.current
+    val colorScheme = when {
+        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && darkTheme ->
+            dynamicDarkColorScheme(context)
+        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+            dynamicLightColorScheme(context)
+        darkTheme -> BrandDarkColorScheme
+        else -> BrandLightColorScheme
+    }
+
+    MaterialTheme(
+        colorScheme = colorScheme,
+        typography = BrandTypography,
+        shapes = BrandShapes,
+        content = { ProvideBrandTokens(content) },
     )
 }
+
+// A custom design system layered on top — the same CompositionLocal mechanism.
+@Immutable
+data class Spacing(val xs: Dp = 4.dp, val s: Dp = 8.dp, val m: Dp = 16.dp, val l: Dp = 24.dp)
+
+// staticCompositionLocalOf: the value is provided once and never changes ⇒ no read tracking cost.
+val LocalSpacing = staticCompositionLocalOf { Spacing() }
+
+// compositionLocalOf: this one DOES change at runtime (user "compact mode" toggle),
+// so we want per-reader invalidation rather than recomposing the whole subtree.
+val LocalDensityScale = compositionLocalOf { 1.0f }
+
+@Composable
+private fun ProvideBrandTokens(content: @Composable () -> Unit) {
+    CompositionLocalProvider(
+        LocalSpacing provides Spacing(),
+        content = content,
+    )
+}
+
+// Usage — extension property keeps the call site as terse as MaterialTheme's.
+val MaterialTheme.spacing: Spacing
+    @Composable @ReadOnlyComposable get() = LocalSpacing.current
 ```
+
+### 4 · Why it was designed this way
+
+`CompositionLocal` was chosen over parameters because theming is *cross-cutting* — every component
+needs colour, and threading it through every signature is untenable. It was chosen over a global
+singleton because a design system must support nested overrides (a dark-on-light card inside a light
+screen) and previews (five themes rendered side by side in one process).
+
+The cost is that theme values are **implicit dependencies**: a composable reading
+`MaterialTheme.colorScheme` has a dependency that does not appear in its signature. Compose accepts
+that for theming specifically, and pushes back everywhere else.
+
+Material 3 exists as a separate artifact (`androidx.compose.material3`) from Material 2
+(`androidx.compose.material`) rather than a version bump because the token systems are genuinely
+different — M3 has a 5-key-colour tonal palette expanded into colour *roles*, while M2 had
+primary/secondary/surface with manual on-colours. They can coexist in one app during migration, but
+mixing them in one screen produces inconsistent elevation and colour semantics.
+
+### 5 · 🏗️ How it works internally
+
+`MaterialTheme(colorScheme, typography, shapes) { content }` puts the theme's values into a `CompositionLocal`
+and sets a few others (text style, ripple). `MaterialTheme.colorScheme` reads it. In current versions
+that local is a *static* one: reading is cheap, but replacing the theme reruns everything inside it.
+That is fine for a dark-mode switch. Do not animate a colour by building a new `colorScheme` for each
+frame; animate the one colour where it is used.
+
+- **Colour system.** A few key colours (primary, secondary, tertiary, neutral, neutral-variant and error)
+  each expand into a range from dark to light, called a tonal palette; roles (`primary`, `onPrimary`, `primaryContainer`,
+  `onPrimaryContainer`, `surface`, `surfaceContainerHighest`, …) select tones per light/dark scheme.
+  The "on" pairing is the contrast contract: text on `primaryContainer` must use `onPrimaryContainer`.
+- **Dynamic colour** (`dynamicLightColorScheme(context)` / `dynamicDarkColorScheme(context)`) is
+  available on **API 31+**. The platform extracts source colours from the wallpaper, builds the tonal
+  palettes, and exposes them as system colour resources; the Compose functions read those.
+  Because it requires a `Context`, it is a runtime call, and it must be guarded by an SDK check with a
+  static fallback scheme.
+- **Dark theme.** `isSystemInDarkTheme()` reads the configuration's UI mode as snapshot state, so a
+  system theme change recomposes the theme automatically. M3 dark schemes are *not* inverted light
+  schemes — surfaces get lighter with elevation via `surfaceContainer*` roles rather than a translucent
+  white overlay.
+- **Custom design systems.** The same mechanism, your own types:
+  `staticCompositionLocalOf` (no recomposition tracking — cheaper, but changing the value recomposes
+  the entire content lambda) versus `compositionLocalOf` (tracked — only readers recompose). Use
+  `staticCompositionLocalOf` for values that never change after being provided (a brand palette
+  object), `compositionLocalOf` for values that change at runtime (a density-derived spacing scale that
+  follows a user setting).
+- **Material 3 Expressive** is documented by Google as the next evolution of Material Design 3 —
+  research-backed updates to theming, components, motion and typography, implemented in the same
+  `androidx.compose.material3` artifact and complementing the Android 16 visual style. It is not a
+  separate library.
+
+> 🟡 *Individual M3 APIs — including expressive components and motion schemes — may require opt-in
+> via `@OptIn(ExperimentalMaterial3Api::class)` or ship in the `material3` alpha/expressive channel.
+> Verify the annotation and artifact state of the specific components you adopt against the current
+> Compose Material 3 release notes before exposing them across a codebase.*
 
 ### 6 · ⚠️ Caveats & gotchas
 
-- **`Modifier.offset { }` does not affect measurement.** The child keeps its measured size and can be
-  drawn outside its parent's bounds unless something clips. Use `Modifier.layout { }` when the parent
-  must actually resize.
-- **`graphicsLayer` moves *pixels*, not *hit testing*… except it does.** Compose applies the layer
-  transform to pointer input coordinates, unlike naive canvas transforms — but content translated
-  outside the parent's bounds still won't receive touches if the parent clips.
-- **`mutableStateOf(0f)` autoboxes.** Use `mutableFloatStateOf` / `mutableIntStateOf` for values
-  written every frame; that is one avoided allocation per frame per value.
-- **Deferring a read does not make the work cheap** — it makes the *invalidated scope* smaller. A
-  placement lambda that runs an O(n) layout calculation is still O(n) per frame.
-- **`onGloballyPositioned` → `mutableStateOf` → read in composition** creates a one-frame lag and,
-  if unguarded, a layout ↔ composition loop.
-- **The `padding` value overload is a composition read**, and it is the most common accidental one:
-  `Modifier.padding(top = animatedDp)` re-composes; `Modifier.offset { }` does not.
+- **Dynamic colour can destroy brand identity and can produce low-contrast pairings** if you mix
+  dynamic roles with hard-coded brand colours. Either fully dynamic or fully static per surface.
+- **`dynamicDarkColorScheme` needs API 31**; on 26–30 you must fall back, and the fallback must be
+  designed, not `lightColorScheme()` defaults.
+- **Hard-coded `Color(0xFF…)` inside components** silently opts out of dark theme and dynamic colour.
+  Nobody notices until someone enables dark mode.
+- **`staticCompositionLocalOf` changing at runtime recomposes the whole `content` lambda** — that is
+  the documented trade, not a bug. Choose the variant deliberately.
+- **M2 and M3 in one screen** produce two different elevation models (M2 shadow + overlay vs M3 tonal
+  `surfaceContainer*`); migrate per screen, not per component.
+- **Theme values cannot be read inside a `remember` block**, because that block is not composable. Read
+  the value first and use it as a key: `remember(color) { Brush… }`. Without the key, the brush keeps
+  the old colour after a theme change.
+- **Typography scale ≠ font size.** `MaterialTheme.typography.bodyLarge` carries line height,
+  letter spacing and font weight; overriding only `fontSize` breaks vertical rhythm.
 
 ### 7 · 🧠 Misconceptions
 
-- 🧠 *"Deferred reads skip the layout phase."* `offset { }` skips *composition and measure*;
-  placement still runs. Only draw-phase reads (`graphicsLayer`) skip layout entirely.
-- 🧠 *"`graphicsLayer` is a performance feature."* It is a *phase* feature. It creates or configures
-  a render layer, which costs memory and can cost an offscreen buffer — see
-  [the rendering path](#the-rendering-path).
-- 🧠 *"Compose recomposes the whole screen on any state change."* It invalidates the nearest enclosing
-  `RecomposeScope` that read the state. The reason screens *look* like they fully recompose is that
-  the read was placed at the top of the screen composable.
-- 🧠 *"Phases are threads."* All three run on the UI thread within one frame; only the final
-  rendering of recorded display lists moves to the RenderThread.
-
-### 8 · ✅❌ Pros & cons
-
-| Technique | ✅ Gain | ❌ Cost |
-|---|---|---|
-| `Modifier.offset { }` | Composition + measure skipped; typical parallax goes from ~60 recompositions/s to 0 | Content can overflow parent bounds; no effect on measured size; lambda captures must stay valid |
-| `Modifier.graphicsLayer { }` | Layout + draw-record skipped; RenderNode property update only | Allocates/uses a render layer; `CompositingStrategy.Offscreen` costs an offscreen buffer (width × height × 4 bytes) |
-| Lambda parameters (`() -> Float`) across composable boundaries | Read site moves to the leaf | Weakens skipping (a function type is stable, so the parent can no longer skip on value equality) |
-| `mutableFloatStateOf` | No boxing on per-frame writes | Only for primitives; no nullable form |
-| Reading in `snapshotFlow` instead of composition | Moves observation off the frame path entirely | Adds a coroutine; one-frame latency |
-
-### 9 · 🎯 When to use / avoid
-
-| Goal | Use | Avoid |
-|---|---|---|
-| Move something visually, size unchanged | `Modifier.offset { }` | `Modifier.padding(animatedDp)` |
-| Fade / scale / rotate / blur | `Modifier.graphicsLayer { }` | `Modifier.alpha(value)` in a hot path |
-| Parent must resize with the child | `Modifier.layout { }` or `animateContentSize()` | `offset { }` — it does not change measured size |
-| Value derived from scroll that changes rarely | `derivedStateOf` in composition | Deferred read of a value the *composition* legitimately needs |
-| Reacting to layout results | `onSizeChanged` + `snapshotFlow` | Writing state from `onGloballyPositioned` and reading it in the same composable |
-
-### 10 · 🔍 How to observe it
-
-- **Layout Inspector recomposition counts** on the header node: they should be flat while scrolling.
-- **Perfetto with Compose tracing** (`androidx.compose.runtime:runtime-tracing`) shows named slices
-  per phase; a correct deferral shows placement slices with no composition slices.
-- **Developer Options → "Profile HWUI rendering"** (on-screen bars) separates UI-thread from
-  RenderThread cost — a graphicsLayer-only animation shows almost no UI-thread bar.
-- Quick sanity check: put `SideEffect { Log.d("Header", "recomposed") }` in the header. If it logs
-  while you scroll, the deferral is broken.
-
-### 11 · 📚 References
-
-- developer.android.com → *Jetpack Compose phases* and *Compose performance → Defer reads*
-  (not linked: not fetched here).
-- Cross-chapter: [04 · Compose Internals & State](04-compose-internals-and-state.md) for
-  `SnapshotStateObserver`; [Animation](#animation) below for `Animatable` + `graphicsLayer` pairing.
-
----
-
-## The rendering path
-
-### 1 · In one line
-
-After draw, Compose hands recorded `RenderNode` display lists to the RenderThread, which issues GPU
-commands — so "make composition faster" is irrelevant when the bottleneck is overdraw, text
-measurement, or a layer you created for no reason.
-
-### 2 · The problem it solves
-
-The whole hardware-accelerated pipeline exists because doing rasterisation on the UI thread, in
-software, made every animation compete with application logic. HWUI's answer (since Android 4.x /
-5.0) was: record drawing as an immutable command list, hand it to a dedicated thread, replay on the
-GPU. `RenderNode` then made *properties* (transform, alpha, clip) separable from *content* (the
-display list), which is what makes a translation animation free.
-
-Compose inherits all of it. The value it adds is that a Compose `LayoutNode` maps to a `RenderNode`
-only where a layer is needed, instead of the View system's one-`RenderView`-per-`View`.
-
-### 3 · Why it was designed this way
-
-The constraint is bandwidth, not arithmetic. A 1080×2400 screen at 120 Hz is ~1.24 GB/s for a single
-opaque pass; each extra layer of overdraw multiplies that. So the design goal is to minimise
-*fragments written*, not draw calls. That is why:
-
-- `graphicsLayer` defaults to `CompositingStrategy.Auto` — allocate an offscreen buffer only when
-  the effect requires it (`alpha < 1f` with overlapping content, `renderEffect`, `compositingStrategy
-  = Offscreen`).
-- `clipToBounds` is *not* on by default: clipping costs a scissor/stencil operation, so Compose makes
-  you ask for it.
-- Text layout is cached aggressively, because shaping is CPU-bound and dwarfs rasterisation.
-
-### 4 · 🏗️ How it works internally
-
-**Compose → RenderNode.** Each `LayoutNode` that owns a layer (because a `graphicsLayer` modifier is
-present, or because the runtime inserted one) has an associated `RenderNode`
-(`GraphicsLayerOwnerLayer` on modern API levels; `RenderNodeLayer`/`ViewLayer` historically).
-`DrawModifierNode.draw()` writes into a `Canvas` that records into that node's display list.
-
-**Two kinds of invalidation:**
-
-| Change | What re-runs | Cost |
-|---|---|---|
-| `RenderNode` **property** (`translationX`, `alpha`, `scaleX`, `rotationZ`, `clipToBounds`) | Nothing on the UI thread; RenderThread re-renders existing display lists | ~free |
-| `RenderNode` **content** (`invalidateDraw()`) | Draw modifier re-executes, display list re-recorded, then re-rendered | UI thread work + upload |
-
-**RenderThread → GPU.** The RenderThread syncs the dirty display lists from the UI thread (a short
-blocking handoff), translates them to Skia/`SkiaRecordingCanvas` operations, and submits to the GPU.
-A frame misses its deadline if *either* thread overruns, which is why UI-thread-only profiling lies.
-
-Key rendering mechanics that dominate frame time after composition and layout finish:
-
-- **Overdraw.** Every opaque pixel written more than once is wasted bandwidth. In Compose the usual
-  sources are: a `Surface` with a background inside another `Surface` with a background; a full-screen
-  `Box(Modifier.background(...))` behind an opaque `Scaffold`; and scrim/gradient overlays drawn over
-  already-opaque content.
-- **`clipToBounds` and layers.** `Modifier.clipToBounds()` sets the clip on the layer, cheap and
-  rectangular. `Modifier.clip(RoundedCornerShape(16.dp))` on non-rectangular shapes may force an
-  offscreen pass — a rounded-corner clip on a large scrolling image is a classic bandwidth sink; a
-  rounded-corner *background* on the same node is nearly free.
-- **`drawWithCache`.** `Modifier.drawBehind { }` executes its lambda **every draw**. `drawWithCache { }`
-  executes its *outer* block only when size or read state changes, and its `onDrawBehind`/
-  `onDrawWithContent` block per draw — so `Path`, `Brush`, and shader objects are built once.
-- **Text measurement.** Text is the most expensive common Compose operation: font resolution → shaping
-  (HarfBuzz) → line breaking → `TextLayoutResult`. `Text()` caches its layout across recompositions
-  when style/constraints/text are unchanged. If you measure text manually in a draw or layout lambda,
-  `rememberTextMeasurer()` returns a `TextMeasurer` with an internal LRU cache — without it you re-shape
-  every frame.
-
-> 🎨 **Going beyond standard modifiers — Custom `Canvas`, AGSL Shaders & Hardware Surfaces:** When UI effects require custom geometry, `BlendMode` offscreen compositing, per-pixel GPU math (**AGSL `RuntimeShader` & `RenderEffect`**), or live hardware surfaces (**CameraX** viewfinders, **BLE**, **NFC**), jump to [30 · Custom Graphics, AGSL Shaders, CameraX & Device Hardware (BLE · NFC)](30-graphics-shaders-camera-and-connectivity.md).
-
-> 💡 **Why release + R8 + Baseline Profiles is mandatory before judging any of this:** Compose is a
-> library of many small methods on the hot path. In a debug build, none of it is AOT-compiled for your
-> call graph; ART interprets, then JITs after enough invocations. R8 additionally inlines, removes dead
-> composable branches, and changes DEX layout. A Baseline Profile pre-compiles the startup and
-> scroll-critical methods so the first frames are not interpreted. The practical consequence: **debug
-> Compose can be several times slower than release on first-run paths**, and the *ranking* of costs
-> differs, not just the magnitude. A conclusion drawn in debug is not evidence.
-
-### 5 · Example
-
-```kotlin
-// ❌ BEFORE: allocates a Brush and a Path on every single draw; the shader is
-//    re-created per frame, and text is re-shaped per frame.
-@Composable
-fun PriceBadge(label: String, progress: Float) {
-    val measurer = rememberTextMeasurer()
-    Box(
-        Modifier
-            .size(120.dp, 40.dp)
-            .drawBehind {
-                val brush = Brush.horizontalGradient(listOf(Color.Cyan, Color.Blue)) // per frame
-                val path = Path().apply {                                            // per frame
-                    moveTo(0f, size.height); lineTo(size.width * progress, 0f); close()
-                }
-                drawPath(path, brush)
-                drawText(measurer.measure(label), topLeft = Offset(8f, 8f))          // re-shaped
-            }
-    )
-}
-
-// ✅ AFTER: the outer block runs only when size (or a read state) changes.
-@Composable
-fun PriceBadge(label: String, progress: Float) {
-    val measurer = rememberTextMeasurer()                       // internal layout cache
-    // Measure once per (label, style, constraints); reuse the TextLayoutResult.
-    val layout = remember(label) { measurer.measure(AnnotatedString(label)) }
-    Box(
-        Modifier
-            .size(120.dp, 40.dp)
-            .drawWithCache {
-                val brush = Brush.horizontalGradient(listOf(Color.Cyan, Color.Blue))
-                val path = Path().apply {
-                    moveTo(0f, size.height); lineTo(size.width, 0f); close()
-                }
-                onDrawBehind {
-                    // Per-frame work only: scale the static path instead of rebuilding it.
-                    scale(scaleX = progress, scaleY = 1f, pivot = Offset.Zero) {
-                        drawPath(path, brush)
-                    }
-                    drawText(layout, topLeft = Offset(8f, 8f))
-                }
-            }
-    )
-}
-```
-
-Layer decision, made explicitly:
-
-```kotlin
-// 🟢 Worth a layer: the whole subtree fades as one unit, so an offscreen buffer
-//    prevents the "each child fades independently and shows through the others" artefact.
-Modifier.graphicsLayer {
-    alpha = fadeProgress
-    compositingStrategy = CompositingStrategy.Offscreen
-}
-
-// 🔺 Rarely correct: a layer on every row of a long list. Each one is a RenderNode
-//    plus potentially a buffer; the scroll translation was already free without it.
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **`alpha` on a container with overlapping children is not the same as alpha on each child.** The
-  correct-looking result needs an offscreen buffer; that buffer is `w × h × 4` bytes of GPU memory
-  and a bandwidth round trip.
-- **`Modifier.shadow()` / high `elevation` in a scrolling list** re-renders shadow geometry per frame
-  and is a frequent unexplained-jank source on low-end GPUs.
-- **`clip` with a non-rectangular shape on large content** can force an extra pass. Prefer drawing a
-  rounded *background* over clipping when the content does not actually overflow.
-- **`Brush.linearGradient` created at composition time is still fine**; the sin is creating it inside
-  the per-frame draw lambda.
-- **`TextMeasurer`'s cache is keyed by text + style + constraints + density + layout direction.**
-  Changing any of them per frame (e.g. animating font size) defeats it entirely.
-- **RenderThread cost is invisible to the Android Studio CPU profiler's default view.** Use Perfetto,
-  the on-screen GPU rendering bars, or `FrameTimingMetric`.
-- **`drawWithCache` invalidates on size change** — a node that resizes every frame gets no caching.
-
-### 7 · 🧠 Misconceptions
-
-- 🧠 *"Fewer recompositions ⇒ fewer dropped frames."* Recomposition is one of five stages. Frames are
-  routinely lost to overdraw, image decode, text shaping, GC, and GPU queueing with zero
-  recomposition.
-- 🧠 *"`graphicsLayer` always helps."* It helps when it converts content invalidation into property
-  updates. It hurts when it adds a buffer for content that was going to be re-recorded anyway.
-- 🧠 *"Compose creates a RenderNode per composable."* It creates layers where semantics require one.
-  A plain `Text` inside a `Column` does not own a layer.
-- 🧠 *"Overdraw is a legacy View problem."* Nested `Surface`s and full-bleed backgrounds make it just
-  as easy in Compose; the Developer Options overdraw debug view still works and still applies.
-- 🧠 *"Baseline Profiles are a startup-only optimisation."* They cover any method you exercise in the
-  generator flow, including scroll and animation paths.
-
-### 8 · ✅❌ Pros & cons
-
-| Decision | ✅ | ❌ |
-|---|---|---|
-| `graphicsLayer` for transform/alpha animation | Animation becomes a RenderThread property update; UI thread free | One `RenderNode` per layer; `Offscreen` strategy costs a `w×h×4` byte buffer + bandwidth |
-| `drawWithCache` | Removes per-frame allocation; stops sawtooth GC | Retains cached `Path`/`Brush`/shader per node for the node's lifetime |
-| `rememberTextMeasurer` + cached `TextLayoutResult` | Skips shaping (the dominant text cost) | Cache keyed on style+constraints; animated text properties bypass it |
-| `clipToBounds()` | Cheap rectangular scissor; prevents overdraw of offscreen content | Prevents intentional overflow (shadows, tooltips, badge overhang) |
-| Judging perf only in release+R8+Baseline Profile | The only numbers that describe user experience | Slow inner loop: build + install + benchmark run measured in minutes |
-
-### 9 · 🎯 When to use / avoid
-
-| Situation | Do | Don't |
-|---|---|---|
-| Fading a group as one unit | `graphicsLayer { alpha; compositingStrategy = Offscreen }` | Apply `.alpha()` to each child |
-| Translating/scaling during scroll or drag | `graphicsLayer { }` / `offset { }` lambdas | Recompose with new dp values |
-| Custom decoration behind content | `drawWithCache { onDrawBehind { } }` | `drawBehind { }` with allocations |
-| Text drawn on a `Canvas` | `rememberTextMeasurer()` + cached `TextLayoutResult` | `measurer.measure()` inside the draw lambda |
-| Rounded avatar in a long list | `Modifier.clip(CircleShape)` on the small image only | Clip the whole row |
-| Deciding whether an optimisation worked | Macrobenchmark `FrameTimingMetric` on release | Debug-build stopwatch or "feels smoother" |
-
-### 10 · 🔍 How to observe it
-
-```bash
-# On-screen: Developer options → Debug GPU overdraw (blue=1×, green=2×, pink=3×, red=4×+)
-adb shell setprop debug.hwui.overdraw show
-adb shell setprop debug.hwui.overdraw false
-
-# Frame-by-frame breakdown including RenderThread and GPU completion
-adb shell dumpsys gfxinfo <package> framestats
-```
-
-For attribution use Perfetto: the `Choreographer#doFrame` slice on the UI thread, the
-`DrawFrame` slice on RenderThread, and the FrameTimeline track showing which side missed. In
-Macrobenchmark, `FrameTimingMetric` reports `frameDurationCpuMs` percentiles against a release build.
-
-### 11 · 📚 References
-
-- developer.android.com → *Reduce overdraw*, *Compose graphics — `graphicsLayer`*, and
-  *Hardware acceleration* (not linked: not fetched here).
-- Cross-chapter: [14 · Performance & Memory](14-performance-and-memory.md) for Perfetto and HWUI in
-  depth; [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md) for why R8 changes the
-  numbers; [12 · Networking, Serialization & Images](12-networking-serialization-images.md) for
-  image decode cost in lists; [30 · Custom Graphics, AGSL Shaders, CameraX & Device Hardware (BLE · NFC)](30-graphics-shaders-camera-and-connectivity.md)
-  for custom `Canvas` pipelines, AGSL `RuntimeShader`s, and hardware viewfinders.
-
----
-## Baseline & Startup Profiles for Compose
-
-### 1 · In one line
-
-Baseline Profiles ship a list of hot classes/methods that ART compiles ahead of time at install, so
-Compose's many small runtime methods are not interpreted on the user's first scroll — and
-Macrobenchmark's `FrameTimingMetric` is how you prove it.
-
-### 2 · The problem it solves
-
-Compose's rendering pipeline is spread across hundreds of small methods in `runtime`, `ui`,
-`foundation` and `material3`. Without profile guidance, ART installs the app as (mostly) uncompiled
-DEX and relies on JIT: the first execution of every one of those methods is interpreted, and only
-after enough invocations does the JIT produce native code — and only then does the profile get
-written back for the *next* boot. The user's first launch and first fling are the slowest ones they
-will ever see, and they are exactly the ones that decide retention.
-
-Before Baseline Profiles, the only mitigations were "ship fewer classes" and `dexlayout`/multidex
-ordering tricks. Cloud Profiles (aggregated from Play) helped, but only after enough installs and
-only for popular apps.
-
-### 3 · Why it was designed this way
-
-The trade-off is install time and storage versus runtime speed. Full AOT (`speed`) compilation of a
-large app is slow to install and bloats storage; pure JIT is fast to install and slow to run.
-Profile-guided compilation is the middle: compile only what a *representative user journey*
-actually executes. That is why the profile is generated by running a **Macrobenchmark test**, not by
-static analysis — the tool needs the dynamic call set, including the reflective and interface-dispatch
-paths a static analyser cannot see.
-
-`ProfileInstaller` exists because the compiled profile must reach ART. On API 24–30 the AndroidX
-library writes the profile into the app's profile file at first run and requests background
-compilation; from API 31 the platform installer consumes the baseline profile at install time.
-
-### 4 · 🏗️ How it works internally
-
-1. A `:baselineprofile` Gradle module runs a Macrobenchmark that drives the critical journey
-   (cold start → scroll the feed → open a detail screen).
-2. The instrumentation captures ART's profile for those interactions and emits a
-   **human-readable rules file** (`baseline-prof.txt`) of class and method descriptors with flags
-   (`H` hot, `S` startup, `P` post-startup).
-3. The AGP `baselineprofile` plugin merges that file into the release artifact as
-   `assets/dexopt/baseline.prof` (binary form) plus its metadata.
-4. On install (API 31+) or first run via `androidx.profileinstaller` (API 24–30), ART compiles the
-   listed methods AOT.
-5. **Startup Profiles** are a related but distinct output: they additionally drive **DEX layout**, so
-   startup-critical classes are placed together in the DEX files, reducing page faults and improving
-   locality during the launch sequence. Baseline Profiles say *what to compile*; startup profiles
-   also influence *where it lives*.
-
-`FrameTimingMetric` on the measurement side reads the platform's frame timeline for the measured
-package and reports `frameDurationCpuMs` (and overrun) percentiles — P50/P90/P95/P99 — across
-iterations. `StartupTimingMetric` reports `timeToInitialDisplay`/`timeToFullDisplay`.
-
-`CompilationMode` in the benchmark controls what you are measuring: `CompilationMode.None()` (worst
-case, no AOT), `CompilationMode.Partial(baselineProfileMode = BaselineProfileMode.Require)` (what
-users get), `CompilationMode.Full()` (upper bound). Comparing `None` vs `Partial` is how you quantify
-the profile's value.
-
-### 5 · Example
-
-```kotlin
-// :baselineprofile module — generates the rules by driving the real journey.
-@RunWith(AndroidJUnit4::class)
-class FeedBaselineProfile {
-    @get:Rule val rule = BaselineProfileRule()
-
-    @Test
-    fun generate() = rule.collect(packageName = "com.example.app") {
-        pressHome()
-        startActivityAndWait()                       // cold start path
-        // Exercise the Compose paths you care about: composition, layout, draw, prefetch.
-        // NOTE: UiAutomator's By.res() only finds Compose nodes if the app opts in with
-        // Modifier.semantics { testTagsAsResourceId = true } at the root.
-        device.findObject(By.res("feed_list")).also { list ->
-            list.setGestureMargin(device.displayWidth / 5)
-            repeat(3) { list.fling(Direction.DOWN) }
-        }
-        device.findObject(By.res("feed_row")).click()  // detail screen composition
-        device.waitForIdle()
-    }
-}
-
-// :macrobenchmark module — proves the effect on frames.
-@RunWith(AndroidJUnit4::class)
-class FeedScrollBenchmark {
-    @get:Rule val rule = MacrobenchmarkRule()
-
-    @Test fun scrollNoCompilation() = scroll(CompilationMode.None())
-
-    @Test fun scrollWithBaselineProfile() = scroll(
-        CompilationMode.Partial(baselineProfileMode = BaselineProfileMode.Require)
-    )
-
-    private fun scroll(mode: CompilationMode) = rule.measureRepeated(
-        packageName = "com.example.app",
-        metrics = listOf(FrameTimingMetric()),
-        compilationMode = mode,
-        startupMode = StartupMode.WARM,
-        iterations = 10,
-    ) {
-        startActivityAndWait()
-        device.findObject(By.res("feed_list")).fling(Direction.DOWN)
-        device.waitForIdle()
-    }
-}
-```
-
-Runtime side — the profile must be installable:
-
-```kotlin
-// app/build.gradle.kts
-dependencies {
-    // Required for API 24–30 to write and trigger compilation of the shipped profile.
-    implementation("androidx.profileinstaller:profileinstaller:<version>")
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **A profile generated from an unrepresentative journey is dead weight.** If your generator only
-  cold-starts and never scrolls, the scroll path stays interpreted.
-- **Emulators are acceptable for generation on recent AGP but not for measurement.** Frame timing
-  numbers from an emulator are meaningless.
-- **`BaselineProfileMode.Require` fails the test if the profile was not applied** — that is the point;
-  `Warn` silently measures the wrong thing.
-- **Profiles are keyed to the compiled artifact.** A profile generated before an R8 mapping change
-  can miss renamed methods; regenerate on the same commit as the release, in CI.
-- **Verify on device**: `adb shell dumpsys package dexopt | grep -A1 <package>` should show a
-  profile-guided compilation reason, not `verify`.
-- **Do not benchmark a debuggable build.** Use a `benchmark` build type with `debuggable = false`
-  and `profileable`.
-
-### 7 · 🧠 Misconceptions
-
-- 🧠 *"Baseline Profiles replace R8."* They are orthogonal: R8 decides *what code exists*, the
-  profile decides *what is AOT-compiled*. Both, or your release numbers are neither.
-- 🧠 *"Only startup benefits."* Any method in the profile benefits — scroll, animation, first
-  navigation. This is why the generator should fling the list.
-- 🧠 *"Compose ships its own profile so I don't need one."* AndroidX libraries do ship profiles for
-  their own code; your app code, your composables, and your call graph through the libraries are not
-  covered.
-- 🧠 *"Cloud Profiles make this unnecessary."* They arrive later, cover only some users, and do
-  nothing for the first release of a new version.
-- 🧠 *"`FrameTimingMetric` measures the GPU."* It reports frame durations from the platform frame
-  timeline — use `dumpsys gfxinfo`/Perfetto if you need the RenderThread/GPU split.
+- 🧠 *"`MaterialTheme` is a `Context` theme."* It is a `CompositionLocal` provider. It has no
+  relationship to the Android theme except for interop surfaces (dialogs/windows) which still resolve
+  the platform theme.
+- 🧠 *"Dynamic colour means the app follows the wallpaper."* It means the *scheme* is derived from
+  wallpaper-extracted source colours through the tonal algorithm; the result is a full accessible
+  role set, not literal wallpaper colours.
+- 🧠 *"Material 3 Expressive is a different library."* Google documents it as the next evolution of
+  M3, implemented in Compose Material 3 — the same `androidx.compose.material3` artifact.
+- 🧠 *"You must use Material to use Compose."* `androidx.compose.foundation` has no Material
+  dependency; a fully custom design system on `CompositionLocal` is a first-class option and is how
+  most brand-heavy apps ship.
+- 🧠 *"Dark theme is `Color.Black` backgrounds."* M3 dark surfaces are dark greys that get *lighter*
+  with elevation; pure black plus tonal elevation produces invisible hierarchy.
 
 ### 8 · ✅❌ Pros & cons
 
 | Aspect | ✅ | ❌ |
 |---|---|---|
-| Runtime | Removes interpretation from covered paths — the largest single win available to a Compose app's first-run experience | Benefit is bounded by journey coverage; uncovered screens are unchanged |
-| Binary size | Rules file is text, compiled form is compact | Still adds an asset + metadata to every release APK/AAB |
-| Install | API 31+ compiles at install with no first-run cost | API 24–30 pays a background compilation after first launch via `ProfileInstaller` |
-| Build/CI | Fully automatable with the `baselineprofile` plugin | Generation requires a device/emulator in CI and adds minutes per release build |
-| Confidence | `CompilationMode.None` vs `Partial` is a real A/B | Requires a stable physical device; noisy shared CI hardware invalidates percentiles |
+| `CompositionLocal` theming | Type-safe, subtree-scoped, previewable, no `Context` plumbing | Implicit dependency invisible in signatures; hard to lint for "component reads a colour it shouldn't" |
+| Material 3 | Complete accessible role system, dynamic colour, well-specified components | Large API surface; several APIs behind `ExperimentalMaterial3Api`; opinionated shape/motion defaults you may fight |
+| Dynamic colour | Free personalisation; strong OS integration | API 31+ only; brand dilution; contrast must be re-verified per palette |
+| Custom design system | Exact brand fidelity; smaller surface | You now own contrast, dark theme, states, elevation and every component |
+| `staticCompositionLocalOf` | No read-tracking overhead | Any change recomposes the entire provided subtree |
 
 ### 9 · 🎯 When to use / avoid
 
-| Use | Instead / avoid |
+| Situation | Use | Instead of |
+|---|---|---|
+| New consumer app | `MaterialTheme` (M3) + optional dynamic colour | Rolling your own component set |
+| Strong brand, bespoke components | Custom design system on `CompositionLocal`, reusing M3 tokens where possible | Overriding M3 component internals |
+| Value provided once at app start | `staticCompositionLocalOf` | `compositionLocalOf` |
+| Value that changes at runtime | `compositionLocalOf` | `staticCompositionLocalOf` |
+| Widely-used value that would go through 6 layers | `CompositionLocal` | Parameter drilling |
+| A value one child needs | Parameter | `CompositionLocal` — implicit deps are a cost, not a default |
+| Fast-moving expressive components | Wrap behind your own composable, then swap centrally | Calling experimental APIs from 200 call sites |
+
+### 10 · 🔍 How to observe it
+
+- **Multipreview**: `@PreviewLightDark` and `@PreviewDynamicColors` render a composable across both
+  schemes (and dynamic wallpaper variants) in one pass — the cheapest theming regression check.
+- **Accessibility Scanner** / contrast checkers on a dynamic palette — dynamic colour is where
+  contrast regressions actually appear.
+- `adb shell cmd uimode night yes|no` toggles dark mode without touching the device UI.
+
+### 11 · 📚 References
+
+- <https://developer.android.com/develop/ui/compose/designsystems/material3>
+- [Material 3 colour roles](https://m3.material.io/styles/color/roles)
+- Cross-chapter: [24 · Library Design & Publishing](24-library-design-and-publishing.md) for shipping
+  a design system as an artifact; [Accessibility](#accessibility) below for the contrast obligations
+  that a colour scheme creates.
+
+---
+
+## Text
+
+### 1 · In one line
+Show text with `Text`. For input, let one `TextFieldState` own what the user types.
+
+### 2 · The problem it solves
+This is the text field most tutorials teach:
+
+```kotlin
+TextField(value = name, onValueChange = { viewModel.onNameChanged(it) })
+```
+
+The keyboard sends a letter, your callback passes it to the ViewModel, the ViewModel updates a flow, the flow reaches the screen, and only then does the field show the letter. If anything on that path is slow or on another thread, the next letter is typed against old text. Fast typists see letters swap places or the cursor jump.
+
+The newer form removes the round trip. The field and your code share one object that holds the text, the cursor and the selection, and edits are applied to it at once:
+
+```kotlin
+val name = rememberTextFieldState()
+TextField(state = name, label = { Text("Name") })
+// read it when you need it: name.text.toString()
+```
+
+`rememberTextFieldState` also survives rotation and process death.
+
+### 3 · Example
+
+```kotlin
+// ✅ State-based input: TextFieldState is the single owner. No onValueChange,
+//    therefore no async round trip and no cursor-jump / reordering class of bug.
+@Composable
+fun MembershipNumberField(state: TextFieldState = rememberTextFieldState()) {
+    TextField(
+        state = state,
+        label = { Text("Membership number") },
+        lineLimits = TextFieldLineLimits.SingleLine,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        // Runs BEFORE the edit is committed: the state never contains anything invalid.
+        inputTransformation = InputTransformation
+            .maxLength(16)
+            .then { if (!asCharSequence().all(Char::isDigit)) revertAllChanges() },
+        // Presentation only: the state stays "1234567812345678"; the user sees groups of 4.
+        // No OffsetMapping to write, so backspace behaves correctly by construction.
+        outputTransformation = OutputTransformation {
+            for (position in listOf(12, 8, 4)) if (length > position) insert(position, " ")
+        },
+    )
+}
+
+// Reading the value where you need it — a snapshot read, so only readers recompose.
+@Composable
+fun JoinButton(numberState: TextFieldState, onJoin: (String) -> Unit) {
+    val digits = numberState.text.toString()
+    Button(onClick = { onJoin(digits) }, enabled = digits.length == 16) { Text("Join") }
+}
+
+// Validating asynchronously without ever mediating the keystrokes.
+@Composable
+fun UsernameField(state: TextFieldState, check: suspend (String) -> Boolean) {
+    var available by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(state) {
+        snapshotFlow { state.text.toString() }
+            .collectLatest { name ->             // a new letter cancels the block below
+                available = null                 // "not known yet", not the previous answer
+                if (name.isEmpty()) return@collectLatest
+                delay(400)                       // wait for a pause in typing
+                available = check(name)
+            }
+    }
+    TextField(state = state, isError = available == false, label = { Text("Username") })
+}
+```
+
+```kotlin
+// AnnotatedString with a real, accessible link — not a pointerInput hack.
+@Composable
+fun TermsNotice(onOpen: (String) -> Unit) {
+    val text = buildAnnotatedString {
+        append("By continuing you accept our ")
+        withLink(
+            LinkAnnotation.Clickable(
+                tag = "terms",
+                styles = TextLinkStyles(
+                    style = SpanStyle(
+                        color = MaterialTheme.colorScheme.primary,
+                        textDecoration = TextDecoration.Underline,
+                    )
+                ),
+                linkInteractionListener = { onOpen("https://example.com/terms") },
+            )
+        ) { append("Terms of Service") }
+        append(".")
+    }
+    Text(text)   // focusable, keyboard-activatable, and announced as a link by TalkBack
+}
+```
+
+### 4 · Why it was designed this way
+
+The state-based API makes `TextFieldState` the **single owner** of text, selection and composition,
+and removes the `onValueChange` callback entirely. That is the whole design: with no callback there
+is no place to introduce asynchrony, so the IME and the app cannot disagree. Edits are applied to the
+state object synchronously; the app observes rather than mediates.
+
+The transformation split follows from the same reasoning:
+
+- `InputTransformation` runs **before** an edit is stored. It can refuse or change it (maximum length,
+  digits only).
+- `OutputTransformation` changes only what is **shown**, for example spaces in a card number. The stored
+  text has no spaces. The older `VisualTransformation` needed you to supply a table of cursor positions
+  (an *offset mapping*) for this, and small mistakes in it made backspace delete the wrong digit.
+
+The `Text`/`BasicText` split exists so that `foundation` has no Material dependency: `BasicText`
+provides layout and rendering; `Text` adds theme-derived colour and typography.
+
+### 5 · 🏗️ How it works internally
+
+- **Rendering path for text**: `AnnotatedString` + `TextStyle` → font resolution
+  (`FontFamily.Resolver`, which may suspend for downloadable fonts) → shaping → line breaking under the
+  incoming `Constraints` → `TextLayoutResult` (per-line metrics, per-character offsets, `getBoundingBox`,
+  `getOffsetForPosition`) → draw. Shaping dominates, so `Text` caches the `TextLayoutResult` and reuses
+  it when text, style, constraints, density and layout direction are unchanged.
+- **`AnnotatedString`** is a `String` plus three range lists: `SpanStyle` ranges (character-level:
+  colour, weight, `fontSize`, `textDecoration`), `ParagraphStyle` ranges (block-level: alignment, line
+  height, text direction), and generic annotations — including `LinkAnnotation.Url` /
+  `LinkAnnotation.Clickable`, which make links first-class: they are focusable, keyboard-activatable
+  and exposed to accessibility, which the old `ClickableText` + `pointerInput` approach never was.
+- **`TextFieldState`** holds the text, the selection range, and the IME composition range.
+  `rememberTextFieldState(initialText)` is `rememberSaveable`-backed, so it survives configuration
+  change and process death. Reading it (`state.text`) is a snapshot read; editing goes through
+  `state.edit { … }` or the IME pipeline. `SecureTextField` builds on it with obfuscation policy for
+  passwords. `TextFieldLineLimits.SingleLine` / `MultiLine(minHeightInLines, maxHeightInLines)`
+  replaces the ambiguous `singleLine`/`maxLines`/`minLines` triple, and `KeyboardActionHandler`
+  replaces `KeyboardActions`.
+- **Fonts.** `FontFamily(Font(R.font.inter_regular, FontWeight.Normal))` for bundled fonts;
+  downloadable fonts resolve asynchronously through a provider (Google Fonts) with
+  `androidx.compose.ui.text.googlefonts`, requiring a certificate declaration in resources. Async
+  resolution means the first frame may render a fallback — budget for it rather than blocking.
+- **`autoSize`** shrinks text to fit its constraints instead of ellipsising — useful for headline
+  slots with unpredictable localised lengths.
+
+
+**Emoji.** `androidx.emoji2` is auto-initialised via `androidx.startup` and back-ports emoji glyphs on
+older API levels. What a reader sees as one character may be stored
+as several: the family emoji 👨‍👩‍👧 has a `String.length` of 8. Cutting a string at a fixed `length` can
+therefore break an emoji in half.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **Do not mirror `TextFieldState` into a `ViewModel` `StateFlow` on every keystroke.** That
+  re-introduces the exact async round trip the API removed. Hoist the *state object* itself, or read
+  it with `snapshotFlow` at a debounce boundary.
+- **`rememberTextFieldState` saves the text** with the screen's state. That is wrong for secrets. Do not
+  use it for passwords or payment card numbers; for payments, use your payment provider's own component,
+  so that the number never passes through your code.
+- **`state.text` is a `CharSequence`, not a `String`.** `state.text == "abc"` is false; use
+  `state.text.toString()` or `contentEquals`.
+- **`InputTransformation` runs on every edit** — keep it cheap and pure; a regex compiled inside it
+  runs per keystroke.
+- **Downloadable fonts resolve asynchronously**; the first composition renders a fallback, and a
+  layout that assumed the final metrics will shift.
+- **`maxLines = 1` + `overflow = Ellipsis` on a `Row` with `weight`** is the standard truncation
+  pattern; without `weight` the text pushes siblings off-screen instead.
+- **Truncating by `String.length` splits emoji and combining marks.** Use `BreakIterator` or a
+  grapheme-aware helper.
+- **Text is often the most expensive part of a row**, because fitting letters into lines is real work.
+  Measure before blaming anything else in a list of long texts.
+- **Font scale up to 200 %** is a system setting; fixed-height text containers clip. Test it.
+
+### 7 · 🧠 Misconceptions
+
+- 🧠 *"`BasicTextField` is the modern API and `TextField` is legacy."* The axis is Material vs
+  foundation, not old vs new. The old/new axis is `value`/`onValueChange` vs `TextFieldState` — and
+  both `TextField` and `BasicTextField` have state-based overloads.
+- 🧠 *"`onValueChange` is fine if I update state synchronously."* It is fine *until* something between
+  the callback and the render is asynchronous — a `ViewModel` hop, a `Flow`, or a validation call.
+  The state-based API removes the possibility rather than the symptom.
+- 🧠 *"`OutputTransformation` needs an `OffsetMapping`."* That was `VisualTransformation`'s
+  requirement, and its main source of bugs. `OutputTransformation` does not.
+- 🧠 *"`Text` and `BasicText` differ in performance."* `Text` resolves theme colour and typography and
+  then delegates. The cost is text layout, which is identical.
+- 🧠 *"emoji2 is only for old devices."* It also normalises newer emoji sequences; disabling it
+  produces tofu for sequences the device font predates.
+
+### 8 · ✅❌ Pros & cons
+
+| Choice | ✅ | ❌ |
+|---|---|---|
+| State-based `TextField` | No async round trip; survives config change and process death; transformation split removes offset mapping | Migration is a redesign of validation/persistence boundaries, not a rename |
+| Value-based `TextField` | Familiar; trivial to bind to an existing `StateFlow<String>` | Reordering/cursor-jump bugs under fast IME input; `VisualTransformation` offset mapping |
+| `AnnotatedString` + `LinkAnnotation` | Links are focusable, keyboard-operable and accessible | Building it per recomposition allocates; `remember` it when the inputs are stable |
+| `BasicText`/`BasicTextField` | No Material dependency; full control | You supply every decoration, colour and state |
+| Downloadable fonts | No APK size cost for the font files | Async first frame; provider certificate config; offline fallback must be designed |
+| `autoSize` | Headlines survive long localisations without ellipsis | Re-measures to find a fit; avoid in long lists |
+
+### 9 · 🎯 When to use / avoid
+
+| Need | Use | Not |
+|---|---|---|
+| Any new text input | `TextField(state = rememberTextFieldState())` | `value`/`onValueChange` |
+| Password entry | `SecureTextField` | `TextField` + `PasswordVisualTransformation` |
+| Formatted display (card, phone, currency) | `OutputTransformation` | `VisualTransformation` + hand-written `OffsetMapping` |
+| Constraining input | `InputTransformation` | Filtering inside `onValueChange` |
+| Line count control | `TextFieldLineLimits` | `singleLine` + `maxLines` + `minLines` |
+| Inline links | `LinkAnnotation` in an `AnnotatedString` | `ClickableText` / `pointerInput` on text |
+| Fully custom editing surface | `BasicTextField` + your own decoration | Fighting `TextField`'s Material internals |
+| Text on a `Canvas` | `rememberTextMeasurer()` + cached `TextLayoutResult` | Measuring inside the draw lambda |
+
+### 10 · 🔍 How to observe it
+
+```kotlin
+// Layout facts: line count, per-line bounds, hit-testing offsets.
+Text(
+    text = title,
+    onTextLayout = { layout: TextLayoutResult ->
+        Log.d("Text", "lines=${layout.lineCount} didOverflow=${layout.hasVisualOverflow}")
+    },
+)
+```
+
+- **Font scale**: `adb shell settings put system font_scale 2.0` (reset with `1.0`) — the fastest way
+  to find clipped text.
+- **Locale**: `@Preview(locale = "ar")` shows the right-to-left layout. The pseudo-locale `en-XA` makes
+  strings longer to reveal cut-off text: enable `isPseudoLocalesEnabled` for the debug build and choose
+  "English (XA)" in the device's language settings.
+- **IME behaviour**: test with a predictive/gesture keyboard and a CJK IME — composing-region bugs
+  only appear there.
+- **Semantics**: `printToLog` shows the text field's editable text and selection as assistive
+  technology sees them.
+
+### 11 · 📚 References
+
+- <https://developer.android.com/develop/ui/compose/text/user-input>
+- [Text in Compose](https://developer.android.com/develop/ui/compose/text)
+- Cross-chapter: [The rendering path](#the-rendering-path) for text measurement cost;
+  [18 · Security & Privacy](18-security-and-privacy.md) for password/autofill handling.
+
+---
+
+## Accessibility
+
+### 1 · In one line
+Alongside the picture, Compose keeps a description of what each element *means* and what can be done with it. Screen readers, switches, keyboards and tests all use that description.
+
+### 2 · The problem it solves
+Turn on TalkBack, Android's screen reader, and swipe through a message list. A careless row is read as four stops: "avatar, image", "Alice", "See you at 6", "2". The listener has to assemble the meaning, and a list of twenty messages takes eighty swipes. The star icon says nothing about being on or off, and swipe-to-delete does not exist at all for someone who cannot see the row.
+
+The description Compose keeps is called the **semantics tree**. `Text` and Material buttons fill it in for you. You add what the program cannot guess: which pieces belong together, what an icon means, and what a gesture does.
+
+```kotlin
+Icon(Icons.Default.Delete, contentDescription = "Delete message")   // meaningful
+Icon(Icons.Default.Person, contentDescription = null)               // decoration: skip it
+```
+
+### 3 · Example
+
+```kotlin
+// ❌ BEFORE: the row and the star are separate stops, the texts are read as fragments,
+//    the star has no state, and the avatar is described although it adds nothing.
+@Composable
+fun MessageRowBroken(thread: Thread, onOpen: () -> Unit, onToggleStar: () -> Unit) {
+    Row(Modifier.testTag("message_row").clickable { onOpen() }) {
+        Image(painterResource(thread.avatar), contentDescription = "avatar")   // decorative!
+        Text(thread.sender)
+        Text(thread.snippet)
+        Text("${thread.unreadCount}")
+        Icon(
+            imageVector = if (thread.starred) Icons.Filled.Star else Icons.Outlined.StarBorder,
+            contentDescription = "star",
+            modifier = Modifier.size(24.dp).clickable { onToggleStar() },      // no space reserved
+        )
+    }
+}
+
+// ✅ AFTER: one merged node with a role, a state description and a custom action;
+//    the star is a real 48dp toggle; decoration is removed from the tree.
+@Composable
+fun MessageRow(thread: Thread, onOpen: () -> Unit, onToggleStar: () -> Unit) {
+    Row(
+        Modifier
+            .testTag("message_row")                       // tests only
+            .clickable(onClickLabel = "Open conversation") { onOpen() }
+            .semantics(mergeDescendants = true) {
+                // Composed, human-ordered utterance instead of four fragments.
+                contentDescription =
+                    "${thread.sender}. ${thread.snippet}. ${thread.unreadCount} unread"
+                stateDescription = if (thread.starred) "Starred" else "Not starred"
+                customActions = listOf(
+                    CustomAccessibilityAction(
+                        label = if (thread.starred) "Remove star" else "Add star",
+                        action = { onToggleStar(); true },
+                    )
+                )
+            }
+    ) {
+        Image(
+            painter = painterResource(thread.avatar),
+            contentDescription = null,                    // decorative ⇒ omitted, not ""
+        )
+        Column(Modifier.weight(1f)) {
+            Text(thread.sender, style = MaterialTheme.typography.titleMedium)
+            Text(thread.snippet, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        IconToggleButton(                                 // enforces the 48dp target
+            checked = thread.starred,
+            onCheckedChange = { onToggleStar() },
+            modifier = Modifier.clearAndSetSemantics { },  // parent's custom action covers it
+        ) {
+            Icon(
+                imageVector = if (thread.starred) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                contentDescription = null,
+            )
+        }
+    }
+}
+
+// A custom drawn control needs its semantics written by hand — nothing is inferred.
+@Composable
+fun VolumeDial(value: Float, onValueChange: (Float) -> Unit) {
+    Canvas(
+        Modifier
+            .size(56.dp)
+            .semantics {
+                contentDescription = "Volume"
+                // A range makes services treat it as an adjustable control, like a slider.
+                progressBarRangeInfo = ProgressBarRangeInfo(value, 0f..1f)
+                stateDescription = "${(value * 100).roundToInt()} percent"
+                setProgress { target -> onValueChange(target.coerceIn(0f, 1f)); true }
+            }
+    ) { /* draw the dial */ }
+}
+```
+
+### 4 · Why it was designed this way
+
+Separating meaning from rendering has three consequences the API is built around:
+
+- **Merging.** Accessibility services want a row read as one utterance ("Alice, 3 unread messages"),
+  not four separate focusable nodes. `semantics(mergeDescendants = true)` (and the `Modifier.clickable`
+  default) merges a subtree into one node.
+- **Clearing.** Decorative content must be *removed* from the tree, not described. That is why
+  `contentDescription = null` on an `Icon` is correct and `""` is not: `null` marks it decorative.
+- **Tests and assistive tech share the tree.** `onNodeWithText`, `onNodeWithContentDescription` and
+  `assertIsSelected` read the same properties TalkBack does. Writing a test therefore verifies
+  accessibility — *if* you assert on semantics rather than on `testTag`.
+
+### 5 · 🏗️ How it works internally
+
+Each `Modifier.semantics { }` contributes a `SemanticsConfiguration` to its `LayoutNode`. Compose
+builds a `SemanticsOwner` view of the tree and bridges it to the platform through an
+`AccessibilityNodeProvider` on the host `AndroidComposeView`, translating Compose semantics into
+`AccessibilityNodeInfo` and platform actions.
+
+| Property / API | Meaning |
 |---|---|
-| Every production Compose app | — this is not optional at release quality |
-| Journey covering start + primary list scroll + primary detail | Not a 40-step exhaustive script: profile size and generation time grow, marginal benefit falls |
-| `CompilationMode.Partial(Require)` for release-representative numbers | `CompilationMode.None()` only as the *baseline* arm of a comparison |
-| `StartupTimingMetric` for launch work | `FrameTimingMetric` for scroll/animation work — do not mix the two into one verdict |
-| Regenerate per release in CI | Hand-editing `baseline-prof.txt` |
+| `contentDescription` | Spoken label for a node with no text. `null` ⇒ decorative, omitted from the tree |
+| `text` | The visible text (set automatically by `Text`) |
+| `stateDescription` | The *state* in words: "selected", "3 of 7", "on" |
+| `role = Role.Button` | What kind of control it is; drives the trailing "button"/"switch" utterance and gesture affordances |
+| `onClick(label = "Open profile") { }` | Action + the verb TalkBack announces ("double-tap to *open profile*") |
+| `customActions` | Actions only reachable by gesture, exposed in TalkBack's local context menu |
+| `liveRegion = LiveRegionMode.Polite` | Announce changes without moving focus (validation errors, timers) |
+| `heading()` | Enables heading-by-heading navigation |
+| `disabled()` / `selected` / `toggleableState` | State that services announce and act on |
+| `mergeDescendants = true` | Collapse the subtree into one accessible node |
+| `clearAndSetSemantics { }` | Discard the subtree's semantics and substitute your own |
+| `testTag` | Test identifier only — **not** exposed as a label to assistive services |
+
+**Touch targets.** The 48 dp minimum is a physical-ergonomics rule (~9 mm, the pad of an adult
+finger). Material components reserve that much space, so a 24 dp `Icon` inside an `IconButton` has room
+for a 48 dp target. For a bare 24 dp `Icon(Modifier.clickable { })`, Compose does extend the touchable
+area beyond the icon, but it reserves no *space*. Two such icons side by side have overlapping targets,
+and taps near the border go to one or the other. Use an `IconButton`, or put
+`minimumInteractiveComponentSize()` before the size modifier.
+
+**Merging semantics.** `Modifier.clickable` sets `mergeDescendants = true` implicitly, which is why a
+clickable `Row` reads as one node. Nested clickables therefore create nested merged nodes — usually
+undesirable; give the inner control `clearAndSetSemantics` or restructure.
+
+**Keyboard and focus.** The same tree serves people with a keyboard, a TV remote or a switch. *Focus* is the element that receives key presses. Everything `clickable` can take focus with Tab and be pressed with Enter. Two things you may have to add are a sensible starting point and a key for a custom action:
+
+```kotlin
+@Composable
+fun SearchDialog(onClose: () -> Unit) {
+    val field = remember { FocusRequester() }
+    LaunchedEffect(Unit) { field.requestFocus() }       // start in the text field
+
+    Column(
+        Modifier.onPreviewKeyEvent { event ->           // sees keys before the children do
+            if (event.key == Key.Escape && event.type == KeyEventType.KeyUp) {
+                onClose()
+                true                                    // handled: do not pass it on
+            } else false
+        }
+    ) {
+        TextField(rememberTextFieldState(), Modifier.focusRequester(field))
+        Button(onClick = onClose) { Text("Close") }
+    }
+}
+```
+
+Test it by putting the phone or mouse away and using only Tab, Shift+Tab, Enter and Escape.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **`contentDescription = ""` is not `null`.** An empty string creates a focusable node that
+  announces nothing — a silent trap for the user. `null` removes it.
+- **Describing decoration is worse than skipping it.** "Image, avatar, image" is noise.
+- **`Modifier.size(24.dp).clickable {}` reserves no room for a finger.** Wrap it in a Material button,
+  or give the node 48 dp with a smaller drawn icon.
+- **`clearAndSetSemantics` on the wrong node deletes real information** — including text the user
+  needs. Use it to suppress *duplication*, not content.
+- **`liveRegion` on a frequently-changing value floods the user.** Reserve `Polite` for meaningful
+  transitions and never use `Assertive` for routine updates.
+- **Custom gestures are invisible.** Drag-to-reorder, swipe-to-delete and pinch have no accessibility
+  representation unless you add `customActions`.
+- **Colour is not state.** A red border communicating "invalid" needs `stateDescription` or an error
+  semantics property as well.
+- **`testTag` in production builds** is retained in the semantics tree; it is not a leak, but relying
+  on it in tests hides the accessibility gaps those tests would otherwise reveal.
+
+### 7 · 🧠 Misconceptions
+
+- 🧠 *"`testTag` helps accessibility."* It is a test identifier. TalkBack never speaks it and Switch
+  Access never targets it.
+- 🧠 *"Material components are accessible by default."* They provide roles, minimum target sizes and
+  click labels. They cannot know that your row's four `Text`s are one logical item, or that a colour
+  means "error".
+- 🧠 *"Accessibility is for blind users."* Switch Access, Voice Access, keyboard navigation, large
+  font scales and reduced-motion settings all read the same tree. Large text cut off in a
+  fixed-height `Row` affects far more people than TalkBack users.
+- 🧠 *"Adding `contentDescription` everywhere improves it."* Over-description is a recognised defect:
+  each redundant node is another swipe the user must make.
+- 🧠 *"You need TalkBack expertise to test."* Turning it on and traversing one screen with swipe-right
+  finds most defects in minutes.
+
+### 8 · ✅❌ Pros & cons
+
+| Aspect | ✅ | ❌ |
+|---|---|---|
+| Semantics tree | Works for fully custom-drawn UI where the View system needed `ExploreByTouchHelper` | Nothing is inferred for custom drawing — silence is the default |
+| Merging | One natural utterance per row | Implicit merging via `clickable` surprises people; nested clickables produce nested merged nodes |
+| Shared with tests | Every semantics assertion doubles as an accessibility check | Only if you assert on semantics; `testTag`-only tests prove nothing |
+| `customActions` | Makes gesture-only interactions reachable | Extra API surface per gesture; easily forgotten |
+| 48 dp enforcement in Material | Free compliance for standard components | Custom composables get no enforcement and no warning |
+
+### 9 · 🎯 When to use / avoid
+
+| Need | Use | Not |
+|---|---|---|
+| A row that should read as one item | `semantics(mergeDescendants = true) { contentDescription = … }` | Four separate `contentDescription`s |
+| Purely decorative image | `contentDescription = null` | `""` or "decorative image" |
+| Communicating on/off, selected, progress | `stateDescription` / `toggleableState` / `setProgress` | Colour or icon shape alone |
+| A gesture-only action | `customActions` | Nothing — the action is unreachable |
+| Locating a node in a test | Prefer `onNodeWithText` / `onNodeWithContentDescription`; use `testTag` to disambiguate | `testTag` as the default locator |
+| Suppressing duplicated child semantics | `clearAndSetSemantics { }` on the child | Removing the child's `contentDescription` (breaks reuse) |
+| Announcing an async result | `liveRegion = LiveRegionMode.Polite` | Moving focus programmatically |
+
+### 10 · 🔍 How to observe it
+
+```kotlin
+// Print the description. Tests use the merged tree by default. Accessibility services receive the
+// unmerged one and do their own grouping, so look at both, and confirm with TalkBack itself.
+composeTestRule.onRoot(useUnmergedTree = false).printToLog("MERGED")
+composeTestRule.onRoot(useUnmergedTree = true).printToLog("UNMERGED")
+
+// Assert on meaning, not on tags.
+composeTestRule
+    .onNodeWithContentDescription("Alice. See you at 6. 2 unread")
+    .assertHasClickAction()
+    .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Starred"))
+```
+
+Manual passes that find real bugs fast:
+- **TalkBack** — swipe right through the screen; count how many stops a single row takes.
+- **Accessibility Scanner** (Play Store app) — flags contrast and touch-target failures.
+- **Font scale**: `adb shell settings put system font_scale 2.0` — then look for clipped text.
+- **Switch Access / keyboard**: Tab through the screen; anything unreachable is a defect.
+
+### 11 · 📚 References
+
+- [Accessibility in Compose](https://developer.android.com/develop/ui/compose/accessibility) and [API defaults, including touch targets](https://developer.android.com/develop/ui/compose/accessibility/api-defaults)
+- Cross-chapter: [17 · Testing](17-testing.md) for semantics-based test strategy;
+  [Gestures & input](#gestures--input) — every custom gesture owes a `customActions` entry.
+
+---
+
+## Edge-to-edge (mandatory at targetSdk 36)
+
+### 1 · In one line
+Your app draws behind the system bars. Android tells you how much they cover, and you add that much padding, once.
+
+### 2 · The problem it solves
+You raise `targetSdk` and the title now sits under the clock, while the Save button is half covered by the navigation bar. Nothing in your layout changed. The *window* did: it used to stop at the bars, and now it covers the whole display.
+
+```text
+┌──────────────────────┐ ← top of the window
+│ 10:42          ▂▄▆ 🔋 │   status bar: 24 dp or more
+├──────────────────────┤ ← safe area starts here
+│  Title               │
+│                      │
+│            [ Save ]  │
+├──────────────────────┤ ← safe area ends here
+│        ━━━━━         │   navigation bar: about 24 dp with gestures, 48 dp with buttons
+└──────────────────────┘ ← bottom of the window
+```
+
+The amount each side is covered is called an **inset**. The quickest correct fix for a simple screen is one modifier:
+
+```kotlin
+Column(Modifier.safeDrawingPadding()) { … }
+```
+
+But then a photo or a list also stops short of the bars, and the design looks boxed in. The better result is to let the background reach the edges and keep only text and buttons inside the safe area. The rest of this section is about doing that without adding the same space twice.
+
+**Which versions?** On Android 15, apps that target API 35 are drawn edge to edge, with a temporary opt-out. For apps that target API 36, that opt-out no longer works on Android 16. Calling `enableEdgeToEdge()` gives you the same behaviour on older versions, so you design one layout.
+
+### 3 · Example
+
+A complete single-screen migration, including the double-padding bug shown broken then fixed:
+
+```kotlin
+// 1. Activity — enable it before setContent.
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()            // androidx.activity.enableEdgeToEdge
+        super.onCreate(savedInstanceState)
+        setContent { AppTheme { ProfileScreen(imageUrl = "https://example.com/ada.jpg") } }
+    }
+}
+```
+
+```kotlin
+// 2. ❌ BROKEN — double bottom padding.
+// BottomNavigationBar wraps Material's NavigationBar, which adds the system bar's height to itself.
+// A bar you draw yourself must do that too, for example with navigationBarsPadding() inside the bar.
+@Composable
+fun ProfileScreen(imageUrl: String) {
+    Scaffold(bottomBar = { BottomNavigationBar() }) { innerPadding ->
+        Column(
+            Modifier
+                .padding(innerPadding)          // includes space for the bottom bar + nav bar
+                .navigationBarsPadding()        // ❌ adds the SAME nav-bar inset a second time
+                .verticalScroll(rememberScrollState())
+        ) {
+            ProfileHeader(imageUrl)
+            ProfileDetails()
+        }
+    }
+}
+```
+
+The symptom is subtle and device-dependent: on a 3-button-navigation device the extra gap is ~48 dp
+and obvious; on gesture navigation it is ~24 dp and reads as "slightly wrong spacing" — which is why
+it ships.
+
+```kotlin
+// 3. ✅ FIXED — apply once, then consume so descendants see zero remaining inset.
+@Composable
+fun ProfileScreen(imageUrl: String) {
+    Scaffold(bottomBar = { BottomNavigationBar() }) { innerPadding ->
+        Column(
+            Modifier
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)   // ✅ descendants now see 0 for these insets
+                .verticalScroll(rememberScrollState())
+        ) {
+            ProfileHeader(imageUrl)
+            ProfileDetails()
+            // A nested component may now safely ask for navigationBarsPadding():
+            // it resolves to 0 here, and to the real value if this component is
+            // reused on a screen with no Scaffold.
+        }
+    }
+}
+```
+
+```kotlin
+// 4. A list: it draws under the bar while scrolling, but its last row stops above the bar.
+@Composable
+fun Inbox(messages: List<Message>) {
+    Scaffold { innerPadding ->
+        LazyColumn(
+            modifier = Modifier.consumeWindowInsets(innerPadding),
+            contentPadding = innerPadding,          // padding inside the scrolling content
+        ) {
+            items(messages, key = { it.id }) { MessageRow(it) }
+        }
+    }
+}
+```
+
+```kotlin
+// 5. Full-bleed content with only the interactive parts inset — the common
+//    "hero image behind the status bar, buttons safe" pattern.
+@Composable
+fun ProfileHeader(imageUrl: String) {
+    Box {
+        AsyncImage(                                       // draws behind the status bar
+            model = imageUrl,
+            contentDescription = null,
+            modifier = Modifier.fillMaxWidth().height(280.dp),
+        )
+        IconButton(
+            onClick = { /* back */ },
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+                .padding(8.dp),                           // inset first, then visual padding
+        ) { Icon(Icons.Default.ArrowBack, contentDescription = "Back") }
+    }
+}
+```
+
+```kotlin
+// 6. A chat composer that rides the keyboard animation.
+@Composable
+fun ChatScreen(messages: ImmutableList<Message>) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .imePadding()                                  // animates with the IME on API 30+
+            .navigationBarsPadding()
+    ) {
+        LazyColumn(Modifier.weight(1f), reverseLayout = true) {
+            items(messages, key = { it.id }) { MessageRow(it) }
+        }
+        MessageComposer()
+    }
+}
+```
+
+Test matrix that actually catches inset bugs: **gesture navigation**, **3-button navigation**,
+**display cutout in landscape** (the cutout moves to a side inset), **IME open**, **hardware
+keyboard attached** (IME inset is 0 but the app must not assume it), **split-screen**.
+
+### 4 · Why it was designed this way
+
+The inset API is a **consumption chain**, and it has to be, because a window has several inset
+*sources* (status bar, navigation bar, IME, display cutout, system gestures, caption bar) and several
+independent consumers at different tree depths. A boolean cannot express that. So:
+
+- Insets are **typed** — `WindowInsets.statusBars`, `navigationBars`, `ime`, `displayCutout`,
+  `systemGestures` — plus composed aliases: `systemBars` = status + navigation + caption;
+  `safeDrawing` = everything you must not draw under; `safeContent` = `safeDrawing` + `safeGestures`.
+- Applying an inset **consumes** it for the subtree, so an inner component asking for the same inset
+  gets zero. Without consumption semantics, every layer would have to know what its ancestors did.
+
+`enableEdgeToEdge()` exists as an AndroidX Activity API rather than a manifest flag because it also
+picks the **system bar icon contrast policy** (light icons on dark content and vice versa,
+including the scrim behaviour needed on older API levels), which is a runtime decision.
+
+### 5 · 🏗️ How it works internally
+
+1. `ComponentActivity.enableEdgeToEdge(statusBarStyle, navigationBarStyle)` calls
+   `WindowCompat.setDecorFitsSystemWindows(window, false)` and applies the requested
+   `SystemBarStyle` (transparent / auto-contrast). It must run before/around `setContent`.
+2. The platform dispatches a `WindowInsetsCompat` to the decor view on every layout and on every
+   system-bar/IME change.
+3. Compose's `WindowInsetsHolder` (installed by the Compose `AndroidComposeView`) turns that into
+   snapshot state. `WindowInsets.systemBars` and friends read that state.
+4. `Modifier.windowInsetsPadding(insets)` is a **layout modifier**: during measurement it reads the
+   *currently unconsumed* portion of `insets`, converts it to padding, and then marks that portion
+   consumed for its subtree.
+5. `Modifier.consumeWindowInsets(insets)` / `consumeWindowInsets(paddingValues)` marks insets
+   consumed **without** adding padding — the tool for "my parent already handled this".
+6. `Scaffold` measures the bars you give it, which must handle their own insets (Material's do). It then
+   passes `PaddingValues` to the content lambda: the height of a bar where there is one, and
+   `contentWindowInsets` where there is none. That padding is *applied by you*; `Scaffold` does not consume it on your
+   behalf inside the content lambda, which is precisely where the double-padding bug lives.
+7. The **IME** inset (`WindowInsets.ime`) animates with the keyboard on API 30+, so
+   `Modifier.imePadding()` produces a smooth, frame-synchronised resize rather than a jump. The
+   activity still needs `android:windowSoftInputMode="adjustResize"`.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **Order matters in the modifier chain.** `Modifier.padding(16.dp).windowInsetsPadding(...)` and
+  `Modifier.windowInsetsPadding(...).padding(16.dp)` produce different results; apply insets first,
+  then visual padding.
+- **`consumeWindowInsets` with the wrong argument is worse than none.** Consuming
+  `WindowInsets.safeDrawing` when you only applied `systemBars` hides the cutout inset from children.
+- **`Scaffold`'s `innerPadding` must be applied to the content**, not ignored — the most common
+  "content under the bottom bar" report is an unused `innerPadding` parameter.
+- **`imePadding()` needs `adjustResize`.** With `adjustPan` the window translates and the inset never
+  changes.
+- **Cutouts are not only at the top.** In landscape the cutout becomes a left/right inset; a
+  hard-coded `statusBarsPadding()` does nothing for it. Use `safeDrawing`/`displayCutout`.
+- **`safeContent` includes gesture insets** and will add side padding on gesture-nav devices — correct
+  for draggable content, excessive for plain text.
+- **Dialogs and bottom sheets have their own windows** and their own inset handling; wrapping their
+  content in `safeDrawingPadding()` is usually wrong.
+- **Colours behind transparent bars must be checked in both themes** — `enableEdgeToEdge()`'s auto
+  contrast picks icon colour, not your background.
+
+### 7 · 🧠 Misconceptions
+
+- 🧠 *"`enableEdgeToEdge()` handles insets for me."* It only stops the window reserving space and sets
+  bar styling. Every inset decision after that is yours.
+- 🧠 *"Edge-to-edge is a visual style."* It is how the window works. For apps targeting API 36 on Android
+  16 there is no opting out.
+- 🧠 *"`fitsSystemWindows` is the old name for this."* `fitsSystemWindows` consumed *all* insets as
+  padding on one View. The Compose model applies *typed* insets at potentially several layers.
+- 🧠 *"Applying `navigationBarsPadding()` twice just adds a bit of space."* It adds a full second
+  inset, and the resulting layout is off by exactly the nav bar height — a shipped, visible defect.
+- 🧠 *"Insets are constant per device."* They change with rotation, multi-window, IME, foldable
+  posture and even 3-button vs gesture navigation switched at runtime.
+
+### 8 · ✅❌ Pros & cons
+
+| Aspect | ✅ | ❌ |
+|---|---|---|
+| Typed insets | Express "top here, bottom there"; correct on cutouts and IME | Six-plus inset types to learn; wrong type is a silent layout bug |
+| Consumption chain | Components become reusable across screens with different chrome | Double-consumption and under-consumption are both silent; no lint catches them |
+| `enableEdgeToEdge()` | One call; handles bar styling and older-API scrims | Must be called before/around `setContent`; does not apply any padding |
+| `imePadding()` | Frame-synchronised keyboard motion on API 30+ | Requires `adjustResize`; janky if the composer subtree recomposes per frame |
+| `Scaffold` | Handles bars, FAB, snackbar insets | Its `innerPadding` is applied *by you* — the single largest source of double padding |
+
+### 9 · 🎯 When to use / avoid
+
+| Goal | Use | Not |
+|---|---|---|
+| Whole screen must avoid all system UI | `Modifier.safeDrawingPadding()` | `statusBarsPadding()` alone (misses cutouts) |
+| Only the top | `windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))` | `padding(top = 24.dp)` |
+| Content already inset by a parent | `consumeWindowInsets(innerPadding)` | Removing the child's inset modifier (breaks reuse elsewhere) |
+| Text-input screens | `imePadding()` on the column that must move | `Modifier.padding(bottom = imeHeight)` computed manually |
+| Draggable/edge-swipe surfaces | `safeContent` (includes gesture insets) | `safeDrawing` |
+| Full-bleed media | No inset on the media; inset only the controls | `safeDrawingPadding()` on the whole screen |
 
 ### 10 · 🔍 How to observe it
 
 ```bash
-# Did the profile actually get applied on device?
-adb shell dumpsys package dexopt | grep -A 2 com.example.app
-# Look for a profile-guided status rather than "verify".
+# Force 3-button navigation to expose the largest bottom inset
+adb shell cmd overlay enable com.android.internal.systemui.navbar.threebutton
+# Back to gesture navigation
+adb shell cmd overlay enable com.android.internal.systemui.navbar.gestural
 
-# Confirm the profile is inside the artifact
-unzip -l app-release.aab | grep -i baseline
+# Simulate a display cutout (Developer options → Display cutout also works)
+adb shell cmd overlay enable com.android.internal.display.cutout.emulation.tall
 ```
 
-Macrobenchmark writes JSON + a Perfetto trace per iteration into the module's build output; open the
-trace to see which frames overran and on which thread.
+Then read the values live:
+
+```kotlin
+val insets = WindowInsets.safeDrawing.asPaddingValues()
+SideEffect { Log.d("Insets", "top=${insets.calculateTopPadding()} bottom=${insets.calculateBottomPadding()}") }
+```
+
+Layout Inspector's 3D view makes double padding obvious: you will see two stacked padding boxes with
+the same height at the bottom of the tree.
 
 ### 11 · 📚 References
 
-- developer.android.com → *Baseline Profiles*, *Macrobenchmark*, and *`ProfileInstaller`*
-  (not linked: not fetched here).
-- Cross-chapter: [14 · Performance & Memory](14-performance-and-memory.md) — full Macrobenchmark and
-  startup-metric treatment; [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md) —
-  the `baselineprofile` plugin and release wiring. This section deliberately covers only the
-  **Compose-specific** angle: what to put in the generator journey and why Compose needs it more
-  than a View app does.
+- [Window insets in Compose](https://developer.android.com/develop/ui/compose/system/insets) and [which Material components handle insets themselves](https://developer.android.com/develop/ui/compose/system/material-insets)
+- Cross-chapter: [06 · App Components, Manifest & Resources](06-app-components-manifest-resources.md)
+  for `windowSoftInputMode`; [19 · Platform Internals](19-platform-internals.md) for the window
+  manager's inset dispatch.
+
+---
+
+## Adaptive & large screens
+
+### 1 · In one line
+Design for the size of the *window*, not the type of device, and change the layout at a few agreed widths.
+
+### 2 · The problem it solves
+Your mail app shows a list, and tapping a message opens it. On a tablet the same list is 1,280 dp wide with one short line per row, and you go back and forth between two nearly empty screens. There is room for both side by side.
+
+It is tempting to ask "is this a tablet?". But the tablet may show your app in half the screen, at 640 dp. A foldable is a phone until it is opened. A phone connected to a monitor has a window of any size. The useful question is "how wide is my window *now*?", and it can change while the app is running.
+
+To avoid every team inventing its own numbers, Android defines **window size classes**:
+
+```mermaid
+flowchart LR
+    C["Compact<br/>under 600 dp<br/>one pane, bottom bar"] --> M["Medium<br/>600 to 839<br/>usually one pane, side rail"]
+    M --> E["Expanded<br/>840 to 1199<br/>two panes"]
+    E --> L["Large<br/>1200 to 1599<br/>two panes, more space"]
+    L --> X["Extra-large<br/>1600 and up<br/>up to three panes"]
+```
+
+Height has classes as well: compact is under 480 dp, medium up to 899, expanded from 900. A phone on its side is wide but very short, which leaves little room for a top bar.
+
+```kotlin
+val sizeClass = currentWindowAdaptiveInfoV2().windowSizeClass
+val twoPanes = sizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
+```
+
+(`currentWindowAdaptiveInfoV2` is the form since Material 3 Adaptive 1.3. The older `currentWindowAdaptiveInfo` is deprecated and knows only the first three widths by default.)
+
+**You can no longer refuse.** Apps used to lock themselves to portrait. For apps that target API 36, Android 16 ignores orientation, aspect-ratio and "not resizable" settings on displays whose shorter side is at least 600 dp. Games are exempt. A manifest property, `PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY`, postpones the change, but it has no effect once you target API 37.
+
+### 3 · Example
+
+First the general idea in plain Kotlin. The selected message lives *above* both layouts, so changing the window does not lose it:
+
+```kotlin
+@Composable
+fun MailScreen(threads: List<Thread>) {
+    var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+    val wide = currentWindowAdaptiveInfoV2().windowSizeClass
+        .isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
+
+    if (wide) {
+        Row {
+            ThreadList(threads, onSelect = { selectedId = it }, Modifier.weight(1f))
+            ThreadDetail(selectedId, Modifier.weight(2f))
+        }
+    } else if (selectedId == null) {
+        ThreadList(threads, onSelect = { selectedId = it })
+    } else {
+        BackHandler { selectedId = null }
+        ThreadDetail(selectedId)
+    }
+}
+```
+
+Open a message on an unfolded phone and close the phone: the message stays open, now in a single pane. Back returns to the list.
+
+The adaptive library does the same with animation, gaps around a hinge and correct back behaviour:
+
+```kotlin
+@OptIn(ExperimentalMaterial3AdaptiveApi::class)
+@Composable
+fun AdaptiveMailScreen(threads: List<Thread>) {
+    val navigator = rememberListDetailPaneScaffoldNavigator<String>()   // the key is a thread id
+    val scope = rememberCoroutineScope()
+
+    NavigableListDetailPaneScaffold(
+        navigator = navigator,
+        listPane = {
+            AnimatedPane {
+                ThreadList(
+                    threads = threads,
+                    onSelect = { id ->
+                        scope.launch {
+                            navigator.navigateTo(ListDetailPaneScaffoldRole.Detail, id)
+                        }
+                    },
+                )
+            }
+        },
+        detailPane = {
+            AnimatedPane {
+                // null on a wide window before anything is chosen: show a hint, not a blank pane
+                ThreadDetail(navigator.currentDestination?.contentKey)
+            }
+        },
+    )
+}
+```
+
+The app's main destinations need the same treatment. `NavigationSuiteScaffold` shows a bottom bar in a narrow window and a side rail in a wider one, from a single list of items.
+
+Posture-aware layout — tabletop mode splits above/below the hinge:
+
+```kotlin
+@Composable
+fun VideoScreen(activity: Activity) {
+    val layoutInfo by remember(activity) {
+        WindowInfoTracker.getOrCreate(activity).windowLayoutInfo(activity)
+    }.collectAsStateWithLifecycle(initialValue = null)
+
+    val fold = layoutInfo?.displayFeatures
+        ?.filterIsInstance<FoldingFeature>()
+        ?.firstOrNull()
+
+    val tabletop = fold?.state == FoldingFeature.State.HALF_OPENED &&
+        fold.orientation == FoldingFeature.Orientation.HORIZONTAL
+
+    if (tabletop) {
+        // Video above the hinge, controls below — the classic tabletop affordance.
+        Column {
+            val density = LocalDensity.current
+            VideoSurface(Modifier.height(with(density) { fold.bounds.top.toDp() }))
+            Spacer(Modifier.height(with(density) { fold.bounds.height().toDp() }))   // the hinge itself
+            PlaybackControls(Modifier.weight(1f))
+        }
+    } else {
+        Box { VideoSurface(Modifier.fillMaxSize()); PlaybackControlsOverlay() }
+    }
+}
+```
+
+### 4 · Why it was designed this way
+
+Size classes are deliberately coarse, because designers can draw a few layouts and not one for every
+width. Between two breakpoints the layout stretches; at a breakpoint it changes.
+
+The older tool was resource folders such as `layout-sw600dp`. `sw` is the *shorter* side, whichever way
+the screen is turned. A phone of 400 × 900 dp has `sw` 400 in both orientations, although on its side
+it is 900 dp wide. Folders also cannot describe a half-folded screen, and with Compose the choice is
+ordinary Kotlin code.
+
+The Material 3 Adaptive library then encodes the *canonical layouts* rather than leaving every app to
+re-derive them, because the hard part is not "am I wide?" — it is navigation and state: which pane is
+the navigation target, what happens to the detail pane when the window shrinks, and how the back
+stack behaves across those transitions.
+
+### 5 · 🏗️ How it works internally
+
+**Window size class.** `currentWindowAdaptiveInfoV2()` (from `androidx.compose.material3.adaptive`)
+returns a `WindowAdaptiveInfo` containing `windowSizeClass` (an
+`androidx.window.core.layout.WindowSizeClass`) and posture information. It is backed by snapshot
+state derived from the window metrics, so it updates on rotation, fold, and multi-window resize —
+and recomposes only the readers.
+
+**Canonical scaffolds** in `androidx.compose.material3.adaptive`:
+
+| Composable | Canonical layout | Behaviour |
+|---|---|---|
+| `NavigationSuiteScaffold` | App-level navigation | Switches bottom bar ↔ navigation rail (↔ drawer) by size class and posture |
+| `ListDetailPaneScaffold` | List-detail | Two side-by-side panes on expanded; one pane on compact/medium, with the pane you navigated to shown |
+| `SupportingPaneScaffold` | Supporting pane | Main content + a supporting pane on expanded; main only on compact/medium |
+
+`NavigableListDetailPaneScaffold` and `NavigableSupportingPaneScaffold` add back handling, including the predictive back animation, on top of the plain versions. If your app uses Navigation 3 ([chapter 07](07-lifecycle-viewmodel-navigation.md)), the `adaptive-navigation3` artifact offers the same layouts as scene strategies (`rememberListDetailSceneStrategy`).
+
+**Foldables.** `WindowInfoTracker.getOrCreate(context).windowLayoutInfo(activity)` emits
+`WindowLayoutInfo` whose `displayFeatures` may contain a `FoldingFeature` with:
+`state` (`FLAT` / `HALF_OPENED`), `orientation` (`HORIZONTAL` / `VERTICAL`),
+`occlusionType` (`NONE` / `FULL`) and `bounds`. Tabletop posture is
+`state == HALF_OPENED && orientation == HORIZONTAL`; book posture is the vertical equivalent. The
+`bounds` matter because a hinge with `occlusionType == FULL` must not have content underneath it.
+`currentWindowAdaptiveInfoV2()` reports the posture too so most apps never touch `WindowInfoTracker` directly.
+
+**Multi-window and configuration.** Resizing is a configuration change; if your activity does not
+declare `configChanges` for it, the activity is recreated and every non-saved state is lost. Adaptive
+UI therefore forces you to get `rememberSaveable`/`SavedStateHandle` right — a two-pane → one-pane
+transition must remember which item was selected.
+
+**Input beyond touch.** Large screens mean keyboard, mouse and stylus:
+`Modifier.onKeyEvent`/`onPreviewKeyEvent`, focus traversal via `FocusRequester`/`focusGroup`, hover
+via `Modifier.hoverable` and `pointerHoverIcon`, right-click by checking
+`event.buttons.isSecondaryPressed` in a `pointerInput` block, stylus pressure through
+`PointerInputChange.pressure`, and stylus tilt from the underlying `MotionEvent` (`AXIS_TILT`). Drag-and-drop between apps uses
+`Modifier.dragAndDropSource` / `dragAndDropTarget` with `ClipData`-backed transfer.
+
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **Old portrait assumptions now run in landscape.** Look for camera previews, fixed heights and
+  full-width images; they break first.
+- **Do not read `Configuration.screenWidthDp` to make pane decisions** — it is the *window*, but the
+  size-class API also encodes the breakpoint policy and posture; hand-rolled thresholds drift from
+  Material's.
+- **State must be hoisted above the panes.** Selection stored inside the detail pane's composition
+  disappears when the window shrinks and the pane is removed.
+- **A blank detail pane on expanded windows is a bug, not an empty state.** Either select a default
+  item or render an informative placeholder.
+- **Multi-window resize is a configuration change** and will recreate the activity unless declared —
+  `rememberSaveable` and `SavedStateHandle` are the only things that survive.
+- **Foldable hinge occlusion**: content under a `FULL`-occlusion hinge is invisible, not merely
+  divided.
+- **Keyboard/mouse are not optional on large screens.** Focus order, Tab traversal, Escape-to-dismiss
+  and right-click menus are quality-bar items on ChromeOS and desktop windowing.
+- **Test at sizes, not devices.** Resizable emulators and multi-window are the fast path;
+  device-name-based branching is always wrong.
+
+### 7 · 🧠 Misconceptions
+
+- 🧠 *"Window size class describes the device."* It describes the **current app window**. In
+  split-screen on a tablet your window can be compact.
+- 🧠 *"Expanded means tablet."* Expanded means ≥ 840 dp wide — a phone in desktop windowing, a
+  ChromeOS window, or an unfolded foldable all qualify.
+- 🧠 *"`sw600dp` folders are equivalent."* They look at the shorter side, so they cannot tell a wide,
+  short window from a narrow one.
+- 🧠 *"Adaptive is a layout problem."* It is a navigation and state-restoration problem wearing a
+  layout costume; the pane transitions are where bugs live.
+- 🧠 *"Foldables need a special code path."* Most apps need only size classes; posture matters for
+  media, camera and dual-pane reading experiences.
+
+### 8 · ✅❌ Pros & cons
+
+| Aspect | ✅ | ❌ |
+|---|---|---|
+| `WindowSizeClass` | A few sizes that designers can deliver; based on the window, so split screen works | Coarse — some layouts genuinely need a continuous breakpoint |
+| Adaptive scaffolds | Canonical layouts, pane navigation and back behaviour solved once | Fast-moving API surface with experimental annotations; opinionated pane semantics |
+| `FoldingFeature` | Real posture and hinge bounds instead of guesswork | Requires an `Activity`; only meaningful on a small fraction of devices |
+| API 36 ignoring orientation locks | Apps use the whole large screen | Existing portrait-only apps break with no code change on their side |
+| Multi-window support | Broader usage contexts | Activity recreation on resize unless configured; doubles the state-restoration test matrix |
+
+### 9 · 🎯 When to use / avoid
+
+| Need | Use | Not |
+|---|---|---|
+| Top-level navigation that adapts | `NavigationSuiteScaffold` | Manually swapping `NavigationBar`/`NavigationRail` |
+| List → detail | `ListDetailPaneScaffold` | Two `NavHost`s side by side |
+| Main + contextual side content | `SupportingPaneScaffold` | A `Row` with a hard-coded width fraction |
+| A single component that reflows | `BoxWithConstraints` (its own space) | `currentWindowAdaptiveInfoV2()`, which describes the whole window |
+| Media/camera on foldables | `FoldingFeature` posture | Size class alone |
+| Deciding "tablet or phone" | Nothing — ask about the window instead | `Build.MODEL`, `smallestScreenWidthDp`, `isTablet()` helpers |
+
+### 10 · 🔍 How to observe it
+
+```bash
+# Resize the window without a physical device (emulator/desktop windowing)
+adb shell wm size 1600x2560
+adb shell wm density 320          # 1600 px at density 320 (2 px per dp) = 800 dp: medium
+adb shell wm size reset
+adb shell wm density reset
+```
+
+Android Studio's **resizable emulator** with the foldable/tablet/desktop presets is the practical
+tool: it emits real `FoldingFeature`s. In previews, `@PreviewScreenSizes` renders the standard
+reference window sizes in one pass. In tests, `StateRestorationTester` verifies that a pane
+transition preserves selection.
+
+### 11 · 📚 References
+
+- <https://developer.android.com/develop/ui/compose/layouts/adaptive/get-started-with-adaptive-apps>
+- [Window size classes](https://developer.android.com/develop/adaptive-apps/guides/use-window-size-classes) and [list-detail layouts](https://developer.android.com/develop/ui/compose/layouts/adaptive/list-detail)
+- [Android 16 behaviour changes](https://developer.android.com/about/versions/16/behavior-changes-16), including the orientation rules and the temporary opt-out
+- Cross-chapter: [07 · Lifecycle, ViewModel & Navigation](07-lifecycle-viewmodel-navigation.md) for
+  saved state across pane changes; [06 · App Components](06-app-components-manifest-resources.md) for
+  `configChanges` and manifest attributes.
+
+---
+
+## Gestures & input
+
+### 1 · In one line
+Use the ready-made modifier for the gesture whenever there is one. Write your own detector only for a gesture that nothing provides.
+
+### 2 · The problem it solves
+You need a button-like card. This reacts to taps:
+
+```kotlin
+Modifier.pointerInput(Unit) { detectTapGestures { onOpen() } }
+```
+
+So does this:
+
+```kotlin
+Modifier.clickable { onOpen() }
+```
+
+They look equivalent. The first gives no ripple, cannot be reached with a keyboard, and is invisible to TalkBack. The second handles all three. That is the reason for the rule above.
+
+A **pointer** is a finger, a mouse or a pen. A drag begins only after the pointer has moved a small distance, the **touch slop**, so that a slightly shaky tap is still a tap. When two elements both want a gesture, for example a swipeable row inside a scrolling list, one of them **consumes** the movement, and the other sees that it is taken.
+
+### 3 · Example
+
+A handle for reordering a list: press and hold, then drag. A quick swipe must still scroll the list. Foundation has a detector for exactly this, and we add actions for people who cannot drag:
+
+```kotlin
+@Composable
+fun ReorderHandle(
+    onMove: (dragAmountY: Float) -> Unit,
+    onMoveUpByOne: () -> Unit,
+    onMoveDownByOne: () -> Unit,
+) {
+    val latestOnMove by rememberUpdatedState(onMove)
+    Box(
+        Modifier
+            .size(48.dp)                                   // room for a finger
+            .pointerInput(Unit) {                          // runs once, so read the latest lambda
+                detectDragGesturesAfterLongPress { change, dragAmount ->
+                    change.consume()                       // ours now: the list must not scroll
+                    latestOnMove(dragAmount.y)
+                }
+            }
+            // Custom gestures are invisible to TalkBack unless you say what they do.
+            .semantics {
+                contentDescription = "Reorder item"
+                customActions = listOf(
+                    CustomAccessibilityAction("Move up") { onMoveUpByOne(); true },
+                    CustomAccessibilityAction("Move down") { onMoveDownByOne(); true },
+                )
+            }
+    ) { Icon(Icons.Default.DragHandle, contentDescription = null) }
+}
+```
+
+**When you do need your own detector**, build it from smaller suspend functions. This one reports a press that lasts long enough, or `false` if the finger moves away or lifts first:
+
+```kotlin
+suspend fun PointerInputScope.detectHold(onHold: () -> Unit) {
+    awaitEachGesture {
+        val down = awaitFirstDown()
+        val longPress = awaitLongPressOrCancellation(down.id)   // null: lifted or taken by others
+        if (longPress != null) onHold()
+    }
+}
+```
+
+Read it aloud and it describes the gesture: for each gesture, wait for a finger, wait for a long press, then act. A common hand-written version uses `withTimeoutOrNull(…) { waitForUpOrCancellation() } == null` as the test for "still pressed". It has a bug: `waitForUpOrCancellation()` also returns `null` when the gesture is cancelled, so a scroll is reported as a hold.
+
+**Nested scrolling.** A header should shrink before the list starts to scroll, and grow again when the list is back at the top. The parent sees the movement both before the list (`onPreScroll`) and after it (`onPostScroll`), and answers how much it used:
+
+```kotlin
+@Composable
+fun CollapsingHeaderScreen(maxHeaderPx: Float, content: @Composable () -> Unit) {
+    var headerOffset by remember { mutableFloatStateOf(0f) }
+
+    val connection = remember(maxHeaderPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val delta = available.y
+                // Collapse the header before letting the list scroll (upward drags only).
+                if (delta >= 0f) return Offset.Zero
+                val previous = headerOffset
+                headerOffset = (headerOffset + delta).coerceIn(-maxHeaderPx, 0f)
+                val consumed = headerOffset - previous
+                return Offset(0f, consumed)
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                // Dragging down and the list is already at its top: bring the header back.
+                if (available.y <= 0f) return Offset.Zero
+                val previous = headerOffset
+                headerOffset = (headerOffset + available.y).coerceIn(-maxHeaderPx, 0f)
+                return Offset(0f, headerOffset - previous)
+            }
+        }
+    }
+
+    Box(Modifier.nestedScroll(connection)) {
+        content()                                                     // give the list top padding
+        Header(Modifier.graphicsLayer { translationY = headerOffset })   // no recomposition
+    }
+}
+```
+
+With a header of 200 px, drag up by 50 px: the header uses all 50 and the list does not move. After 200 px the header is gone and the list takes the rest. Material's `TopAppBar` with a `scrollBehavior` does this for you.
+
+### 4 · Why it was designed this way
+
+Two constraints:
+
+- **Composability of gestures.** A detector that is a suspending function can be composed with
+  `coroutineScope { launch { … }; launch { … } }` and cancelled structurally, so "detect taps and
+  drags simultaneously" is expressible without a shared mutable state machine.
+- **Explicit propagation instead of implicit interception.** Compose runs each pointer event through
+  three **passes**: `Initial` (parent → child, "I want first refusal"), `Main` (child → parent, the
+  normal case) and `Final` (parent → child, "here's what was consumed"). This replaces
+  `onInterceptTouchEvent` with a declarative pass choice, and makes "a parent can veto" and "a child
+  wins by default" both expressible without flags.
+
+Consumption is the arbitration protocol: calling `change.consume()` marks the change so ancestors
+observing on `Main`/`Final` see it as already handled.
+
+### 5 · 🏗️ How it works internally
+
+`Modifier.pointerInput(key1) { … }` creates a `SuspendingPointerInputModifierNode` that runs your
+block in a coroutine tied to the node. Inside, `awaitPointerEventScope { }` gives you
+`awaitPointerEvent(pass = PointerEventPass.Main)`, which suspends until the next pointer event
+reaches this node on that pass.
+
+The high-level detectors are ordinary suspend functions built on that primitive:
+
+| Detector | Built from | Notable behaviour |
+|---|---|---|
+| `detectTapGestures` | `awaitFirstDown` → `waitForUpOrCancellation` | Distinguishes tap / double-tap / long-press by timing; `onPress` gives you the press-and-release lifecycle |
+| `detectDragGestures` | `awaitFirstDown` → `awaitTouchSlopOrCancellation` → `drag` | Does **not** start until touch slop is exceeded |
+| `detectTransformGestures` | multi-pointer centroid math | Pan + zoom + rotate in one callback |
+| `Modifier.draggable(rememberDraggableState { delta -> })` | `detectDragGestures` on one axis | Adds `startDragImmediately`, `onDragStopped(velocity)` |
+| `Modifier.scrollable(rememberScrollableState { })` | `draggable` + fling | Owns fling via `FlingBehavior`, and participates in nested scroll |
+| `Modifier.transformable(rememberTransformableState { zoom, pan, rotation -> })` | `detectTransformGestures` | State-based equivalent for pinch surfaces |
+
+**Touch slop** is the distance a pointer must travel before a drag is recognised, so that a slightly
+imprecise tap is still a tap. It comes from `LocalViewConfiguration.current.touchSlop` (a density-
+and platform-derived value — do not hard-code a dp number). `awaitTouchSlopOrCancellation` returns
+the *post-slop* delta, which is why a well-written drag has no visible jump at gesture start.
+
+**Velocity tracking.** `VelocityTracker.addPosition(uptimeMillis, position)` accumulates samples and
+`calculateVelocity()` fits a curve to produce px/s. `Modifier.draggable`'s `onDragStopped` and
+`scrollable`'s fling already do this for you; you only need a manual tracker in a custom
+`pointerInput`.
+
+**Nested scroll.** `Modifier.nestedScroll(connection)` inserts a `NestedScrollConnection` into a
+chain. The dispatch order per scroll delta is: parents' `onPreScroll` (outermost first) → the
+scrolling child consumes what it can → parents' `onPostScroll` (innermost first). Flings mirror this
+with `onPreFling`/`onPostFling` (both `suspend`, so a parent can animate before releasing the fling).
+This is how a collapsing toolbar consumes scroll *before* the list gets it.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **`pointerInput(Unit)` keeps the values from when it started.** If it uses a value that changes, make
+  it a key (`pointerInput(itemId)`). If it uses a callback that changes, use `rememberUpdatedState`.
+- **Re-keying `pointerInput` cancels an in-flight gesture.** Keying on something that changes during
+  the drag (like the drag offset) makes the gesture die mid-stroke.
+- **Consuming on `Initial` steals input from every descendant.** Use `Main` unless you deliberately
+  need first refusal.
+- **Hard-coded slop values break on other densities and on stylus/mouse.** Always read
+  `viewConfiguration.touchSlop`.
+- **`detectDragGestures` ignores the pre-slop movement** — using `change.position` instead of the
+  drag amount produces a visible jump at gesture start.
+- **`onPreFling`/`onPostFling` are `suspend`** — long work there stalls the fling.
+- **Mouse and stylus are not fingers.** `PointerEvent.changes.first().type` distinguishes
+  `PointerType.Mouse`/`Stylus`/`Touch`; hover events only exist for mouse/stylus, and stylus needs
+  larger cancel tolerance.
+- **A custom gesture with no semantics is unusable by TalkBack, switch access and keyboard.**
+
+### 7 · 🧠 Misconceptions
+
+- 🧠 *"`pointerInput` is the modern way to handle touch."* It is the *low-level* way.
+  `clickable`/`draggable`/`scrollable`/`toggleable` already carry semantics, ripple, focus, keyboard
+  and accessibility support that a raw `pointerInput` does not.
+- 🧠 *"`consume()` is like returning `true` from `onTouchEvent`."* It is per-`PointerInputChange`, not
+  per-gesture, and it is advisory: a node observing on `Initial` already saw the event.
+- 🧠 *"Nested scroll needs a special parent like `CoordinatorLayout`."* Any node with
+  `Modifier.nestedScroll` participates; `scrollable`/lazy layouts are dispatchers and consumers by
+  default.
+- 🧠 *"Touch slop is a Compose thing."* It is `ViewConfiguration` behaviour shared with the View
+  system so gestures feel identical across both.
+- 🧠 *"`clickable` gives me a proper 48 dp target."* Compose extends the touch area of a small element,
+  but reserves no space, so neighbours can overlap. See [Accessibility](#accessibility).
+
+### 8 · ✅❌ Pros & cons
+
+| Choice | ✅ | ❌ |
+|---|---|---|
+| High-level modifiers | Semantics, ripple, focus, keyboard, hover, accessibility included; nested-scroll aware | Fixed behaviour; no access to raw pointer stream |
+| `pointerInput` + detectors | Any gesture expressible; sequential code instead of a state machine | Zero accessibility by default; one coroutine per node; re-keying cancels gestures |
+| `NestedScrollConnection` | Composes cleanly across arbitrary depth; pre/post + fling hooks | Easy to double-consume; `suspend` fling hooks can stall motion |
+| Manual `VelocityTracker` | Exact control of the fling handoff | You must reset tracking per gesture or velocities blend across gestures |
+| Consuming on `Initial` | Parent can veto | Silently breaks every descendant's interactivity |
+
+### 9 · 🎯 When to use / avoid
+
+| Need | Use | Not |
+|---|---|---|
+| Tap / long-press with ripple + a11y | `Modifier.combinedClickable` | `detectTapGestures` |
+| Single-axis drag with fling | `Modifier.draggable` + `onDragStopped` | Raw `pointerInput` |
+| Scrollable custom surface | `Modifier.scrollable(state, orientation)` | Manual delta accumulation |
+| Pinch-zoom/rotate photo viewer | `Modifier.transformable` | `detectTransformGestures` unless you need raw centroid |
+| Collapsing toolbar / pull-to-refresh | `NestedScrollConnection` | Reading `LazyListState.firstVisibleItemScrollOffset` in composition |
+| Long-press-then-drag reorder | `pointerInput` + `detectDragGesturesAfterLongPress` | A hand-written timeout |
+| Anything custom | …plus `semantics { customActions }` | Shipping without it |
+
+### 10 · 🔍 How to observe it
+
+```bash
+# Show every touch and its coordinates on device (Developer options equivalent)
+adb shell settings put system show_touches 1
+adb shell settings put system pointer_location 1
+```
+
+In tests, `performTouchInput { down(); moveBy(Offset(0f, 40f)); up() }` drives the detector
+deterministically; `swipeWithVelocity` exercises fling handoff. For accessibility, enable TalkBack
+and confirm your `customActions` appear in the local context menu — if they do not, the gesture is
+unreachable for those users.
+
+### 11 · 📚 References
+
+- [Understand gestures](https://developer.android.com/develop/ui/compose/touch-input/pointer-input/understand-gestures) and [nested scrolling](https://developer.android.com/develop/ui/compose/touch-input/scroll/nested-scroll-modifiers)
+- Cross-chapter: [08 · View System & RecyclerView](08-view-system-and-recyclerview.md) for the
+  `onInterceptTouchEvent` model this replaced; [Accessibility](#accessibility) above for the
+  semantics half of every custom gesture.
 
 ---
 
 ## Animation
 
 ### 1 · In one line
-
-`animate*AsState` for declarative target values, `Animatable` for gesture-driven interruptible
-motion, `updateTransition` for coordinated multi-property changes — all driven by a
-`MonotonicFrameClock` that suspends until the next frame.
+Say where a value should end up, and Compose moves it there frame by frame. Take direct control only when a finger is involved.
 
 ### 2 · The problem it solves
+A card should fade in when it becomes selected. Without animation it jumps from 40% to 100%. One function turns the jump into a movement:
 
-`ObjectAnimator`/`ViewPropertyAnimator` had two structural problems. First, an animation was a
-*separate object* from state, so an interrupted animation left the View in a position the app's data
-model knew nothing about — the "animation finished but the flag was already toggled back" class of
-bug. Second, interruption was crude: `cancel()` stopped at the current value with no velocity
-continuity, so a fling caught mid-flight and re-flung looked broken.
+```kotlin
+val alpha by animateFloatAsState(if (selected) 1f else 0.4f, label = "card alpha")
+Card(Modifier.graphicsLayer { this.alpha = alpha }) { … }
+```
 
-Compose's answer is that animation is **state**: an animating value *is* a snapshot state object, so
-reading it during layout or draw participates in normal invalidation, and interrupting it is
-structured coroutine cancellation with velocity preserved.
+`animateFloatAsState` returns state whose value changes a little each frame until it reaches the target. The value is read inside `graphicsLayer { }`, in the draw phase, so the card does not recompose sixty times a second.
 
-### 3 · Why it was designed this way
+Now tap twice quickly. Halfway to 100% the target becomes 40% again. The value turns round smoothly from where it is, with the speed it had. The default movement is a **spring**, which always has a current position and speed, so it can change direction at any moment. A **tween** runs for a fixed time instead.
 
-The frame clock is the key design choice. `withFrameNanos { }` suspends the calling coroutine until
-the next frame callback; on Android the implementation is backed by `Choreographer`. Because every
-animation is a coroutine suspended on that clock, three properties fall out for free:
+Pick the API by asking what drives the change:
 
-- **Cancellation** is structured — leaving composition cancels the animation scope.
-- **Coordination** is automatic — all animations resume in the same frame callback, so they cannot
-  drift relative to each other.
-- **Testability** — substitute a `TestMonotonicFrameClock` and drive time deterministically instead
-  of sleeping.
+| What drives it | Use |
+|---|---|
+| A value in your state | `animateFloatAsState`, `animateDpAsState`, `animateColorAsState` |
+| Something appears or disappears | `AnimatedVisibility` |
+| One content replaces another | `AnimatedContent` |
+| Several values that belong to one state | `updateTransition` |
+| A finger, or anything you must stop and steer | `Animatable` |
 
-Spring is the *default* spec (not `tween`) because physically-based motion is interruptible in a way
-duration-based motion is not: a spring has a current velocity, so retargeting mid-flight is a
-continuous operation, whereas retargeting a `tween` requires restarting a duration.
+### 3 · Example
 
-### 4 · 🏗️ How it works internally
-
-| API | Shape | Interruptible | Use |
-|---|---|---|---|
-| `animateFloatAsState` / `animateDpAsState` / `animateColorAsState` … | `State<T>`, target-driven | Retargets smoothly (spring keeps velocity) | Declarative state → value |
-| `Animatable<T, V>` | Object you own, suspend functions | Fully — `animateTo`, `snapTo`, `stop`, `animateDecay` | Gestures, flings, imperative sequencing |
-| `updateTransition(state)` | `Transition<S>` with child `animateX` | Retargets as a group | Several properties driven by one enum/state |
-| `AnimatedVisibility` | Enter/exit of a subtree | Reversible mid-flight | Show/hide with enter+exit specs |
-| `AnimatedContent` | Swap between contents of `S` | Yes, with `ContentTransform` | Content that *changes*, not just appears |
-| `Crossfade` | Simple fade between contents | Yes | The trivial case of `AnimatedContent` |
-| `rememberInfiniteTransition` | Never-ending loop | n/a (cancel by leaving composition) | Shimmer, pulsing indicators |
-| `Modifier.animateContentSize()` | Animates the node's measured size change | Yes | Expanding cards, growing text |
-
-Under the hood, `animate*AsState` is `Animatable` plus a `LaunchedEffect` that calls `animateTo`
-whenever the target changes — which is why it retargets rather than restarts.
-
-**`Animatable` internals.** It holds a value, a velocity vector, optional bounds
-(`updateBounds(lower, upper)`), and a mutator mutex. Starting a new animation on the same
-`Animatable` **cancels the previous one** through that mutex — this is the mechanism that makes
-"user grabs a flying card" work: `stop()` (or a new `animateTo`) cancels the fling, and
-`animateDecay(initialVelocity)` can continue from the measured velocity.
-
-**Specs.** `spring(dampingRatio, stiffness)` — no duration, physics-derived; `tween(durationMillis,
-delayMillis, easing)` — fixed duration; `keyframes { durationMillis = …; value at ms with easing }` —
-explicit waypoints. `AnimationVector` is how arbitrary types animate: a `TwoWayConverter` decomposes
-`Dp`/`Color`/`Offset`/`IntSize` into 1–4 floats, animates those, and reassembles.
-
-**`LookaheadScope`** runs a speculative pre-measure pass so children can know their *destination*
-size/position before the real pass, which is what makes "animate from where it will be" possible.
-`SharedTransitionLayout` builds on it: it provides a `SharedTransitionScope`, and matched
-`Modifier.sharedElement(rememberSharedContentState(key = "image"), animatedVisibilityScope)` /
-`Modifier.sharedBounds(...)` pairs are animated between an outgoing and incoming composable, with the
-element rendered into an overlay so it can escape both parents' clip bounds.
-`sharedElement` is for *identical* content (hero image); `sharedBounds` is for *visually different*
-content sharing a container (the container-transform pattern, and the recommended choice for `Text`
-because it survives font/colour changes).
-
-> 🟡 *`SharedTransitionLayout`, `Modifier.sharedElement` and `Modifier.sharedBounds` are documented as
-> the current high-level shared-element APIs, and several of them have carried an opt-in
-> experimental annotation. Verify the current stability/annotation state against the Compose
-> Animation release notes before making them load-bearing in a design system.*
-
-### 5 · Example
-
-Gesture-driven, interruptible swipe-to-dismiss — the case `animate*AsState` cannot express:
+Swipe a row to archive it. While the finger is down the row follows it exactly; on release it continues with the finger's speed, either off the screen or back. `Animatable` holds one value and its speed, and starting a new movement on it stops the previous one:
 
 ```kotlin
 @Composable
@@ -1415,9 +1944,15 @@ fun SwipeToArchive(onArchive: () -> Unit, content: @Composable () -> Unit) {
     val offsetX = remember { Animatable(0f) }          // owns value AND velocity
     val scope = rememberCoroutineScope()
     val threshold = with(LocalDensity.current) { 96.dp.toPx() }
+    val latestOnArchive by rememberUpdatedState(onArchive)
 
     Box(
         Modifier
+            .semantics {                               // the same action without a swipe
+                customActions = listOf(
+                    CustomAccessibilityAction("Archive") { latestOnArchive(); true }
+                )
+            }
             .graphicsLayer { translationX = offsetX.value }   // draw-phase read: no recomposition
             .pointerInput(Unit) {
                 val tracker = VelocityTracker()
@@ -1434,7 +1969,7 @@ fun SwipeToArchive(onArchive: () -> Unit, content: @Composable () -> Unit) {
                             if (offsetX.value < -threshold) {
                                 // Continue with the user's real velocity — no visual discontinuity.
                                 offsetX.animateTo(-size.width.toFloat(), initialVelocity = velocity)
-                                onArchive()
+                                latestOnArchive()
                             } else {
                                 offsetX.animateTo(0f, initialVelocity = velocity)
                             }
@@ -1471,6 +2006,61 @@ fun ExpandableCard(state: CardState) {
     Surface(shape = RoundedCornerShape(corner), tonalElevation = elevation) { /* ... */ }
 }
 ```
+
+### 4 · Why it was designed this way
+
+The frame clock is the key design choice. `withFrameNanos { }` suspends the calling coroutine until
+the next frame callback; on Android the implementation is backed by `Choreographer`. Because every
+animation is a coroutine suspended on that clock, three properties fall out for free:
+
+- **Cancellation** is structured — leaving composition cancels the animation scope.
+- **Coordination** is automatic — all animations resume in the same frame callback, so they cannot
+  drift relative to each other.
+- **Testability** — substitute a `TestMonotonicFrameClock` and drive time deterministically instead
+  of sleeping.
+
+Spring is the *default* spec (not `tween`) because physically-based motion is interruptible in a way
+duration-based motion is not: a spring has a current velocity, so retargeting mid-flight is a
+continuous operation, whereas retargeting a `tween` requires restarting a duration.
+
+### 5 · 🏗️ How it works internally
+
+| API | Shape | Interruptible | Use |
+|---|---|---|---|
+| `animateFloatAsState` / `animateDpAsState` / `animateColorAsState` … | `State<T>`, target-driven | Retargets smoothly (spring keeps velocity) | Declarative state → value |
+| `Animatable<T, V>` | Object you own, suspend functions | Fully — `animateTo`, `snapTo`, `stop`, `animateDecay` | Gestures, flings, imperative sequencing |
+| `updateTransition(state)` | `Transition<S>` with child `animateX` | Retargets as a group | Several properties driven by one enum/state |
+| `AnimatedVisibility` | Enter/exit of a subtree | Reversible mid-flight | Show/hide with enter+exit specs |
+| `AnimatedContent` | Swap between contents of `S` | Yes, with `ContentTransform` | Content that *changes*, not just appears |
+| `Crossfade` | Simple fade between contents | Yes | The trivial case of `AnimatedContent` |
+| `rememberInfiniteTransition` | Never-ending loop | n/a (cancel by leaving composition) | Shimmer, pulsing indicators |
+| `Modifier.animateContentSize()` | Animates the node's measured size change | Yes | Expanding cards, growing text |
+
+Under the hood, `animate*AsState` is `Animatable` plus a `LaunchedEffect` that calls `animateTo`
+whenever the target changes — which is why it retargets rather than restarts.
+
+**`Animatable` internals.** It holds a value, a velocity vector, optional bounds
+(`updateBounds(lower, upper)`), and a mutator mutex. Starting a new animation on the same
+`Animatable` **cancels the previous one** through that mutex — this is the mechanism that makes
+"user grabs a flying card" work: `stop()` (or a new `animateTo`) cancels the fling, and
+`animateDecay(initialVelocity)` can continue from the measured velocity.
+
+**Specs.** `spring(dampingRatio, stiffness)` — no duration, physics-derived; `tween(durationMillis,
+delayMillis, easing)` — fixed duration; `keyframes { durationMillis = …; value at ms with easing }` —
+explicit waypoints. `AnimationVector` is how arbitrary types animate: a `TwoWayConverter` decomposes
+`Dp`/`Color`/`Offset`/`IntSize` into 1–4 floats, animates those, and reassembles.
+
+**`LookaheadScope`** runs a speculative pre-measure pass so children can know their *destination*
+size/position before the real pass, which is what makes "animate from where it will be" possible.
+`SharedTransitionLayout` builds on it: it provides a `SharedTransitionScope`, and matched
+`Modifier.sharedElement(rememberSharedContentState(key = "image"), animatedVisibilityScope)` /
+`Modifier.sharedBounds(...)` pairs are animated between an outgoing and incoming composable, with the
+element rendered into an overlay so it can escape both parents' clip bounds.
+`sharedElement` is for *identical* content (hero image); `sharedBounds` is for *visually different*
+content sharing a container (the container-transform pattern, and the recommended choice for `Text`
+because it survives font/colour changes).
+
+(These APIs no longer need an opt-in annotation in Compose 1.13.)
 
 ### 6 · ⚠️ Caveats & gotchas
 
@@ -1544,741 +2134,40 @@ fun ExpandableCard(state: CardState) {
 ### 11 · 📚 References
 
 - <https://developer.android.com/develop/ui/compose/animation/shared-elements>
-- developer.android.com → *Animation quick guide*, *Value-based animations*, *`Animatable`*
-  (not linked: not fetched here).
-- Cross-chapter: [Deferred reads](#deferred-reads--the-phase-model) above — why animated values must
+- [Quick guide to animations](https://developer.android.com/develop/ui/compose/animation/quick-guide) and [value-based animations](https://developer.android.com/develop/ui/compose/animation/value-based)
+- Cross-chapter: [Deferred reads](#deferred-reads--the-phase-model) below — why animated values must
   be read in `graphicsLayer`; [17 · Testing](17-testing.md) for the test clock.
-
----
-
-## Gestures & input
-
-### 1 · In one line
-
-Use the highest-level modifier that fits (`clickable`, `draggable`, `scrollable`, `transformable`);
-drop to `pointerInput` + `awaitPointerEventScope` only for genuinely custom detectors — and whatever
-you build, give it semantics.
-
-### 2 · The problem it solves
-
-The View system's touch model was `onInterceptTouchEvent` / `onTouchEvent` returning booleans, with
-`requestDisallowInterceptTouchEvent` as the escape hatch. It is a state machine spread across a class
-hierarchy, and every non-trivial gesture conflict (a horizontal `ViewPager` inside a vertical
-`RecyclerView` inside a `CoordinatorLayout`) turned into an intercept-flag argument nobody could
-fully reason about.
-
-Compose replaces the boolean-return protocol with **suspending gesture detectors**: a coroutine
-awaits pointer events, and "I claim this gesture" is expressed by consuming the change. Sequencing
-(`awaitFirstDown()` then `drag()`) is written as ordinary sequential code instead of a state machine.
-
-### 3 · Why it was designed this way
-
-Two constraints:
-
-- **Composability of gestures.** A detector that is a suspending function can be composed with
-  `coroutineScope { launch { … }; launch { … } }` and cancelled structurally, so "detect taps and
-  drags simultaneously" is expressible without a shared mutable state machine.
-- **Explicit propagation instead of implicit interception.** Compose runs each pointer event through
-  three **passes**: `Initial` (parent → child, "I want first refusal"), `Main` (child → parent, the
-  normal case) and `Final` (parent → child, "here's what was consumed"). This replaces
-  `onInterceptTouchEvent` with a declarative pass choice, and makes "a parent can veto" and "a child
-  wins by default" both expressible without flags.
-
-Consumption is the arbitration protocol: calling `change.consume()` marks the change so ancestors
-observing on `Main`/`Final` see it as already handled.
-
-### 4 · 🏗️ How it works internally
-
-`Modifier.pointerInput(key1) { … }` creates a `SuspendingPointerInputModifierNode` that runs your
-block in a coroutine tied to the node. Inside, `awaitPointerEventScope { }` gives you
-`awaitPointerEvent(pass = PointerEventPass.Main)`, which suspends until the next pointer event
-reaches this node on that pass.
-
-The high-level detectors are ordinary suspend functions built on that primitive:
-
-| Detector | Built from | Notable behaviour |
-|---|---|---|
-| `detectTapGestures` | `awaitFirstDown` → `waitForUpOrCancellation` | Distinguishes tap / double-tap / long-press by timing; `onPress` gives you the press-and-release lifecycle |
-| `detectDragGestures` | `awaitFirstDown` → `awaitTouchSlopOrCancellation` → `drag` | Does **not** start until touch slop is exceeded |
-| `detectTransformGestures` | multi-pointer centroid math | Pan + zoom + rotate in one callback |
-| `Modifier.draggable(rememberDraggableState { delta -> })` | `detectDragGestures` on one axis | Adds `startDragImmediately`, `onDragStopped(velocity)` |
-| `Modifier.scrollable(rememberScrollableState { })` | `draggable` + fling | Owns fling via `FlingBehavior`, and participates in nested scroll |
-| `Modifier.transformable(rememberTransformableState { zoom, pan, rotation -> })` | `detectTransformGestures` | State-based equivalent for pinch surfaces |
-
-**Touch slop** is the distance a pointer must travel before a drag is recognised, so that a slightly
-imprecise tap is still a tap. It comes from `LocalViewConfiguration.current.touchSlop` (a density-
-and platform-derived value — do not hard-code a dp number). `awaitTouchSlopOrCancellation` returns
-the *post-slop* delta, which is why a well-written drag has no visible jump at gesture start.
-
-**Velocity tracking.** `VelocityTracker.addPosition(uptimeMillis, position)` accumulates samples and
-`calculateVelocity()` fits a curve to produce px/s. `Modifier.draggable`'s `onDragStopped` and
-`scrollable`'s fling already do this for you; you only need a manual tracker in a custom
-`pointerInput`.
-
-**Nested scroll.** `Modifier.nestedScroll(connection)` inserts a `NestedScrollConnection` into a
-chain. The dispatch order per scroll delta is: parents' `onPreScroll` (outermost first) → the
-scrolling child consumes what it can → parents' `onPostScroll` (innermost first). Flings mirror this
-with `onPreFling`/`onPostFling` (both `suspend`, so a parent can animate before releasing the fling).
-This is how a collapsing toolbar consumes scroll *before* the list gets it.
-
-### 5 · Example
-
-A custom detector that a high-level modifier cannot express — long-press-then-drag to reorder, with
-correct slop handling and accessibility:
-
-```kotlin
-@Composable
-fun ReorderHandle(
-    onMove: (dragAmountY: Float) -> Unit,
-    onMoveUpByOne: () -> Unit,
-    onMoveDownByOne: () -> Unit,
-) {
-    Box(
-        Modifier
-            .size(48.dp)                                   // 🔴 48dp minimum touch target
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    // Wait for a long press before claiming the gesture, so a quick
-                    // swipe still scrolls the parent list.
-                    val longPressed = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
-                        waitForUpOrCancellation()
-                    } == null
-                    if (!longPressed) return@awaitEachGesture
-
-                    var pointerId = down.id
-                    // Consume from here on: this gesture is ours, the list must not scroll.
-                    drag(pointerId) { change ->
-                        onMove(change.positionChange().y)
-                        change.consume()
-                    }
-                }
-            }
-            // Custom gestures are invisible to TalkBack unless you say what they do.
-            .semantics {
-                contentDescription = "Reorder item"
-                customActions = listOf(
-                    CustomAccessibilityAction("Move up") { onMoveUpByOne(); true },
-                    CustomAccessibilityAction("Move down") { onMoveDownByOne(); true },
-                )
-            }
-    ) { Icon(Icons.Default.DragHandle, contentDescription = null) }
-}
-```
-
-A collapsing header via `NestedScrollConnection` — parent consumes upward scroll first:
-
-```kotlin
-@Composable
-fun CollapsingHeaderScreen(maxHeaderPx: Float, content: @Composable () -> Unit) {
-    var headerOffset by remember { mutableFloatStateOf(0f) }
-
-    val connection = remember(maxHeaderPx) {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                val delta = available.y
-                // Collapse the header before letting the list scroll (upward drags only).
-                if (delta >= 0f) return Offset.Zero
-                val previous = headerOffset
-                headerOffset = (headerOffset + delta).coerceIn(-maxHeaderPx, 0f)
-                val consumed = headerOffset - previous
-                return Offset(0f, consumed)
-            }
-        }
-    }
-
-    Box(Modifier.nestedScroll(connection)) {
-        content()
-        Box(Modifier.graphicsLayer { translationY = headerOffset })   // draw-phase read
-    }
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **`pointerInput(Unit)` captures values from the composition where it was created.** If the lambda
-  reads a changing value, key the modifier on it (`pointerInput(itemId)`) or the detector will act on
-  stale data. This is the single most common Compose gesture bug.
-- **Re-keying `pointerInput` cancels an in-flight gesture.** Keying on something that changes during
-  the drag (like the drag offset) makes the gesture die mid-stroke.
-- **Consuming on `Initial` steals input from every descendant.** Use `Main` unless you deliberately
-  need first refusal.
-- **Hard-coded slop values break on other densities and on stylus/mouse.** Always read
-  `viewConfiguration.touchSlop`.
-- **`detectDragGestures` ignores the pre-slop movement** — using `change.position` instead of the
-  drag amount produces a visible jump at gesture start.
-- **`onPreFling`/`onPostFling` are `suspend`** — long work there stalls the fling.
-- **Mouse and stylus are not fingers.** `PointerEvent.changes.first().type` distinguishes
-  `PointerType.Mouse`/`Stylus`/`Touch`; hover events only exist for mouse/stylus, and stylus needs
-  larger cancel tolerance.
-- **A custom gesture with no semantics is unusable by TalkBack, switch access and keyboard.**
-
-### 7 · 🧠 Misconceptions
-
-- 🧠 *"`pointerInput` is the modern way to handle touch."* It is the *low-level* way.
-  `clickable`/`draggable`/`scrollable`/`toggleable` already carry semantics, ripple, focus, keyboard
-  and accessibility support that a raw `pointerInput` does not.
-- 🧠 *"`consume()` is like returning `true` from `onTouchEvent`."* It is per-`PointerInputChange`, not
-  per-gesture, and it is advisory: a node observing on `Initial` already saw the event.
-- 🧠 *"Nested scroll needs a special parent like `CoordinatorLayout`."* Any node with
-  `Modifier.nestedScroll` participates; `scrollable`/lazy layouts are dispatchers and consumers by
-  default.
-- 🧠 *"Touch slop is a Compose thing."* It is `ViewConfiguration` behaviour shared with the View
-  system so gestures feel identical across both.
-- 🧠 *"`clickable` gives me a 48 dp target automatically."* `clickable` on a 24 dp icon has a 24 dp
-  visual bounds; minimum interactive size enforcement applies to Material components, and for custom
-  ones you must size the node.
-
-### 8 · ✅❌ Pros & cons
-
-| Choice | ✅ | ❌ |
-|---|---|---|
-| High-level modifiers | Semantics, ripple, focus, keyboard, hover, accessibility included; nested-scroll aware | Fixed behaviour; no access to raw pointer stream |
-| `pointerInput` + detectors | Any gesture expressible; sequential code instead of a state machine | Zero accessibility by default; one coroutine per node; re-keying cancels gestures |
-| `NestedScrollConnection` | Composes cleanly across arbitrary depth; pre/post + fling hooks | Easy to double-consume; `suspend` fling hooks can stall motion |
-| Manual `VelocityTracker` | Exact control of the fling handoff | You must reset tracking per gesture or velocities blend across gestures |
-| Consuming on `Initial` | Parent can veto | Silently breaks every descendant's interactivity |
-
-### 9 · 🎯 When to use / avoid
-
-| Need | Use | Not |
-|---|---|---|
-| Tap / long-press with ripple + a11y | `Modifier.combinedClickable` | `detectTapGestures` |
-| Single-axis drag with fling | `Modifier.draggable` + `onDragStopped` | Raw `pointerInput` |
-| Scrollable custom surface | `Modifier.scrollable(state, orientation)` | Manual delta accumulation |
-| Pinch-zoom/rotate photo viewer | `Modifier.transformable` | `detectTransformGestures` unless you need raw centroid |
-| Collapsing toolbar / pull-to-refresh | `NestedScrollConnection` | Reading `LazyListState.firstVisibleItemScrollOffset` in composition |
-| Long-press-then-drag reorder | `pointerInput` + `awaitEachGesture` | Any high-level modifier — none expresses the sequencing |
-| Anything custom | …plus `semantics { customActions }` | Shipping without it |
-
-### 10 · 🔍 How to observe it
-
-```bash
-# Show every touch and its coordinates on device (Developer options equivalent)
-adb shell settings put system show_touches 1
-adb shell settings put system pointer_location 1
-```
-
-In tests, `performTouchInput { down(); moveBy(Offset(0f, 40f)); up() }` drives the detector
-deterministically; `swipeWithVelocity` exercises fling handoff. For accessibility, enable TalkBack
-and confirm your `customActions` appear in the local context menu — if they do not, the gesture is
-unreachable for those users.
-
-### 11 · 📚 References
-
-- developer.android.com → *Understand gestures*, *Pointer input*, *Nested scrolling* (not linked:
-  not fetched here).
-- Cross-chapter: [08 · View System & RecyclerView](08-view-system-and-recyclerview.md) for the
-  `onInterceptTouchEvent` model this replaced; [Accessibility](#accessibility) below for the
-  semantics half of every custom gesture.
-
----
-
-## Theming & Material 3
-
-### 1 · In one line
-
-`MaterialTheme` supplies colour scheme, typography and shapes through `CompositionLocal`s; dynamic
-colour derives that scheme from the wallpaper on API 31+; a custom design system is the same
-mechanism with your own locals.
-
-### 2 · The problem it solves
-
-XML themes were a global, inheritance-based, runtime-resolved attribute system: `?attr/colorPrimary`
-resolved against whatever theme the `Context` carried, styles inherited across files, and a wrong
-`Context` (application instead of activity) silently produced unstyled UI. Theme values were not
-type-safe, not discoverable, and could not be scoped to a subtree without wrapping in a
-`ContextThemeWrapper`.
-
-Compose theming is ordinary Kotlin values passed through `CompositionLocal`s: type-safe, IDE-
-navigable, and scoped exactly to the subtree you wrap.
-
-### 3 · Why it was designed this way
-
-`CompositionLocal` was chosen over parameters because theming is *cross-cutting* — every component
-needs colour, and threading it through every signature is untenable. It was chosen over a global
-singleton because a design system must support nested overrides (a dark-on-light card inside a light
-screen) and previews (five themes rendered side by side in one process).
-
-The cost is that theme values are **implicit dependencies**: a composable reading
-`MaterialTheme.colorScheme` has a dependency that does not appear in its signature. Compose accepts
-that for theming specifically, and pushes back everywhere else.
-
-Material 3 exists as a separate artifact (`androidx.compose.material3`) from Material 2
-(`androidx.compose.material`) rather than a version bump because the token systems are genuinely
-different — M3 has a 5-key-colour tonal palette expanded into colour *roles*, while M2 had
-primary/secondary/surface with manual on-colours. They can coexist in one app during migration, but
-mixing them in one screen produces inconsistent elevation and colour semantics.
-
-### 4 · 🏗️ How it works internally
-
-`MaterialTheme(colorScheme, typography, shapes) { content }` provides three `CompositionLocal`s plus
-several internal ones (content colour, text style, ripple/indication configuration). Reading
-`MaterialTheme.colorScheme.primary` is a `CompositionLocal` read, which registers the reading scope
-as a dependent — swapping the theme recomposes exactly the readers.
-
-- **Colour system.** Five key colours (primary, secondary, tertiary, neutral, neutral-variant) each
-  expand into a 13-tone tonal palette; roles (`primary`, `onPrimary`, `primaryContainer`,
-  `onPrimaryContainer`, `surface`, `surfaceContainerHighest`, …) select tones per light/dark scheme.
-  The "on" pairing is the contrast contract: text on `primaryContainer` must use `onPrimaryContainer`.
-- **Dynamic colour** (`dynamicLightColorScheme(context)` / `dynamicDarkColorScheme(context)`) is
-  available on **API 31+**. The platform extracts source colours from the wallpaper, runs the HCT/tonal
-  palette algorithm, and exposes them as system colour resources; the Compose functions read those.
-  Because it requires a `Context`, it is a runtime call, and it must be guarded by an SDK check with a
-  static fallback scheme.
-- **Dark theme.** `isSystemInDarkTheme()` reads the configuration's UI mode as snapshot state, so a
-  system theme change recomposes the theme automatically. M3 dark schemes are *not* inverted light
-  schemes — surfaces get lighter with elevation via `surfaceContainer*` roles rather than a translucent
-  white overlay.
-- **Custom design systems.** The same mechanism, your own types:
-  `staticCompositionLocalOf` (no recomposition tracking — cheaper, but changing the value recomposes
-  the entire content lambda) versus `compositionLocalOf` (tracked — only readers recompose). Use
-  `staticCompositionLocalOf` for values that never change after being provided (a brand palette
-  object), `compositionLocalOf` for values that change at runtime (a density-derived spacing scale that
-  follows a user setting).
-- **Material 3 Expressive** is documented by Google as the next evolution of Material Design 3 —
-  research-backed updates to theming, components, motion and typography, implemented in the same
-  `androidx.compose.material3` artifact and complementing the Android 16 visual style. It is not a
-  separate library.
-
-> 🟡 *Individual M3 APIs — including expressive components and motion schemes — may require opt-in
-> via `@OptIn(ExperimentalMaterial3Api::class)` or ship in the `material3` alpha/expressive channel.
-> Verify the annotation and artifact state of the specific components you adopt against the current
-> Compose Material 3 release notes before exposing them across a codebase.*
-
-### 5 · Example
-
-```kotlin
-@Composable
-fun AppTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    // 🟠 Judgement call: dynamic colour is great for consumer apps, wrong for
-    //    brand-critical ones. Make it a parameter, not a hard-coded policy.
-    dynamicColor: Boolean = true,
-    content: @Composable () -> Unit,
-) {
-    val context = LocalContext.current
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && darkTheme ->
-            dynamicDarkColorScheme(context)
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-            dynamicLightColorScheme(context)
-        darkTheme -> BrandDarkColorScheme
-        else -> BrandLightColorScheme
-    }
-
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = BrandTypography,
-        shapes = BrandShapes,
-        content = { ProvideBrandTokens(content) },
-    )
-}
-
-// A custom design system layered on top — the same CompositionLocal mechanism.
-@Immutable
-data class Spacing(val xs: Dp = 4.dp, val s: Dp = 8.dp, val m: Dp = 16.dp, val l: Dp = 24.dp)
-
-// staticCompositionLocalOf: the value is provided once and never changes ⇒ no read tracking cost.
-val LocalSpacing = staticCompositionLocalOf { Spacing() }
-
-// compositionLocalOf: this one DOES change at runtime (user "compact mode" toggle),
-// so we want per-reader invalidation rather than recomposing the whole subtree.
-val LocalDensityScale = compositionLocalOf { 1.0f }
-
-@Composable
-private fun ProvideBrandTokens(content: @Composable () -> Unit) {
-    CompositionLocalProvider(
-        LocalSpacing provides Spacing(),
-        content = content,
-    )
-}
-
-// Usage — extension property keeps the call site as terse as MaterialTheme's.
-val MaterialTheme.spacing: Spacing
-    @Composable @ReadOnlyComposable get() = LocalSpacing.current
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **Dynamic colour can destroy brand identity and can produce low-contrast pairings** if you mix
-  dynamic roles with hard-coded brand colours. Either fully dynamic or fully static per surface.
-- **`dynamicDarkColorScheme` needs API 31**; on 26–30 you must fall back, and the fallback must be
-  designed, not `lightColorScheme()` defaults.
-- **Hard-coded `Color(0xFF…)` inside components** silently opts out of dark theme and dynamic colour.
-  This is the single most common theming defect and is invisible until someone enables dark mode.
-- **`staticCompositionLocalOf` changing at runtime recomposes the whole `content` lambda** — that is
-  the documented trade, not a bug. Choose the variant deliberately.
-- **M2 and M3 in one screen** produce two different elevation models (M2 shadow + overlay vs M3 tonal
-  `surfaceContainer*`); migrate per screen, not per component.
-- **Theme reads inside `remember` blocks are not tracked** the way you expect — `remember` runs once;
-  capture theme values as parameters or re-key on them.
-- **Typography scale ≠ font size.** `MaterialTheme.typography.bodyLarge` carries line height,
-  letter spacing and font weight; overriding only `fontSize` breaks vertical rhythm.
-
-### 7 · 🧠 Misconceptions
-
-- 🧠 *"`MaterialTheme` is a `Context` theme."* It is a `CompositionLocal` provider. It has no
-  relationship to the Android theme except for interop surfaces (dialogs/windows) which still resolve
-  the platform theme.
-- 🧠 *"Dynamic colour means the app follows the wallpaper."* It means the *scheme* is derived from
-  wallpaper-extracted source colours through the tonal algorithm; the result is a full accessible
-  role set, not literal wallpaper colours.
-- 🧠 *"Material 3 Expressive is a different library."* Google documents it as the next evolution of
-  M3, implemented in Compose Material 3 — the same `androidx.compose.material3` artifact.
-- 🧠 *"You must use Material to use Compose."* `androidx.compose.foundation` has no Material
-  dependency; a fully custom design system on `CompositionLocal` is a first-class option and is how
-  most brand-heavy apps ship.
-- 🧠 *"Dark theme is `Color.Black` backgrounds."* M3 dark surfaces are dark greys that get *lighter*
-  with elevation; pure black plus tonal elevation produces invisible hierarchy.
-
-### 8 · ✅❌ Pros & cons
-
-| Aspect | ✅ | ❌ |
-|---|---|---|
-| `CompositionLocal` theming | Type-safe, subtree-scoped, previewable, no `Context` plumbing | Implicit dependency invisible in signatures; hard to lint for "component reads a colour it shouldn't" |
-| Material 3 | Complete accessible role system, dynamic colour, well-specified components | Large API surface; several APIs behind `ExperimentalMaterial3Api`; opinionated shape/motion defaults you may fight |
-| Dynamic colour | Free personalisation; strong OS integration | API 31+ only; brand dilution; contrast must be re-verified per palette |
-| Custom design system | Exact brand fidelity; smaller surface | You now own contrast, dark theme, states, elevation and every component |
-| `staticCompositionLocalOf` | No read-tracking overhead | Any change recomposes the entire provided subtree |
-
-### 9 · 🎯 When to use / avoid
-
-| Situation | Use | Instead of |
-|---|---|---|
-| New consumer app | `MaterialTheme` (M3) + optional dynamic colour | Rolling your own component set |
-| Strong brand, bespoke components | Custom design system on `CompositionLocal`, reusing M3 tokens where possible | Overriding M3 component internals |
-| Value provided once at app start | `staticCompositionLocalOf` | `compositionLocalOf` |
-| Value that changes at runtime | `compositionLocalOf` | `staticCompositionLocalOf` |
-| Widely-used value that would go through 6 layers | `CompositionLocal` | Parameter drilling |
-| A value one child needs | Parameter | `CompositionLocal` — implicit deps are a cost, not a default |
-| Fast-moving expressive components | Wrap behind your own composable, then swap centrally | Calling experimental APIs from 200 call sites |
-
-### 10 · 🔍 How to observe it
-
-- **Multipreview**: `@PreviewLightDark` and `@PreviewDynamicColors` render a composable across both
-  schemes (and dynamic wallpaper variants) in one pass — the cheapest theming regression check.
-- **Layout Inspector** shows the resolved `CompositionLocal` values on the selected node, which is how
-  you find the layer that provided the wrong scheme.
-- **Accessibility Scanner** / contrast checkers on a dynamic palette — dynamic colour is where
-  contrast regressions actually appear.
-- `adb shell cmd uimode night yes|no` toggles dark mode without touching the device UI.
-
-### 11 · 📚 References
-
-- <https://developer.android.com/develop/ui/compose/designsystems/material3>
-- material.io / m3.material.io → colour roles, tonal palettes, typography scale (not linked: not
-  fetched here).
-- Cross-chapter: [24 · Library Design & Publishing](24-library-design-and-publishing.md) for shipping
-  a design system as an artifact; [Accessibility](#accessibility) below for the contrast obligations
-  that a colour scheme creates.
-
----
-## Edge-to-edge (mandatory at targetSdk 36)
-
-### 1 · In one line
-
-At `targetSdk` 36 the system no longer reserves opaque space for the status and navigation bars —
-your content draws behind them, and you must apply the right `WindowInsets` at exactly one layer,
-consuming them so descendants do not apply the same inset twice.
-
-### 2 · The problem it solves
-
-Historically the window manager shrank your app's usable area by the system bar heights, so apps
-never had to think about insets — and consequently never got the immersive, wallpaper-aware look the
-platform wanted. `fitsSystemWindows="true"` was the opt-in, and it was a *boolean on a View* whose
-semantics ("consume all insets and apply them as padding to this view") could not express "apply the
-top inset here and the bottom one over there". Gesture navigation (Android 10) made this urgent: with
-a thin gesture handle instead of a button bar, reserving opaque space wasted real screen area.
-
-At `targetSdk` 36 the opt-out is gone. Apps that never handled insets now render text under the
-status bar clock and buttons under the gesture handle.
-
-### 3 · Why it was designed this way
-
-The inset API is a **consumption chain**, and it has to be, because a window has several inset
-*sources* (status bar, navigation bar, IME, display cutout, system gestures, caption bar) and several
-independent consumers at different tree depths. A boolean cannot express that. So:
-
-- Insets are **typed** — `WindowInsets.statusBars`, `navigationBars`, `ime`, `displayCutout`,
-  `systemGestures` — plus composed aliases: `systemBars` = status + navigation + caption;
-  `safeDrawing` = everything you must not draw under; `safeContent` = `safeDrawing` + `safeGestures`.
-- Applying an inset **consumes** it for the subtree, so an inner component asking for the same inset
-  gets zero. Without consumption semantics, every layer would have to know what its ancestors did.
-
-`enableEdgeToEdge()` exists as an AndroidX Activity API rather than a manifest flag because it also
-picks the **system bar icon contrast policy** (light icons on dark content and vice versa,
-including the scrim behaviour needed on older API levels), which is a runtime decision.
-
-### 4 · 🏗️ How it works internally
-
-1. `ComponentActivity.enableEdgeToEdge(statusBarStyle, navigationBarStyle)` calls
-   `WindowCompat.setDecorFitsSystemWindows(window, false)` and applies the requested
-   `SystemBarStyle` (transparent / auto-contrast). It must run before/around `setContent`.
-2. The platform dispatches a `WindowInsetsCompat` to the decor view on every layout and on every
-   system-bar/IME change.
-3. Compose's `WindowInsetsHolder` (installed by the Compose `AndroidComposeView`) turns that into
-   snapshot state. `WindowInsets.systemBars` and friends read that state.
-4. `Modifier.windowInsetsPadding(insets)` is a **layout modifier**: during measurement it reads the
-   *currently unconsumed* portion of `insets`, converts it to padding, and then marks that portion
-   consumed for its subtree.
-5. `Modifier.consumeWindowInsets(insets)` / `consumeWindowInsets(paddingValues)` marks insets
-   consumed **without** adding padding — the tool for "my parent already handled this".
-6. `Scaffold` applies `contentWindowInsets` to its bars and hands the leftover to the content lambda
-   as `PaddingValues`. That padding is *applied by you*; `Scaffold` does not consume it on your
-   behalf inside the content lambda, which is precisely where the double-padding bug lives.
-7. The **IME** inset (`WindowInsets.ime`) animates with the keyboard on API 30+, so
-   `Modifier.imePadding()` produces a smooth, frame-synchronised resize rather than a jump. The
-   activity still needs `android:windowSoftInputMode="adjustResize"`.
-
-### 5 · Example
-
-A complete single-screen migration, including the double-padding bug shown broken then fixed:
-
-```kotlin
-// 1. Activity — enable it before setContent.
-class MainActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge()            // androidx.activity.enableEdgeToEdge
-        super.onCreate(savedInstanceState)
-        setContent { AppTheme { ProfileScreen() } }
-    }
-}
-```
-
-```kotlin
-// 2. ❌ BROKEN — double bottom padding on gesture-nav devices.
-@Composable
-fun ProfileScreen(imageUrl: String) {
-    Scaffold(bottomBar = { BottomNavigationBar() }) { innerPadding ->
-        Column(
-            Modifier
-                .padding(innerPadding)          // includes space for the bottom bar + nav bar
-                .navigationBarsPadding()        // ❌ adds the SAME nav-bar inset a second time
-                .verticalScroll(rememberScrollState())
-        ) {
-            ProfileHeader(imageUrl)
-            ProfileDetails()
-        }
-    }
-}
-```
-
-The symptom is subtle and device-dependent: on a 3-button-navigation device the extra gap is ~48 dp
-and obvious; on gesture navigation it is ~24 dp and reads as "slightly wrong spacing" — which is why
-it ships.
-
-```kotlin
-// 3. ✅ FIXED — apply once, then consume so descendants see zero remaining inset.
-@Composable
-fun ProfileScreen(imageUrl: String) {
-    Scaffold(bottomBar = { BottomNavigationBar() }) { innerPadding ->
-        Column(
-            Modifier
-                .padding(innerPadding)
-                .consumeWindowInsets(innerPadding)   // ✅ descendants now see 0 for these insets
-                .verticalScroll(rememberScrollState())
-        ) {
-            ProfileHeader(imageUrl)
-            ProfileDetails()
-            // A nested component may now safely ask for navigationBarsPadding():
-            // it resolves to 0 here, and to the real value if this component is
-            // reused on a screen with no Scaffold.
-        }
-    }
-}
-```
-
-```kotlin
-// 4. Full-bleed content with only the interactive parts inset — the common
-//    "hero image behind the status bar, buttons safe" pattern.
-@Composable
-fun ProfileHeader(imageUrl: String) {
-    Box {
-        AsyncImage(                                       // draws behind the status bar
-            model = imageUrl,
-            contentDescription = null,
-            modifier = Modifier.fillMaxWidth().height(280.dp),
-        )
-        IconButton(
-            onClick = { /* back */ },
-            modifier = Modifier
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
-                .padding(8.dp),                           // inset first, then visual padding
-        ) { Icon(Icons.Default.ArrowBack, contentDescription = "Back") }
-    }
-}
-```
-
-```kotlin
-// 5. A chat composer that rides the keyboard animation.
-@Composable
-fun ChatScreen(messages: ImmutableList<Message>) {
-    Column(
-        Modifier
-            .fillMaxSize()
-            .imePadding()                                  // animates with the IME on API 30+
-            .navigationBarsPadding()
-    ) {
-        LazyColumn(Modifier.weight(1f), reverseLayout = true) {
-            items(messages, key = { it.id }) { MessageRow(it) }
-        }
-        MessageComposer()
-    }
-}
-```
-
-Test matrix that actually catches inset bugs: **gesture navigation**, **3-button navigation**,
-**display cutout in landscape** (the cutout moves to a side inset), **IME open**, **hardware
-keyboard attached** (IME inset is 0 but the app must not assume it), **split-screen**.
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **Order matters in the modifier chain.** `Modifier.padding(16.dp).windowInsetsPadding(...)` and
-  `Modifier.windowInsetsPadding(...).padding(16.dp)` produce different results; apply insets first,
-  then visual padding.
-- **`consumeWindowInsets` with the wrong argument is worse than none.** Consuming
-  `WindowInsets.safeDrawing` when you only applied `systemBars` hides the cutout inset from children.
-- **`Scaffold`'s `innerPadding` must be applied to the content**, not ignored — the most common
-  "content under the bottom bar" report is an unused `innerPadding` parameter.
-- **`imePadding()` needs `adjustResize`.** With `adjustPan` the window translates and the inset never
-  changes.
-- **Cutouts are not only at the top.** In landscape the cutout becomes a left/right inset; a
-  hard-coded `statusBarsPadding()` does nothing for it. Use `safeDrawing`/`displayCutout`.
-- **`safeContent` includes gesture insets** and will add side padding on gesture-nav devices — correct
-  for draggable content, excessive for plain text.
-- **Dialogs and bottom sheets have their own windows** and their own inset handling; wrapping their
-  content in `safeDrawingPadding()` is usually wrong.
-- **Colours behind transparent bars must be checked in both themes** — `enableEdgeToEdge()`'s auto
-  contrast picks icon colour, not your background.
-
-### 7 · 🧠 Misconceptions
-
-- 🧠 *"`enableEdgeToEdge()` handles insets for me."* It only stops the window reserving space and sets
-  bar styling. Every inset decision after that is yours.
-- 🧠 *"Edge-to-edge is a visual style."* At `targetSdk` 36 it is the default window behaviour; opting
-  out is not available.
-- 🧠 *"`fitsSystemWindows` is the old name for this."* `fitsSystemWindows` consumed *all* insets as
-  padding on one View. The Compose model applies *typed* insets at potentially several layers.
-- 🧠 *"Applying `navigationBarsPadding()` twice just adds a bit of space."* It adds a full second
-  inset, and the resulting layout is off by exactly the nav bar height — a shipped, visible defect.
-- 🧠 *"Insets are constant per device."* They change with rotation, multi-window, IME, foldable
-  posture and even 3-button vs gesture navigation switched at runtime.
-
-### 8 · ✅❌ Pros & cons
-
-| Aspect | ✅ | ❌ |
-|---|---|---|
-| Typed insets | Express "top here, bottom there"; correct on cutouts and IME | Six-plus inset types to learn; wrong type is a silent layout bug |
-| Consumption chain | Components become reusable across screens with different chrome | Double-consumption and under-consumption are both silent; no lint catches them |
-| `enableEdgeToEdge()` | One call; handles bar styling and older-API scrims | Must be called before/around `setContent`; does not apply any padding |
-| `imePadding()` | Frame-synchronised keyboard motion on API 30+ | Requires `adjustResize`; janky if the composer subtree recomposes per frame |
-| `Scaffold` | Handles bars, FAB, snackbar insets | Its `innerPadding` is applied *by you* — the single largest source of double padding |
-
-### 9 · 🎯 When to use / avoid
-
-| Goal | Use | Not |
-|---|---|---|
-| Whole screen must avoid all system UI | `Modifier.safeDrawingPadding()` | `statusBarsPadding()` alone (misses cutouts) |
-| Only the top | `windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))` | `padding(top = 24.dp)` |
-| Content already inset by a parent | `consumeWindowInsets(innerPadding)` | Removing the child's inset modifier (breaks reuse elsewhere) |
-| Text-input screens | `imePadding()` on the column that must move | `Modifier.padding(bottom = imeHeight)` computed manually |
-| Draggable/edge-swipe surfaces | `safeContent` (includes gesture insets) | `safeDrawing` |
-| Full-bleed media | No inset on the media; inset only the controls | `safeDrawingPadding()` on the whole screen |
-
-### 10 · 🔍 How to observe it
-
-```bash
-# Force 3-button navigation to expose the largest bottom inset
-adb shell cmd overlay enable com.android.internal.systemui.navbar.threebutton
-# Back to gesture navigation
-adb shell cmd overlay enable com.android.internal.systemui.navbar.gestural
-
-# Simulate a display cutout (Developer options → Display cutout also works)
-adb shell cmd overlay enable com.android.internal.display.cutout.emulation.tall
-```
-
-Then read the values live:
-
-```kotlin
-val insets = WindowInsets.safeDrawing.asPaddingValues()
-SideEffect { Log.d("Insets", "top=${insets.calculateTopPadding()} bottom=${insets.calculateBottomPadding()}") }
-```
-
-Layout Inspector's 3D view makes double padding obvious: you will see two stacked padding boxes with
-the same height at the bottom of the tree.
-
-### 11 · 📚 References
-
-- developer.android.com → *Display content edge-to-edge*, *`WindowInsets` in Compose*
-  (not linked: not fetched here).
-- Cross-chapter: [06 · App Components, Manifest & Resources](06-app-components-manifest-resources.md)
-  for `windowSoftInputMode`; [19 · Platform Internals](19-platform-internals.md) for the window
-  manager's inset dispatch.
 
 ---
 
 ## Predictive back (mandatory at targetSdk 36)
 
 ### 1 · In one line
-
-At `targetSdk` 36 back is a **progress-driven gesture**, not a button event: `onBackPressed()` is no
-longer called, legacy callbacks fail silently, and the supported contracts are `BackHandler`
-(commit-only) and `PredictiveBackHandler` (a `Flow` of progress you drive animation from).
+Tell the system in advance whether you will handle back. It can then show the user where the gesture leads before the finger lifts.
 
 ### 2 · The problem it solves
+A user edits a note, swipes back by accident, and the edit is gone. The classic protection was to override `onBackPressed()` and show a "Discard changes?" dialog. You raise `targetSdk` to 36, and on Android 16 the dialog never appears. There is no crash and no log line, because `onBackPressed()` is no longer called.
 
-The old model gave the system exactly one bit of information — "the app handled back" — and it
-arrived only *after* the user committed. That made the system-level preview animation (peeking the
-home screen or the previous activity behind the current one) impossible: the system could not know
-whether the app would consume the gesture, so it could not start an animation that might have to be
-undone.
+Back is now a movement that the user can watch and abandon. As the finger slides in from the edge, the screen shrinks and shows what is behind it. To choose what to show, Android has to know *at the start* whether your app will use the gesture. So you register a handler and switch it on only when you need it:
 
-Worse, `onBackPressed()` had accumulated an unfixable ownership problem. Any component could
-override it; multiple fragments fought over it; and the "did anyone handle this?" question was
-answered by an override chain rather than a registry.
+```kotlin
+BackHandler(enabled = hasUnsavedChanges) { showDiscardDialog = true }
+```
 
-### 3 · Why it was designed this way
+With no unsaved changes the handler is off, and back works as usual, preview included.
 
-Predictive back inverts the protocol: the app **registers intent ahead of time** (an enabled callback
-means "I will handle back"), so the system knows at gesture *start* whether to animate a preview of
-the previous app/activity or let the app animate its own transition. That requires:
+```mermaid
+stateDiagram-v2
+    [*] --> Started: finger moves in from the edge
+    Started --> Moving: progress 0 → 1
+    Moving --> Moving: finger moves
+    Moving --> Committed: released far enough
+    Moving --> Cancelled: moved back and released
+    Committed --> [*]: navigate now
+    Cancelled --> [*]: restore the screen
+```
 
-- A **registry** (`OnBackPressedDispatcher`) rather than an override chain, so enablement is queryable
-  before the gesture begins.
-- **Progress delivery**, so the in-app animation can be scrubbed by the finger and reversed if the
-  user changes their mind.
-- **Cancellation semantics**, because a back gesture can be abandoned. This is the part that breaks
-  naive ports: destructive work must not happen at gesture start.
-
-Modelling progress as a `Flow` was the natural fit — the `PredictiveBackHandler` lambda is a
-suspending function receiving `Flow<BackEventCompat>`; normal completion means *committed*, a
-`CancellationException` means *abandoned*.
-
-### 4 · 🏗️ How it works internally
-
-1. `BackHandler(enabled) { … }` and `PredictiveBackHandler(enabled) { … }` (both in
-   `androidx.activity.compose`) register an `OnBackPressedCallback` with the
-   `LocalOnBackPressedDispatcherOwner`'s dispatcher, keyed to the composable's lifecycle — leaving
-   composition unregisters it.
-2. Callbacks form a LIFO stack; the *most recently added enabled* callback wins. `enabled` is
-   snapshot state, so toggling it re-evaluates who owns back **without** recomposing the dispatcher.
-3. On gesture start the platform asks the dispatcher whether an enabled callback exists. If yes, the
-   system suppresses its own cross-activity preview and routes progress to the app.
-4. Progress events (`BackEventCompat`: `progress` 0f→1f, `swipeEdge`, `touchX`, `touchY`) are emitted
-   into the flow as the finger moves.
-5. **Commit** → the flow completes normally → the code after `collect` runs.
-   **Cancel** → the collecting coroutine is cancelled → your `catch (e: CancellationException)`
-   block runs and must restore state.
-6. `BackHandler` is the degenerate case: it receives only the commit, with no progress.
-
-**Why legacy code fails silently.** At `targetSdk` 36 the platform does not call
-`Activity.onBackPressed()` at all. An app that overrode it gets *no* callback and *no* warning — back
-simply finishes the activity. Similarly, callbacks registered through non-AndroidX paths are never
-consulted. There is no crash, no log; the only symptom is "back does the wrong thing", which is why
-this is worth an explicit audit rather than a code review comment.
-
-### 5 · Example
+### 3 · Example
 
 ```kotlin
 // ❌ BROKEN at targetSdk 36 — this override is simply never invoked.
@@ -2319,6 +2208,7 @@ fun EditorScreen(hasUnsavedChanges: Boolean, onDiscard: () -> Unit) {
 @Composable
 fun PhotoDetailScreen(onNavigateBack: () -> Unit) {
     val backProgress = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
     var swipeFromLeft by remember { mutableStateOf(true) }
 
     PredictiveBackHandler(enabled = true) { progress: Flow<BackEventCompat> ->
@@ -2331,10 +2221,13 @@ fun PhotoDetailScreen(onNavigateBack: () -> Unit) {
             // Destructive/navigational work belongs here, never inside collect.
             onNavigateBack()
         } catch (cancelled: CancellationException) {
-            // User lifted the finger before the threshold ⇒ restore.
-            // In PredictiveBackHandler this cancellation is the API's "gesture
-            // abandoned" signal, so catching it to animate back is correct.
-            backProgress.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+            // The user changed their mind ⇒ restore the screen.
+            // This coroutine is already cancelled, so animateTo() here would throw at once.
+            // Run the return animation in the composable's own scope.
+            scope.launch {
+                backProgress.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+            }
+            throw cancelled
         }
     }
 
@@ -2355,22 +2248,64 @@ fun PhotoDetailScreen(onNavigateBack: () -> Unit) {
 }
 ```
 
+### 4 · Why it was designed this way
+
+Predictive back inverts the protocol: the app **registers intent ahead of time** (an enabled callback
+means "I will handle back"), so the system knows at gesture *start* whether to animate a preview of
+the previous app/activity or let the app animate its own transition. That requires:
+
+- A **registry** (`OnBackPressedDispatcher`) rather than an override chain, so enablement is queryable
+  before the gesture begins.
+- **Progress delivery**, so the in-app animation can be scrubbed by the finger and reversed if the
+  user changes their mind.
+- **Cancellation semantics**, because a back gesture can be abandoned. This is the part that breaks
+  naive ports: destructive work must not happen at gesture start.
+
+Modelling progress as a `Flow` was the natural fit — the `PredictiveBackHandler` lambda is a
+suspending function receiving `Flow<BackEventCompat>`; normal completion means *committed*, a
+`CancellationException` means *abandoned*.
+
+### 5 · 🏗️ How it works internally
+
+The details below matter when two handlers compete or when you animate the gesture yourself.
+
+1. `BackHandler(enabled) { … }` and `PredictiveBackHandler(enabled) { … }` (both in
+   `androidx.activity.compose`) register an `OnBackPressedCallback` with the
+   `LocalOnBackPressedDispatcherOwner`'s dispatcher, keyed to the composable's lifecycle — leaving
+   composition unregisters it.
+2. Callbacks form a LIFO stack; the *most recently added enabled* callback wins. `enabled` is
+   snapshot state, so toggling it re-evaluates who owns back **without** recomposing the dispatcher.
+3. On gesture start the platform asks the dispatcher whether an enabled callback exists. If yes, the
+   system suppresses its own cross-activity preview and routes progress to the app.
+4. Progress events (`BackEventCompat`: `progress` 0f→1f, `swipeEdge`, `touchX`, `touchY`) are emitted
+   into the flow as the finger moves.
+5. **Commit** → the flow completes normally → the code after `collect` runs.
+   **Cancel** → the collecting coroutine is cancelled → your `catch (e: CancellationException)`
+   block runs and must restore state.
+6. `BackHandler` is the degenerate case: it receives only the commit, with no progress.
+
+**Why legacy code fails silently.** At `targetSdk` 36 the platform does not call
+`Activity.onBackPressed()` at all. An app that overrode it gets *no* callback and *no* warning — back
+simply finishes the activity. Code that waits for `KeyEvent.KEYCODE_BACK` stops
+working too. Search the whole project for both before raising `targetSdk`, including dialogs and old
+modules. (The platform's own `OnBackInvokedCallback` does work; most apps use the AndroidX handlers
+shown here because they also cover older versions.)
+
 ### 6 · ⚠️ Caveats & gotchas
 
 - **Never commit destructive work inside `collect`.** Deleting a draft at progress 0.3 and then having
   the user cancel is data loss with no undo path.
-- **Catch `CancellationException` only for the cancel path.** In `PredictiveBackHandler` it is the
-  API's gesture-abandoned signal, so restoring UI there is correct; outside that narrow case,
-  swallowing cancellation is still a bug.
+- **An abandoned gesture cancels your coroutine.** The `catch` block may set a value directly, but any
+  suspending call in it fails immediately. Launch the return animation in another scope, then rethrow.
 - **A permanently `enabled = true` handler blocks exiting the app.** Enablement must track real state;
   `BackHandler(enabled = true) { }` with an empty body is a shipped bug that makes back do nothing.
 - **Reading `backProgress` in composition destroys the frame budget** — the whole point is the
   `graphicsLayer` deferred read.
 - **Handler order is registration order, LIFO.** Two enabled handlers in the same subtree means the
   inner one wins; this bites when a dialog and its host both register.
-- **`android:enableOnBackInvokedCallback` in the manifest** was the pre-36 opt-in and target-36
-  migration bridge. It is not the migration: it does not make legacy `onBackPressed()` work, and
-  the compatibility opt-out is unavailable once you target API 37.
+- **`android:enableOnBackInvokedCallback` in the manifest** used to switch the new behaviour on. For an
+  app targeting API 36, setting it to `false` switches it off for a while and brings the old callbacks
+  back. Google describes this as temporary, so use it to gain time and not as the solution.
 - **Test the cancel path.** Most predictive-back bugs are in the abandoned-gesture branch, which
   manual testing skips.
 
@@ -2418,769 +2353,1031 @@ adb shell dumpsys activity <package> | grep -i -A 6 "OnBackPressedDispatcher"
 In instrumented tests, `Espresso.pressBack()` exercises the commit path;
 `UiDevice.pressBack()` does the same at the system level. For the cancel path, drive a partial swipe
 with `UiDevice.swipe(...)` that stops short of the commit threshold. In a `@Preview`, the predictive
-back animation is not simulated — this must be tested on a device or emulator running Android 16+.
+back animation is not simulated — test on a device or emulator with gesture navigation turned on.
 
 ### 11 · 📚 References
 
-- developer.android.com → *Add support for predictive back*, `androidx.activity.compose.BackHandler`
-  and `PredictiveBackHandler` reference (not linked: not fetched here).
+- [Add support for the predictive back gesture](https://developer.android.com/guide/navigation/custom-back/predictive-back-gesture)
 - Cross-chapter: [07 · Lifecycle, ViewModel & Navigation](07-lifecycle-viewmodel-navigation.md) for
   back-stack ownership; [06 · App Components](06-app-components-manifest-resources.md) for the
   manifest-level flags.
 
 ---
 
-## Adaptive & large screens
+## Deferred reads & the phase model
 
 ### 1 · In one line
-
-Branch on the **window**, never the device: `currentWindowAdaptiveInfo().windowSizeClass` drives pane
-count, `FoldingFeature` drives posture, and from API 36 orientation/resizability locks are ignored on
-screens with `sw ≥ 600dp`, so "portrait-only phone app" is no longer a shippable assumption.
+Read a fast-changing value in the latest phase that needs it, and the earlier phases do not run at all.
 
 ### 2 · The problem it solves
+Chapter 04 introduced this with a header picture. Here we put numbers on it. Imagine a header with a title, an image and three buttons, moving with the scroll at 120 frames a second.
 
-Resource qualifiers (`layout-sw600dp`) answered the wrong question: they describe the *smallest
-screen dimension of the device*, which stopped being the app's usable area the moment split-screen,
-freeform windows, foldables and desktop windowing existed. An app in a 400 dp-wide split-screen pane
-on a tablet was still resolving `sw600dp` resources and rendering a two-pane layout into a phone-sized
-window.
+If the scroll position is read in the header's body, then the header runs again for every frame. Children whose inputs did not change may be skipped, but the comparisons, the changed modifiers and whatever they lead to in layout and drawing all cost time. Suppose that is 3 ms. On a 120 Hz display that is more than a third of the 8.3 ms you have, spent on something that has not changed except for its position.
 
-Worse, apps defended themselves with `android:screenOrientation="portrait"` and
-`android:resizeableActivity="false"`. On API 36 those are **ignored** for apps on displays with
-`sw ≥ 600dp`, so the defence is gone and the layout has to actually work.
+If the position is read in `graphicsLayer { }`, Compose changes one number on a drawing that already exists. The cost on the main thread is close to zero.
 
-### 3 · Why it was designed this way
+What you need to know for each modifier is when its lambda runs. Rule of thumb: **parentheses are read now, braces are read later.** `Modifier.offset(x, y)` takes finished values, so somebody read the state during composition. `Modifier.offset { … }` takes a recipe, which runs during layout.
 
-Window size classes are deliberately **coarse** — three width buckets and three height buckets — for
-one reason: designers can produce three layouts, not a continuum. The breakpoints
-(compact `< 600dp`, medium `600–839dp`, expanded `≥ 840dp` in width) map onto the canonical layouts
-(one pane, one pane with rail, two panes).
+### 3 · Example
 
-The Material 3 Adaptive library then encodes the *canonical layouts* rather than leaving every app to
-re-derive them, because the hard part is not "am I wide?" — it is navigation and state: which pane is
-the navigation target, what happens to the detail pane when the window shrinks, and how the back
-stack behaves across those transitions.
-
-### 4 · 🏗️ How it works internally
-
-**Window size class.** `currentWindowAdaptiveInfo()` (from `androidx.compose.material3.adaptive`)
-returns a `WindowAdaptiveInfo` containing `windowSizeClass` (an
-`androidx.window.core.layout.WindowSizeClass`) and posture information. It is backed by snapshot
-state derived from the window metrics, so it updates on rotation, fold, and multi-window resize —
-and recomposes only the readers.
-
-**Canonical scaffolds** in `androidx.compose.material3.adaptive`:
-
-| Composable | Canonical layout | Behaviour |
-|---|---|---|
-| `NavigationSuiteScaffold` | App-level navigation | Switches bottom bar ↔ navigation rail (↔ drawer) by size class and posture |
-| `ListDetailPaneScaffold` | List-detail | Two side-by-side panes on expanded; one pane on compact/medium, with the pane you navigated to shown |
-| `SupportingPaneScaffold` | Supporting pane | Main content + a supporting pane on expanded; main only on compact/medium |
-
-> 🟡 *The library also provides navigation-aware wrappers (commonly referenced as
-> `NavigableListDetailPaneScaffold` / `NavigableSupportingPaneScaffold`) plus a pane
-> `Scaffold`/navigator state type. I confirmed `NavigationSuiteScaffold`,
-> `ListDetailPaneScaffold` and `SupportingPaneScaffold` in the current adaptive docs; verify the
-> exact navigable-wrapper names and their scaffold-navigator API against the
-> `compose-material3-adaptive` release notes before using them.*
-
-**Foldables.** `WindowInfoTracker.getOrCreate(context).windowLayoutInfo(activity)` emits
-`WindowLayoutInfo` whose `displayFeatures` may contain a `FoldingFeature` with:
-`state` (`FLAT` / `HALF_OPENED`), `orientation` (`HORIZONTAL` / `VERTICAL`),
-`occlusionType` (`NONE` / `FULL`) and `bounds`. Tabletop posture is
-`state == HALF_OPENED && orientation == HORIZONTAL`; book posture is the vertical equivalent. The
-`bounds` matter because a hinge with `occlusionType == FULL` must not have content underneath it.
-`currentWindowAdaptiveInfo()` surfaces posture so most apps never touch `WindowInfoTracker` directly.
-
-**Multi-window and configuration.** Resizing is a configuration change; if your activity does not
-declare `configChanges` for it, the activity is recreated and every non-saved state is lost. Adaptive
-UI therefore forces you to get `rememberSaveable`/`SavedStateHandle` right — a two-pane → one-pane
-transition must remember which item was selected.
-
-**Input beyond touch.** Large screens mean keyboard, mouse and stylus:
-`Modifier.onKeyEvent`/`onPreviewKeyEvent`, focus traversal via `FocusRequester`/`focusGroup`, hover
-via `Modifier.hoverable` and `pointerHoverIcon`, right-click via
-`Modifier.onClick(matcher = PointerMatcher.mouse(PointerButton.Secondary))` on the relevant surfaces,
-stylus pressure/tilt through `PointerInputChange`. Drag-and-drop between apps uses
-`Modifier.dragAndDropSource` / `dragAndDropTarget` with `ClipData`-backed transfer.
-
-> 🟡 *Mouse-button matchers and some stylus APIs differ between Compose Multiplatform and
-> Compose for Android; verify the exact API for your artifact set.*
-
-### 5 · Example
+A parallax header, before and after, with the measured consequence:
 
 ```kotlin
+// ❌ BEFORE — every read happens in composition.
 @Composable
-fun MailApp(viewModel: MailViewModel) {
-    val adaptiveInfo = currentWindowAdaptiveInfo()
-    val sizeClass = adaptiveInfo.windowSizeClass
-
-    // Selection is app state, not pane state: it MUST survive the
-    // two-pane → one-pane transition and process death.
-    val selectedId by viewModel.selectedThreadId.collectAsStateWithLifecycle()
-
-    NavigationSuiteScaffold(
-        navigationSuiteItems = {
-            MailDestination.entries.forEach { dest ->
-                item(
-                    selected = dest == viewModel.currentDestination,
-                    onClick = { viewModel.navigateTo(dest) },
-                    icon = { Icon(dest.icon, contentDescription = null) },
-                    label = { Text(dest.label) },
-                )
-            }
-        }
+fun ParallaxHeader(scrollState: ScrollState, maxScroll: Float) {
+    val offset = scrollState.value                       // composition read: invalidates this scope
+    Box(
+        Modifier
+            .offset(y = (-offset * 0.5f).dp)             // value overload → composition read
+            .alpha(1f - offset / maxScroll)              // value overload → composition read
     ) {
-        ListDetailPaneScaffold(
-            directive = calculatePaneScaffoldDirective(adaptiveInfo),
-            value = paneScaffoldValueFor(sizeClass, selectedId),   // your policy
-            listPane = {
-                ThreadList(
-                    selectedId = selectedId,
-                    onSelect = viewModel::select,
-                )
-            },
-            detailPane = {
-                when (val id = selectedId) {
-                    null -> EmptyDetailPlaceholder()      // expanded: never blank, show a hint
-                    else -> ThreadDetail(id)
-                }
-            },
-        )
+        HeaderContent()                                  // called again each time; skipped if it can be
+    }
+}
+
+// ✅ AFTER — reads are deferred into the phases that actually need them.
+@Composable
+fun ParallaxHeader(scrollState: ScrollState, maxScroll: Float) {
+    Box(
+        Modifier
+            .offset {                                    // lambda overload → LAYOUT (placement)
+                IntOffset(x = 0, y = (-scrollState.value * 0.5f).roundToInt())
+            }
+            .graphicsLayer {                             // lambda → DRAW (RenderNode property)
+                alpha = 1f - scrollState.value / maxScroll
+            }
+    ) {
+        HeaderContent()                                  // never recomposed while scrolling
     }
 }
 ```
 
-> 🟡 *`calculatePaneScaffoldDirective` and the scaffold `value` type are part of the adaptive
-> library's pane API; the snippet shows the shape of the wiring — confirm the exact signatures
-> against the current `compose-material3-adaptive` reference before copying.*
+Per-phase consequence of one scroll event:
 
-Posture-aware layout — tabletop mode splits above/below the hinge:
+| Version | Composition | Measure | Placement | Draw record | RenderNode re-render |
+|---|---|---|---|---|---|
+| Before (value overloads) | ✅ header; children may skip | if sizes change | ✅ | if content changes | ✅ |
+| After — `offset { }` only | ❌ | ❌ | ✅ | ❌ | ✅ |
+| After — `graphicsLayer { }` only | ❌ | ❌ | ❌ | ❌ | ✅ |
+
+> ⚠️ The optimisation is **negated** if anything inside `HeaderContent()` also reads
+> `scrollState.value` in its own body. Deferral is a property of the *read site*, not of the modifier
+> chain. One stray composition read re-arms the whole subtree.
+
+Same principle, drag gesture:
 
 ```kotlin
+// ✅ Only the placement lambda reads dragX.
 @Composable
-fun VideoScreen(activity: Activity) {
-    val layoutInfo by remember(activity) {
-        WindowInfoTracker.getOrCreate(activity).windowLayoutInfo(activity)
-    }.collectAsStateWithLifecycle(initialValue = null)
-
-    val fold = layoutInfo?.displayFeatures
-        ?.filterIsInstance<FoldingFeature>()
-        ?.firstOrNull()
-
-    val tabletop = fold?.state == FoldingFeature.State.HALF_OPENED &&
-        fold.orientation == FoldingFeature.Orientation.HORIZONTAL
-
-    if (tabletop) {
-        // Video above the hinge, controls below — the classic tabletop affordance.
-        Column {
-            VideoSurface(Modifier.height(with(LocalDensity.current) { fold.bounds.top.toDp() }))
-            PlaybackControls(Modifier.weight(1f))
-        }
-    } else {
-        Box { VideoSurface(Modifier.fillMaxSize()); PlaybackControlsOverlay() }
-    }
+fun DraggableCard(content: @Composable () -> Unit) {
+    var dragX by remember { mutableFloatStateOf(0f) }    // FloatState: no autoboxing
+    Box(
+        Modifier
+            .offset { IntOffset(dragX.roundToInt(), 0) }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures { _, delta -> dragX += delta }
+            },
+        content = { content() },
+    )
 }
 ```
+
+### 4 · Why it was designed this way
+
+Compose could have made every modifier lazy. It did not, because lambda-based modifiers are strictly
+harder to reason about: the value is read at an unspecified later time, so anything captured must
+still be valid then. The design instead offers **paired overloads** — `Modifier.offset(x, y)` (value,
+read in composition) and `Modifier.offset { IntOffset }` (lambda, read in layout) — and makes the
+phase an explicit, opt-in decision at the call site.
+
+Behind this, Compose keeps a separate list of readers for each phase. A state read while a placement
+lambda is running is recorded in the placement list, and a change then reruns placement only.
+
+### 5 · 🏗️ How it works internally
+
+| Phase | Runs | Invalidation entry point | Reads registered when you write… |
+|---|---|---|---|
+| **Composition** | Composable function bodies; emits/updates the `LayoutNode` tree | `RecomposeScope.invalidate()` | any state read directly in a `@Composable` body |
+| **Layout — measure** | `MeasurePolicy.measure()`, modifier `LayoutModifierNode`s | `invalidateMeasurement()` | reads inside a `Modifier.layout { }` measure block |
+| **Layout — placement** | The `placementBlock` returned by `layout(w, h) { }` | `invalidatePlacement()` | reads inside `Modifier.offset { }` and placement blocks |
+| **Draw** | `DrawModifierNode.draw()`, `graphicsLayer` property block | `invalidateDraw()` / layer property set | reads inside `Modifier.drawBehind { }`, `drawWithContent { }`, `graphicsLayer { }` |
+
+The critical asymmetry: **placement is cheap and draw is cheaper**. Re-running a placement block
+walks the already-measured children and assigns new positions — no re-measure, no re-composition.
+`graphicsLayer { }` is cheaper still: its block sets properties on the node's `RenderNode`
+(`translationX`, `alpha`, `scaleX`, `rotationZ`, `clip`, `renderEffect`). Changing a `RenderNode`
+property does **not** re-record the display list; the RenderThread re-renders the existing display
+list with a new transform. That is why alpha/translation animation via `graphicsLayer` can run at
+full frame rate while the UI thread is idle.
+
+Phases still run in order within a frame — you cannot read layout results during composition, which
+is why `onGloballyPositioned`/`onSizeChanged` deliver results *after* the fact and writing state from
+them can cause an extra frame.
+
+**The same change, read in five places.** `scrollY` goes from 100 to 104 pixels. A tick means that the step runs again:
+
+| Read in | Composition | Measure | Place | Record drawing | Update layer |
+|---|---|---|---|---|---|
+| the composable's body, `offset(y = …)` | ✓ | maybe | ✓ | maybe | ✓ |
+| `Modifier.layout { }`, before `measure` | | ✓ | ✓ | maybe | ✓ |
+| `Modifier.offset { }` | | | ✓ | | ✓ |
+| `Modifier.drawBehind { }` | | | | ✓ | ✓ |
+| `Modifier.graphicsLayer { }` | | | | | ✓ |
+
+"Maybe" means that it depends on whether the new value changes a size or the drawn content. "Record drawing" is making the list of drawing commands; "update layer" is changing a property, such as the position, of a list that already exists. [The rendering path](#the-rendering-path) explains that difference.
 
 ### 6 · ⚠️ Caveats & gotchas
 
-- **`android:screenOrientation` and `resizeableActivity="false"` are ignored** on `sw ≥ 600dp`
-  displays at API 36+. Code that assumed portrait will run in landscape on a tablet.
-- **Do not read `Configuration.screenWidthDp` to make pane decisions** — it is the *window*, but the
-  size-class API also encodes the breakpoint policy and posture; hand-rolled thresholds drift from
-  Material's.
-- **State must be hoisted above the panes.** Selection stored inside the detail pane's composition
-  disappears when the window shrinks and the pane is removed.
-- **A blank detail pane on expanded windows is a bug, not an empty state.** Either select a default
-  item or render an informative placeholder.
-- **Multi-window resize is a configuration change** and will recreate the activity unless declared —
-  `rememberSaveable` and `SavedStateHandle` are the only things that survive.
-- **Foldable hinge occlusion**: content under a `FULL`-occlusion hinge is invisible, not merely
-  divided.
-- **Keyboard/mouse are not optional on large screens.** Focus order, Tab traversal, Escape-to-dismiss
-  and right-click menus are quality-bar items on ChromeOS and desktop windowing.
-- **Test at sizes, not devices.** Resizable emulators and multi-window are the fast path;
-  device-name-based branching is always wrong.
+- **`Modifier.offset { }` does not affect measurement.** The child keeps its measured size and can be
+  drawn outside its parent's bounds unless something clips. Use `Modifier.layout { }` when the parent
+  must actually resize.
+- **Touches follow a `graphicsLayer`.** If you move a button with `translationX`, it is tapped where it
+  appears. A drawing moved inside `drawBehind { }` has no such effect; it is only paint.
+- **`mutableStateOf(0f)` autoboxes.** Use `mutableFloatStateOf` / `mutableIntStateOf` for values
+  written every frame; that is one avoided allocation per frame per value.
+- **Deferring a read does not make the work cheap** — it makes the *invalidated scope* smaller. A
+  placement lambda that runs an O(n) layout calculation is still O(n) per frame.
+- **`onGloballyPositioned` → `mutableStateOf` → read in composition** creates a one-frame lag and,
+  if unguarded, a layout ↔ composition loop.
+- **The `padding` value overload is a composition read**, and it is the most common accidental one:
+  `Modifier.padding(top = animatedDp)` re-composes; `Modifier.offset { }` does not.
 
 ### 7 · 🧠 Misconceptions
 
-- 🧠 *"Window size class describes the device."* It describes the **current app window**. In
-  split-screen on a tablet your window can be compact.
-- 🧠 *"Expanded means tablet."* Expanded means ≥ 840 dp wide — a phone in desktop windowing, a
-  ChromeOS window, or an unfolded foldable all qualify.
-- 🧠 *"`sw600dp` resource qualifiers are equivalent."* They resolve against the device's smallest
-  dimension, not the window, and cannot react to a runtime resize.
-- 🧠 *"Adaptive is a layout problem."* It is a navigation and state-restoration problem wearing a
-  layout costume; the pane transitions are where bugs live.
-- 🧠 *"Foldables need a special code path."* Most apps need only size classes; posture matters for
-  media, camera and dual-pane reading experiences.
+- 🧠 *"Deferred reads skip the layout phase."* `offset { }` skips *composition and measure*;
+  placement still runs. Only draw-phase reads (`graphicsLayer`) skip layout entirely.
+- 🧠 *"`graphicsLayer` is a performance feature."* It is a *phase* feature. It creates or configures
+  a render layer, which costs memory and can cost an offscreen buffer — see
+  [the rendering path](#the-rendering-path).
+- 🧠 *"Compose recomposes the whole screen on any state change."* It invalidates the nearest enclosing
+  `RecomposeScope` that read the state. The reason screens *look* like they fully recompose is that
+  the read was placed at the top of the screen composable.
+- 🧠 *"Phases are threads."* All three run on the UI thread within one frame; only the final
+  rendering of recorded display lists moves to the RenderThread.
 
 ### 8 · ✅❌ Pros & cons
 
-| Aspect | ✅ | ❌ |
+| Technique | ✅ Gain | ❌ Cost |
 |---|---|---|
-| `WindowSizeClass` | Three buckets designers can actually deliver; window-based, so multi-window correct | Coarse — some layouts genuinely need a continuous breakpoint |
-| Adaptive scaffolds | Canonical layouts, pane navigation and back behaviour solved once | Fast-moving API surface with experimental annotations; opinionated pane semantics |
-| `FoldingFeature` | Real posture and hinge bounds instead of guesswork | Requires an `Activity`; only meaningful on a small fraction of devices |
-| API 36 ignoring orientation locks | Consistent large-screen experience; Play ranking benefit | Existing portrait-only apps break with no code change on their side |
-| Multi-window support | Broader usage contexts | Activity recreation on resize unless configured; doubles the state-restoration test matrix |
+| `Modifier.offset { }` | Composition + measure skipped; a parallax header goes from one recomposition per frame to none | Content can overflow parent bounds; no effect on measured size; lambda captures must stay valid |
+| `Modifier.graphicsLayer { }` | Layout + draw-record skipped; RenderNode property update only | Allocates/uses a render layer; `CompositingStrategy.Offscreen` costs an offscreen buffer (width × height × 4 bytes) |
+| Lambda parameters (`() -> Float`) across composable boundaries | The read moves to the leaf | The signature no longer says when the value changes |
+| `mutableFloatStateOf` | No boxing on per-frame writes | Only for primitives; no nullable form |
+| Reading in `snapshotFlow` instead of composition | Moves observation off the frame path entirely | Adds a coroutine; one-frame latency |
 
 ### 9 · 🎯 When to use / avoid
 
-| Need | Use | Not |
+| Goal | Use | Avoid |
 |---|---|---|
-| Top-level navigation that adapts | `NavigationSuiteScaffold` | Manually swapping `NavigationBar`/`NavigationRail` |
-| List → detail | `ListDetailPaneScaffold` | Two `NavHost`s side by side |
-| Main + contextual side content | `SupportingPaneScaffold` | A `Row` with a hard-coded width fraction |
-| A single component that reflows | `BoxWithConstraints` (local constraints) | `currentWindowAdaptiveInfo()` — window-scoped, not component-scoped |
-| Media/camera on foldables | `FoldingFeature` posture | Size class alone |
-| Deciding "tablet or phone" | Nothing — ask about the window instead | `Build.MODEL`, `smallestScreenWidthDp`, `isTablet()` helpers |
+| Move something visually, size unchanged | `Modifier.offset { }` | `Modifier.padding(animatedDp)` |
+| Fade / scale / rotate / blur | `Modifier.graphicsLayer { }` | `Modifier.alpha(value)` in a hot path |
+| Parent must resize with the child | `Modifier.layout { }` or `animateContentSize()` | `offset { }` — it does not change measured size |
+| Value derived from scroll that changes rarely | `derivedStateOf` in composition | Deferred read of a value the *composition* legitimately needs |
+| Reacting to layout results | `onSizeChanged` + `snapshotFlow` | Writing state from `onGloballyPositioned` and reading it in the same composable |
+
+### 10 · 🔍 How to observe it
+
+- **Layout Inspector recomposition counts** on the header node: they should be flat while scrolling.
+- **Perfetto with Compose tracing** (`androidx.compose.runtime:runtime-tracing`) shows named slices
+  per phase; a correct deferral shows placement slices with no composition slices.
+- **Developer Options → "Profile HWUI rendering"** (on-screen bars) separates UI-thread from
+  RenderThread cost — a graphicsLayer-only animation shows almost no UI-thread bar.
+- Quick sanity check: put `SideEffect { Log.d("Header", "recomposed") }` in the header. If it logs
+  while you scroll, the deferral is broken.
+
+### 11 · 📚 References
+
+- [Jetpack Compose phases](https://developer.android.com/develop/ui/compose/phases) and [defer reads as long as possible](https://developer.android.com/develop/ui/compose/performance/bestpractices)
+- Cross-chapter: [04 · Compose Internals & State](04-compose-internals-and-state.md) for
+  `SnapshotStateObserver`; [Animation](#animation) above for `Animatable` + `graphicsLayer` pairing.
+
+---
+
+## Diagnosing recomposition
+
+### 1 · In one line
+Find *which* composable runs too often, then find *why*, then measure whether it mattered. Each step has its own tool.
+
+### 2 · The problem it solves
+A chat screen feels slow while typing. A colleague suggests adding `remember` in twelve places. Perhaps one of them helps, and nobody will know which. Compose decides what to skip from facts you cannot see in the source, so guessing works badly. Three tools make those facts visible:
+
+| Question | Tool | Answer looks like |
+|---|---|---|
+| Which composable runs again? | Layout Inspector in Android Studio | "`MessageRow`: 48 recompositions, 0 skips" |
+| Why is it not skipped? | Compose compiler report | "`unstable thread: ChatThread`" |
+| Did my fix help the user? | Macrobenchmark, on a release build and a real phone | "The slowest 5% of frames: 14 ms before, 7 ms after" |
+
+(The numbers are examples.)
+
+### 3 · Example
+
+**Symptom:** typing in the reply field of a chat screen is slow. Layout Inspector shows `MessageRow` recomposing on every keystroke, with **zero** skips.
+
+**Step 1 — turn on the reports.** The property name matters; there is no `-Pcompose.metrics.*`
+Gradle property. Use the Compose Compiler Gradle plugin DSL:
+
+```kotlin
+// app/build.gradle.kts
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.compose.compiler)   // org.jetbrains.kotlin.plugin.compose
+}
+
+android { /* ... */ }
+
+composeCompiler {
+    reportsDestination = layout.buildDirectory.dir("compose_compiler")
+    metricsDestination = layout.buildDirectory.dir("compose_compiler")
+    // Optional: declare third-party types stable without annotating them.
+    stabilityConfigurationFiles.add(
+        rootProject.layout.projectDirectory.file("compose_stability.conf")
+    )
+}
+```
+
+**Step 2 — read the report for the suspect.** In `app_debug-composables.txt`:
+
+```text
+restartable skippable fun MessageRow(
+  stable message: Message
+  unstable thread: ChatThread
+)
+```
+
+(A real report also prints a `scheme(…)` note before `fun`; ignore it.) It says `skippable`, so why was it never skipped? Look at the word before `thread`. An unstable parameter is compared by identity: the row is skipped only if it gets the *very same object* as last time. The classes report says why the type is unstable:
+
+```text
+unstable class ChatThread {
+  stable val id: String
+  stable val draft: String
+  unstable val participants: List<User>
+  <runtime stability> = Unstable
+}
+```
+
+**Step 3 — find who makes a new object.** The class contains the text being typed, and the ViewModel does this for each letter:
+
+```kotlin
+fun onDraftChanged(text: String) = _thread.update { it.copy(draft = text) }
+```
+
+Every letter creates a new `ChatThread`, so every row receives a new object and runs again. The rows do not even use `draft`.
+
+**Step 4 — fix the cause.** Two values that change at different speeds should not live in one object that everybody receives:
+
+```kotlin
+data class ChatThread(val id: String, val participants: List<User>)   // changes rarely
+
+class ChatViewModel : ViewModel() {
+    val draft = TextFieldState()                                      // changes per letter
+}
+```
+
+The `ChatThread` object now stays the same while the user types, and the rows are skipped although the class is still "unstable". An even better row would take only what it shows, such as `isGroup: Boolean`.
+
+You could instead make the class stable, with `ImmutableList` or an annotation. In the *original* design that would not have helped, because `draft` really was different each time. It is the right tool when a data source rebuilds small objects with equal contents. For large lists the comparison itself can be expensive; [chapter 04](04-compose-internals-and-state.md#stability--skipping) explains the trade.
+
+**Step 5 — measure again.** Layout Inspector should now show skips rising and recompositions standing still while you type. Then compare a release build before and after with Macrobenchmark. If users could not feel the difference, the change may still be good design, but it was not the slowness they reported.
+
+### 4 · Why it was designed this way
+
+Compose deliberately made skipping an *inference* rather than a declaration, because requiring
+`@Stable` on every type would have made adoption impossible and would have pushed a Compose
+annotation into pure-Kotlin domain modules. The cost of that choice is opacity — so the compiler
+was given an escape hatch that dumps its own inference to disk. It is a **compiler-report**
+design: the optimiser explains itself instead of the developer re-deriving it.
+
+The second design decision is that reports are **per module**. Stability inference for a class
+defined in another module is resolved from that module's compiled metadata, so a `:core:model`
+class compiled without the Compose compiler is inferred conservatively.
+
+### 5 · 🏗️ How it works internally
+
+Three independent instruments, measuring three different things:
+
+**Layout Inspector recomposition counts.** Android Studio attaches to a debuggable process and
+enables the runtime's recomposition-count instrumentation. Each composable node accumulates two
+counters: *recompositions* (the scope re-executed) and *skips* (the scope was invalidated or
+re-entered but all parameters compared equal, so the body was skipped). The counters are attributed
+to the composable's position in the tree, which is why a call site invoked from two places shows two
+entries.
+
+**Compose compiler reports.** Enabled through the Compose Compiler Gradle plugin's `composeCompiler`
+block. At compile time, after stability inference and before code generation, the plugin serialises
+its decisions into three files per module:
+
+| File | Contents | Read it for |
+|---|---|---|
+| `<module>-composables.txt` | Every `@Composable`, tagged `restartable` / `skippable`, with each parameter tagged `stable` / `unstable` | "Why does this never skip?" |
+| `<module>-classes.txt` | Every class, tagged `stable` / `unstable`, with per-field inference and a `<runtime stability>` verdict | "Which field poisoned my model?" |
+| `<module>-composables.csv` | Machine-readable form of the composables report | CI regression gates |
+
+The `<runtime stability>` line matters: a generic class can be `Stable` *if* its type argument is,
+so the compiler emits a runtime-parameterised verdict rather than a static one.
+
+**Strong skipping** (default since Kotlin 2.0.20) changes how you read those reports. With strong
+skipping on, a composable with unstable parameters is *still* generated as skippable — the runtime
+compares unstable parameters by **instance equality** (`===`) instead of `equals`. So `unstable` in
+the report no longer means "never skips"; it means "skips only if the caller passes the identical
+instance". Lambdas are also remembered automatically, which removes the old class of "the lambda
+allocates a new instance every recomposition" bug. This is exactly why the report must be read
+together with the Layout Inspector: the report tells you the *contract*, the inspector tells you the
+*observed* behaviour.
+
+**Release measurement.** Debug builds run Compose with tooling hooks, no R8, and a cold JIT.
+Macrobenchmark with `FrameTimingMetric` runs your flow on a real device against a
+release/`profileable` build and reports frame duration percentiles. Only this number is evidence.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **Reports are generated per variant and per module.** `app_debug-composables.txt` and
+  `app_release-composables.txt` can differ; a multi-module app produces one set per Compose module,
+  and a class from a non-Compose module is inferred from its bytecode only.
+- **The Layout Inspector's own instrumentation costs frames.** Never read frame timing while it is
+  attached; use it for counts only.
+- **Zero recompositions does not mean zero cost.** Layout, draw, text measurement, image decode and
+  GC are invisible to both instruments.
+- **Counts are per position, not per composable.** A shared row composable used in two lists shows
+  two independent counters, and "the recomposing one" may be the cheap one.
+- **`stabilityConfigurationFiles` changes are not always picked up by incremental builds** — if a
+  report contradicts the config, do a clean build before filing a bug.
+
+### 7 · 🧠 Misconceptions
+
+- 🧠 *"`unstable` in the report means the composable never skips."* Under strong skipping (default
+  since Kotlin 2.0.20) it skips whenever the caller passes the **same instance**. The report shows
+  the compile-time contract, not the runtime outcome.
+- 🧠 *"High recomposition counts are the bug."* A composable that recomposes 120×/s and does
+  nothing but read an `Int` and update a `Text` is fine. The bug is *expensive* recomposition or
+  recomposition of a *large subtree*.
+- 🧠 *"`@Immutable` makes something fast."* It makes it *skippable*. If your `equals` walks a
+  10,000-element list, you replaced recomposition with a comparison that costs more.
+- 🧠 *"Profiling in debug is fine, the ratios hold."* They do not. R8 changes inlining and class
+  layout; unprofiled cold code runs interpreted. Debug regularly shows costs that vanish in release
+  and hides costs that only appear there.
+
+### 8 · ✅❌ Pros & cons
+
+| Instrument | ✅ What it proves | ❌ Real cost |
+|---|---|---|
+| Layout Inspector counts | Exact node, exact recompose/skip ratio, live | Requires debuggable build; instrumentation perturbs timing; no cost attribution |
+| Compiler reports | Root cause at the *type* level; diffable in CI | Adds a serialisation step to every Compose module's compile; three files per module per variant to store; needs a clean build after config edits |
+| Strong skipping | Removes a whole bug class (lambda identity) at zero source cost | Makes `unstable` less alarming, so teams stop fixing real stability problems |
+| Macrobenchmark `FrameTimingMetric` | Release-shaped truth, percentile distributions | Needs a physical device, a `benchmark` build type, and minutes per run — not an inner-loop tool |
+
+### 9 · 🎯 When to use / avoid
+
+| Use | Instead use / avoid |
+|---|---|
+| Layout Inspector — to localise *which* node churns | Use Perfetto/Macrobenchmark when the symptom is dropped frames rather than churn |
+| Compiler reports — when a node churns and you need the type-level reason | Skip them entirely if recomposition counts are already low; the bug is in layout/draw |
+| `stabilityConfigurationFiles` — small third-party types you cannot annotate | For types you own, keep passing the same object, or fix the type itself |
+| Macrobenchmark — to accept or reject a fix | Never use debug-build stopwatch numbers as evidence |
+| CI gate on `composables.csv` diff | Avoid gating on absolute skippability %; it drives cosmetic annotation churn |
 
 ### 10 · 🔍 How to observe it
 
 ```bash
-# Resize the window without a physical device (emulator/desktop windowing)
-adb shell wm size 1600x2560 && adb shell wm density 320
-adb shell wm size reset && adb shell wm density reset
+# 1. Generate reports (they are written on every Compose module compile once configured)
+./gradlew :app:assembleRelease
+ls app/build/compose_compiler/
 
-# Verify the activity survives (or is recreated by) a configuration change
-adb shell am configure --help    # availability varies by build; the resizable emulator is the reliable path
+# 2. Composables that can restart but never skip (usually few or none with strong skipping)
+grep "^restartable" app/build/compose_compiler/app_release-composables.txt | grep -v skippable
+
+# 3. Parameters compared by identity
+grep "unstable " app/build/compose_compiler/app_release-composables.txt | sort | uniq -c | sort -rn
 ```
 
-Android Studio's **resizable emulator** with the foldable/tablet/desktop presets is the practical
-tool: it emits real `FoldingFeature`s. In previews, `@PreviewScreenSizes` renders the standard
-reference window sizes in one pass. In tests, `StateRestorationTester` verifies that a pane
-transition preserves selection.
+Then: **Android Studio → Running Devices / Layout Inspector →** enable *Show Recomposition Counts*.
+For frame evidence, run a Macrobenchmark with `FrameTimingMetric` (see
+[14 · Performance & Memory](14-performance-and-memory.md)).
 
 ### 11 · 📚 References
 
-- <https://developer.android.com/develop/ui/compose/layouts/adaptive/get-started-with-adaptive-apps>
-- developer.android.com → *Window size classes*, *`androidx.window` `FoldingFeature`*, *Large screen
-  app quality guidelines* (not linked: not fetched here).
-- Cross-chapter: [07 · Lifecycle, ViewModel & Navigation](07-lifecycle-viewmodel-navigation.md) for
-  saved state across pane changes; [06 · App Components](06-app-components-manifest-resources.md) for
-  `configChanges` and manifest attributes.
+- <https://developer.android.com/develop/ui/compose/performance/stability/diagnose>
+- <https://developer.android.com/develop/ui/compose/setup-compose-dependencies-and-compiler>
+- [Interpreting Compose compiler metrics](https://github.com/JetBrains/kotlin/blob/master/plugins/compose/design/compiler-metrics.md), the description of the report format
+- Cross-chapter: [04 · Compose Internals & State](04-compose-internals-and-state.md) for
+  `RecomposeScope` invalidation; [14 · Performance & Memory](14-performance-and-memory.md) for
+  Macrobenchmark setup.
 
 ---
 
-## Accessibility
+## Common performance bugs
 
 ### 1 · In one line
-
-Compose accessibility is the **semantics tree** — a parallel tree of properties and actions that
-TalkBack, Switch Access, Voice Access and the testing framework all read — and `testTag` is a
-testing hook in that tree, not an accessibility property.
+Ten mistakes that turn up again and again, each with the symptom you will notice, the cause and the fix.
 
 ### 2 · The problem it solves
-
-In the View system, accessibility was derived from the view hierarchy by
-`AccessibilityNodeProvider`, with `contentDescription` on individual views and
-`importantForAccessibility` to prune. Because the source of truth was the *view* tree, a custom view
-that drew everything itself was completely opaque to TalkBack unless you hand-implemented a
-`ExploreByTouchHelper` — hundreds of lines for a chart or a custom slider.
-
-Compose has no view per element, so accessibility could not be derived from the render tree at all.
-The semantics tree was designed from the start as the **meaning** tree: what this node is, what state
-it is in, what can be done to it — separate from how it is drawn.
+Compose makes the wrong thing look innocent. Nobody writes "run this whole screen again for each scrolled pixel" on purpose, but reading `scrollState.value` one function too high does exactly that, and nothing in the code warns you. Use this section as a checklist after the inspector has told you *where* the problem is.
 
 ### 3 · Why it was designed this way
 
-Separating meaning from rendering has three consequences the API is built around:
+None of these are bugs in Compose. They are the price of two deliberate trade-offs:
 
-- **Merging.** Accessibility services want a row read as one utterance ("Alice, 3 unread messages"),
-  not four separate focusable nodes. `semantics(mergeDescendants = true)` (and the `Modifier.clickable`
-  default) merges a subtree into one node.
-- **Clearing.** Decorative content must be *removed* from the tree, not described. That is why
-  `contentDescription = null` on an `Icon` is correct and `""` is not: `null` marks it decorative.
-- **Tests and assistive tech share the tree.** `onNodeWithText`, `onNodeWithContentDescription` and
-  `assertIsSelected` read the same properties TalkBack does. Writing a test therefore verifies
-  accessibility — *if* you assert on semantics rather than on `testTag`.
+1. **Automatic dependency tracking.** Compose records state reads implicitly, so you never wire an
+   observer manually — and equally, you never *see* how wide the dependency is. The invalidation
+   granularity is exactly the enclosing `RecomposeScope`, and the tree position of that scope is a
+   design decision you make by choosing where to read.
+2. **A single source language for three phases.** Composition, layout and draw are all written in
+   Kotlin inside the same function, so nothing syntactically stops you doing draw-shaped work in
+   composition. The phase model is a convention enforced by *which lambda you write in*, not by
+   the type system.
 
 ### 4 · 🏗️ How it works internally
 
-Each `Modifier.semantics { }` contributes a `SemanticsConfiguration` to its `LayoutNode`. Compose
-builds a `SemanticsOwner` view of the tree and bridges it to the platform through an
-`AccessibilityNodeProvider` on the host `AndroidComposeView`, translating Compose semantics into
-`AccessibilityNodeInfo` and platform actions.
+| # | Symptom you observe | Mechanism | Fix |
+|---|---|---|---|
+| 1 | Rows recompose although their data did not change | An unstable parameter that is a **new object** on every run | Keep the same object (`remember`, or build it in the ViewModel); see [Diagnosing recomposition](#diagnosing-recomposition) |
+| 2 | A row with an `onClick` recomposes for no visible reason | The lambda captures an object that is new on every run, so the lambda is new too | Capture an id instead of the object |
+| 3 | Typing in a field re-renders a list 300 rows long | State read **too high**: the `TextFieldState`/`String` is read in the screen-level composable that also emits the list | Pass a *lambda* (`() -> String`) or move the read into the leaf that renders it |
+| 4 | A "scroll to top" button makes the screen recompose during a scroll | `state.firstVisibleItemIndex > 0` read in the body reruns it at every new first item (`firstVisibleItemScrollOffset` would be every pixel) | `remember { computedStateOf { … } }` (1.13+) or `derivedStateOf` |
+| 5 | `derivedStateOf` present, no improvement, extra allocation | **`derivedStateOf` misuse**: wrapping a computation whose result changes as often as its input (`derivedStateOf { user.name }`), or forgetting `remember` so a new derived state is created every composition | Delete it. `derivedStateOf` pays only when output changes *strictly less often* than input |
+| 6 | Recomposition never settles; the frame loop pins a core | **Backwards write**: the body writes state that was already read, so it is out of date again at once | Move the write into an event handler, `LaunchedEffect`, or `SideEffect` |
+| 7 | An expensive `remember` recomputes every frame | Unnecessary/unstable `remember` **key**: `remember(modifier)`, `remember(lambda)`, or a key that is a freshly-allocated object | Key on identity (`item.id`), or on nothing when the value is position-scoped |
+| 8 | Scrolling a "short" list is fine in dev, dies with real data | Non-lazy `Column(Modifier.verticalScroll())` composes and measures **all** children | `LazyColumn`; see [Lazy layouts](#lazy-layouts) |
+| 9 | Frame time spikes on first display of each item | Expensive work in composition: sorting, `SimpleDateFormat`, regex, `Bitmap` decode, JSON parse inside the composable body | Move to the ViewModel/repository; or `remember(key)` the result |
+| 10 | Steady scroll, sawtooth GC, jank every ~2 s | **Allocations in draw**: `Path()`, `Brush.linearGradient()`, `Paint()`, `TextLayoutResult` created inside `Modifier.drawBehind { }` — that lambda runs per frame | `Modifier.drawWithCache { onDrawBehind { } }`; `rememberTextMeasurer()` |
 
-| Property / API | Meaning |
-|---|---|
-| `contentDescription` | Spoken label for a node with no text. `null` ⇒ decorative, omitted from the tree |
-| `text` | The visible text (set automatically by `Text`) |
-| `stateDescription` | The *state* in words: "selected", "3 of 7", "on" |
-| `role = Role.Button` | What kind of control it is; drives the trailing "button"/"switch" utterance and gesture affordances |
-| `onClick(label = "Open profile") { }` | Action + the verb TalkBack announces ("double-tap to *open profile*") |
-| `customActions` | Actions only reachable by gesture, exposed in TalkBack's local context menu |
-| `liveRegion = LiveRegionMode.Polite` | Announce changes without moving focus (validation errors, timers) |
-| `heading()` | Enables heading-by-heading navigation |
-| `disabled()` / `selected` / `toggleableState` | State that services announce and act on |
-| `mergeDescendants = true` | Collapse the subtree into one accessible node |
-| `clearAndSetSemantics { }` | Discard the subtree's semantics and substitute your own |
-| `testTag` | Test identifier only — **not** exposed as a label to assistive services |
-
-**Touch targets.** The 48 dp minimum is a physical-ergonomics rule (~9 mm, the pad of an adult
-finger). Material components enforce a minimum interactive size internally, so a 24 dp `Icon` inside
-an `IconButton` still has a 48 dp target while drawing at 24 dp. A bare
-`Icon(Modifier.clickable { })` does **not**: the target is the icon's 24 dp bounds.
-
-**Merging semantics.** `Modifier.clickable` sets `mergeDescendants = true` implicitly, which is why a
-clickable `Row` reads as one node. Nested clickables therefore create nested merged nodes — usually
-undesirable; give the inner control `clearAndSetSemantics` or restructure.
+Bug 6 is easy to write and hard to see. In `Text("$count"); count++` inside a body, the text reads
+`count` and the next line changes it. The scope is out of date again, so it runs on the next frame, and
+changes it again. Nothing crashes. The phone gets warm, and Layout Inspector shows a counter that climbs
+while nobody touches the screen.
 
 ### 5 · Example
 
+Bug #4 and #5 side by side — the same API, opposite errors:
+
 ```kotlin
-// ❌ BEFORE: five focus stops, no roles, no state, a 24dp target, testTag as "the label".
 @Composable
-fun MessageRowBroken(thread: Thread, onOpen: () -> Unit, onToggleStar: () -> Unit) {
-    Row(Modifier.testTag("message_row").clickable { onOpen() }) {
-        Image(painterResource(thread.avatar), contentDescription = "avatar")   // decorative!
-        Text(thread.sender)
-        Text(thread.snippet)
-        Text("${thread.unreadCount}")
-        Icon(
-            imageVector = if (thread.starred) Icons.Filled.Star else Icons.Outlined.StarBorder,
-            contentDescription = "star",
-            modifier = Modifier.size(24.dp).clickable { onToggleStar() },      // 24dp target
-        )
+fun ProductList(products: ImmutableList<Product>, state: LazyListState) {
+    // ❌ #4 UNDER-USE: ProductList recomposes each time another product reaches the top.
+    val showScrollToTop = state.firstVisibleItemIndex > 0
+
+    // ✅ FIX for #4: readers run again only when the Boolean changes.
+    //    (In Compose 1.13+, computedStateOf is the lighter choice for a test like this.)
+    val showScrollToTopFixed by remember {
+        derivedStateOf { state.firstVisibleItemIndex > 0 }
+    }
+
+    // ❌ #5 MISUSE: the output changes exactly as often as the input. This adds a
+    //    DerivedSnapshotState object, a dependency record, and an extra read indirection
+    //    for zero benefit. Just write `products.size`.
+    val count by remember(products) { derivedStateOf { products.size } }
+
+    // ❌ #5 MISUSE (worse): no remember → a new DerivedSnapshotState every composition,
+    //    so the cached previous result is never reused. Strictly slower than no wrapper.
+    val total = derivedStateOf { products.sumOf { it.priceCents } }.value
+
+    Box {
+        LazyColumn(state = state) {
+            items(products, key = { it.id }) { ProductRow(it) }
+        }
+        AnimatedVisibility(visible = showScrollToTopFixed) { ScrollToTopButton(state) }
     }
 }
+```
 
-// ✅ AFTER: one merged node with a role, a state description and a custom action;
-//    the star is a real 48dp toggle; decoration is removed from the tree.
+And bug #6, broken → fixed:
+
+```kotlin
+// ❌ Backwards write: `selected` is read by this scope (via the if) and written by it.
 @Composable
-fun MessageRow(thread: Thread, onOpen: () -> Unit, onToggleStar: () -> Unit) {
-    Row(
-        Modifier
-            .testTag("message_row")                       // tests only
-            .clickable(onClickLabel = "Open conversation") { onOpen() }
-            .semantics(mergeDescendants = true) {
-                // Composed, human-ordered utterance instead of four fragments.
-                contentDescription =
-                    "${thread.sender}. ${thread.snippet}. ${thread.unreadCount} unread"
-                stateDescription = if (thread.starred) "Starred" else "Not starred"
-                customActions = listOf(
-                    CustomAccessibilityAction(
-                        label = if (thread.starred) "Remove star" else "Add star",
-                        action = { onToggleStar(); true },
-                    )
-                )
-            }
-    ) {
-        Image(
-            painter = painterResource(thread.avatar),
-            contentDescription = null,                    // decorative ⇒ omitted, not ""
-        )
-        Column(Modifier.weight(1f)) {
-            Text(thread.sender, style = MaterialTheme.typography.titleMedium)
-            Text(thread.snippet, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        IconToggleButton(                                 // enforces the 48dp target
-            checked = thread.starred,
-            onCheckedChange = { onToggleStar() },
-            modifier = Modifier.clearAndSetSemantics { },  // parent's custom action covers it
-        ) {
-            Icon(
-                imageVector = if (thread.starred) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                contentDescription = null,
-            )
-        }
+fun FilterChips(filters: List<Filter>, selected: MutableState<Filter?>) {
+    if (selected.value == null) {
+        selected.value = filters.first()   // write during composition to a value read above
     }
+    // ...
 }
 
-// A custom drawn control needs its semantics written by hand — nothing is inferred.
+// ✅ Fixed: derive the effective value instead of mutating, and let the caller own defaults.
 @Composable
-fun VolumeDial(value: Float, onValueChange: (Float) -> Unit) {
-    Canvas(
-        Modifier
-            .size(56.dp)
-            .semantics {
-                role = Role.Switch                        // closest matching role
-                contentDescription = "Volume"
-                stateDescription = "${(value * 100).roundToInt()} percent"
-                setProgress { target -> onValueChange(target.coerceIn(0f, 1f)); true }
-            }
-    ) { /* draw the dial */ }
+fun FilterChips(filters: ImmutableList<Filter>, selected: Filter?, onSelect: (Filter) -> Unit) {
+    val effective = selected ?: filters.firstOrNull()
+    // If a real default must be *committed*, do it once, off the composition path:
+    LaunchedEffect(filters) {
+        if (selected == null) filters.firstOrNull()?.let(onSelect)
+    }
+    // ...
 }
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
 
-- **`contentDescription = ""` is not `null`.** An empty string creates a focusable node that
-  announces nothing — a silent trap for the user. `null` removes it.
-- **Describing decoration is worse than skipping it.** "Image, avatar, image" is noise.
-- **`Modifier.size(24.dp).clickable {}` ships a failing touch target.** Wrap in a Material button, or
-  give the node a 48 dp size with a smaller drawn icon.
-- **`clearAndSetSemantics` on the wrong node deletes real information** — including text the user
-  needs. Use it to suppress *duplication*, not content.
-- **`liveRegion` on a frequently-changing value floods the user.** Reserve `Polite` for meaningful
-  transitions and never use `Assertive` for routine updates.
-- **Custom gestures are invisible.** Drag-to-reorder, swipe-to-delete and pinch have no accessibility
-  representation unless you add `customActions`.
-- **Colour is not state.** A red border communicating "invalid" needs `stateDescription` or an error
-  semantics property as well.
-- **`testTag` in production builds** is retained in the semantics tree; it is not a leak, but relying
-  on it in tests hides the accessibility gaps those tests would otherwise reveal.
+- **Strong skipping fixed bug #2 but not bug #3.** Automatic lambda memoisation removes the
+  identity problem; it does nothing about reading state at the wrong tree depth.
+- **`derivedStateOf` results are cached but recomputed lazily on read** — the computation runs on the
+  reading thread, inside whatever phase read it. A heavy derivation is still heavy.
+- **`remember` is not a cache with eviction.** A `remember` inside a `LazyColumn` item lives as long
+  as the item is composed, and dies when it scrolls out of the reuse window. Do not use it for
+  values you need to survive that.
+- **Bug #10 hides behind "the GPU is slow".** Allocation-driven jank shows as periodic spikes at a
+  fixed cadence, not as a uniformly slow frame. Check the memory profiler's allocation graph shape.
+- **Fixing #8 by adding `LazyColumn` inside another scrolling container** produces an infinite-height
+  constraint crash or silently composes everything. Only one scroller per axis.
 
 ### 7 · 🧠 Misconceptions
 
-- 🧠 *"`testTag` helps accessibility."* It is a test identifier. TalkBack never speaks it and Switch
-  Access never targets it.
-- 🧠 *"Material components are accessible by default."* They provide roles, minimum target sizes and
-  click labels. They cannot know that your row's four `Text`s are one logical item, or that a colour
-  means "error".
-- 🧠 *"Accessibility is for blind users."* Switch Access, Voice Access, keyboard navigation, large
-  font scales and reduced-motion settings all read the same tree. Font-scale breakage (fixed-height
-  `Row`s clipping text at 200%) is by far the most commonly reported issue.
-- 🧠 *"Adding `contentDescription` everywhere improves it."* Over-description is a recognised defect:
-  each redundant node is another swipe the user must make.
-- 🧠 *"You need TalkBack expertise to test."* Turning it on and traversing one screen with swipe-right
-  finds most defects in minutes.
+- 🧠 *"`derivedStateOf` is a performance win."* It is a *frequency reducer*. Applied where input and
+  output frequencies match, it is strictly a loss — an extra object, an extra dependency edge, and a
+  read indirection.
+- 🧠 *"Wrapping everything in `remember` makes it faster."* `remember` costs a slot-table entry and a
+  key comparison, and pins the value in memory for the scope's lifetime. `remember { 2 + 2 }` is
+  slower than `2 + 2`.
+- 🧠 *"Passing a lambda always causes recomposition."* Since strong skipping, the compiler remembers
+  every lambda in a composable and reuses it while its captured values are the same. Passing `onClick = { viewModel.select(id) }` is
+  no longer an automatic defect.
+- 🧠 *"An infinite recomposition loop throws or logs."* It does not. It looks like a hot core and a
+  warm phone. Only the Layout Inspector's ever-climbing counter reveals it.
+
+### 8 · ✅❌ Pros & cons
+
+| Fix | ✅ Gain | ❌ Cost |
+|---|---|---|
+| Same object instead of a rebuilt one | Works for unstable types as well, and comparing costs nothing | You must know where the object is created |
+| Stable types (`ImmutableList`) | Equal but rebuilt data is skipped | Every element is compared on each pass; slow for large lists |
+| Lambda-passing (`() -> String`) instead of value-passing | Moves the read to the leaf; the parent stops recomposing | A little harder to read |
+| `derivedStateOf` | Collapses N high-frequency ticks into M semantic changes | One `DerivedSnapshotState` object + dependency set per instance; useless or harmful when N ≈ M |
+| Hoisting work into the ViewModel | Composition stays cheap; work becomes cancellable and testable | Requires a stable UI-model type; risks re-deriving on every emission if not cached there too |
+| `drawWithCache` | Removes per-frame allocation; kills sawtooth GC | Cache is invalidated on size change; holding `Path`/`Brush` increases retained memory per node |
+
+### 9 · 🎯 When to use / avoid
+
+| Situation | Do this | Not this |
+|---|---|---|
+| High-frequency source, low-frequency consumer (scroll → boolean) | `remember { derivedStateOf { } }` | Direct read in composition |
+| Same frequency in and out | Plain expression | `derivedStateOf` |
+| Value must survive config change / process death | ViewModel + `SavedStateHandle`, `rememberSaveable` | `remember` |
+| Expensive pure transform of a parameter | `remember(param) { transform(param) }` | Recomputing in the body, or hoisting into a ViewModel that then re-derives per emission |
+| Per-frame drawing objects | `drawWithCache` / `rememberTextMeasurer` | `drawBehind { Path() … }` |
+| Default selection for a nullable state | Derive locally, or commit in `LaunchedEffect` | Write during composition |
+
+### 10 · 🔍 How to observe it
+
+| Bug class | Instrument | Signature in the tool |
+|---|---|---|
+| #1–#3, #7 | Layout Inspector recomposition counts | Counter climbs on an ancestor while leaves are stable |
+| #4, #5 | Compiler report + counts | Node recomposes at scroll frequency |
+| #6 | Layout Inspector | Counter climbs with **no user input** |
+| #9 | Android Studio CPU profiler, "Java/Kotlin Method Trace" during scroll | App frames dominated by non-Compose stack frames |
+| #10 | Memory profiler allocation graph, or Perfetto with `Modifier` trace markers enabled | Sawtooth allocation, periodic GC bars aligned with dropped frames |
+
+### 11 · 📚 References
+
+- <https://developer.android.com/develop/ui/compose/performance/stability/diagnose>
+- [Compose performance best practices](https://developer.android.com/develop/ui/compose/performance/bestpractices)
+- Cross-chapter: [04 · Compose Internals & State](04-compose-internals-and-state.md) — snapshot
+  read/write tracking and the backwards-write rule.
+
+---
+
+## The rendering path
+
+### 1 · In one line
+After your three phases, another thread and the graphics chip still have work to do, and a frame can be late there even when nothing recomposed.
+
+### 2 · The problem it solves
+Scrolling stutters, and Layout Inspector shows no recomposition at all. Where did the time go? A frame is not finished when your draw code returns:
+
+```mermaid
+flowchart LR
+    subgraph UI["Main thread"]
+      A["Composition"] --> B["Layout"] --> C["Draw: record commands"]
+    end
+    subgraph RT["RenderThread"]
+      D["Turn commands into GPU work"]
+    end
+    subgraph GPU["GPU"]
+      E["Fill the pixels"]
+    end
+    C --> D --> E --> F["Display"]
+```
+
+Your drawing code does not paint. It writes a list of commands: "rectangle here, this text there". The list is called a **display list** and lives in a **render node**. The RenderThread hands it to the GPU, which fills the pixels.
+
+This split makes some changes nearly free. A render node also has properties such as position, transparency and scale. Moving a finished drawing means changing one property; the list is not written again. That is what `graphicsLayer { translationY = … }` does.
+
+It also creates three new ways to be late: writing the list is slow (new objects on every frame), the list is expensive to fill (the same pixel painted many times), or something must be painted into a separate picture first.
+
+### 3 · Example
+
+```kotlin
+// ❌ BEFORE: a new Brush and Path on every draw, and the text is laid out again each time.
+@Composable
+fun PriceBadge(label: String, progress: () -> Float) {
+    val measurer = rememberTextMeasurer()
+    Box(
+        Modifier
+            .size(120.dp, 40.dp)
+            .drawBehind {
+                val brush = Brush.horizontalGradient(listOf(Color.Cyan, Color.Blue))
+                val path = Path().apply {
+                    moveTo(0f, size.height); lineTo(size.width * progress(), 0f); lineTo(0f, 0f); close()
+                }
+                drawPath(path, brush)
+                drawText(measurer.measure(label), topLeft = Offset(8f, 8f))
+            }
+    )
+}
+
+// ✅ AFTER: the outer block runs when the size changes; only onDrawBehind runs per frame.
+@Composable
+fun PriceBadge(label: String, progress: () -> Float) {
+    val measurer = rememberTextMeasurer()
+    val layout = remember(label, measurer) { measurer.measure(label) }
+    Box(
+        Modifier
+            .size(120.dp, 40.dp)
+            .drawWithCache {
+                val brush = Brush.horizontalGradient(listOf(Color.Cyan, Color.Blue))
+                val path = Path().apply {
+                    moveTo(0f, size.height); lineTo(size.width, 0f); lineTo(0f, 0f); close()
+                }
+                onDrawBehind {
+                    // Stretch the finished path instead of building a new one.
+                    scale(scaleX = progress(), scaleY = 1f, pivot = Offset.Zero) {
+                        drawPath(path, brush)
+                    }
+                    drawText(layout, topLeft = Offset(8f, 8f))
+                }
+            }
+    )
+}
+```
+
+`progress` is a function in both versions, and that matters. If it were a plain `Float`, each new value would recompose the badge and create a new `drawWithCache` block, and the cache would be thrown away on every frame.
+
+Layer decision, made explicitly:
+
+```kotlin
+// 🟢 Worth a layer: the whole subtree fades as one unit, so an offscreen buffer
+//    prevents the "each child fades independently and shows through the others" artefact.
+Modifier.graphicsLayer {
+    alpha = fadeProgress
+    compositingStrategy = CompositingStrategy.Offscreen
+}
+
+// 🔺 Rarely correct: a layer on every row of a long list. Each one is a RenderNode
+//    plus potentially a buffer; the scroll translation was already free without it.
+```
+
+### 4 · Why it was designed this way
+
+What limits the GPU is mostly moving pixels through memory. A 1080 × 2400 screen has 2,592,000 pixels.
+At 4 bytes each and 120 frames a second, painting it *once* per frame is about 1.24 GB per second. Paint
+each pixel twice, a background over a background, and it doubles. Painting a pixel more than once is
+called **overdraw**. So the design goal is to minimise
+*fragments written*, not draw calls. That is why:
+
+- `graphicsLayer` defaults to `CompositingStrategy.Auto` — allocate an offscreen buffer only when
+  the effect requires it (`alpha < 1f` with overlapping content, `renderEffect`, `compositingStrategy
+  = Offscreen`).
+- `clipToBounds` is *not* on by default. Content may draw outside its box, which shadows and badges rely
+  on; you ask for clipping when you want it.
+- Text layout is cached aggressively, because shaping is CPU-bound and dwarfs rasterisation.
+
+### 5 · 🏗️ How it works internally
+
+**Compose → RenderNode.** Each `LayoutNode` that owns a layer (because a `graphicsLayer` modifier is
+present, or because the runtime inserted one) has an associated `RenderNode`
+(`GraphicsLayerOwnerLayer` on modern API levels; `RenderNodeLayer`/`ViewLayer` historically).
+`DrawModifierNode.draw()` writes into a `Canvas` that records into that node's display list.
+
+**Two kinds of invalidation:**
+
+| Change | What re-runs | Cost |
+|---|---|---|
+| `RenderNode` **property** (`translationX`, `alpha`, `scaleX`, `rotationZ`, `clipToBounds`) | Nothing on the UI thread; RenderThread re-renders existing display lists | ~free |
+| `RenderNode` **content** (`invalidateDraw()`) | Draw modifier re-executes, display list re-recorded, then re-rendered | UI thread work + upload |
+
+**RenderThread → GPU.** The RenderThread syncs the dirty display lists from the UI thread (a short
+blocking handoff), translates them to Skia/`SkiaRecordingCanvas` operations, and submits to the GPU.
+A frame misses its deadline if *either* thread overruns, which is why UI-thread-only profiling lies.
+
+Key rendering mechanics that dominate frame time after composition and layout finish:
+
+- **Overdraw.** Every opaque pixel written more than once is wasted bandwidth. In Compose the usual
+  sources are: a `Surface` with a background inside another `Surface` with a background; a full-screen
+  `Box(Modifier.background(...))` behind an opaque `Scaffold`; and scrim/gradient overlays drawn over
+  already-opaque content.
+- **`clipToBounds` and layers.** `Modifier.clipToBounds()` sets the clip on the layer, cheap and
+  rectangular. `Modifier.clip(RoundedCornerShape(16.dp))` on non-rectangular shapes may force an
+  offscreen pass — a rounded-corner clip on a large scrolling image is a classic bandwidth sink; a
+  rounded-corner *background* on the same node is nearly free.
+- **`drawWithCache`.** `Modifier.drawBehind { }` executes its lambda **every draw**. `drawWithCache { }`
+  executes its *outer* block only when size or read state changes, and its `onDrawBehind`/
+  `onDrawWithContent` block per draw — so `Path`, `Brush`, and shader objects are built once.
+- **Text measurement.** Text is the most expensive common Compose operation: font resolution → shaping
+  (HarfBuzz) → line breaking → `TextLayoutResult`. `Text()` caches its layout across recompositions
+  when style/constraints/text are unchanged. If you measure text manually in a draw or layout lambda,
+  `rememberTextMeasurer()` returns a `TextMeasurer` with an internal LRU cache — without it you re-shape
+  every frame.
+
+> 🎨 **Going beyond standard modifiers — Custom `Canvas`, AGSL Shaders & Hardware Surfaces:** When UI effects require custom geometry, `BlendMode` offscreen compositing, per-pixel GPU math (**AGSL `RuntimeShader` & `RenderEffect`**), or live hardware surfaces (**CameraX** viewfinders, **BLE**, **NFC**), jump to [30 · Custom Graphics, AGSL Shaders, CameraX & Device Hardware (BLE · NFC)](30-graphics-shaders-camera-and-connectivity.md).
+
+> 💡 **Why release + R8 + Baseline Profiles is mandatory before judging any of this:** Compose is a
+> library of many small methods on the hot path. In a debug build, none of it is AOT-compiled for your
+> call graph; ART interprets, then JITs after enough invocations. R8 additionally inlines, removes dead
+> composable branches, and changes DEX layout. A Baseline Profile pre-compiles the startup and
+> scroll-critical methods so the first frames are not interpreted. The practical consequence: **debug
+> Compose can be several times slower than release on first-run paths**, and the *ranking* of costs
+> differs, not just the magnitude. A conclusion drawn in debug is not evidence.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **`alpha` on a container with overlapping children is not the same as alpha on each child.** The
+  correct-looking result needs an offscreen buffer; that buffer is `w × h × 4` bytes of GPU memory
+  and a bandwidth round trip.
+- **`Modifier.shadow()` / high `elevation` in a scrolling list** re-renders shadow geometry per frame
+  and is a frequent unexplained-jank source on low-end GPUs.
+- **`clip` with a non-rectangular shape on large content** can force an extra pass. Prefer drawing a
+  rounded *background* over clipping when the content does not actually overflow.
+- **`Brush.linearGradient` created at composition time is still fine**; the sin is creating it inside
+  the per-frame draw lambda.
+- **`TextMeasurer`'s cache is keyed by text + style + constraints + density + layout direction.**
+  Changing any of them per frame (e.g. animating font size) defeats it entirely.
+- **RenderThread cost is invisible to the Android Studio CPU profiler's default view.** Use Perfetto,
+  the on-screen GPU rendering bars, or `FrameTimingMetric`.
+- **`drawWithCache` invalidates on size change** — a node that resizes every frame gets no caching.
+
+### 7 · 🧠 Misconceptions
+
+- 🧠 *"Fewer recompositions ⇒ fewer dropped frames."* Recomposition is only the first stage. Frames are
+  routinely lost to overdraw, image decode, text shaping, GC, and GPU queueing with zero
+  recomposition.
+- 🧠 *"`graphicsLayer` always helps."* It helps when it converts content invalidation into property
+  updates. It hurts when it adds a buffer for content that was going to be re-recorded anyway.
+- 🧠 *"Compose creates a RenderNode per composable."* It creates layers where semantics require one.
+  A plain `Text` inside a `Column` does not own a layer.
+- 🧠 *"Overdraw is a legacy View problem."* Nested `Surface`s and full-bleed backgrounds make it just
+  as easy in Compose; the Developer Options overdraw debug view still works and still applies.
+- 🧠 *"Baseline Profiles are a startup-only optimisation."* They cover any method you exercise in the
+  generator flow, including scroll and animation paths.
+
+### 8 · ✅❌ Pros & cons
+
+| Decision | ✅ | ❌ |
+|---|---|---|
+| `graphicsLayer` for transform/alpha animation | Animation becomes a RenderThread property update; UI thread free | One `RenderNode` per layer; `Offscreen` strategy costs a `w×h×4` byte buffer + bandwidth |
+| `drawWithCache` | Removes per-frame allocation; stops sawtooth GC | Retains cached `Path`/`Brush`/shader per node for the node's lifetime |
+| `rememberTextMeasurer` + cached `TextLayoutResult` | Skips shaping (the dominant text cost) | Cache keyed on style+constraints; animated text properties bypass it |
+| `clipToBounds()` | Cheap rectangular scissor; prevents overdraw of offscreen content | Prevents intentional overflow (shadows, tooltips, badge overhang) |
+| Judging perf only in release+R8+Baseline Profile | The only numbers that describe user experience | Slow inner loop: build + install + benchmark run measured in minutes |
+
+### 9 · 🎯 When to use / avoid
+
+| Situation | Do | Don't |
+|---|---|---|
+| Fading a group as one unit | `graphicsLayer { alpha; compositingStrategy = Offscreen }` | Apply `.alpha()` to each child |
+| Translating/scaling during scroll or drag | `graphicsLayer { }` / `offset { }` lambdas | Recompose with new dp values |
+| Custom decoration behind content | `drawWithCache { onDrawBehind { } }` | `drawBehind { }` with allocations |
+| Text drawn on a `Canvas` | `rememberTextMeasurer()` + cached `TextLayoutResult` | `measurer.measure()` inside the draw lambda |
+| Rounded avatar in a long list | `Modifier.clip(CircleShape)` on the small image only | Clip the whole row |
+| Deciding whether an optimisation worked | Macrobenchmark `FrameTimingMetric` on release | Debug-build stopwatch or "feels smoother" |
+
+### 10 · 🔍 How to observe it
+
+```bash
+# On-screen: Developer options → Debug GPU overdraw (blue=1×, green=2×, pink=3×, red=4×+)
+adb shell setprop debug.hwui.overdraw show
+adb shell setprop debug.hwui.overdraw false
+
+# Frame-by-frame breakdown including RenderThread and GPU completion
+adb shell dumpsys gfxinfo <package> framestats
+```
+
+For attribution use Perfetto: the `Choreographer#doFrame` slice on the UI thread, the
+`DrawFrame` slice on RenderThread, and the FrameTimeline track showing which side missed. In
+Macrobenchmark, `FrameTimingMetric` reports `frameDurationCpuMs` percentiles against a release build.
+
+### 11 · 📚 References
+
+- [Graphics modifiers in Compose](https://developer.android.com/develop/ui/compose/graphics/draw/modifiers)
+- Cross-chapter: [14 · Performance & Memory](14-performance-and-memory.md) for Perfetto and HWUI in
+  depth; [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md) for why R8 changes the
+  numbers; [12 · Networking, Serialization & Images](12-networking-serialization-images.md) for
+  image decode cost in lists; [30 · Custom Graphics, AGSL Shaders, CameraX & Device Hardware (BLE · NFC)](30-graphics-shaders-camera-and-connectivity.md)
+  for custom `Canvas` pipelines, AGSL `RuntimeShader`s, and hardware viewfinders.
+
+---
+
+## Baseline & Startup Profiles for Compose
+
+### 1 · In one line
+A Baseline Profile is a list of the functions your app needs early, shipped with the app so that the phone can translate them to machine code before the first launch.
+
+### 2 · The problem it solves
+Your app scrolls smoothly on your desk, yet reviews say "slow when I first open it". Both are true. An Android app is delivered as bytecode, not as machine code. **ART**, the Android Runtime, can *interpret* bytecode one instruction at a time, which is slow, or compile it to machine code, which takes time once and is then fast. Without a hint, ART begins by interpreting, notices which functions are used often, and compiles those while the app runs and later when the phone is idle.
+
+So the first start and the first scroll are the slowest a user will ever see. Compose feels this more than Views do, because the View classes are part of Android and are already compiled on the device, while Compose is a library inside your app.
+
+A **Baseline Profile** removes the guessing. You record which functions run while a test opens the app and scrolls the list, and the list travels with the app. Android's documentation puts the gain at about 30% faster code execution from the first launch for the parts that are covered.
+
+### 3 · Example
+
+```kotlin
+// :baselineprofile module — generates the rules by driving the real journey.
+@RunWith(AndroidJUnit4::class)
+class FeedBaselineProfile {
+    @get:Rule val rule = BaselineProfileRule()
+
+    @Test
+    fun generate() = rule.collect(packageName = "com.example.app") {
+        pressHome()
+        startActivityAndWait()                       // cold start path
+        // Exercise the Compose paths you care about: composition, layout, draw, prefetch.
+        // NOTE: UiAutomator's By.res() only finds Compose nodes if the app opts in with
+        // Modifier.semantics { testTagsAsResourceId = true } at the root.
+        device.findObject(By.res("feed_list")).also { list ->
+            list.setGestureMargin(device.displayWidth / 5)
+            repeat(3) { list.fling(Direction.DOWN) }
+        }
+        device.findObject(By.res("feed_row")).click()  // detail screen composition
+        device.waitForIdle()
+    }
+}
+
+// :macrobenchmark module — proves the effect on frames.
+@RunWith(AndroidJUnit4::class)
+class FeedScrollBenchmark {
+    @get:Rule val rule = MacrobenchmarkRule()
+
+    @Test fun scrollNoCompilation() = scroll(CompilationMode.None())
+
+    @Test fun scrollWithBaselineProfile() = scroll(
+        CompilationMode.Partial(baselineProfileMode = BaselineProfileMode.Require)
+    )
+
+    private fun scroll(mode: CompilationMode) = rule.measureRepeated(
+        packageName = "com.example.app",
+        metrics = listOf(FrameTimingMetric()),
+        compilationMode = mode,
+        startupMode = StartupMode.WARM,
+        iterations = 10,
+    ) {
+        startActivityAndWait()
+        device.findObject(By.res("feed_list")).fling(Direction.DOWN)
+        device.waitForIdle()
+    }
+}
+```
+
+Runtime side — the profile must be installable:
+
+```kotlin
+// app/build.gradle.kts
+dependencies {
+    // Installs the profile on API 24–27 and when the app does not come from Play.
+    implementation("androidx.profileinstaller:profileinstaller:<version>")
+}
+```
+
+### 4 · Why it was designed this way
+
+The trade-off is install time and storage versus runtime speed. Full AOT (`speed`) compilation of a
+large app is slow to install and bloats storage; pure JIT is fast to install and slow to run.
+Profile-guided compilation is the middle: compile only what a *representative user journey*
+actually executes. That is why the profile is generated by running a **Macrobenchmark test**, not by
+static analysis — the tool needs the dynamic call set, including the reflective and interface-dispatch
+paths a static analyser cannot see.
+
+How the profile reaches the phone depends on the version. From Android 9 (API 28), Google Play delivers
+it with the app, and the listed functions are compiled during installation. On Android 7 to 8.1 (API 24
+to 27), the AndroidX `profileinstaller` library installs it on the first run. The library also helps when
+the app does not come from Play.
+
+### 5 · 🏗️ How it works internally
+
+1. A `:baselineprofile` Gradle module runs a Macrobenchmark that drives the critical journey
+   (cold start → scroll the feed → open a detail screen).
+2. The instrumentation captures ART's profile for those interactions and emits a
+   **human-readable rules file** (`baseline-prof.txt`) of class and method descriptors with flags
+   (`H` hot, `S` startup, `P` post-startup).
+3. The AGP `baselineprofile` plugin merges that file into the release artifact as
+   `assets/dexopt/baseline.prof` (binary form) plus its metadata.
+4. ART compiles the listed methods: during installation from Play on API 28+, or after the first run
+   through `androidx.profileinstaller` on API 24–27 and for installs from elsewhere.
+5. **Startup Profiles** are a related but distinct output: they additionally drive **DEX layout**, so
+   startup-critical classes are placed together in the DEX files, reducing page faults and improving
+   locality during the launch sequence. Baseline Profiles say *what to compile*; startup profiles
+   also influence *where it lives*.
+
+`FrameTimingMetric` on the measurement side reads the platform's frame timeline for the measured
+package and reports `frameDurationCpuMs` (and overrun) percentiles — P50/P90/P95/P99 — across
+iterations. `StartupTimingMetric` reports `timeToInitialDisplay`/`timeToFullDisplay`.
+
+`CompilationMode` in the benchmark controls what you are measuring: `CompilationMode.None()` (worst
+case, no AOT), `CompilationMode.Partial(baselineProfileMode = BaselineProfileMode.Require)` (what
+users get), `CompilationMode.Full()` (upper bound). Comparing `None` vs `Partial` is how you quantify
+the profile's value.
+
+### 6 · ⚠️ Caveats & gotchas
+
+- **A profile generated from an unrepresentative journey is dead weight.** If your generator only
+  cold-starts and never scrolls, the scroll path stays interpreted.
+- **Emulators are acceptable for generation on recent AGP but not for measurement.** Frame timing
+  numbers from an emulator are meaningless.
+- **`BaselineProfileMode.Require` fails the test if the profile was not applied** — that is the point;
+  `Warn` silently measures the wrong thing.
+- **Record the profile on a build without R8.** The rules must contain your real names. The Gradle plugin
+  sets up such a build, and since AGP 8.2 R8 translates the rules when it renames things for the release.
+  A profile still ages as the code changes, so record a new one for each release.
+- **Verify on device**: `adb shell dumpsys package dexopt | grep -A1 <package>` should show a
+  profile-guided compilation reason, not `verify`.
+- **Do not benchmark a debuggable build.** Use a `benchmark` build type with `debuggable = false`
+  and `profileable`.
+
+### 7 · 🧠 Misconceptions
+
+- 🧠 *"Baseline Profiles replace R8."* They are orthogonal: R8 decides *what code exists*, the
+  profile decides *what is AOT-compiled*. Both, or your release numbers are neither.
+- 🧠 *"Only startup benefits."* Any method in the profile benefits — scroll, animation, first
+  navigation. This is why the generator should fling the list.
+- 🧠 *"Compose ships its own profile so I don't need one."* AndroidX libraries do ship profiles for
+  their own code; your app code, your composables, and your call graph through the libraries are not
+  covered.
+- 🧠 *"Cloud Profiles make this unnecessary."* They arrive later, cover only some users, and do
+  nothing for the first release of a new version.
+- 🧠 *"`FrameTimingMetric` measures the GPU."* It reports frame durations from the platform frame
+  timeline — use `dumpsys gfxinfo`/Perfetto if you need the RenderThread/GPU split.
 
 ### 8 · ✅❌ Pros & cons
 
 | Aspect | ✅ | ❌ |
 |---|---|---|
-| Semantics tree | Works for fully custom-drawn UI where the View system needed `ExploreByTouchHelper` | Nothing is inferred for custom drawing — silence is the default |
-| Merging | One natural utterance per row | Implicit merging via `clickable` surprises people; nested clickables produce nested merged nodes |
-| Shared with tests | Every semantics assertion doubles as an accessibility check | Only if you assert on semantics; `testTag`-only tests prove nothing |
-| `customActions` | Makes gesture-only interactions reachable | Extra API surface per gesture; easily forgotten |
-| 48 dp enforcement in Material | Free compliance for standard components | Custom composables get no enforcement and no warning |
+| Runtime | Removes interpretation from covered paths — the largest single win available to a Compose app's first-run experience | Benefit is bounded by journey coverage; uncovered screens are unchanged |
+| Binary size | Rules file is text, compiled form is compact | Still adds an asset + metadata to every release APK/AAB |
+| Install | From Play on API 28+, compiled during installation | On API 24–27 the first run is still slow; it helps afterwards |
+| Build/CI | Fully automatable with the `baselineprofile` plugin | Generation requires a device/emulator in CI and adds minutes per release build |
+| Confidence | `CompilationMode.None` vs `Partial` is a real A/B | Requires a stable physical device; noisy shared CI hardware invalidates percentiles |
 
 ### 9 · 🎯 When to use / avoid
 
-| Need | Use | Not |
-|---|---|---|
-| A row that should read as one item | `semantics(mergeDescendants = true) { contentDescription = … }` | Four separate `contentDescription`s |
-| Purely decorative image | `contentDescription = null` | `""` or "decorative image" |
-| Communicating on/off, selected, progress | `stateDescription` / `toggleableState` / `setProgress` | Colour or icon shape alone |
-| A gesture-only action | `customActions` | Nothing — the action is unreachable |
-| Locating a node in a test | Prefer `onNodeWithText` / `onNodeWithContentDescription`; use `testTag` to disambiguate | `testTag` as the default locator |
-| Suppressing duplicated child semantics | `clearAndSetSemantics { }` on the child | Removing the child's `contentDescription` (breaks reuse) |
-| Announcing an async result | `liveRegion = LiveRegionMode.Polite` | Moving focus programmatically |
+| Use | Instead / avoid |
+|---|---|
+| Every production Compose app | — this is not optional at release quality |
+| Journey covering start + primary list scroll + primary detail | Not a 40-step exhaustive script: profile size and generation time grow, marginal benefit falls |
+| `CompilationMode.Partial(Require)` for release-representative numbers | `CompilationMode.None()` only as the *baseline* arm of a comparison |
+| `StartupTimingMetric` for launch work | `FrameTimingMetric` for scroll/animation work — do not mix the two into one verdict |
+| Regenerate per release in CI | Hand-editing `baseline-prof.txt` |
 
 ### 10 · 🔍 How to observe it
 
-```kotlin
-// Dump the semantics tree — the exact tree TalkBack sees.
-composeTestRule.onRoot(useUnmergedTree = false).printToLog("SEMANTICS")
+```bash
+# Did the profile actually get applied on device?
+adb shell dumpsys package dexopt | grep -A 2 com.example.app
+# Look for a profile-guided status rather than "verify".
 
-// Assert on meaning, not on tags.
-composeTestRule
-    .onNodeWithContentDescription("Alice. See you at 6. 2 unread")
-    .assertHasClickAction()
-    .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Starred"))
+# Confirm the profile is inside the artifact
+unzip -l app-release.aab | grep -i baseline
 ```
 
-Manual passes that find real bugs fast:
-- **TalkBack** — swipe right through the screen; count how many stops a single row takes.
-- **Accessibility Scanner** (Play Store app) — flags contrast and touch-target failures.
-- **Font scale**: `adb shell settings put system font_scale 2.0` — then look for clipped text.
-- **Switch Access / keyboard**: Tab through the screen; anything unreachable is a defect.
+Macrobenchmark writes JSON + a Perfetto trace per iteration into the module's build output; open the
+trace to see which frames overran and on which thread.
 
 ### 11 · 📚 References
 
-- developer.android.com → *Accessibility in Compose*, *Semantics in Compose*, *Principles for
-  improving app accessibility* (not linked: not fetched here).
-- Cross-chapter: [17 · Testing](17-testing.md) for semantics-based test strategy;
-  [Gestures & input](#gestures--input) above — every custom gesture owes a `customActions` entry.
-
----
-## Text
-
-### 1 · In one line
-
-`Text` is the Material wrapper over `BasicText`; `AnnotatedString` carries span/paragraph styling and
-link annotations; and for input the recommended model is **state-based** `TextField(state =
-rememberTextFieldState())` with `InputTransformation`/`OutputTransformation`, not
-`value`/`onValueChange`.
-
-### 2 · The problem it solves
-
-`EditText` conflated three things: the text model, the IME connection, and the view. The Compose
-`value`/`onValueChange` form inherited the worst part of that — it made the app the **round-trip
-owner** of every keystroke. The IME sends an edit, the callback fires, the app updates state
-asynchronously (a `ViewModel`, a `Flow`, a network-validated field), and the composition renders one
-or more frames later. In between, the IME's idea of the text and the app's disagree. The observable
-results are the classic ones: characters appearing out of order under fast typing, the cursor jumping
-to the end, and CJK/predictive composing regions being destroyed mid-word.
-
-Formatting made it worse: `VisualTransformation` required you to supply an `OffsetMapping` between
-raw and displayed text, and getting it slightly wrong produced cursor positions that were off by the
-number of inserted separators — the "phone number field where backspace deletes the wrong digit" bug.
-
-### 3 · Why it was designed this way
-
-The state-based API makes `TextFieldState` the **single owner** of text, selection and composition,
-and removes the `onValueChange` callback entirely. That is the whole design: with no callback there
-is no place to introduce asynchrony, so the IME and the app cannot disagree. Edits are applied to the
-state object synchronously; the app observes rather than mediates.
-
-The transformation split follows from the same reasoning:
-
-- `InputTransformation` runs **before** an edit is committed to the state — it can reject or rewrite
-  (max length, digits only, uppercase).
-- `OutputTransformation` changes only **presentation** — and because the underlying state is
-  untouched, no offset mapping is required from you.
-
-The `Text`/`BasicText` split exists so that `foundation` has no Material dependency: `BasicText`
-provides layout and rendering; `Text` adds theme-derived colour and typography.
-
-### 4 · 🏗️ How it works internally
-
-- **Rendering path for text**: `AnnotatedString` + `TextStyle` → font resolution
-  (`FontFamily.Resolver`, which may suspend for downloadable fonts) → shaping → line breaking under the
-  incoming `Constraints` → `TextLayoutResult` (per-line metrics, per-character offsets, `getBoundingBox`,
-  `getOffsetForPosition`) → draw. Shaping dominates, so `Text` caches the `TextLayoutResult` and reuses
-  it when text, style, constraints, density and layout direction are unchanged.
-- **`AnnotatedString`** is a `String` plus three range lists: `SpanStyle` ranges (character-level:
-  colour, weight, `fontSize`, `textDecoration`), `ParagraphStyle` ranges (block-level: alignment, line
-  height, text direction), and generic annotations — including `LinkAnnotation.Url` /
-  `LinkAnnotation.Clickable`, which make links first-class: they are focusable, keyboard-activatable
-  and exposed to accessibility, which the old `ClickableText` + `pointerInput` approach never was.
-- **`TextFieldState`** holds the text, the selection range, and the IME composition range.
-  `rememberTextFieldState(initialText)` is `rememberSaveable`-backed, so it survives configuration
-  change and process death. Reading it (`state.text`) is a snapshot read; editing goes through
-  `state.edit { … }` or the IME pipeline. `SecureTextField` builds on it with obfuscation policy for
-  passwords. `TextFieldLineLimits.SingleLine` / `MultiLine(minHeightInLines, maxHeightInLines)`
-  replaces the ambiguous `singleLine`/`maxLines`/`minLines` triple, and `KeyboardActionHandler`
-  replaces `KeyboardActions`.
-- **Fonts.** `FontFamily(Font(R.font.inter_regular, FontWeight.Normal))` for bundled fonts;
-  downloadable fonts resolve asynchronously through a provider (Google Fonts) with
-  `androidx.compose.ui.text.googlefonts`, requiring a certificate declaration in resources. Async
-  resolution means the first frame may render a fallback — budget for it rather than blocking.
-- **`autoSize`** shrinks text to fit its constraints instead of ellipsising — useful for headline
-  slots with unpredictable localised lengths.
-
-> 🟡 *`autoSize` (and its `TextAutoSize` step-based configuration) and the `LinkAnnotation` APIs have
-> landed relatively recently; confirm availability in the Compose BOM version you are on before
-> depending on them.*
-
-**Emoji.** `androidx.emoji2` is auto-initialised via `androidx.startup` and back-ports emoji glyphs on
-older API levels. Text measurement must account for surrogate pairs and ZWJ sequences: `String.length`
-is a UTF-16 unit count, not a grapheme count, so truncating by `length` splits emoji.
-
-### 5 · Example
-
-```kotlin
-// ✅ State-based input: TextFieldState is the single owner. No onValueChange,
-//    therefore no async round trip and no cursor-jump / reordering class of bug.
-@Composable
-fun CardNumberField(state: TextFieldState = rememberTextFieldState()) {
-    TextField(
-        state = state,
-        label = { Text("Card number") },
-        lineLimits = TextFieldLineLimits.SingleLine,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-        // Runs BEFORE the edit is committed: the state never contains anything invalid.
-        inputTransformation = InputTransformation
-            .maxLength(16)
-            .then { if (!asCharSequence().all(Char::isDigit)) revertAllChanges() },
-        // Presentation only: the state stays "4111111111111111"; the user sees groups of 4.
-        // No OffsetMapping to write, so backspace behaves correctly by construction.
-        outputTransformation = OutputTransformation {
-            for (position in listOf(12, 8, 4)) if (length > position) insert(position, " ")
-        },
-    )
-}
-
-// Reading the value where you need it — a snapshot read, so only readers recompose.
-@Composable
-fun PayButton(cardState: TextFieldState, onPay: (String) -> Unit) {
-    val digits = cardState.text.toString()
-    Button(onClick = { onPay(digits) }, enabled = digits.length == 16) { Text("Pay") }
-}
-
-// Validating asynchronously without ever mediating the keystrokes.
-@Composable
-fun UsernameField(state: TextFieldState, check: suspend (String) -> Boolean) {
-    var available by remember { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(state) {
-        snapshotFlow { state.text.toString() }
-            .debounce(400)
-            .distinctUntilChanged()
-            .collectLatest { available = check(it) }
-    }
-    TextField(state = state, isError = available == false, label = { Text("Username") })
-}
-```
-
-```kotlin
-// AnnotatedString with a real, accessible link — not a pointerInput hack.
-@Composable
-fun TermsNotice(onOpen: (String) -> Unit) {
-    val text = buildAnnotatedString {
-        append("By continuing you accept our ")
-        withLink(
-            LinkAnnotation.Clickable(
-                tag = "terms",
-                styles = TextLinkStyles(
-                    style = SpanStyle(
-                        color = MaterialTheme.colorScheme.primary,
-                        textDecoration = TextDecoration.Underline,
-                    )
-                ),
-                linkInteractionListener = { onOpen("https://example.com/terms") },
-            )
-        ) { append("Terms of Service") }
-        append(".")
-    }
-    Text(text)   // focusable, keyboard-activatable, and announced as a link by TalkBack
-}
-```
-
-### 6 · ⚠️ Caveats & gotchas
-
-- **Do not mirror `TextFieldState` into a `ViewModel` `StateFlow` on every keystroke.** That
-  re-introduces the exact async round trip the API removed. Hoist the *state object* itself, or read
-  it with `snapshotFlow` at a debounce boundary.
-- **`state.text` is a `CharSequence`, not a `String`.** `state.text == "abc"` is false; use
-  `state.text.toString()` or `contentEquals`.
-- **`InputTransformation` runs on every edit** — keep it cheap and pure; a regex compiled inside it
-  runs per keystroke.
-- **Downloadable fonts resolve asynchronously**; the first composition renders a fallback, and a
-  layout that assumed the final metrics will shift.
-- **`maxLines = 1` + `overflow = Ellipsis` on a `Row` with `weight`** is the standard truncation
-  pattern; without `weight` the text pushes siblings off-screen instead.
-- **Truncating by `String.length` splits emoji and combining marks.** Use `BreakIterator` or a
-  grapheme-aware helper.
-- **Text is your most expensive common composable.** A list row with five styled `Text`s costs more
-  in shaping than the entire rest of the row's composition.
-- **Font scale up to 200 %** is a system setting; fixed-height text containers clip. Test it.
-
-### 7 · 🧠 Misconceptions
-
-- 🧠 *"`BasicTextField` is the modern API and `TextField` is legacy."* The axis is Material vs
-  foundation, not old vs new. The old/new axis is `value`/`onValueChange` vs `TextFieldState` — and
-  both `TextField` and `BasicTextField` have state-based overloads.
-- 🧠 *"`onValueChange` is fine if I update state synchronously."* It is fine *until* something between
-  the callback and the render is asynchronous — a `ViewModel` hop, a `Flow`, or a validation call.
-  The state-based API removes the possibility rather than the symptom.
-- 🧠 *"`OutputTransformation` needs an `OffsetMapping`."* That was `VisualTransformation`'s
-  requirement, and its main source of bugs. `OutputTransformation` does not.
-- 🧠 *"`Text` and `BasicText` differ in performance."* `Text` resolves theme colour and typography and
-  then delegates. The cost is text layout, which is identical.
-- 🧠 *"emoji2 is only for old devices."* It also normalises newer emoji sequences; disabling it
-  produces tofu for sequences the device font predates.
-
-### 8 · ✅❌ Pros & cons
-
-| Choice | ✅ | ❌ |
-|---|---|---|
-| State-based `TextField` | No async round trip; survives config change and process death; transformation split removes offset mapping | Migration is a redesign of validation/persistence boundaries, not a rename |
-| Value-based `TextField` | Familiar; trivial to bind to an existing `StateFlow<String>` | Reordering/cursor-jump bugs under fast IME input; `VisualTransformation` offset mapping |
-| `AnnotatedString` + `LinkAnnotation` | Links are focusable, keyboard-operable and accessible | Building it per recomposition allocates; `remember` it when the inputs are stable |
-| `BasicText`/`BasicTextField` | No Material dependency; full control | You supply every decoration, colour and state |
-| Downloadable fonts | No APK size cost for the font files | Async first frame; provider certificate config; offline fallback must be designed |
-| `autoSize` | Headlines survive long localisations without ellipsis | Re-measures to find a fit; avoid in long lists |
-
-### 9 · 🎯 When to use / avoid
-
-| Need | Use | Not |
-|---|---|---|
-| Any new text input | `TextField(state = rememberTextFieldState())` | `value`/`onValueChange` |
-| Password entry | `SecureTextField` | `TextField` + `PasswordVisualTransformation` |
-| Formatted display (card, phone, currency) | `OutputTransformation` | `VisualTransformation` + hand-written `OffsetMapping` |
-| Constraining input | `InputTransformation` | Filtering inside `onValueChange` |
-| Line count control | `TextFieldLineLimits` | `singleLine` + `maxLines` + `minLines` |
-| Inline links | `LinkAnnotation` in an `AnnotatedString` | `ClickableText` / `pointerInput` on text |
-| Fully custom editing surface | `BasicTextField` + your own decoration | Fighting `TextField`'s Material internals |
-| Text on a `Canvas` | `rememberTextMeasurer()` + cached `TextLayoutResult` | Measuring inside the draw lambda |
-
-### 10 · 🔍 How to observe it
-
-```kotlin
-// Layout facts: line count, per-line bounds, hit-testing offsets.
-Text(
-    text = title,
-    onTextLayout = { layout: TextLayoutResult ->
-        Log.d("Text", "lines=${layout.lineCount} didOverflow=${layout.hasVisualOverflow}")
-    },
-)
-```
-
-- **Font scale**: `adb shell settings put system font_scale 2.0` (reset with `1.0`) — the fastest way
-  to find clipped text.
-- **Locale**: `@Preview(locale = "ar")` renders RTL; pseudo-locales
-  (`adb shell settings put system system_locales en-XA`) expand strings ~50 % to expose truncation.
-- **IME behaviour**: test with a predictive/gesture keyboard and a CJK IME — composing-region bugs
-  only appear there.
-- **Semantics**: `printToLog` shows the text field's editable text and selection as assistive
-  technology sees them.
-
-### 11 · 📚 References
-
-- <https://developer.android.com/develop/ui/compose/text/user-input>
-- developer.android.com → *Text in Compose*, *Style text*, *Downloadable fonts*, `androidx.emoji2`
-  (not linked: not fetched here).
-- Cross-chapter: [The rendering path](#the-rendering-path) above for text measurement cost;
-  [18 · Security & Privacy](18-security-and-privacy.md) for password/autofill handling.
+- [Baseline Profiles overview](https://developer.android.com/topic/performance/baselineprofiles/overview), with the behaviour per Android version
+- Cross-chapter: [14 · Performance & Memory](14-performance-and-memory.md) — full Macrobenchmark and
+  startup-metric treatment; [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md) —
+  the `baselineprofile` plugin and release wiring. This section deliberately covers only the
+  **Compose-specific** angle: what to put in the generator journey and why Compose needs it more
+  than a View app does.
 
 ---
 
 ## Compose in a real app
 
 ### 1 · In one line
-
-Production Compose is the integration layer: navigation (Nav3), previews and multipreview as the
-inner loop, screenshot tests as the regression net, and View interop where migration is incremental —
-all judged against a release build.
+Split every screen into a part that fetches and a part that shows. Previews, tests and reuse all follow from that split.
 
 ### 2 · The problem it solves
+You want to see the order screen in Android Studio's preview, but it needs a `ViewModel`, which needs a repository, which needs a network. So nobody previews it, and the empty state has been broken for two months without anyone noticing.
 
-Every topic above is local. What breaks in a real app is the seams: a screen that works in isolation
-loses its scroll position after process death because state lived in `remember`; a preview that looks
-perfect crashes on device because it depended on a `ViewModel`; a design-system change silently
-alters 40 screens because there was no visual regression net; a half-migrated screen loses touch
-events at the `ComposeView`/`AndroidView` boundary.
+The cure is to cut the screen in two:
 
-### 3 · Why it was designed this way
+```kotlin
+@Composable
+fun OrderRoute(viewModel: OrderViewModel = viewModel()) {              // fetches
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    OrderScreen(state, onRetry = viewModel::retry, onSelect = viewModel::select)
+}
 
-Compose deliberately does **not** own navigation, dependency injection or data. The runtime's only
-contract is "state in, UI out", which is what allows a Compose screen to be hosted by an `Activity`,
-a `Fragment`, a `ComposeView` inside a `RecyclerView` row, or a wearable surface. The cost of that
-neutrality is that integration is your design decision, and the most common production defects live
-exactly there.
+@Composable
+fun OrderScreen(state: OrderUiState, onRetry: () -> Unit, onSelect: (OrderId) -> Unit) { … }   // shows
+```
 
-Previews are a consequence of the same property: because a composable is a function of its
-parameters, it is renderable without a device — but only if the parameters are *data*, not a
-`ViewModel` or a `Context`. That constraint is why "make it previewable" and "make it testable" are
-the same refactor.
+`OrderScreen` needs only data. You can preview it loading, empty, failed or with 200 orders, and test it without a network.
 
-### 4 · 🏗️ How it works internally
-
-**Navigation.** Navigation 3 models the back stack as an observable **list of keys** that you own,
-with a display composable rendering entries for those keys. Because the back stack is ordinary state,
-adaptive multi-pane layouts can render *more than one* entry at a time — the structural problem Nav2
-could not solve. Detailed API and migration are in
-[07 · Lifecycle, ViewModel & Navigation](07-lifecycle-viewmodel-navigation.md); the Compose-side
-obligations are: keys must be `Saveable`, screen state must be hoisted to a `ViewModel` scoped to the
-entry, and pane transitions must not lose selection.
-
-**Previews.** `@Preview` is processed by the tooling, which composes the function in a
-`ComposeViewAdapter` inside the IDE's rendering sandbox. `@PreviewParameter(MyProvider::class)`
-supplies a `Sequence<T>` of states, producing one render per element. **Multipreview** is just an
-annotation annotated with several `@Preview`s — built-ins include `@PreviewLightDark`,
-`@PreviewFontScale`, `@PreviewScreenSizes` and `@PreviewDynamicColors`, and you can define your own.
-
-**Interop.** `AndroidView(factory = { … }, update = { … })` hosts a View inside Compose (`MapView`,
-`PlayerView`, `AdView`); `ComposeView` hosts Compose inside a View hierarchy. The `update` lambda runs
-on every recomposition where its read state changed, so it must be idempotent. A `ComposeView` inside
-a `RecyclerView` needs an explicit `ViewCompositionStrategy` (typically
-`DisposeOnViewTreeLifecycleDestroyed`) or compositions leak per recycled row.
-
-**Screenshot testing.** Renders composables to bitmaps and diffs against golden images — see
-[17 · Testing](17-testing.md). Note that Paparazzi and Roborazzi are community projects, not official
-Google tooling.
-
-### 5 · Example
+### 3 · Example
 
 ```kotlin
 // Screen split so the UI is a pure function of data: previewable AND testable.
 @Composable
-fun OrderRoute(viewModel: OrderViewModel = hiltViewModel()) {
+fun OrderRoute(viewModel: OrderViewModel = hiltViewModel()) {   // Hilt supplies it: chapter 10
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     OrderScreen(state = state, onRetry = viewModel::retry, onSelect = viewModel::select)
 }
@@ -3221,17 +3418,57 @@ private fun OrderScreenPreview(
 ```
 
 ```kotlin
-// Interop that does not leak: a MapView inside a Compose screen.
+// A MapView needs every lifecycle call (start, resume, pause, stop, destroy, save, low memory), not
+// only onCreate. Google's maps-compose library does this for you; use it if you can.
 @Composable
 fun RouteMap(route: Route, modifier: Modifier = Modifier) {
+    val mapView = rememberMapViewWithLifecycle()      // your helper that forwards those calls
     AndroidView(
         modifier = modifier,
-        factory = { context -> MapView(context).apply { onCreate(null) } },
-        update = { view -> view.drawRoute(route) },   // must be idempotent
-        onRelease = { view -> view.onDestroy() },     // Compose disposal → View teardown
+        factory = { mapView },
+        update = { view -> view.drawRoute(route) },   // must be safe to run twice
     )
 }
 ```
+
+### 4 · Why it was designed this way
+
+Compose deliberately does **not** own navigation, dependency injection or data. The runtime's only
+contract is "state in, UI out", which is what allows a Compose screen to be hosted by an `Activity`,
+a `Fragment`, a `ComposeView` inside a `RecyclerView` row, or a wearable surface. The cost of that
+neutrality is that integration is your design decision, and the most common production defects live
+exactly there.
+
+Previews are a consequence of the same property: because a composable is a function of its
+parameters, it is renderable without a device — but only if the parameters are *data*, not a
+`ViewModel` or a `Context`. That constraint is why "make it previewable" and "make it testable" are
+the same refactor.
+
+### 5 · 🏗️ How it works internally
+
+**Navigation.** Navigation 3 models the back stack as an observable **list of keys** that you own,
+with a display composable rendering entries for those keys. Because the back stack is ordinary state,
+adaptive multi-pane layouts can render *more than one* entry at a time — the structural problem Nav2
+could not solve. Detailed API and migration are in
+[07 · Lifecycle, ViewModel & Navigation](07-lifecycle-viewmodel-navigation.md); the Compose-side
+obligations are: keys must be `Saveable`, screen state must be hoisted to a `ViewModel` scoped to the
+entry, and pane transitions must not lose selection.
+
+**Previews.** `@Preview` is processed by the tooling, which composes the function in a
+`ComposeViewAdapter` inside the IDE's rendering sandbox. `@PreviewParameter(MyProvider::class)`
+supplies a `Sequence<T>` of states, producing one render per element. **Multipreview** is just an
+annotation annotated with several `@Preview`s — built-ins include `@PreviewLightDark`,
+`@PreviewFontScale`, `@PreviewScreenSizes` and `@PreviewDynamicColors`, and you can define your own.
+
+**Interop.** `AndroidView(factory = { … }, update = { … })` hosts a View inside Compose (`MapView`,
+`PlayerView`, `AdView`); `ComposeView` hosts Compose inside a View hierarchy. The `update` lambda runs
+on every recomposition where its read state changed, so it must be idempotent. A `ComposeView` inside
+a `RecyclerView` works with the default disposal strategy, which knows about recycling. In a Fragment's
+view, set `DisposeOnViewTreeLifecycleDestroyed` ([chapter 04](04-compose-internals-and-state.md#view-interop) explains why).
+
+**Screenshot testing.** Renders composables to bitmaps and diffs against golden images — see
+[17 · Testing](17-testing.md). Note that Paparazzi and Roborazzi are community projects, not official
+Google tooling.
 
 ### 6 · ⚠️ Caveats & gotchas
 
@@ -3239,8 +3476,8 @@ fun RouteMap(route: Route, modifier: Modifier = Modifier) {
   `Context`. Preview the stateless composable; the route composable is untestable by design.
 - **`AndroidView`'s `update` runs on every relevant recomposition.** Non-idempotent work there
   (adding a listener, starting an animation) accumulates.
-- **`ComposeView` in a `RecyclerView` without a `ViewCompositionStrategy`** leaks a composition per
-  recycled row — one of the most expensive Compose interop bugs.
+- **Many `ComposeView`s in a `RecyclerView`** each have their own Composition. Keep the default strategy,
+  and move to a `LazyColumn` when you convert the screen.
 - **`remember` does not survive process death.** Anything the user would be annoyed to lose needs
   `rememberSaveable` or a `SavedStateHandle`.
 - **Previews render without real fonts, insets or window metrics** in some configurations; an
@@ -3283,21 +3520,23 @@ fun RouteMap(route: Route, modifier: Modifier = Modifier) {
 | Transient UI state (expanded, tab) | `remember` / `rememberSaveable` | ViewModel state |
 | State that must survive process death | `SavedStateHandle` / `rememberSaveable` | `remember` |
 | Maps, video, ads, camera | `AndroidView` | Reimplementing in Compose |
-| Incremental migration of a Fragment | `ComposeView` + explicit `ViewCompositionStrategy` | A big-bang rewrite |
+| Incremental migration of a Fragment | `ComposeView` + `DisposeOnViewTreeLifecycleDestroyed` | A big-bang rewrite |
 | Multi-pane adaptive navigation | Nav3's owned back stack (see ch07) | Two coordinated `NavHost`s |
 
 ### 10 · 🔍 How to observe it
 
 ```kotlin
-// Prove state survives process death without killing the app by hand.
-@Test fun selectionSurvivesRecreation() {
+// Checks that rememberSaveable is used where it should be: the content is saved and built again.
+@Test fun queryIsRestored() {
     val restorationTester = StateRestorationTester(composeTestRule)
-    restorationTester.setContent { OrderRoute() }
-    composeTestRule.onNodeWithText("Order #1").performClick()
+    restorationTester.setContent { SearchScreen() }          // owns its query in rememberSaveable
+    composeTestRule.onNode(hasSetTextAction()).performTextInput("pixel")
     restorationTester.emulateSavedInstanceStateRestore()
-    composeTestRule.onNodeWithText("Order #1").assertIsSelected()
+    composeTestRule.onNodeWithText("pixel").assertExists()
 }
 ```
+
+This test does not kill the process. A `ViewModel` stays alive through it, so it can pass although the ViewModel's own state would be lost. Check that separately on a device:
 
 ```bash
 # Real process death, on device
@@ -3310,12 +3549,99 @@ including `AndroidView` boundaries, which is how you find a leaked interop compo
 
 ### 11 · 📚 References
 
-- developer.android.com → *Compose previews*, *Compose and other libraries (interop)*,
-  *Navigation 3* (not linked: not fetched here).
+- [Preview your UI](https://developer.android.com/develop/ui/compose/tooling/previews)
 - Cross-chapter: [07 · Lifecycle, ViewModel & Navigation](07-lifecycle-viewmodel-navigation.md) —
   Nav3 in full; [17 · Testing](17-testing.md) — screenshot and semantics testing;
   [09 · Architecture & Modularization](09-architecture-and-modularization.md) — the UI-state
   contract that makes the route/screen split work.
+
+---
+
+## Exercises
+
+**1. Trace the sizes.** The window is 400 dp wide. How wide is each text?
+
+```kotlin
+Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+    Text("A", Modifier.weight(1f))
+    Text("B", Modifier.width(60.dp))
+    Text("C", Modifier.weight(2f))
+}
+```
+
+**2. Read a frame.** On a 90 Hz phone a trace shows, for one frame: composition 2 ms, layout 1 ms, draw 1 ms, RenderThread 9 ms. Is it in time? Would fewer recompositions help? What would you look at?
+
+**3. Find the double space.** A screen has a gap above the navigation bar that is too large, by 24 dp with gestures and 48 dp with buttons. What do those two numbers tell you?
+
+```kotlin
+Scaffold(bottomBar = { MyBar() }) { padding ->
+    LazyColumn(Modifier.padding(padding).navigationBarsPadding()) { … }
+}
+```
+
+**4. Choose the layout.** For each window say which size class it is and what you would show for a mail app: (a) a phone of 412 × 915 dp; (b) the same phone on its side; (c) a tablet window of 640 × 800 dp in split screen; (d) a desktop window of 1,300 × 850 dp.
+
+**5. Review this code.** Find four problems.
+
+```kotlin
+@Composable
+fun Photo(url: String, scroll: ScrollState, onDelete: () -> Unit) {
+    Box(
+        Modifier
+            .offset(y = (scroll.value / 2).dp)
+            .pointerInput(Unit) { detectTapGestures(onLongPress = { onDelete() }) }
+    ) {
+        AsyncImage(url, contentDescription = "")
+    }
+}
+```
+
+**6. Build it.** Make a list-detail screen for ten notes without the adaptive library: one pane under 840 dp, two panes above. The selected note must survive resizing and process death, and Back must return to the list in the one-pane layout. Test it in the resizable emulator.
+
+<details>
+<summary>Answers</summary>
+
+**1.** 400 − 40 of padding = 360. B takes 60 first, which leaves 300. A gets one third of it, 100 dp, and C two thirds, 200 dp.
+
+**2.** 1000 ÷ 90 ≈ 11.1 ms. Main thread and RenderThread together take 13 ms, so by the simple budget it is late. (On a real device the two overlap with neighbouring frames, so a single one may survive; a run of them will not.) Composition is 2 ms, so fewer recompositions would barely help. Look at what makes rendering expensive: overdraw, large images or shadows, blur, clipping, or layers drawn separately.
+
+**3.** They are the heights of the navigation bar in the two modes, so its inset is applied twice. `padding` from the `Scaffold` already covers the bar, and `MyBar` should add the system inset to itself (Material's `NavigationBar` does). Remove `navigationBarsPadding()` here. For a list, the better form is `contentPadding = padding` together with `Modifier.consumeWindowInsets(padding)`.
+
+**4.** (a) Compact: one pane, bottom bar. (b) 915 dp wide is expanded, but 412 dp high is compact height. Two panes fit in width, but each shows only a few lines, so check with real content; hide the top bar at least. (c) Medium: one pane with a side rail. That it is a tablet does not matter. (d) Large: two panes with a comfortable list width, and limit the line length of the message.
+
+**5.** The scroll value is read in the body; use `offset { }` or `graphicsLayer { }`, and mind that pixels are being used as dp. `pointerInput(Unit)` keeps the first `onDelete`, so after a change of `url` it may delete the wrong photo; use `rememberUpdatedState`. The long press cannot be reached with TalkBack or a keyboard; use `combinedClickable(onLongClick = …, onLongClickLabel = "Delete photo")` or add a custom action. `contentDescription = ""` should describe the photo, or be `null` if it is decoration. (A fifth: deleting on a long press without confirmation or undo.)
+
+**6.** The `MailScreen` example in [Adaptive & large screens](#adaptive--large-screens) has the structure. Check these: `selectedId` is `rememberSaveable` and sits above the `if`; the detail pane shows a hint when nothing is selected; `BackHandler` exists only in the one-pane branch. Then select a note, resize across 840 dp in both directions, press Home, run `adb shell am kill <package>`, and reopen from Recents.
+
+</details>
+
+---
+
+## Precise definitions
+
+Exact wording for bug reports, reviews and interviews. Terms from chapter 04 (recomposition, stable, immutable, skippable) are [defined there](04-compose-internals-and-state.md#precise-definitions).
+
+**Frame deadline.** The time available for one frame: 16.6 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz. It covers the main thread, the RenderThread and the GPU. *Not* the time your draw code takes.
+
+**Dropped frame.** A frame that was not ready at its scheduled moment, so the previous one was shown again. *Not* always visible.
+
+**Jank.** Unevenness that a person notices, caused by dropped frames during movement. *Not* a synonym for "slow": a screen that takes a second to load without moving is slow, not janky.
+
+**Frozen frame.** A frame that took about 700 ms or longer (the threshold in Android vitals). *Not* an ANR, which is Android's verdict that the app has not answered input for about five seconds.
+
+**Relayout.** Measuring or placing nodes again. It can happen without recomposition, for example when `Modifier.offset { }` reads a changed value.
+
+**Redraw.** Recording a node's drawing commands again. Changing a layer property such as `alpha` or `translationX` does *not* need this; the existing commands are shown differently.
+
+**Deferred read.** Reading state in a lambda that runs during layout or drawing, so that only that phase runs again. It removes no work from the phase that does run.
+
+**Constraints.** The minimum and maximum width and height that a parent allows a child.
+
+**Inset.** How far the system (bars, keyboard, camera cutout) covers one side of the window.
+
+**Window size class.** A named range of window widths or heights, used to decide when a layout changes shape. It describes the window at this moment, not the device.
+
+A good diagnosis names the phase. "The list janks" is a complaint. "The header reads the scroll position in composition, so it runs again every frame" is something you can fix.
 
 ---
 
@@ -3326,24 +3652,37 @@ Cross-links go to the sibling guide:
 [Structural](https://github.com/sachin2dehury/android-design-patterns/blob/main/04-structural-patterns.md) ·
 [Behavioral](https://github.com/sachin2dehury/android-design-patterns/blob/main/05-behavioral-patterns.md)
 
-| Component | Pattern | Why it qualifies | Participants & wiring |
-|---|---|---|---|
-| `AnimationSpec` (`spring` / `tween` / `keyframes`) | **Strategy** ✅ canonical | Interchangeable algorithms behind one interface, selected at the call site without changing the animation machinery | *Strategy*: `AnimationSpec<T>`. *Concrete strategies*: `SpringSpec`, `TweenSpec`, `KeyframesSpec`. *Context*: `Animatable`/`Transition`, which holds a spec and delegates value computation to it. Dependency points **from** the animation **to** the spec; specs know nothing about who uses them. |
-| `WindowSizeClass` layout branching | **Strategy** ✅ canonical | The layout algorithm (single pane / rail+pane / two panes) is selected by a runtime classification rather than compiled-in conditionals on device identity | *Context*: your screen composable. *Strategy selector*: `currentWindowAdaptiveInfo().windowSizeClass`. *Concrete strategies*: the pane scaffolds. Selection is re-evaluated on every window change because the size class is snapshot state. |
-| `NestedScrollConnection` chain | **Chain of Responsibility** ✅ canonical | A scroll delta is offered to each ancestor in turn; each consumes what it wants and passes on the remainder | *Handlers*: each `NestedScrollConnection` in the modifier chain. *Request*: the `Offset` delta. *Chain order*: `onPreScroll` outermost→innermost, `onPostScroll` innermost→outermost. Unlike classic CoR, the request is *partially* consumed rather than terminated. Same family as touch dispatch and OkHttp interceptors. |
-| `WindowInsets` apply-and-consume | **Chain of Responsibility** 🟡 approximate | Each layer handles part of the inset and passes the unconsumed remainder down — but propagation is parent→child through layout, not a linear handler list | *Handlers*: nodes with `windowInsetsPadding`/`consumeWindowInsets`. *Request*: the typed inset value. *Termination*: full consumption yields zero to descendants. |
-| `Modifier` chain | **Decorator** ✅ canonical | Each modifier wraps the behaviour of what follows, preserving the `Modifier` type, so chains compose arbitrarily | *Component*: `Modifier`. *Decorators*: `Modifier.Element` implementations (`PaddingElement`, `DrawBehindElement`, …) materialised as `Modifier.Node`s. *Order is semantic*: `padding().background()` differs from `background().padding()` because each wraps the rest of the chain. |
-| Lazy layout item reuse (`contentType`) | **Object Pool** ✅ canonical | Retired item compositions are kept in a pool keyed by content type and handed back out instead of being rebuilt | *Pool*: the lazy layout's reusable-composition store. *Key*: `contentType`. *Client*: the measure policy. Same family as `RecycledViewPool` and `Message.obtain()`, but pooling *compositions*, not views. |
-| Lazy layout item **`key`** | **Identity Map** 🟡 approximate | A key→slot map preserves per-item state across reordering; it is not a GoF pattern, it is the identity-map idea from data mapping | *Map*: key → previous index/slot. *Identified object*: the item's composition and its `remember`ed state. |
-| `CompositionLocal` (theme, density, insets) | **Service Locator** 🟡 approximate — and explicitly **not** Dependency Injection | Values are looked up implicitly by consumers rather than passed in; scoped by tree position | *Registry*: the composition's local map. *Provider*: `CompositionLocalProvider`. *Consumer*: any composable reading `.current`. It resembles a scoped Service Locator; calling it DI is wrong — nothing is injected into the consumer's signature. |
-| `derivedStateOf` | **Observer + memoised projection** 🟡 approximate | Observes upstream snapshot state and re-publishes only when its computed output changes; closest classic relative is a cached computed property | *Subject*: the upstream state objects (recorded automatically). *Observer/Subject*: the `DerivedSnapshotState`. *Observers*: whoever reads it. Not the GoF Observer — registration is implicit via snapshot read recording. |
-| `PredictiveBackHandler` progress `Flow` | **Observer** ✅ canonical | The system publishes gesture progress; the composable subscribes; unsubscription is coroutine cancellation | *Subject*: `OnBackPressedDispatcher` + the platform gesture. *Observer*: the collecting coroutine. *Detach*: leaving composition or gesture cancellation. |
-| `Animatable` | **State machine + Command** 🟡 approximate | `animateTo`/`snapTo`/`animateDecay`/`stop` are commands mutating one owned animated value; the mutex enforces one active command | *Receiver*: `Animatable`'s value + velocity. *Commands*: its suspend functions. *Arbiter*: the internal mutator mutex, which cancels the previous command. |
-| `TwoWayConverter` (`Dp` ↔ `AnimationVector1D`) | **Adapter** ✅ canonical | Converts an arbitrary type into the float-vector interface the animation engine requires, and back | *Target*: `AnimationVector`. *Adaptee*: `Dp`, `Color`, `Offset`, `IntSize`. *Adapter*: `TwoWayConverter`. This **is** the GoF Adapter, unlike `RecyclerView.Adapter`, which is not. |
-| `rememberSaveable` + `Saver` | **Memento** ✅ canonical | State is externalised to an opaque bundle-compatible representation and later restored, without exposing internals to the caretaker | *Originator*: the composable's state. *Memento*: the saved value. *Caretaker*: `SaveableStateRegistry` → `Bundle`. Same family as `onSaveInstanceState`. |
-| `TextMeasurer` / `drawWithCache` | **Flyweight + cache** ✅ canonical | Expensive intrinsic objects (shaped text layouts, `Path`, `Brush`) are created once and shared across frames | *Flyweight factory*: `TextMeasurer`'s internal LRU / the `drawWithCache` build block. *Flyweights*: `TextLayoutResult`, `Path`, `Brush`. *Extrinsic state*: the per-frame draw parameters. |
-| `SemanticsModifier` tree | **Bridge** 🟡 approximate | A meaning abstraction is kept separate from the rendering implementation so either can vary independently | *Abstraction*: the semantics tree. *Implementor*: the platform `AccessibilityNodeProvider`. Also readable as an Adapter at the platform boundary. |
-| Baseline Profile generation → consumption | **Profiling-guided optimisation** ✅ (not GoF) | A representative execution produces the input to a later optimisation decision | *Producer*: `BaselineProfileRule` journey. *Artifact*: the rules file. *Consumer*: ART at install / `ProfileInstaller` at first run. |
+**`AnimationSpec` (`spring` / `tween` / `keyframes`): Strategy ✅ canonical.** Interchangeable algorithms behind one interface, selected at the call site without changing the animation machinery. *Strategy*: `AnimationSpec<T>`. *Concrete strategies*: `SpringSpec`, `TweenSpec`, `KeyframesSpec`. *Context*: `Animatable`/`Transition`, which holds a spec and delegates value computation to it. Dependency points **from** the animation **to** the spec; specs know nothing about who uses them.
+
+**`WindowSizeClass` layout branching: Strategy ✅ canonical.** The layout algorithm (single pane / rail+pane / two panes) is selected by a runtime classification rather than compiled-in conditionals on device identity. *Context*: your screen composable. *Strategy selector*: `currentWindowAdaptiveInfoV2().windowSizeClass`. *Concrete strategies*: the pane scaffolds. Selection is re-evaluated on every window change because the size class is snapshot state.
+
+**`NestedScrollConnection` chain: Chain of Responsibility ✅ canonical.** A scroll delta is offered to each ancestor in turn; each consumes what it wants and passes on the remainder. *Handlers*: each `NestedScrollConnection` in the modifier chain. *Request*: the `Offset` delta. *Chain order*: `onPreScroll` outermost→innermost, `onPostScroll` innermost→outermost. Unlike classic CoR, the request is *partially* consumed rather than terminated. Same family as touch dispatch and OkHttp interceptors.
+
+**`WindowInsets` apply-and-consume: Chain of Responsibility 🟡 approximate.** Each layer handles part of the inset and passes the unconsumed remainder down — but propagation is parent→child through layout, not a linear handler list. *Handlers*: nodes with `windowInsetsPadding`/`consumeWindowInsets`. *Request*: the typed inset value. *Termination*: full consumption yields zero to descendants.
+
+**`Modifier` chain: Decorator ✅ canonical.** Each modifier wraps the behaviour of what follows, preserving the `Modifier` type, so chains compose arbitrarily. *Component*: `Modifier`. *Decorators*: `Modifier.Element` implementations (`PaddingElement`, `DrawBehindElement`, …) materialised as `Modifier.Node`s. *Order is semantic*: `padding().background()` differs from `background().padding()` because each wraps the rest of the chain.
+
+**Lazy layout item reuse (`contentType`): Object Pool ✅ canonical.** Retired item compositions are kept in a pool keyed by content type and handed back out instead of being rebuilt. *Pool*: the lazy layout's reusable-composition store. *Key*: `contentType`. *Client*: the measure policy. Same family as `RecycledViewPool` and `Message.obtain()`, but pooling *compositions*, not views.
+
+**Lazy layout item `key`: Identity Map 🟡 approximate.** A key→slot map preserves per-item state across reordering; it is not a GoF pattern, it is the identity-map idea from data mapping. *Map*: key → previous index/slot. *Identified object*: the item's composition and its `remember`ed state.
+
+**`CompositionLocal` (theme, density, insets): Service Locator 🟡 approximate — and explicitly not Dependency Injection.** Values are looked up implicitly by consumers rather than passed in; scoped by tree position. *Registry*: the composition's local map. *Provider*: `CompositionLocalProvider`. *Consumer*: any composable reading `.current`. It resembles a scoped Service Locator; calling it DI is wrong — nothing is injected into the consumer's signature.
+
+**`derivedStateOf`: Observer + memoised projection 🟡 approximate.** Observes upstream snapshot state and re-publishes only when its computed output changes; closest classic relative is a cached computed property. *Subject*: the upstream state objects (recorded automatically). *Observer/Subject*: the `DerivedSnapshotState`. *Observers*: whoever reads it. Not the GoF Observer — registration is implicit via snapshot read recording.
+
+**`PredictiveBackHandler` progress `Flow`: Observer ✅ canonical.** The system publishes gesture progress; the composable subscribes; unsubscription is coroutine cancellation. *Subject*: `OnBackPressedDispatcher` + the platform gesture. *Observer*: the collecting coroutine. *Detach*: leaving composition or gesture cancellation.
+
+**`Animatable`: State machine + Command 🟡 approximate.** `animateTo`/`snapTo`/`animateDecay`/`stop` are commands mutating one owned animated value; the mutex enforces one active command. *Receiver*: `Animatable`'s value + velocity. *Commands*: its suspend functions. *Arbiter*: the internal mutator mutex, which cancels the previous command.
+
+**`TwoWayConverter` (`Dp` ↔ `AnimationVector1D`): Adapter ✅ canonical.** Converts an arbitrary type into the float-vector interface the animation engine requires, and back. *Target*: `AnimationVector`. *Adaptee*: `Dp`, `Color`, `Offset`, `IntSize`. *Adapter*: `TwoWayConverter`. This **is** the GoF Adapter, unlike `RecyclerView.Adapter`, which is not.
+
+**`rememberSaveable` + `Saver`: Memento ✅ canonical.** State is externalised to an opaque bundle-compatible representation and later restored, without exposing internals to the caretaker. *Originator*: the composable's state. *Memento*: the saved value. *Caretaker*: `SaveableStateRegistry` → `Bundle`. Same family as `onSaveInstanceState`.
+
+**`TextMeasurer` / `drawWithCache`: Flyweight + cache ✅ canonical.** Expensive intrinsic objects (shaped text layouts, `Path`, `Brush`) are created once and shared across frames. *Flyweight factory*: `TextMeasurer`'s internal LRU / the `drawWithCache` build block. *Flyweights*: `TextLayoutResult`, `Path`, `Brush`. *Extrinsic state*: the per-frame draw parameters.
+
+**`SemanticsModifier` tree: Bridge 🟡 approximate.** A meaning abstraction is kept separate from the rendering implementation so either can vary independently. *Abstraction*: the semantics tree. *Implementor*: the platform `AccessibilityNodeProvider`. Also readable as an Adapter at the platform boundary.
+
+**Baseline Profile generation → consumption: Profiling-guided optimisation ✅ (not GoF).** A representative execution produces the input to a later optimisation decision. *Producer*: `BaselineProfileRule` journey. *Artifact*: the rules file. *Consumer*: ART at install / `ProfileInstaller` at first run.
 
 ---
 
@@ -3377,26 +3716,24 @@ Cross-links go to the sibling guide:
 
 4. **Production: typing in a search field makes a 300-row list drop frames. Recomposition counts on
    the rows are high. Diagnose it.**
-   Two candidate causes, and the compiler report distinguishes them. If the rows show `unstable`
-   parameters, the list item type is unstable (usually a `List<T>` field) and the rows never skip
-   when the parent recomposes. If the parameters are stable, the bug is read placement: the query
-   string is read in the screen composable that also emits the list, so the enclosing
-   `RecomposeScope` covers everything. Fix in order — hoist the text read into the field's own
-   composable (or into `TextFieldState`, which removes the round trip entirely), make the item type
-   stable, then re-measure with `FrameTimingMetric` on release. Do not add `remember` calls
-   speculatively.
+   Two things must both be true for the rows to run. The parent runs on each keystroke, because it reads
+   the query, and the rows are not skipped, because some argument is a new object each time. First move
+   the read of the query into the field's own composable or a `TextFieldState`, so that the parent stops
+   running. Then look at the report: an `unstable` parameter is compared by identity, so find who
+   creates the new object, often a `copy()` or a `filter` in the body, and keep the same one. If the
+   list really is filtered by the query, it must change; then debounce the filtering and do it off the
+   main thread. Finish with `FrameTimingMetric` on a release build.
 
 5. **Production: a `LazyColumn` shows the wrong expanded row after the user changes sort order, and
    the reorder animation flashes instead of sliding. One bug or two?**
    One. Both symptoms come from missing or unstable item `key`s. Without a key, slot identity is
    positional, so `remember { mutableStateOf(false) }` at position 2 is inherited by whatever item
-   lands at position 2 after the sort. The same key map drives item animations: with no keys the
-   animator cannot distinguish "moved" from "removed and inserted", so it plays a fade instead of a
-   placement animation. Fix with `items(list, key = { it.id })` — the key must be stable, unique and
+   lands at position 2 after the sort. The same key map drives item animations: with no keys Compose
+   cannot tell that a row moved, so nothing slides. Fix with `items(list, key = { it.id })` — the key must be stable, unique and
    survive process death, so a `hashCode()` is not acceptable.
 
 6. **Production: scrolling janks, but recomposition counts are near zero. Where do you look next?**
-   Recomposition is one of five stages. Check, in order: draw-phase allocations (memory profiler
+   Recomposition is only the first stage. Check, in order: draw-phase allocations (memory profiler
    shows a sawtooth with GC bars aligned to the dropped frames); overdraw (Developer options
    overdraw view — nested `Surface`s and full-bleed backgrounds); text shaping (many styled `Text`s
    per row, or a `TextMeasurer` call inside a draw lambda); image decode on the main thread; and
@@ -3430,9 +3767,10 @@ Cross-links go to the sibling guide:
    something that does not exist in release.
 
 10. **`derivedStateOf` is described both as a fix and as a misuse. State the rule precisely.**
-    It pays exactly when the output changes strictly less often than the input. Scroll offset
-    (continuous) → "show scroll-to-top" (a boolean that flips twice) is the canonical win: readers
-    invalidate twice instead of hundreds of times. `derivedStateOf { products.size }` changes as
+    It pays exactly when the output changes strictly less often than the input. Scroll
+    position → "show scroll-to-top" is the typical win: readers run twice instead of hundreds of times.
+    Since Compose 1.13, `computedStateOf` does this without storing a result and is recommended for
+    simple calculations; `derivedStateOf` remains for heavy ones that are read several times. `derivedStateOf { products.size }` changes as
     often as `products`, so it adds a `DerivedSnapshotState`, a dependency set and a read indirection
     for nothing. And without `remember`, a new derived state is allocated every composition and the
     cache is never hit — strictly worse than the plain expression.
@@ -3450,9 +3788,10 @@ Cross-links go to the sibling guide:
 12. **What exactly changed at API 36 for orientation and resizability, and what does it mean for a
     Compose codebase?**
     On displays with `sw ≥ 600dp`, `android:screenOrientation` and `resizeableActivity="false"` are
-    ignored, so a portrait-locked phone app now runs in landscape and in arbitrary window sizes on
-    tablets and foldables. For Compose that means every screen must branch on
-    `currentWindowAdaptiveInfo().windowSizeClass` rather than device identity, selection state must
+    ignored for apps that target API 36, so a portrait-locked phone app now runs in landscape and in any
+    window size on tablets and foldables. Games are exempt, and a manifest property can postpone the
+    change until you target API 37. For Compose that means every screen must branch on
+    `currentWindowAdaptiveInfoV2().windowSizeClass` rather than device identity, selection state must
     be hoisted so it survives a two-pane → one-pane transition, and resize must be treated as a
     routine configuration change with `rememberSaveable`/`SavedStateHandle` coverage. It is a
     state-restoration problem as much as a layout one.
@@ -3481,9 +3820,9 @@ Cross-links go to the sibling guide:
     change. Applied to a class with a `var` or a mutable-backed collection, Compose will skip
     recomposition and render stale UI, with no crash and no tool pointing at the annotation. It also
     does not make anything fast by itself — it makes composables *skippable*, and if `equals` walks a
-    large structure the comparison can cost more than the recomposition it avoids. The correct move
-    is to make the type genuinely immutable (`ImmutableList`), and reserve the stability
-    configuration file for third-party types you cannot change.
+    large structure the comparison can cost more than the recomposition it avoids. The better plan
+    is to use only `val`s, keep passing the same object while nothing changed, and annotate only small
+    types that are often rebuilt with equal contents, after measuring.
 
 ---
 
@@ -3510,9 +3849,9 @@ Cross-links go to the sibling guide:
       `targetSdk` 36 the old path is silently dead.
 - [ ] 🔴 Commit destructive or navigational work only **after** the predictive-back flow completes;
       never inside `collect`.
-- [ ] 🔴 Branch on `currentWindowAdaptiveInfo().windowSizeClass`, never on device model,
+- [ ] 🔴 Branch on `currentWindowAdaptiveInfoV2().windowSizeClass`, never on device model,
       `Build.MODEL`, or `smallestScreenWidthDp`.
-- [ ] 🔴 Ensure every interactive node has a **48 dp** touch target and a `Role`; `testTag` is not
+- [ ] 🔴 Reserve at least **48 dp** for everything the user can touch, and give it a `Role`; `testTag` is not
       accessibility.
 - [ ] 🔴 Mark decorative images `contentDescription = null`, never `""`.
 - [ ] 🔴 Give every custom gesture a `semantics { customActions }` entry — otherwise it is unreachable
@@ -3521,10 +3860,10 @@ Cross-links go to the sibling guide:
       `InputTransformation` to constrain, `OutputTransformation` to format.
 - [ ] 🔴 Hoist anything the user would be annoyed to lose into `rememberSaveable` or a
       `SavedStateHandle`, and verify with `StateRestorationTester`.
-- [ ] 🟠 Use `derivedStateOf` only when the output changes strictly less often than the input — and
-      always inside `remember`.
-- [ ] 🟠 Prefer `ImmutableList`/`@Immutable` on types you own; reserve `stabilityConfigurationFile`
-      for third-party types, and treat it as an unverified promise.
+- [ ] 🟠 Use `computedStateOf` (1.13+) or `derivedStateOf` only when the output changes less often than
+      the input, and always inside `remember`.
+- [ ] 🟠 Keep passing the same object while its data is unchanged. Use `ImmutableList` or `@Immutable`
+      for small data that is often rebuilt, and measure before using them on large lists.
 - [ ] 🟠 Use `Animatable` for gesture-driven or interruptible motion; `animate*AsState` for simple
       target values; `updateTransition` when several properties must stay in lockstep.
 - [ ] 🟠 Add `graphicsLayer` only where it converts recurring content invalidation into property
@@ -3539,5 +3878,13 @@ Cross-links go to the sibling guide:
       navigation before calling a screen done.
 
 ---
+
+## Where you are now
+
+You can work out why an element has its size, show long lists, keep content clear of the system bars, reshape a screen for a wide window, animate and handle gestures without shutting anyone out, and, when a frame is late, name the phase or thread responsible before changing any code.
+
+If you stopped after part 2, come back to part 3 the first time a screen stutters. Bring a release build and a real phone.
+
+From here the guide leaves the UI toolkit and turns to the app around it: chapter 06 covers activities, the manifest and resources, and chapter 07 covers lifecycles, ViewModels and navigation. Performance continues in [chapter 14](14-performance-and-memory.md), testing in [chapter 17](17-testing.md), and custom drawing in [chapter 30](30-graphics-shaders-camera-and-connectivity.md).
 
 **Previous:** [← 04 · Compose Internals & State](04-compose-internals-and-state.md) · **Index:** [README](README.md) · **Next:** [06 · App Components, Manifest & Resources →](06-app-components-manifest-resources.md)
