@@ -12,7 +12,7 @@ It covers how Android itself works. Its companion, [Design Patterns for Android 
 
 **New to Android or Kotlin? Open [00 · Introduction](00-introduction.md)** and then follow this route.
 
-The guide has 31 chapters and about a million words, code included. At 200 words a minute, that is some 85 hours of reading alone. So do not aim to finish it. Work through a stage, use it in an app of your own, and come back for the next one.
+The guide has 32 chapters and about a million words, code included. At 200 words a minute, that is some 85 hours of reading alone. So do not aim to finish it. Work through a stage, use it in an app of your own, and come back for the next one.
 
 | Stage | Read, in this order | Afterwards you can | Leave for later |
 |---|---|---|---|
@@ -22,7 +22,7 @@ The guide has 31 chapters and about a million words, code included. At 200 words
 | **4. Ready to ship** | [16](16-gradle-build-r8-delivery.md) → [17](17-testing.md) → [18](18-security-and-privacy.md) → [23](23-authentication-and-identity.md) → [27](27-cicd-github-actions-jenkins-release.md) | Build a release, test it, protect it, sign users in, automate publishing | Writing Gradle plugins; Jenkins unless you use it |
 | **5. Healthy in production** | [14](14-performance-and-memory.md) → [15](15-crash-anr-and-observability.md) → [19](19-platform-internals.md) → the rest of [01](01-kotlin-language-deep-dive.md) and [02](02-kotlin-stdlib-and-apis.md) | Find the cause of slowness, leaks, crashes and freezes | |
 | **6. When you need it** | [08](08-view-system-and-recyclerview.md) XML screens · [20](20-firebase-and-play-services.md) Firebase · [21](21-library-ecosystem.md) libraries · [22](22-kmp-and-beyond.md) other devices · [24](24-library-design-and-publishing.md) publishing · [28](28-media-exoplayer-mediaplayer-pipeline.md) media · [29](29-ndk-jni-native-and-16kb-pages.md) native code · [30](30-graphics-shaders-camera-and-connectivity.md) camera, graphics, Bluetooth | Work in that area | Whatever your app does not use |
-| **7. Judgement** | [25](25-best-practices-and-design-process.md) → [26](26-cheatsheet-and-interview.md) | Lead a design, review code, explain your choices in an interview | |
+| **7. Judgement** | [25](25-best-practices-and-design-process.md) → [31](31-ab-testing-and-experimentation.md) → [26](26-cheatsheet-and-interview.md) | Lead a design, review code, find out whether a change worked, explain your choices in an interview | The second half of 31 |
 
 ```mermaid
 flowchart LR
@@ -30,7 +30,7 @@ flowchart LR
     B --> C["3 · Data<br/>09 10 11 12 13"]
     C --> D["4 · Shipping<br/>16 17 18 23 27"]
     D --> E["5 · Production<br/>14 15 19"]
-    E --> G["7 · Judgement<br/>25 26"]
+    E --> G["7 · Judgement<br/>25 31 26"]
     B -.->|"when needed"| F["6 · Specialist topics<br/>08 20 21 22 24 28 29 30"]
     F -.-> G
 ```
@@ -47,12 +47,13 @@ These shorter paths are for people who already build Android apps and have one g
 
 | Your goal | Path |
 |---|---|
-| **Interview preparation (senior or staff)** | 00 → 01 → 03 → 04 → 07 → 09 → 14 → 19 → 27 → 28 → 26 |
+| **Interview preparation (senior or staff)** | 00 → 01 → 03 → 04 → 07 → 09 → 14 → 19 → 27 → 28 → 31 → 26 |
 | **Make an existing app faster** | 14 → 05 → 04 → 16 → 13 → 29 |
 | **Find the cause of crashes and freezes** | 14 → 15 → 13 → 16 |
 | **Modernise an app with XML views or RxJava** | 08 → 03 → 04 → 09 → 07 → 16 |
 | **Start a new production app** | 25 → 09 → 10 → 11 → 12 → 05 → 17 → 27 |
 | **Design a single feature** | 25 → 09 → 06 → 07 → 17 |
+| **Find out whether a change worked (A/B testing)** | 15 → 20 → 31 |
 | **Understand the operating system and native layer** | 19 → 29 → 06 → 13 → 14 → 18 |
 | **Automate builds and releases** | 27 → 16 → 17 → 15 → 20 → 24 |
 | **Build audio or video playback** | 28 → 13 → 14 → 12 → 30 |
@@ -64,7 +65,7 @@ These shorter paths are for people who already build Android apps and have one g
 
 ---
 
-## 📚 The 31 chapters
+## 📚 The 32 chapters
 
 Grouped by subject, for looking things up. The names in the last column are topics you will learn there; you are not expected to know them already.
 
@@ -113,6 +114,7 @@ Grouped by subject, for looking things up. The names in the last column are topi
 | 17 | [Testing Strategy](17-testing.md) | Fakes over mocks · coroutine/Flow testing & Turbine · **Robolectric shadows** · Espresso's idling model · Compose semantics testing · Hilt tests · MockWebServer · Room migration tests · **screenshot testing** · Maestro · managed devices |
 | 24 | [Library & API Design, AAR & Maven Publishing](24-library-design-and-publishing.md) | Binary vs source compatibility · `explicitApi` · **the built-in ABI check (`abiValidation`)** · **AAR anatomy & consumer ProGuard rules** · **`maven-publish`, POM, signing, Sonatype Central Portal** · KMP publishing · shipping lint rules |
 | 25 | [Best Practices & Design Process](25-best-practices-and-design-process.md) | The master checklist · **designing an app / a feature / a library** · design-doc & ADR templates · Android-specific code-review checklist · quality gates · staged rollout · team conventions |
+| 31 | [A/B Testing & Experimentation](31-ab-testing-and-experimentation.md) | One checkout test from idea to written decision · hypothesis, guardrails and the decision rule · **deterministic bucketing in Kotlin** · **statistics from zero**: confidence intervals, p-values, sample size · exposure logging, first launch and process death · Firebase A/B Testing · sample ratio mismatch and peeking · CUPED, consent and dark patterns |
 
 ### Security, identity & services
 | # | Chapter | What's inside |
@@ -242,6 +244,9 @@ Each link opens the section about that topic.
 [kotlinx.serialization](12-networking-serialization-images.md#kotlinxserialization-)
 
 ### Quality, CI/CD & tooling
+[A/B testing](31-ab-testing-and-experimentation.md) ·
+[A/B testing: sample size](31-ab-testing-and-experimentation.md#how-many-people-derive-it-once) ·
+[A/B testing: exposure logging](31-ab-testing-and-experimentation.md#exposure-once-at-the-fork-the-same-in-both-arms) ·
 [ANRs](15-crash-anr-and-observability.md#anrs) ·
 [Baseline Profiles](14-performance-and-memory.md#baseline-profiles--startup-profiles) ·
 [Benchmarking](14-performance-and-memory.md#benchmarking) ·

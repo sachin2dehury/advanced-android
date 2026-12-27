@@ -269,6 +269,12 @@ The label says at which level the question is usually asked. "Staff" questions a
 **57. Tell me about a mistake in production.** *(Any)*
 There is no model answer, because it must be yours. Prepare one real case in five sentences: what users saw, how you noticed, what you did first to limit the damage, what the cause was, and what you changed so that this *kind* of fault is found earlier. Do not blame a colleague, and do not choose a "mistake" that is really a compliment. If your repair was "we are more careful now", think about which check could have found it. → [Change the process, not the person](25-best-practices-and-design-process.md#step-8-change-the-process-not-the-person)
 
+**58. How do you run an A/B test in an Android app so that the result can be trusted?** *(Senior)*
+"Before any code I write down one primary metric, guardrails such as crashes and cancellations with limits, the smallest effect worth having, and the date on which we decide. From that effect I calculate the number of people. A hash of the experiment's own salt and the account id gives each person a fixed arm, also offline. I freeze the answer for the session, so the screen never changes under a finger, and log the exposure at the same place in both arms, before anything of the variant loads. People without a config or on an old version are *not* control; they are not counted. On the agreed day I check the sizes of the arms first, and only then the result." → [31 · Build it on Android](31-ab-testing-and-experimentation.md#build-it-on-android)
+
+**59. A 50/50 test shows 6,210 and 5,790 users, and the new version is winning. Do you ship?** *(Senior)*
+"No, I do not even read the result. With 12,000 people, a fair split is this uneven about once in 8,000 times, so people are missing from one arm, and probably not random ones. It is called a sample ratio mismatch. I look for an exposure that one arm logs later, a crash or process death in one arm, a version without one of the arms, or old configs. Then I repair it and start again with a new salt." → [31 · The first number to check](31-ab-testing-and-experimentation.md#the-first-number-to-check-is-the-size-of-the-arms)
+
 ---
 
 ## Android system design questions
@@ -499,6 +505,9 @@ In an interview, answer a "what is the difference" question with the difference 
 | `minSdk`/`targetSdk`/`compileSdk` | Lowest supported / behaviour-change opt-in / API surface you compile against | [00](00-introduction.md) |
 | ProGuard vs R8 | R8 is the current default and does shrink+optimise+obfuscate+dex in one pass | [16](16-gradle-build-r8-delivery.md) |
 | APK vs AAB | You upload an AAB; Play generates optimised split APKs per device | [16](16-gradle-build-r8-delivery.md) |
+| A/B test vs staged rollout | Random groups in the same version and the same weeks: did the change *cause* an improvement? vs a growing share of users gets a new version: does it do harm? | [31](31-ab-testing-and-experimentation.md) · [15](15-crash-anr-and-observability.md) |
+| Assignment vs exposure | The draw that gives a person a variant vs the moment they reach the place where the variants differ. Count from the second, logged alike in both arms | [31](31-ab-testing-and-experimentation.md) |
+| Not significant vs no effect | Chance could explain it, perhaps because of too few people vs the whole confidence interval lies below the smallest effect worth having | [31](31-ab-testing-and-experimentation.md) |
 | `requestLayout()` vs `invalidate()` | Re-measure/layout the tree vs redraw only | [08](08-view-system-and-recyclerview.md) |
 | `Serializable` vs `Parcelable` | Java's general mechanism, slower because it uses reflection vs Android's own, made for passing data between processes; not for storing data | [06](06-app-components-manifest-resources.md) |
 | Espresso vs Robolectric | A tool that operates views, usually on a real device or emulator vs Android's framework code running on your computer, with "shadows" in place of hardware and system services (fast, less faithful) | [17](17-testing.md) |
@@ -535,6 +544,8 @@ In an interview, answer a "what is the difference" question with the difference 
 | **64K** | Method references per dex file | [16](16-gradle-build-r8-delivery.md) |
 | **64 / 5** | OkHttp `Dispatcher` maxRequests / maxRequestsPerHost | [12](12-networking-serialization-images.md) |
 | **150** | JobScheduler jobs per app (100 before API 31) | [13](13-concurrency-and-background-work.md) |
+| **16 × p(1 − p) ÷ d²** | People needed in *each* arm of an A/B test (5% false alarms, 80% power); *d* is the absolute change. Half the change needs four times the people | [31](31-ab-testing-and-experimentation.md) |
+| **28%** | False alarms in a simulated four-week test if you look daily and stop at p < 0.05, instead of about 5% | [31](31-ab-testing-and-experimentation.md) |
 | **500** | Different event names of your own that Google Analytics accepts per app user | [15](15-crash-anr-and-observability.md) |
 | **5 000 ms** | The canonical `SharingStarted.WhileSubscribed` timeout | [03](03-coroutines-and-flow.md) |
 | **48 dp** | Smallest touch target | [05](05-compose-ui-performance-and-adaptive.md) |
@@ -730,6 +741,7 @@ Pattern explanations live in the sibling guide:
 - 🟠 Add Baseline Profiles before optimising anything else about startup.
 - 🟠 Release in stages, with limits written down beforehand and a remote switch for new features.
 - 🟠 Delete a feature flag once it has fully rolled out.
+- 🟠 Write the decision rule of an A/B test before it starts, and check the sizes of the arms before you read the result ([31](31-ab-testing-and-experimentation.md)).
 - 🟢 Work answers out from the five pressures of [chapter 00](00-introduction.md#the-five-forces-that-shaped-every-android-api) instead of memorising details.
 
 ---

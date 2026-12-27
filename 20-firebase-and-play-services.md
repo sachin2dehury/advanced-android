@@ -868,7 +868,7 @@ flowchart LR
 
 **Real-time.** `addOnConfigUpdateListener` opens a long-lived HTTP connection while the app is foregrounded. On a template publish the server pushes an invalidation; the SDK fetches immediately, bypassing `minimumFetchInterval`, and hands you a `ConfigUpdate` with `updatedKeys`. You still call `activate()` — and it activates the **whole fetched template**, not only those keys.
 
-**A/B Testing** is Remote Config plus Analytics: variants are assigned by condition, exposure is logged as an Analytics event, and the goal metric is an Analytics metric. This is why A/B Testing silently produces nothing if Analytics collection is disabled.
+**A/B Testing** is Remote Config plus Analytics. The conditions decide who may take part, and a hash of the experiment's id and the Firebase installation id decides the variant. Analytics stores the membership as a user property (`firebase_exp_<id>`), an optional *activation event* limits who is counted, and the goal is an Analytics metric. This is why A/B Testing silently produces nothing if Analytics collection is disabled. [Chapter 31](31-ab-testing-and-experimentation.md) follows one experiment from the idea to the decision and starts the statistics from nothing. Its [Firebase section](31-ab-testing-and-experimentation.md#the-same-test-with-firebase-and-the-other-tools) has the console steps, the limits and the traps in reading the p-value.
 
 ### 6 · ⚠️ Caveats & gotchas
 - 🔴 **Never** gate security, entitlement or paid access on Remote Config. The values arrive at a client you do not control, and a modified client reads whatever it likes.
@@ -917,7 +917,7 @@ flowchart LR
 - Loading strategies (fetch/activate patterns): <https://firebase.google.com/docs/remote-config/loading>
 - Parameters, conditions and personalisation: <https://firebase.google.com/docs/remote-config/parameters>
 - Real-time Remote Config: <https://firebase.google.com/docs/remote-config/android/real-time>
-- A/B Testing: <https://firebase.google.com/docs/ab-testing>
+- A/B Testing: <https://firebase.google.com/docs/ab-testing> · in this guide: [31 · A/B Testing & Experimentation](31-ab-testing-and-experimentation.md)
 
 ---
 

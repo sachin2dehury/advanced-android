@@ -1964,7 +1964,7 @@ This is not a wake-up sensor. When the processor sleeps, it is not woken for the
 
 </details>
 
-You can now draw something of your own without running your composables on every frame, take pictures without running out of buffers, and talk to a device over Bluetooth one question at a time. In all of them you give an order, wait for the answer, and hand back what you borrowed. This is the last chapter by number. The [README's route](README.md) shows what remains; if you have read the rest, that is [25](25-best-practices-and-design-process.md) and [26](26-cheatsheet-and-interview.md).
+You can now draw something of your own without running your composables on every frame, take pictures without running out of buffers, and talk to a device over Bluetooth one question at a time. In all of them you give an order, wait for the answer, and hand back what you borrowed. The [README's route](README.md) shows what remains; if you have read the rest, that is [25](25-best-practices-and-design-process.md), [31](31-ab-testing-and-experimentation.md) and [26](26-cheatsheet-and-interview.md).
 
 ---
 
@@ -2120,4 +2120,4 @@ flowchart TB
 
 ---
 
-**Previous:** [← 29 · NDK, JNI, Native C++ & 16 KB Memory Pages](29-ndk-jni-native-and-16kb-pages.md) · **Index:** [README](README.md) · **Start Over:** [00 · Introduction →](00-introduction.md)
+**Previous:** [← 29 · NDK, JNI, Native C++ & 16 KB Memory Pages](29-ndk-jni-native-and-16kb-pages.md) · **Index:** [README](README.md) · **Next:** [31 · A/B Testing & Experimentation →](31-ab-testing-and-experimentation.md)

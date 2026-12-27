@@ -2,7 +2,7 @@
 
 > An Android app lives in a place it does not control. The system can stop it at any moment, there is one thread for everything the user sees, and memory and battery are shared with every other app. Most of Android's strange-looking rules follow from those facts.
 
-This guide has 31 chapters and is far too long to read straight through before doing anything. This chapter gives you the picture that the others fill in, the few words they all use, and one route through them.
+This guide has 32 chapters and is far too long to read straight through before doing anything. This chapter gives you the picture that the others fill in, the few words they all use, and one route through them.
 
 **In this chapter:** [One tap, step by step](#beginner-quick-start--plain-english-jargon-translator) · [The mental model](#the-one-mental-model-that-explains-android) · [Five forces](#the-five-forces-that-shaped-every-android-api) · [The same tap in more detail](#how-a-single-user-tap-flows-through-the-stack) · [Your route](#reading-paths) · [How a topic is laid out](#how-each-topic-is-structured) · [Symbols](#honesty-tags) · [Versions](#version-baseline-for-this-guide) · [Checking claims](#how-to-verify-anything-in-this-guide) · [Check yourself](#check-yourself)
 
@@ -173,7 +173,7 @@ One case is still open. What if the process is stopped during step 3, before the
 | **4. Ready to ship** | 16 → 17 → 18 → 23 → 27 | Build a release, test it, protect it, sign users in and automate publishing |
 | **5. Healthy in production** | 14 → 15 → 19, then 01 (Parts 2 to 4) and 02 (Part 3) | Find the cause of slowness, leaks, crashes and ANRs, down to what the system is doing |
 | **6. When you need it** | 08 older View screens · 20 Firebase and Play services · 21 choosing libraries · 22 other devices and multiplatform · 24 publishing a library · 28 media · 29 native code · 30 graphics, camera, Bluetooth | Work in that area |
-| **7. Judgement** | 25 → 26 | Lead a design, review others' work, and explain your choices in an interview |
+| **7. Judgement** | 25 → 31 → 26 | Lead a design, review others' work, find out with an A/B test whether a change worked, and explain your choices in an interview |
 
 Chapters 06 and 07 come before 04 because they explain what an Activity is and how long a screen lives, and Compose screens run inside that. If your app still uses XML layouts, read chapter 08 straight after stage 2.
 

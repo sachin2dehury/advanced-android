@@ -1630,7 +1630,7 @@ Both can be settled on a calm afternoon. A table says where to look for each kin
 
 Take the first ten minutes of the shop app's 3.4.0:
 
-1. **Is it real, and is it new?** Filter the dashboard by version. 3.4.0 has 0.9 % of users with a crash, 3.3.2 has 0.3 %. Three times the old rate, and 40,000 users have the new version, so it is not chance.
+1. **Is it real, and is it new?** Filter the dashboard by version. 3.4.0 has 0.9 % of users with a crash, 3.3.2 has 0.3 %. Three times the old rate, and 40,000 users have the new version, so it is not chance. (People who update first are not typical users, so a *small* difference between versions could come from the audience. A threefold rise does not.)
 2. **Is it one problem?** The first entry in the list makes up most of the increase: `ProfileMapper.toUi`.
 3. **Does it hit everybody?** All phone models, all Android versions. So it is our code and not a device.
 4. **Decide by the rule.** "Halt if the rate is more than 20 % above the stable version." 0.9 against 0.3 is 200 % above. Halt now, and discuss afterwards.
@@ -1683,6 +1683,8 @@ n ≈ 16 × p × (1 − p) ÷ d²
 where *p* is the old rate and *d* the difference you want to notice. It finds a real difference of that size about four times in five (its **power** is 80 %), and raises a false alarm about one time in twenty. With an old rate of 0.3 % and a rise of a fifth, *d* is 0.06 percentage points, and n ≈ 16 × 0.003 × 0.997 ÷ 0.0006² ≈ 133,000 users. A rate that triples is visible with a few thousand. So small stages catch disasters, and only large ones catch small changes for the worse.
 
 There is no universal "5,000 DAU" significance floor. Compute the required sample from the baseline rate, minimum detectable regression, desired power, and sequential-testing policy; until that release-specific floor is reached, hold rather than promote.
+
+A staged rollout is made for noticing harm. It is not an A/B test: you compare people who installed the update with people who did not, and those groups differ anyway. To find out whether a change *improved* something, compare random groups inside the same version. [Chapter 31](31-ab-testing-and-experimentation.md) shows how, and [derives the formula above](31-ab-testing-and-experimentation.md#how-many-people-derive-it-once) step by step.
 
 ### 5 · Example
 ```kotlin
@@ -1793,6 +1795,8 @@ Analytics records what users do: which screens they reach and where they give up
 Version 3.5 has no crashes and no ANRs. Orders have fallen by a third. On phones with large text, the **Pay** button has slipped below the edge of the screen. Nothing failed, so nothing was reported.
 
 You would see it if the app recorded an **event** for each step of the checkout: opened the basket, entered the address, paid. Put the steps side by side and you have a **funnel**: 1,000 people opened the basket, 820 entered an address, 510 paid. If the last number was 740 last week, you know where to look.
+
+A funnel shows *where* people leave. It cannot prove that your last change is the reason, because other things changed in the same week. For that you need random groups at the same time, an A/B test, and one more event: the moment when a person reaches the place where the versions differ. [Chapter 31](31-ab-testing-and-experimentation.md) teaches both.
 
 The function call is one line, and that is the danger. Within a year there are `checkout_paid`, `CheckoutPayment`, and `pay_clicked_v2`, written by three teams, and nobody can compare anything. So treat the events as you treat a database table. Agree on names, put the variation into **parameters** (`checkout_step_completed` with `step = "payment"`), and let one class in the app be the only place that sends them. That class is also where the user's consent is checked.
 
