@@ -176,7 +176,7 @@ An **intrinsic size** answers "how tall would you be at this width?" without a r
 - **`fillMaxSize()` on a child** makes the child as large as the parent's *maximum*. In a parent that wraps its content, one such child stretches the parent as well.
 - **`weight` needs a limit.** In a horizontally scrolling `Row` there is no "remaining space" to divide.
 - **Right-to-left languages.** Use `start`/`end` padding and `placeRelative`, not left/right and `place`, unless the position really is physical.
-- **`offset` moves only the picture.** The space the element occupies stays where it was, so neighbours do not move.
+- **`offset` does not move the reserved space.** The element is drawn, and can be tapped, at the new place, but its neighbours are laid out as if it had not moved.
 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
@@ -545,7 +545,7 @@ If you know Views: there, a colour was looked up by attribute (`?attr/colorPrima
 
 Material 3 exists as a separate artifact (`androidx.compose.material3`) from Material 2
 (`androidx.compose.material`) rather than a version bump because the token systems are genuinely
-different — M3 has a 5-key-colour tonal palette expanded into colour *roles*, while M2 had
+different — M3 expands a few key colours into tonal palettes and then into colour *roles*, while M2 had
 primary/secondary/surface with manual on-colours. They can coexist in one app during migration, but
 mixing them in one screen produces inconsistent elevation and colour semantics.
 
@@ -581,16 +581,17 @@ frame; animate the one colour where it is used.
   `androidx.compose.material3` artifact and complementing the Android 16 visual style. It is not a
   separate library.
 
-> 🟡 *Individual M3 APIs — including expressive components and motion schemes — may require opt-in
-> via `@OptIn(ExperimentalMaterial3Api::class)` or ship in the `material3` alpha/expressive channel.
-> Verify the annotation and artifact state of the specific components you adopt against the current
-> Compose Material 3 release notes before exposing them across a codebase.*
+> 🟡 *`material3` 1.5.0 (November 2026) is the first stable release with the expressive components.
+> Several of them, such as buttons, menus and floating toolbars, need no opt-in there, but others are still
+> marked experimental. Check the annotation of each component you adopt, and the
+> [release notes](https://developer.android.com/jetpack/androidx/releases/compose-material3), before
+> using it across a codebase.*
 
 ### 6 · ⚠️ Caveats & gotchas
 
 - **Dynamic colour can destroy brand identity and can produce low-contrast pairings** if you mix
   dynamic roles with hard-coded brand colours. Either fully dynamic or fully static per surface.
-- **`dynamicDarkColorScheme` needs API 31**; on 26–30 you must fall back, and the fallback must be
+- **`dynamicDarkColorScheme` needs API 31**; on older versions you must fall back, and the fallback must be
   designed, not `lightColorScheme()` defaults.
 - **Hard-coded `Color(0xFF…)` inside components** silently opts out of dark theme and dynamic colour.
   Nobody notices until someone enables dark mode.
@@ -814,7 +815,8 @@ therefore break an emoji in half.
   re-introduces the exact async round trip the API removed. Hoist the *state object* itself, or read
   it with `snapshotFlow` at a debounce boundary.
 - **`rememberTextFieldState` saves the text** with the screen's state. That is wrong for secrets. Do not
-  use it for passwords or payment card numbers; for payments, use your payment provider's own component,
+  use it for passwords or payment card numbers. Hold a password in `remember { TextFieldState() }`, which is
+  never written to the saved state, and accept that it must be typed again after a rotation. For payments, use your payment provider's own component,
   so that the number never passes through your code.
 - **`state.text` is a `CharSequence`, not a `String`.** `state.text == "abc"` is false; use
   `state.text.toString()` or `contentEquals`.
@@ -1031,8 +1033,8 @@ builds a `SemanticsOwner` view of the tree and bridges it to the platform throug
 | `clearAndSetSemantics { }` | Discard the subtree's semantics and substitute your own |
 | `testTag` | Test identifier only — **not** exposed as a label to assistive services |
 
-**Touch targets.** The 48 dp minimum is a physical-ergonomics rule (~9 mm, the pad of an adult
-finger). Material components reserve that much space, so a 24 dp `Icon` inside an `IconButton` has room
+**Touch targets.** The 48 dp minimum is about the size of an adult's fingertip. (By the definition of a dp it
+is 7.6 mm; Google's guidance puts it at about 9 mm.) Material components reserve that much space, so a 24 dp `Icon` inside an `IconButton` has room
 for a 48 dp target. For a bare 24 dp `Icon(Modifier.clickable { })`, Compose does extend the touchable
 area beyond the icon, but it reserves no *space*. Two such icons side by side have overlapping targets,
 and taps near the border go to one or the other. Use an `IconButton`, or put
@@ -1269,12 +1271,16 @@ fun ProfileHeader(imageUrl: String) {
         IconButton(
             onClick = { /* back */ },
             modifier = Modifier
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+                .windowInsetsPadding(                     // sides too: a cutout moves there in landscape
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                )
                 .padding(8.dp),                           // inset first, then visual padding
-        ) { Icon(Icons.Default.ArrowBack, contentDescription = "Back") }
+        ) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
     }
 }
 ```
+
+The picture reaches the top edge only if nothing above it has already used the top inset. Inside the `ProfileScreen` of step 3, `padding(innerPadding)` pushes the whole column below the status bar. For a full-bleed header, apply only the bottom part there, `Modifier.padding(bottom = innerPadding.calculateBottomPadding())`, and consume only that part.
 
 ```kotlin
 // 6. A chat composer that rides the keyboard animation.
@@ -1409,8 +1415,8 @@ val insets = WindowInsets.safeDrawing.asPaddingValues()
 SideEffect { Log.d("Insets", "top=${insets.calculateTopPadding()} bottom=${insets.calculateBottomPadding()}") }
 ```
 
-Layout Inspector's 3D view makes double padding obvious: you will see two stacked padding boxes with
-the same height at the bottom of the tree.
+Layout Inspector makes double padding visible too: select the content and its parents in turn, and look for
+two gaps of the same height at the bottom.
 
 ### 11 · 📚 References
 
@@ -1536,7 +1542,7 @@ fun MailApp() {
 }
 ```
 
-**Changing how many panes fit.** The scaffolds decide with a *directive*: how many panes may stand side by side, how much space goes between them, how wide a pane would like to be, and which areas to avoid, such as a hinge. `calculatePaneScaffoldDirective` works it out from the window, and you can adjust the answer before passing it on:
+**Changing how many panes fit.** The scaffolds decide with a *directive*: how many panes may stand side by side, how much space goes between them, how wide a pane would like to be, and which areas to avoid, such as a hinge. `calculatePaneScaffoldDirective` works it out from the window, and you can adjust the answer before passing it on (these functions need the same `@OptIn` as above):
 
 ```kotlin
 val directive = calculatePaneScaffoldDirective(currentWindowAdaptiveInfoV2())
@@ -1618,7 +1624,8 @@ and recomposes only the readers.
 `currentWindowAdaptiveInfoV2()` reports the posture too so most apps never touch `WindowInfoTracker` directly.
 
 **Multi-window and configuration.** Resizing is a configuration change; if your activity does not
-declare `configChanges` for it, the activity is recreated and every non-saved state is lost. Adaptive
+declare `configChanges` for it, the activity is recreated, and state held only in `remember` or in the
+Activity is lost (a ViewModel survives). Adaptive
 UI therefore forces you to get `rememberSaveable`/`SavedStateHandle` right — a two-pane → one-pane
 transition must remember which item was selected.
 
@@ -1642,7 +1649,7 @@ via `Modifier.hoverable` and `pointerHoverIcon`, right-click by checking
 - **A blank detail pane on expanded windows is a bug, not an empty state.** Either select a default
   item or render an informative placeholder.
 - **Multi-window resize is a configuration change** and will recreate the activity unless declared —
-  `rememberSaveable` and `SavedStateHandle` are the only things that survive.
+  plain `remember` is lost. `rememberSaveable`, `SavedStateHandle` and the ViewModel itself survive.
 - **Foldable hinge occlusion**: content under a `FULL`-occlusion hinge is invisible, not merely
   divided.
 - **Keyboard/mouse are not optional on large screens.** Focus order, Tab traversal, Escape-to-dismiss
@@ -1696,8 +1703,8 @@ adb shell wm density reset
 
 Android Studio's **resizable emulator** with the foldable/tablet/desktop presets is the practical
 tool: it emits real `FoldingFeature`s. In previews, `@PreviewScreenSizes` renders the standard
-reference window sizes in one pass. In tests, `StateRestorationTester` verifies that a pane
-transition preserves selection.
+reference window sizes in one pass. In tests, `DeviceConfigurationOverride.ForcedSize` gives a composable a
+window size of your choice, and `StateRestorationTester` checks that the selection survives recreation.
 
 ### 11 · 📚 References
 
@@ -1765,7 +1772,7 @@ fun ReorderHandle(
 }
 ```
 
-**When you do need your own detector**, build it from smaller suspend functions. This one reports a press that lasts long enough, or `false` if the finger moves away or lifts first:
+**When you do need your own detector**, build it from smaller suspend functions. This one calls `onHold` when a press lasts long enough, and does nothing if the finger lifts first or another element takes the gesture:
 
 ```kotlin
 suspend fun PointerInputScope.detectHold(onHold: () -> Unit) {
@@ -1936,7 +1943,7 @@ adb shell settings put system show_touches 1
 adb shell settings put system pointer_location 1
 ```
 
-In tests, `performTouchInput { down(); moveBy(Offset(0f, 40f)); up() }` drives the detector
+In tests, `performTouchInput { down(center); moveBy(Offset(0f, 40f)); up() }` drives the detector
 deterministically; `swipeWithVelocity` exercises fling handoff. For accessibility, enable TalkBack
 and confirm your `customActions` appear in the local context menu — if they do not, the gesture is
 unreachable for those users.
@@ -1996,7 +2003,8 @@ fun SwipeToArchive(onArchive: () -> Unit, content: @Composable () -> Unit) {
                     CustomAccessibilityAction("Archive") { latestOnArchive(); true }
                 )
             }
-            .graphicsLayer { translationX = offsetX.value }   // draw-phase read: no recomposition
+            // Before graphicsLayer on purpose. Positions are measured relative to this node, and a
+            // node that moves with the finger would report almost no movement, so almost no speed.
             .pointerInput(Unit) {
                 val tracker = VelocityTracker()
                 detectHorizontalDragGestures(
@@ -2020,7 +2028,8 @@ fun SwipeToArchive(onArchive: () -> Unit, content: @Composable () -> Unit) {
                     },
                     onDragCancel = { scope.launch { offsetX.animateTo(0f) } },
                 )
-            },
+            }
+            .graphicsLayer { translationX = offsetX.value },   // draw-phase read: no recomposition
         content = { content() },
     )
 }
@@ -2149,7 +2158,7 @@ because it survives font/colour changes).
 | `updateTransition` | Multiple properties provably in lockstep; per-property specs; tooling shows the transition | Requires a discrete state type; overkill for one value |
 | `AnimatedVisibility` / `AnimatedContent` | Handles enter/exit *and* the disposal timing of the leaving subtree | The leaving content stays composed until the exit finishes — memory and effects live longer than expected |
 | `rememberInfiniteTransition` | Trivial looping motion | Keeps a frame callback pending indefinitely; drains battery if not gated |
-| `SharedTransitionLayout` | Removes an entire class of manual bounds arithmetic | Overlay/clipping model must be understood; opt-in annotation churn |
+| `SharedTransitionLayout` | Removes an entire class of manual bounds arithmetic | Overlay/clipping model must be understood; older versions need an opt-in annotation |
 
 ### 9 · 🎯 When to use / avoid
 
@@ -2391,8 +2400,9 @@ shown here because they also cover older versions.)
 ### 10 · 🔍 How to observe it
 
 ```bash
-# Who currently owns back? The dispatcher's callback stack is dumped with the activity.
-adb shell dumpsys activity <package> | grep -i -A 6 "OnBackPressedDispatcher"
+# Which callbacks has the window registered with the system? (AndroidX registers on behalf of
+# its dispatcher while a handler is enabled, so your BackHandlers are not listed one by one.)
+adb shell dumpsys activity <package> | grep -A 6 "WindowOnBackDispatcher"
 ```
 
 In instrumented tests, `Espresso.pressBack()` exercises the commit path;
@@ -2635,7 +2645,7 @@ Gradle property. Use the Compose Compiler Gradle plugin DSL:
 // app/build.gradle.kts
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
+    // AGP 9 compiles Kotlin itself. Before AGP 9, also apply org.jetbrains.kotlin.android here.
     alias(libs.plugins.compose.compiler)   // org.jetbrains.kotlin.plugin.compose
 }
 
@@ -2720,13 +2730,14 @@ entries.
 
 **Compose compiler reports.** Enabled through the Compose Compiler Gradle plugin's `composeCompiler`
 block. At compile time, after stability inference and before code generation, the plugin serialises
-its decisions into three files per module:
+its decisions into these files per module:
 
 | File | Contents | Read it for |
 |---|---|---|
 | `<module>-composables.txt` | Every `@Composable`, tagged `restartable` / `skippable`, with each parameter tagged `stable` / `unstable` | "Why does this never skip?" |
 | `<module>-classes.txt` | Every class, tagged `stable` / `unstable`, with per-field inference and a `<runtime stability>` verdict | "Which field poisoned my model?" |
 | `<module>-composables.csv` | Machine-readable form of the composables report | CI regression gates |
+| `<module>-module.json` (in `metricsDestination`) | Totals, such as how many composables are skippable | Trends over time |
 
 The `<runtime stability>` line matters: a generic class can be `Stable` *if* its type argument is,
 so the compiler emits a runtime-parameterised verdict rather than a static one.
@@ -2777,7 +2788,7 @@ release/`profileable` build and reports frame duration percentiles. Only this nu
 | Instrument | ✅ What it proves | ❌ Real cost |
 |---|---|---|
 | Layout Inspector counts | Exact node, exact recompose/skip ratio, live | Requires debuggable build; instrumentation perturbs timing; no cost attribution |
-| Compiler reports | Root cause at the *type* level; diffable in CI | Adds a serialisation step to every Compose module's compile; three files per module per variant to store; needs a clean build after config edits |
+| Compiler reports | Root cause at the *type* level; diffable in CI | Adds a serialisation step to every Compose module's compile; several files per module per variant to store; needs a clean build after config edits |
 | Strong skipping | Removes a whole bug class (lambda identity) at zero source cost | Makes `unstable` less alarming, so teams stop fixing real stability problems |
 | Macrobenchmark `FrameTimingMetric` | Release-shaped truth, percentile distributions | Needs a physical device, a `benchmark` build type, and minutes per run — not an inner-loop tool |
 
@@ -2921,8 +2932,9 @@ fun FilterChips(filters: ImmutableList<Filter>, selected: Filter?, onSelect: (Fi
 
 ### 6 · ⚠️ Caveats & gotchas
 
-- **Strong skipping fixed bug #2 but not bug #3.** Automatic lambda memoisation removes the
-  identity problem; it does nothing about reading state at the wrong tree depth.
+- **Strong skipping fixed most of bug #2 and none of bug #3.** A lambda whose captures are unchanged is
+  now reused, so only a lambda that captures a *new* object still counts as changed. It does nothing about
+  reading state at the wrong tree depth.
 - **`derivedStateOf` results are cached but recomputed lazily on read** — the computation runs on the
   reading thread, inside whatever phase read it. A heavy derivation is still heavy.
 - **`remember` is not a cache with eviction.** A `remember` inside a `LazyColumn` item lives as long
@@ -3052,6 +3064,7 @@ fun PriceBadge(label: String, progress: () -> Float) {
                 }
                 onDrawBehind {
                     // Stretch the finished path instead of building a new one.
+                    // (The gradient is squeezed with it, a small visual difference from the version above.)
                     scale(scaleX = progress(), scaleY = 1f, pivot = Offset.Zero) {
                         drawPath(path, brush)
                     }
@@ -3118,9 +3131,9 @@ Key rendering mechanics that dominate frame time after composition and layout fi
   `Box(Modifier.background(...))` behind an opaque `Scaffold`; and scrim/gradient overlays drawn over
   already-opaque content.
 - **`clipToBounds` and layers.** `Modifier.clipToBounds()` sets the clip on the layer, cheap and
-  rectangular. `Modifier.clip(RoundedCornerShape(16.dp))` on non-rectangular shapes may force an
-  offscreen pass — a rounded-corner clip on a large scrolling image is a classic bandwidth sink; a
-  rounded-corner *background* on the same node is nearly free.
+  rectangular. A rounded-corner or circle clip costs a little more per pixel and is normally fine. A clip to an
+  arbitrary path can need a mask or an extra pass. If the content does not reach the corners, draw a rounded
+  *background* and do not clip at all.
 - **`drawWithCache`.** `Modifier.drawBehind { }` executes its lambda **every draw**. `drawWithCache { }`
   executes its *outer* block only when size or read state changes, and its `onDrawBehind`/
   `onDrawWithContent` block per draw — so `Path`, `Brush`, and shader objects are built once.
@@ -3147,7 +3160,7 @@ Key rendering mechanics that dominate frame time after composition and layout fi
   and a bandwidth round trip.
 - **`Modifier.shadow()` / high `elevation` in a scrolling list** re-renders shadow geometry per frame
   and is a frequent unexplained-jank source on low-end GPUs.
-- **`clip` with a non-rectangular shape on large content** can force an extra pass. Prefer drawing a
+- **`clip` with a complex path on large content** can force an extra pass. Prefer drawing a
   rounded *background* over clipping when the content does not actually overflow.
 - **`Brush.linearGradient` created at composition time is still fine**; the sin is creating it inside
   the per-frame draw lambda.
@@ -3439,7 +3452,7 @@ fun OrderRoute(viewModel: OrderViewModel = hiltViewModel()) {   // Hilt supplies
 @Composable
 fun OrderScreen(state: OrderUiState, onRetry: () -> Unit, onSelect: (OrderId) -> Unit) {
     when (state) {
-        OrderUiState.Loading -> LoadingIndicator()
+        OrderUiState.Loading -> CircularProgressIndicator()
         is OrderUiState.Error -> ErrorPane(state.message, onRetry)
         is OrderUiState.Ready -> OrderList(state.orders, onSelect)
     }
