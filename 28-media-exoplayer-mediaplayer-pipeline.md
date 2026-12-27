@@ -14,7 +14,7 @@ For looking things up later: [Exercises](#exercises) · [Precise definitions](#p
 
 **On a first reading**, do part 1 and try exercises 1 to 3. That is enough to put a video in an app and to say what is wrong when it misbehaves. Then read the topic your app needs: part 3 for music or podcasts, the feed section for short videos, part 4 for paid films. In each, leave "How it works internally" for a second visit.
 
-Checked in December 2026 against **Media3 1.11.2**, the current stable release, and the documentation for Android 17. The Android samples were checked against the documentation and the library source. They were not run on a device for this edition.
+Checked in December 2026 against **Media3 1.11.2**, the current stable release, and the documentation for Android 17. The complete Android samples were compiled with Kotlin 2.5.0 against that release and the API 37 SDK, and checked against the documentation and the library source. They were not run on a device for this edition.
 
 ---
 
@@ -47,18 +47,20 @@ fun LessonVideo(url: String) {
             prepare()                              // begin loading
         }
     }
+    DisposableEffect(player) {
+        onDispose { player.release() }             // gone for good: give everything back
+    }
     LifecycleStartEffect(player) {
         player.play()
         onStopOrDispose { player.pause() }         // not visible: be quiet
-    }
-    DisposableEffect(player) {
-        onDispose { player.release() }             // gone for good: give everything back
     }
     ContentFrame(player, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
 }
 ```
 
 `ContentFrame` is Media3's composable for showing the picture. It is black until the first picture is ready. (`UnstableApi` on a Media3 class means that its signature may change between versions. It does not mean that it is unreliable.)
+
+Compose cleans up effects in the reverse of the order in which they were written, so `pause()` runs before `release()`.
 
 You should see a black rectangle, then after a moment the clip, with sound. There are no buttons; the library `media3-ui-compose-material3` has a ready-made `Player` composable with controls, captions and error messages.
 
@@ -344,7 +346,7 @@ fun buildProductionExoPlayer(
     // 2. Cap track selection to device viewport & hardware capabilities
     val trackSelector = DefaultTrackSelector(applicationContext).apply {
         parameters = buildUponParameters()
-            .setViewportSizeToPhysicalDisplaySize(applicationContext, /* viewportOrientationMayChange = */ true)
+            .setViewportSizeToPhysicalDisplaySize(/* viewportOrientationMayChange = */ true)
             .setPreferredAudioLanguage("en")
             .build()
     }
@@ -411,7 +413,7 @@ Follow the player built above through a bad journey. The video is HLS with 4-sec
 |---:|---|---:|---|---|---|
 | **0** | `setMediaItem(hlsUri)` + `play()` + `prepare()` | `0 ms` | `continueLoading = true`, `startPlayback = false` | `STATE_BUFFERING` (`isPlaying = false`), starts at `1080p` or `480p` according to a first guess for this country and network type | `0 ms < bufferForPlaybackMs (1,500 ms)`; decoders initialize while segment 0 downloads. |
 | **1** | Fast Wi-Fi (`12 Mbps`): `1,600 ms` of `1080p` (7.2 Mb) arrives in `600 ms` | `1,600 ms` | `continueLoading = true`, `startPlayback = true` | **`STATE_READY` (`isPlaying = true`)** — first frame renders. | Crossed initial start threshold (`1,600 >= 1,500 ms`); loader keeps filling toward `30,000 ms`. |
-| **2** | Steady playback at `t = 12 s` | `30,000 ms` | `continueLoading = false` | `STATE_READY` (`1080p`), network pauses temporarily | Reached `maxBufferMs (30,000 ms)`; saves mobile radio power and user data until buffer dips below `30 s`. |
+| **2** | Steady playback at `t ≈ 18 s` | `30,000 ms` | `continueLoading = false` | `STATE_READY` (`1080p`), network pauses temporarily | Loading at `12 ÷ 4.5 ≈ 2.7` times playing speed adds about `1.67 s` of buffer each second, so the missing `28.4 s` take about `17 s`. At `maxBufferMs (30,000 ms)` loading stops, which saves mobile radio power and user data until buffer dips below `30 s`. |
 | **3** | User enters elevator (`0 kbps` dead zone for `35 s`) | Drains `30,000 -> 0 ms` | `continueLoading = true` (retrying), `startPlayback = false` | Transitions to **`STATE_BUFFERING` (`isPlaying = false`, `rebuffering = true`)** | Forward buffer exhausted; `AudioTrack` pauses cleanly and spinner shows. |
 | **4** | Weak `900 kbps` LTE returns; `2,000 ms` downloaded | `2,000 ms` | `continueLoading = true`, **`startPlayback = false`** | Stays in **`STATE_BUFFERING`** (does *not* resume at `1.5 s`) | **Hysteresis active:** after a rebuffer, `LoadControl` demands `bufferForPlaybackAfterRebufferMs` (`4,000 ms`), preventing instant re-stall. |
 | **5** | `BandwidthMeter` updates to `900 kbps`; buffer hits `4,100 ms` | `4,100 ms` | `continueLoading = true`, `startPlayback = true` | **`STATE_READY` (`isPlaying = true`)**; `AdaptiveTrackSelection` switches next segment request to **`480p (750 kbps)`** | `4,100 >= 4,000 ms` resumes playback. With the default safety margin the player wants a quality below `0.7 × 900 = 630 kbps`. None exists, so it takes the lowest, `480p`, from the next segment on. At 900 kbps a 750 kbps video just keeps up. |
@@ -446,7 +448,7 @@ Follow the player built above through a bad journey. The video is HLS with 4-sec
 ### 10 · 🔍 How to observe it
 - **Perfetto trace:** Record `gfx`, `view`, `audio`, and `camera`/`media` categories; look for the **`ExoPlayer:Playback`** thread, `CodecLooper` threads, and `MediaCodec` async slices to verify zero Main-Thread stalls.
 - **`AnalyticsListener` QoE (Quality of Experience) telemetry:** Track **TTFF (Time To First Frame)** (`onRenderedFirstFrame` timestamp minus `prepare()` timestamp), **Rebuffer Ratio** (time spent in `STATE_BUFFERING` after initial start divided by total watch time), and **`onDroppedVideoFrames(eventTime, droppedFrames, elapsedMs)`**.
-- **Inspect active `Codec2` hardware instances:** `adb shell dumpsys media.player` and `adb shell lshal | grep codec2` reveal whether the device selected a hardware `c2.qti.*`/`c2.exynos.*` decoder or fell back to software `c2.android.*`.
+- **Inspect active `Codec2` hardware instances:** `adb shell dumpsys media.player` shows whether the device selected a hardware `c2.qti.*`/`c2.exynos.*` decoder or fell back to software `c2.android.*`, and `adb shell dumpsys media.resource_manager` shows which processes hold decoders now.
 
 ### 11 · 📚 References
 - [Media3 `ExoPlayer` Threading Model & Message Passing](https://developer.android.com/media/media3/exoplayer/hello-world#threading-model) — official specification of `applicationLooper` rules.
@@ -477,7 +479,7 @@ A list of images can load as many as it likes. A list of videos cannot, and thes
 
 | Naive UI / Feed pattern | What actually happens on real devices |
 |---|---|
-| **`val player = remember { ExoPlayer.Builder(context).build() }` inside each `VerticalPager` item** | Fast-swiping 8–12 videos spins up overlapping `MediaCodecVideoRenderer` instances faster than composition disposal completes -> **crashes with `ExoPlaybackException: MediaCodecVideoRenderer error ... DecoderInitializationException` (`NO_MEMORY` / `0xffffec77`)**. |
+| **`val player = remember { ExoPlayer.Builder(context).build() }` inside each `VerticalPager` item** | Fast-swiping 8–12 videos spins up overlapping `MediaCodecVideoRenderer` instances faster than composition disposal completes -> **crashes with `ExoPlaybackException: MediaCodecVideoRenderer error ... DecoderInitializationException`**, often with `NO_MEMORY` (`0xfffffff4`) or "insufficient resource" as the cause. |
 | **Choosing `TextureView` "because someone in 2016 said `SurfaceView` doesn't clip in lists"** | Increases display/GPU power consumption (the graphics chip has to convert and copy every picture; how much that costs depends on the phone, so measure it), adds 1–2 frames latency, breaks HDR headroom, and **renders pure black on Widevine L1 DRM streams**. |
 | **Pausing playback in `Lifecycle.Event.ON_PAUSE`** | Although Android 10+ (`API 29+`) **multi-resume** keeps visible split-screen Activities `RESUMED`, `ON_PAUSE` **still fires while your video remains 100% visible** when entering **Picture-in-Picture (`PiP`)**, when a translucent permission/share dialog opens on top, or on `API 24–28` split-screen—making **`ON_STOP`** the universal pause hook. |
 | **Hiding the poster thumbnail as soon as `playbackState == STATE_READY`** | `STATE_READY` fires slightly *before* `SurfaceFlinger` latches the first decoded frame onto the new `Surface`, and `LaunchedEffect` runs *after* composition—causing a jarring `50–150 ms` **black flash** (or flashing the *previous* Reel's last frame for 1 VSYNC) on every swipe unless guarded by `loadedMediaId != reel.id || presentationState.coverSurface`. |
@@ -493,7 +495,7 @@ A list of images can load as many as it likes. A list of videos cannot, and thes
 ### 4 · 🏗️ How it works internally
 
 #### 1. `SurfaceView` vs `TextureView` Graphics Pipeline
-Since Android 7.0 (API 24) and modern Android `BLASTBufferQueue` (BufferQueue LayerState Transaction), `SurfaceView` synchronizes its position, clip bounds, alpha, and corner radius atomically with the surrounding View/Compose `RenderNode` frame transaction—eliminating the historical Android 4.x "floating black rectangle during scroll" bug.
+Since Android 7.0 (API 24) and modern Android `BLASTBufferQueue` (BufferQueue LayerState Transaction), `SurfaceView` moves and scales in step with the surrounding View/Compose frame, which ended the older "black rectangle lagging behind the scroll" bug. (Partial transparency came later: before Android 14, `SurfaceView` ignored alpha values between 0 and 1.)
 
 | Dimension | `SurfaceView` (`SURFACE_TYPE_SURFACE_VIEW` — **Default**) | `TextureView` (`SURFACE_TYPE_TEXTURE_VIEW`) |
 |---|---|---|
@@ -518,7 +520,7 @@ flowchart LR
     POSTER["Coil AsyncImage Poster (Pages N-1, N+1, & Until First Frame)"] -. "Covers Shutter" .-> PAGER
 ```
 
-> ⚠️ **`SimpleCache` Singleton Rule:** Never construct two `SimpleCache` instances pointing to the same cache directory. `SimpleCache` locks its index via `StandaloneDatabaseProvider` and throws `IllegalStateException: Another SimpleCache instance uses the folder` if recreated per screen or `ViewModel`. Provide **one `@Singleton` `SimpleCache`** in your DI graph.
+> ⚠️ **`SimpleCache` Singleton Rule:** Never construct two `SimpleCache` instances pointing to the same cache directory. `SimpleCache` keeps a list of the folders in use in this process and throws `IllegalStateException: Another SimpleCache instance uses the folder` if a second one is created, for example per screen or `ViewModel`. Provide **one `@Singleton` `SimpleCache`** in your DI graph.
 
 ### 5 · 💻 Example (`🔴 Buggy` vs `🟢 Production-Safe`) + 🔍 Dry-Run Trace
 
@@ -567,6 +569,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.keepScreenOn
 import androidx.compose.ui.layout.ContentScale
@@ -574,6 +577,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -667,6 +671,8 @@ fun ReelsFeedScreen(
                 DefaultMediaSourceFactory(context)
                     .setDataSourceFactory(mediaCache.cacheDataSourceFactory)
             )
+            .setAudioAttributes(AudioAttributes.DEFAULT, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true) // Headphones pulled out: pause
             .build()
             .apply {
                 repeatMode = Player.REPEAT_MODE_ONE
@@ -757,7 +763,8 @@ fun ReelsFeedScreen(
         val reel = reels[pageIndex]
         val isSettledActivePage = (pageIndex == pagerState.settledPage)
 
-        Box(modifier = Modifier.fillMaxSize()) {
+        // A cropped video is larger than its page; without the clip it would cover its neighbours.
+        Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
             if (isSettledActivePage) {
                 // 4. Attach SurfaceView ONLY to the active settled page
                 PlayerSurface(
@@ -802,7 +809,7 @@ fun ReelsFeedScreen(
 - **Picture-in-Picture (`PiP`) & `ON_PAUSE` vs `ON_STOP`:** Entering `enterPictureInPictureMode()` places your Activity into the `PAUSED` (`STARTED`) state across **all** Android versions while the floating PiP window remains visible (`ON_STOP` fires only when the user closes/stashes PiP). Combined with translucent dialogs and `API 24–28` split-screen, always pause visible video in **`ON_STOP`** rather than `ON_PAUSE`.
 
 ### 7 · 🧠 Misconceptions
-- *"`SurfaceView` cannot have rounded corners or clip inside a `Card` in Compose."* Outdated myth from Android 4.x. On modern Android (`API 24+` and especially `API 29+` `BLAST` surfaces), `Modifier.clip(RoundedCornerShape(16.dp))` around `PlayerSurface(surfaceType = SURFACE_TYPE_SURFACE_VIEW)` clips the `SurfaceView` cleanly in hardware via `RenderNode` outline clipping.
+- *"`SurfaceView` cannot have rounded corners or clip inside a `Card` in Compose."* Outdated myth from Android 4.x. The video lies *behind* your window and shows through a transparent hole that the window draws. `Modifier.clip(RoundedCornerShape(16.dp))` around `PlayerSurface(surfaceType = SURFACE_TYPE_SURFACE_VIEW)` rounds the corners of that hole, and what your app paints around it covers the rest. Test it on the oldest Android version you support, with a coloured background behind the card.
 - *"OkHttp's own cache, `OkHttpClient.Builder().cache(...)`, does the same job as `SimpleCache`."* HTTP `Cache-Control` disk caching (`OkHttpClient.cache`) is designed for small whole-response REST JSON/images; it cannot cache **partial byte-range slices (`206 Partial Content`)** when a user seeks or prefetches `1.5 MB` of a `25 MB` MP4. Media3's `SimpleCache` stores sparse byte-range chunks indexed by byte offset specifically for random-access streaming.
 
 ### 8 · ✅❌ Pros & cons
@@ -1223,7 +1230,7 @@ A plain file played from start to end, as in the opening, is called **progressiv
 |---|---|
 | **Streaming a `1080p` progressive `.mp4` (`6 Mbps`) to commuters** | Users on `1.5 Mbps` cellular freeze again and again, with no lower quality to fall back to, while a user on `5G` who leaves after 10 seconds has already downloaded up to 60 seconds of video, `45 MB`, most of it unseen. |
 | **Customer reports: *"Netflix/Our Paid Course plays in blurry 480p on my flagship phone"* or *"Screen is completely black with audio playing."*** | Either the app rendered Widevine `L1` onto a **`TextureView`** (black video with working audio), or the device's bootloader was unlocked / vendor `TEE` failed provisioning so `MediaDrm` downgraded `securityLevel` from **`L1` to `L3`**, triggering the license server's `480p SD` policy cap. |
-| **User records a `30 s` `4K 60fps HDR10` (`~180 MB`) clip on Pixel/Galaxy and uploads it in chat** | Uploading raw `180 MB` fails on cellular timeouts, HDR10 `BT.2020 PQ` colors look washed-out gray on older SDR viewers, and bundling a native GPL `FFmpeg` `.so` bloats your APK by `~20–30 MB`, creates legal GPL copyleft risk, and breaks Android 15+ **16 KB page alignment** unless rebuilt from source. |
+| **User records a `30 s` `4K 60fps HDR10` (`~180 MB`) clip on Pixel/Galaxy and uploads it in chat** | Uploading raw `180 MB` fails on cellular timeouts, HDR10 `BT.2020 PQ` colors look washed-out gray on older SDR viewers, and bundling a native `FFmpeg` `.so` bloats your APK by `~20–30 MB`, brings licence duties (LGPL, or the stricter GPL when it is built with `libx264`), and breaks Android 15+ **16 KB page alignment** unless rebuilt from source. |
 
 ### 3 · Why it was designed this way
 - **The forcing constraint:**
@@ -1239,7 +1246,7 @@ A plain file played from start to end, as in the opening, is called **progressiv
 | Feature | **HLS (`media3-exoplayer-hls`)** | **MPEG-DASH (`media3-exoplayer-dash`)** |
 |---|---|---|
 | **Manifest format** | UTF-8 text: Multivariant playlist (`#EXT-X-STREAM-INF`) -> Media playlists (`#EXTINF`) | XML Media Presentation Description (`.mpd`: `Period` -> `AdaptationSet` -> `Representation`) |
-| **Segment containers** | Modern **CMAF `fMP4` (`.m4s`)** or legacy `MPEG-TS (`.ts`)` | **CMAF `fMP4` (`.m4s`)** or `WebM` |
+| **Segment containers** | Modern **CMAF `fMP4` (`.m4s`)** or legacy `MPEG-TS` (`.ts`) | **CMAF `fMP4` (`.m4s`)** or `WebM` |
 | **Low-Latency Live (`~2–3 s` lag)** | **LL-HLS** (`#EXT-X-PART` `200–500 ms` partial chunks + preload hints + blocking playlist reload) | **LL-DASH** (`availabilityTimeOffset` + HTTP `1.1`/`2` chunked transfer encoding CMAF chunks) |
 | **Primary DRM scheme** | `CBCS` (AES-128 pattern encryption — allows **one single CMAF segment library on your CDN** to serve both Apple FairPlay on iOS and Google Widevine on Android) | `CENC` (`AES-CTR`) or `CBCS` (`AES-CBC` pattern) with Widevine `PSSH` boxes |
 
@@ -1279,7 +1286,7 @@ Compare what happens inside **`L1`** vs **`L3`** at runtime:
 
 #### 3. Media3 `Transformer` (`androidx.media3:media3-transformer`)
 When your app trims, crops, adds watermarks, scales `4K -> 1080p`, or tone-maps `HDR10 -> SDR` for social sharing/upload:
-- **Fast path (transmuxing):** If the pictures need no change and the codec already fits, `Transformer` copies the compressed data into a new file without decoding it (`setTransmuxVideo`, or by itself where possible). This is quick and loses no quality. Trimming is the case to watch: a clip can be copied only from a keyframe on. A cut between two keyframes normally means that at least the part up to the next keyframe is encoded again.
+- **Fast path (transmuxing):** If the pictures need no change and the codec already fits, `Transformer` copies the compressed data into a new file without decoding it (`setTransmuxVideo`, or by itself where possible). This is quick and loses no quality. Trimming is the case to watch: a clip can be copied only from a keyframe on. A cut between two keyframes means that at least the part up to the next keyframe must be encoded again. By default `Transformer` then encodes the whole clip; the experimental `experimentalSetTrimOptimizationEnabled(true)` encodes only that first part, for a single MP4 file whose pictures you do not change.
 - **Full Hardware Pipeline:** When scaling or tone-mapping (`HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL` / `MediaCodec`), `Transformer` chains **Hardware `MediaCodec` Decoder -> GPU OpenGL ES Shader Pipeline -> Hardware `MediaCodec` Encoder -> `Mp4Muxer`** asynchronously off the UI thread. It adds little to your app, because the codecs are already in the phone. A bundled FFmpeg can add tens of megabytes.
 
 ### 5 · 💻 Example (`🔴 Buggy` vs `🟢 Production-Safe`) + 🔍 Dry-Run Trace
@@ -1418,7 +1425,7 @@ fun ExoPlayer.prepareProtectedStream(
 
 /**
  * Hardware-accelerated video upload pre-processor using Media3 Transformer:
- * Trims clip to [startMs..endMs], scales height to 1080p, tone-maps HDR -> SDR H.264 + AAC MP4.
+ * Trims clip to [startMs..endMs], scales the shorter side to 1080, tone-maps HDR -> SDR H.264 + AAC MP4.
  * Runs Builder + start() on Dispatchers.Main so Transformer always binds to the Main Looper!
  */
 @OptIn(UnstableApi::class)
@@ -1444,7 +1451,9 @@ suspend fun compressClipForUpload(
             .setEffects(
                 Effects(
                     /* audioProcessors = */ emptyList(),
-                    /* videoEffects = */ listOf(Presentation.createForHeight(1080)),
+                    // createForHeight(1080) would shrink an upright 2160 x 3840 clip to 608 x 1080.
+                    // Either call also enlarges a smaller video, so leave the effect out for those.
+                    /* videoEffects = */ listOf(Presentation.createForShortSide(1080)),
                 )
             )
             .build()
@@ -1502,7 +1511,7 @@ While a single `DrmSession` can decrypt multiple `KID`s when one shared `PSSH` b
 | **0** | `DashMediaSource` parses `.mpd` | Reads per-`AdaptationSet` Widevine `PSSH_SD` (`KID_SD`) & `PSSH_HD` (`KID_HD`) | `STATE_BUFFERING`; `SurfaceView` allocates protected layer | `ExoPlayer` sees separate encrypted `cenc`/`cbcs` `SchemeData` per track group. |
 | **1** | Session 1 opens for initial `480p` fast-start track | `FrameworkMediaDrm` inside `TEE` signs `L1` device certificate + `PSSH_SD` challenge | `HttpMediaDrmCallback` POSTs challenge + `Bearer` header to `licenseServerUrl` | `TEE` proves to your backend that the device holds an unrevoked hardware `L1` keybox. |
 | **2** | License response arrives (`180 ms`) | `provideKeyResponse()` loads decrypted key into `TEE` slot #1 (`KEY_SD`) | Opens **`c2.qti.avc.decoder.secure`** -> outputs `480p` frames to `GRALLOC_USAGE_PROTECTED` -> `SurfaceView` renders. | If UI used `TextureView`, GPU shader read of `GRALLOC_USAGE_PROTECTED` fails -> **black screen**. |
-| **3** | `BandwidthMeter` measures `25 Mbps` Wi-Fi; `TrackSelector` upshifts to `1080p` (`PSSH_HD`) | **With `multiSession = true`:** Opens Session 2 (`PSSH_HD` license request) in parallel while Session 1 keeps decoding `480p`. (With `false`: fails with `MissingSchemeDataException` / `CryptoException: ERROR_KEY_NOT_LOADED`) | `480p` plays smoothly with **zero freeze** while `KID_HD` license is fetched | Distinct per-track `PSSH` boxes or live key rotations require concurrent active `DrmSession`s across the segment boundary. |
+| **3** | `BandwidthMeter` measures `25 Mbps` Wi-Fi; `TrackSelector` upshifts to `1080p` (`PSSH_HD`) | **With `multiSession = true`:** Opens Session 2 (`PSSH_HD` license request) in parallel while Session 1 keeps decoding `480p`. (With `false`: the one session holds only `KEY_SD`, so decoding fails with `CryptoException: ERROR_KEY_NOT_LOADED`) | `480p` plays smoothly with **zero freeze** while `KID_HD` license is fetched | Distinct per-track `PSSH` boxes or live key rotations require concurrent active `DrmSession`s across the segment boundary. |
 | **4** | Next `IDR` segment boundary (`00:08.000`) | `c2.qti.avc.decoder.secure` switches `MediaCrypto` context to `KEY_HD` without dropping frames | Crisp `1080p` renders; `adb shell screencap` captures black while human eye sees `1080p` on display | Hardware `HWC` composites protected overlay strictly inside display controller silicon. |
 
 ### 6 · ⚠️ Caveats & gotchas
@@ -1520,7 +1529,7 @@ While a single `DrmSession` can decrypt multiple `KID`s when one shared `PSSH` b
 | Choice | ✅ Gain | ❌ Cost |
 |---|---|---|
 | **HLS/DASH (`CMAF fMP4` + `CBCS`) over Progressive MP4** | Instant start, smooth ABR across Wi-Fi/LTE transitions, single unified CDN library for Android + iOS + Web | Requires server-side packaging pipeline (`Shaka Packager` / AWS MediaConvert / FFmpeg HLS muxer) |
-| **Widevine `L1` Hardware DRM** | Unlocks studio licensing for `1080p`/`4K HDR`; immune to userspace memory dumping | Requires licensed Widevine server proxy; strictly mandates `SurfaceView`; `~1–3%` of field devices suffer broken OEM `TEE` state requiring automatic `L3` fallback |
+| **Widevine `L1` Hardware DRM** | Unlocks studio licensing for `1080p`/`4K HDR`; immune to userspace memory dumping | Requires licensed Widevine server proxy; strictly mandates `SurfaceView`; some phones in the field have a broken `TEE` state and need an automatic `L3` fallback |
 | **Media3 `Transformer` over bundled `FFmpeg`** | No GPL question, a small library instead of a large native one, hardware encoding that is faster and uses less battery, no 16 KB page work | Output quality/bitrate control depends on the user's device hardware encoder (`c2.qti.avc.encoder` vs budget SoC encoders) |
 
 ### 9 · 🎯 When to use / avoid
@@ -1759,7 +1768,7 @@ class SafeLegacyMediaPlayerHolder : AutoCloseable {
 | **1** | Set URL (`https://cdn.example/intro.m4a`) | `Initialized` | `STATE_IDLE` (`playlist.size = 1`) | `ExoPlayer` stores immutable `MediaItem` metadata without Binder IPC. |
 | **2** | Call `seekTo(5_000L)` immediately | 🔴 **Enters `Error (-38, 0)`** — `android_media_MediaPlayer.cpp` rejects `seekTo()` in `Initialized`, invokes `OnErrorListener(-38, 0)`, and if unset/`false` **spuriously fires `OnCompletionListener`**. | 🟢 **`STATE_IDLE`**, `maskingWindowPositionMs = 5_000L` | `ExoPlayer` masks the pending seek locally and applies it once the extractor loads the sample table. |
 | **3** | Call `prepareAsync()` / `prepare()` + `play()` (or duplicate `prepareAsync()` / post-`release()` call) | `Preparing` — premature `start()` enters 🔴 **`Error (-38, 0)`** (+ spurious completion); duplicate `prepareAsync()` or any call after `release()` throws synchronous 🔴 **`IllegalStateException`**. | 🟢 **`STATE_BUFFERING`**, `playWhenReady = true`, `isPlaying = false` | `ExoPlayer` decouples user intent (`playWhenReady`) from buffer readiness (`playbackState`). |
-| **4** | `400 ms` later: initial `2.5 s` audio buffered | `OnPreparedListener` fires -> now `Prepared` -> caller may finally call `seekTo()` + `start()` | 🟢 **`STATE_READY`**, `isPlaying = true` (audio starts at `00:05.000` automatically) | `ExoPlayer` transitions cleanly on its internal playback loop and notifies `Player.Listener` on Main Looper. |
+| **4** | `400 ms` later: initial `1 s` of audio buffered | `OnPreparedListener` fires -> now `Prepared` -> caller may finally call `seekTo()` + `start()` | 🟢 **`STATE_READY`**, `isPlaying = true` (audio starts at `00:05.000` automatically) | `ExoPlayer` transitions cleanly on its internal playback loop and notifies `Player.Listener` on Main Looper. |
 
 ### 6 · ⚠️ Caveats & gotchas
 - **`SoundPool` silently fails on clips whose uncompressed PCM exceeds `~1 MB`.** A 12-second stereo `48 kHz` `.ogg` file may only be `180 KB` on disk, yet decompresses to `12 × 192 KB = 2.3 MB` in RAM—`AudioFlinger` rejects the track or truncates it. Keep `SoundPool` clips under `~3–4 seconds` (mono `44.1 kHz` halves RAM vs stereo `48 kHz`).
@@ -1890,13 +1899,13 @@ The opening introduced these words one at a time. Here they are together, each w
 
 *In practice:* **"Android supports MP4" is meaningless without naming the codecs inside.** In progressive `.mp4`, if the encoder wrote the `moov` index atom at the *end* of a 1 GB file instead of the front (`-movflags +faststart`), playback stalls or fires extra HTTP `Range` requests before frame 1 can decode.
 
-**Codec (`H.264/AVC`, `H.265/HEVC`, `VP9`, `AV1`, `AAC`, `Opus`)**. The **mathematical compression algorithm** (coder + decoder) that shrinks `186 MB/s` of raw pixels down to `3 Mbps` by removing spatial and temporal redundancy.
+**Codec (`H.264/AVC`, `H.265/HEVC`, `VP9`, `AV1`, `AAC`, `Opus`)**. The **mathematical compression algorithm** (coder + decoder) that shrinks `93 MB/s` of raw pixels (1080p at 30 fps, 1.5 bytes a pixel) down to `3 Mbps` by removing spatial and temporal redundancy.
 
 *In practice:* `H.264` + `AAC` is universally hardware-decoded across every modern Android device. `HEVC` and `AV1` save `~30–50%` bandwidth at equal visual quality, but older or budget SoCs may lack hardware decoders and fall back to battery-draining software decode unless `TrackSelector` checks `MediaCodecList`.
 
 **Extractor / Demuxer**. The parser (`Mp4Extractor`, `MatroskaExtractor`, `TsExtractor`) that reads the container bytes and splits interleaved audio/video chunks into separate timestamped sample streams.
 
-*In practice:* Runs off the UI thread. Media3 ships its own deterministic Kotlin/Java extractors inside your APK rather than relying on the OS's `MediaExtractor` (which suffered from OEM-specific parsing bugs on malformed streams).
+*In practice:* Runs off the UI thread. Media3 ships its own Java extractors inside your APK rather than relying on the OS's `MediaExtractor` (which suffered from OEM-specific parsing bugs on malformed streams).
 
 **Keyframe (`IDR` / `I-frame`) vs `P-frame` & `B-frame`**. An **I-frame** is a complete standalone photograph; **P-frames** store only *forward diffs* ("move those car pixels 4 px right"), and **B-frames** reference both *past and future* frames.
 
@@ -2017,7 +2026,7 @@ classDiagram
   2. **16 KB Page Size & Maintenance:** Prebuilt native `.so` archives frequently fail Google Play's **16 KB alignment** check for 64-bit libraries, which applies to apps targeting API 35 and higher (`Ch. 29`), and archived wrappers (`ffmpeg-kit` was officially retired) leave CVE & NDK maintenance on your team.
   3. **Licensing:** Enabling `libx264` triggers **GPLv2+** copyleft obligations across linked binaries.
   4. **Battery & Speed:** Software CPU encoding uses far more battery than the phone's hardware encoder and can heat the phone until it slows down.
-  Replace it with **`androidx.media3:media3-transformer`** (`ClippingConfiguration` + `Presentation.createForHeight(1080)` + `HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL`), which uses hardware `MediaCodec` silicon, copies the compressed data unchanged where it can (*transmuxing*), and adds little to the app.
+  Replace it with **`androidx.media3:media3-transformer`** (`ClippingConfiguration` + `Presentation.createForShortSide(1080)` + `HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL`), which uses hardware `MediaCodec` silicon, copies the compressed data unchanged where it can (*transmuxing*), and adds little to the app.
 
 - **Q12 · System Design: Design an Instagram Reels / TikTok short-form vertical video feed on Android (`0 ms`-feel start, zero `MediaCodec` crashes, offline/subway resilience, metered data friendliness, and QoE observability).**
   **A.** Structure the design across **five concrete layers**:
@@ -2046,7 +2055,7 @@ classDiagram
 - 🟠 **Encode progressive `.mp4` files with `-movflags +faststart` (`moov` atom at the start of the file)**, and prefer `CMAF fMP4` HLS/DASH with `CBCS` encryption for multi-platform VOD/Live streaming.
 - 🟠 **Cap `maxBufferMs` (`10–15 s` for short feeds, `30–50 s` for VOD) and apply `TrackSelectionParameters` bitrate caps on metered cellular networks** so abandoned streams do not waste user data plans.
 - 🟠 **Use `SoundPool.Builder` for `< 1 s` UI/game sound effects (`< 1 MB` decoded PCM)** instead of spinning up `ExoPlayer` or `MediaPlayer` per tap.
-- 🟠 **Use `androidx.media3:media3-transformer` for client-side video trimming, scaling, and HDR-to-SDR tone-mapping** before upload rather than bundling heavy, GPL-encumbered native FFmpeg `.so` binaries.
+- 🟠 **Use `androidx.media3:media3-transformer` for client-side video trimming, scaling, and HDR-to-SDR tone-mapping** before upload rather than bundling a heavy native FFmpeg `.so`, with its licence duties.
 - 🟢 **Read `player.currentPosition` for the seek bar every `200–500 ms` while playing, and rarely or on events while paused**, isolating the slider state inside a leaf composable so the video surface parent never recomposes.
 - 🟢 **Attach `EventLogger()` in debug builds and custom `AnalyticsListener` QoE metrics in production** (`TTFF`, rebuffer ratio, `onDroppedVideoFrames`, `Widevine securityLevel`, and codec name).
 - 🟢 **Verify hardware overlay scanout (`DEVICE` vs `CLIENT` in `adb shell dumpsys SurfaceFlinger`)** and active decoder counts (`adb shell dumpsys media.player`) on physical mid-range devices before shipping feed changes.
