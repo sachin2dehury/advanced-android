@@ -166,7 +166,7 @@ Choose where to keep a value by asking how long it must live.
 ### 2 · The problem it solves
 You are writing a reply. You rotate the phone, and the text is gone. You used `remember`, which keeps a value while the composable stays on screen. Rotation destroys the screen and builds a new one.
 
-There are four different ends a value may have to survive:
+There are five different ends a value may have to survive:
 
 | Event | What is lost | Tool that survives it |
 |---|---|---|
@@ -347,6 +347,7 @@ Open the screen, type something, press Home (the command only kills an app in th
 ```bash
 adb shell am kill <package>                                  # process death, saved state kept
 adb shell settings put global always_finish_activities 1     # activity recreation on every leave
+adb shell settings put global always_finish_activities 0     # switch it off again when you finish
 ```
 
 In instrumentation tests, `StateRestorationTester` (from `androidx.compose.ui:ui-test-junit4`)
@@ -644,7 +645,8 @@ One `arraycopy` moved the entries between the insertion point and the gap. The c
 * **Keys must be unique within their parent and stable across recompositions.** Duplicate keys
   in a lazy list throw at runtime; `hashCode()` of a mutable object as a key silently breaks.
 * **Keys must be `Bundle`-saveable in lazy layouts**, because they participate in saved state
-  for item-level `rememberSaveable`. An arbitrary object key can fail on restore.
+  for item-level `rememberSaveable`. On Android, a key of any other type throws
+  `IllegalArgumentException` as soon as the item is composed. Use a `String`, `Int` or `Long` id.
 * `remember` inside a `for` loop *without* `key` is not a bug by itself — it is only a bug when
   the collection can insert, delete or reorder. Append-only lists are safe, which is why this
   bug reliably ships and then appears months later.
@@ -821,8 +823,8 @@ registrations can never overlap.
 * `rememberUpdatedState` stops an effect from restarting; it does not make restarting safe. If the work
   really depends on the new value, use a key.
 * Call `rememberCoroutineScope()` in the body, keep the result, and use `scope.launch { }` in the click
-  handler (the handler itself is not composable); calling `launch` from a
-  composable *body* is not — it re-launches on every recomposition.
+  handler (the handler itself is not composable). Never call `launch` directly in a composable
+  *body*: it would start another coroutine on every recomposition.
 * `snapshotFlow` reports the latest state, not every state. Two quick changes may arrive as one, so
   do not use it for events that must all be counted.
 * Effects inside `LazyColumn` items start when the item scrolls in and dispose when it scrolls
@@ -2512,7 +2514,7 @@ the runtime removes the `UrgentBadge` node when the `if` stops emitting it.
 
 ### 7 · 🧠 Misconceptions
 * **"One composable = one View."** No — one composable typically emits zero or one `LayoutNode`.
-  Many (`Box` with only a modifier, `key`, `CompositionLocalProvider`) emit none.
+  Some (`key`, `CompositionLocalProvider`, effects) emit none. An empty `Box` still emits one.
 * **"Compose is faster than Views."** Not inherently. Compose is *skippable*; a badly written
   Compose screen with unstable parameters can do far more per-frame work than a `RecyclerView`.
   What Compose reliably removes is a class of *correctness* bugs, not a class of cost.
