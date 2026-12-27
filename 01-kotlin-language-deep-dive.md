@@ -495,10 +495,11 @@ decision from silently rotting, the compiler injects runtime checks on the Kotli
 public APIs so a violation fails *at the boundary* rather than three frames deeper.
 
 ### 5 · 🏗️ How it works internally
-- Every **public/protected** function with non-null reference parameters starts with
-  `Intrinsics.checkNotNullParameter(param, "param")`. Private and internal-only paths where
-  the compiler can prove the caller set generally skip it. This is why a Java caller passing
-  `null` gets an NPE *at method entry*, naming the parameter.
+- Every **public, protected or internal** function with non-null reference parameters starts
+  with `Intrinsics.checkNotNullParameter(param, "param")`. (`internal` functions are public in
+  the bytecode, so they get the check too.) Private functions have none, because only Kotlin code
+  in the same class or file can call them. This is why a Java caller passing `null` gets an NPE
+  *at method entry*, naming the parameter.
 - Assigning a platform expression to a declared non-null type emits
   `Intrinsics.checkNotNullExpressionValue(value, "expr")`. Same idea, expression side.
 - `!!` compiles to `Intrinsics.checkNotNull(value)` — an explicit, self-inflicted version of
@@ -567,7 +568,7 @@ public APIs so a violation fails *at the boundary* rather than three frames deep
 ### 10 · 🔍 How to observe it
 - Decompile any public function and look for `Intrinsics.checkNotNullParameter` as the first
   instruction — its presence *is* the boundary.
-- In Crashlytics/Play Vitals, an `NullPointerException` whose message reads
+- In Crashlytics/Play Vitals, a `NullPointerException` whose message reads
   `Parameter specified as non-null is null: method …, parameter …` is always a Java or
   reflection caller violating a Kotlin signature.
 - Hover a Java call in the IDE: the inferred type is shown as `String!` when it is a platform
@@ -715,7 +716,7 @@ construction you do not control: a `Fragment`'s views exist only between `onCrea
   has **no** field and recomputes on every read.
 - JVM shape: `private final T name; public T getName()`, plus `setName` for `var`. Properties
   whose name starts with `is` get `isOpen()`/`setOpen()` instead of `getIsOpen()` — for
-  **any** type, not just `Boolean`. This bites Moshi/Gson/Room field-name mapping.
+  **any** type, not just `Boolean`. This bites Java tools that work from getter names.
 - **`lateinit var`**: the backing field is a nullable reference initialised to `null`; every
   read compiles to a null check that throws `UninitializedPropertyAccessException` naming the
   property. Restrictions: `var` only, non-null reference types only (**no primitives**), no
@@ -801,8 +802,8 @@ construction you do not control: a `Fragment`'s views exist only between `onCrea
 ### 10 · 🔍 How to observe it
 - Decompile: absence of a `private final` field proves a property is computed; presence of
   `getX()`/`setX()` vs a bare field proves whether `@JvmField` applied.
-- LeakCanary reports a retained `Fragment` whose path names the `lateinit` binding field —
-  that report *is* the diagnosis.
+- LeakCanary watches a Fragment's view after `onDestroyView()`. A retained *view* whose path runs
+  through the Fragment's `lateinit` binding field *is* the diagnosis.
 - `javap -c` on a caller of a `const val` shows an `LDC` of the literal value, with no
   reference to the declaring class. That is the ABI hazard, visible.
 - Memory Profiler ▸ heap dump ▸ instance count of `kotlin.SynchronizedLazyImpl` tells you how
@@ -1384,8 +1385,8 @@ several calls away from the real problem; with two threads, each can wait for th
   hidden main-thread disk read.
 - **A companion object's members are not statics.** Reflection-based frameworks scanning for
   `static` members will not find `Companion` members unless `@JvmStatic`/`@JvmField` is used.
-- **`object` inside a class that is not `static` context**: an `object` declared inside another
-  class is still a process-wide singleton; it does not get one instance per outer instance.
+- **An `object` declared inside another class** is still a process-wide singleton; it does not
+  get one instance per outer instance.
 - **Testing:** substituting an `object` requires an interface + injection. Mocking frameworks
   can do it (MockK's `mockkObject`) but it is global mutable state during the test run.
 
@@ -1515,8 +1516,8 @@ fun Int.dpToPx(resources: Resources) = (this * resources.displayMetrics.density)
 
 // For a second reading: `reified` is explained under Generics, `suspend` in chapter 03.
 inline fun <reified T : Parcelable> Intent.parcelableExtra(key: String): T? =
-    if (Build.VERSION.SDK_INT >= 33) getParcelableExtra(key, T::class.java)
-    else @Suppress("DEPRECATION") getParcelableExtra(key) as? T
+    IntentCompat.getParcelableExtra(this, key, T::class.java)
+// The typed platform method arrived in API 33 but has bugs there, so AndroidX uses it from 34.
 
 fun Fragment.repeatOnStarted(block: suspend CoroutineScope.() -> Unit) {
     viewLifecycleOwner.lifecycleScope.launch {
@@ -1777,7 +1778,7 @@ lambda syntax at the call site.
 - **SAM conversion does not apply to Kotlin interfaces** unless declared `fun interface` — a
   frequent "why doesn't the lambda compile here?" moment when migrating an interface.
 - **Ambiguity with overloads:** a Java method overloaded on two SAM types cannot be
-  disambiguated by a bare lambda; you must write the explicit `object : Xxx { }` or add a cast.
+  disambiguated by a bare lambda; name the type you mean in front of it: `Xxx { … }`.
 - **`fun interface` cannot have state** (no constructor properties) and must have exactly one
   abstract member — adding a second abstract member is a breaking change for every lambda call
   site.
@@ -2143,11 +2144,12 @@ class PaymentDeclinedException(
 // 🔴 Do NOT use exceptions for "the form is invalid" — that is expected state.
 
 // ══ Throwable at a documented boundary — the ONE legitimate case ═════════
+val previous = Thread.getDefaultUncaughtExceptionHandler()   // Crashlytics' own, if installed
 Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-    // Documented policy: last-chance reporting, then hand back to the default
-    // handler so the process still dies. We do NOT continue running.
-    Firebase.crashlytics.recordException(throwable)
-    defaultHandler?.uncaughtException(thread, throwable)
+    // Documented policy: a quick note in a local file, then hand over to the previous
+    // handler, which reports the crash and ends the process. We do NOT continue running.
+    // Do not also call recordException(): the same crash would be reported twice.
+    try { crashNotes.write(throwable) } finally { previous?.uncaughtException(thread, throwable) }
 }
 ```
 
@@ -2168,7 +2170,7 @@ path. Kotlin 1.3 did not allow it as a return type; that restriction was removed
   [Java interop](#java-interop)).
 - `Result<T>` is `@JvmInline value class Result<out T>(val value: Any?)`. Success stores `T`
   directly; failure stores an internal `Failure(exception)` object. Consequences: it boxes in
-  generic and nullable positions like any value class, and `Result<Result<T>>` is problematic.
+  generic and nullable positions like any value class, so `Result<Result<T>>` wraps the inner one.
 - **`runCatching { }` is `try { Result.success(block()) } catch (e: Throwable) { Result.failure(e) }`.**
   It catches **`Throwable`** — which includes `CancellationException`, `OutOfMemoryError`,
   `StackOverflowError`, and `LinkageError`.
@@ -2323,6 +2325,8 @@ if ("referrer" in args) Log.v("args", "came from a link")
 for (key in args) Log.v("args", key)
 
 // ── rangeTo as an extension on a type you don't own ──────────────────────
+// Shown for its shape. The standard library already gives every Comparable type a `..`,
+// LocalDate included, so in real code you would leave this one out.
 operator fun LocalDate.rangeTo(other: LocalDate) = object : ClosedRange<LocalDate> {
     override val start get() = this@rangeTo
     override val endInclusive get() = other
@@ -2379,15 +2383,16 @@ classes, `Map.Entry`, `Pair`, and anything you add `component1`/`component2` to.
 
 Key mechanics:
 - All of these are **statically resolved** like any other function, including via extensions.
-  `operator fun ClosedRange<LocalDate>.contains(d: LocalDate)` makes `date in range` work on a
-  type you don't own.
+  `operator fun Bundle.contains(key: String) = containsKey(key)` makes `"id" in bundle` work on
+  a type you don't own.
 - **`plusAssign` vs `plus` is the classic trap.** If a type has both `plus` and `plusAssign`
   and the target is a `var`, the call is ambiguous and the compiler errors. `MutableList` has
   `plusAssign` (mutates) and `plus` (returns a new list) — so `val list: MutableList<T>` with
   `list += x` mutates, while `var list: List<T>` with `list += x` **allocates a whole new list**.
   Inside a loop that is accidentally O(n²).
-- **`==` never calls your `operator`** — it calls `equals`, with a null-safe wrapper. `===` is
-  reference identity and cannot be overloaded at all.
+- **`==` calls `equals`**, with a null-safe wrapper. There is no separate operator to write: `Any`
+  already declares `equals` as one, and you override it. `===` is reference identity and cannot be
+  overloaded at all.
 - **Comparison operators need `compareTo` to be consistent with `equals`**, or sorted
   collections misbehave.
 
@@ -2412,8 +2417,8 @@ Key mechanics:
 ### 7 · 🧠 Misconceptions
 - *"Kotlin lets you overload any operator."* It is a fixed, closed list of names. You cannot
   invent operators or change precedence.
-- *"`==` calls my `operator fun equals`."* `equals` is an `override`, not an `operator`; `==`
-  is compiled to a null-safe `equals` call regardless.
+- *"I can write an `equals(other: Money)` for `==` to call."* `==` always calls the
+  `equals(other: Any?)` inherited from `Any`, so that is the one to override.
 - *"`+=` always mutates."* It mutates only if `plusAssign` exists and is applicable; otherwise
   it reassigns with `plus`.
 - *"Operator functions must be members."* They can be extensions — that's how you add `in`,
@@ -2434,7 +2439,7 @@ Key mechanics:
 |---|---|
 | Value types with genuine arithmetic or ordering semantics | For a domain action (`send`, `apply`, `merge`) use a named function |
 | `get`/`set`/`contains` on a genuine container abstraction | Never behind I/O, DB, or network — name the cost |
-| `rangeTo`/`contains` extensions for dates and ranges | Don't overload `plus` to mean "combine two unrelated configs" — call it `merge` |
+| `rangeTo`/`contains` for your own range-like types | Don't overload `plus` to mean "combine two unrelated configs" — call it `merge` |
 | `invoke` on single-purpose use case classes | Don't add `invoke` to a class with several public methods |
 | `MutableList` + `+=` in accumulation loops | Never `var list: List<T>` + `+=` in a loop — use `buildList { }` |
 
@@ -2697,10 +2702,9 @@ fun handle(payload: Any) {
 
 // ── reified: the workaround, and its cost ─────────────────────────────────
 inline fun <reified T : Parcelable> Bundle.requireParcelable(key: String): T =
-    requireNotNull(
-        if (Build.VERSION.SDK_INT >= 33) getParcelable(key, T::class.java)
-        else @Suppress("DEPRECATION") getParcelable(key) as? T
-    ) { "Bundle is missing a ${T::class.java.simpleName} under \"$key\"" }
+    requireNotNull(BundleCompat.getParcelable(this, key, T::class.java)) {
+        "Bundle is missing a ${T::class.java.simpleName} under \"$key\""
+    }
 // T::class.java is substituted with a literal class constant at every call site.
 // Cost: the whole body is duplicated per call site — keep reified helpers tiny.
 
@@ -2743,7 +2747,8 @@ independently: `Map<*, String>` is legal.
 **JVM wildcard translation.** Kotlin generates Java wildcards *only where Java needs them*:
 for a covariant `Box<out T>`, a **parameter** of type `Box<Base>` is emitted as
 `Box<? extends Base>`, but a **return type** is emitted without wildcards (so Java callers
-aren't forced to deal with them). `@JvmWildcard` forces one; `@JvmSuppressWildcards` removes
+aren't forced to deal with them). A final argument gets no wildcard either: `Set<String>` stays
+`Set<String>`, because `String` has no subtypes. `@JvmWildcard` forces one; `@JvmSuppressWildcards` removes
 one — which is why Dagger/Hilt multibinding signatures such as
 `Set<@JvmSuppressWildcards Interceptor>` exist: without it the Java-facing signature is
 `Set<? extends Interceptor>` and does not match the generated binding.
@@ -2796,7 +2801,8 @@ does not survive into a non-inline call chain.
 - *"Erasure only matters for reflection."* It also decides overload resolution, JVM signature
   clashes, `when`/`is` capability, and whether `as` is checked or unchecked.
 - *"`in T` means input parameter."* It means *contravariant*: the type can be **substituted
-  by a supertype**. `Comparator<in T>` is why a `Comparator<Any>` works as a `Comparator<User>`.
+  by a supertype**. `sortedWith` takes a `Comparator<in T>`, which is why you can sort a list of
+  users with a `Comparator<Any>`.
 
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Cons |
@@ -2935,11 +2941,11 @@ class SearchArgs(private val argMap: Map<String, String>) {
     val query: String by argMap          // reads argMap["query"] via the KProperty name
     val results by lazy { SearchIndex.load() }   // SYNCHRONIZED; retried if it throws
 }
-// Lowered (simplified):
-//   private final Map query$delegate;
+// Lowered (simplified, Kotlin 2.5):
+//   private final Map argMap;                 // already a field, so `query` needs no other
 //   private final Lazy results$delegate;
-//   static final KProperty[] $$delegatedProperties = { …"query", "results"… };
-//   public final String getQuery()   { return (String) query$delegate.getValue(this, $$…[0]); }
+//   static final KProperty[] $$delegatedProperties = { …"query"… };   // none for `lazy`
+//   public final String getQuery() { …looks up argMap by $$delegatedProperties[0].getName()… }
 //   public final SearchIndex getResults() { return (SearchIndex) results$delegate.getValue(); }
 
 // ══ provideDelegate: validate at DECLARATION time, not first read ════════
@@ -2998,12 +3004,13 @@ Key facts:
   **Java** interface are *not* forwarded: your class inherits the default body, whose calls do
   reach your overrides. The same wrapper can therefore behave differently over a Java interface.
 
-**Property delegation.** `val userId: String by argMap` lowers to:
+**Property delegation.** With a delegate class of your own, `val userId: String by SavedArg()`
+lowers to:
 ```java
-private final Map userId$delegate;                                 // ① hidden field
+private final SavedArg userId$delegate;                            // ① hidden field
 static final KProperty[] $$delegatedProperties = { …"userId"… };   // ② reflective descriptors
 public final String getUserId() {                                  // ③ accessor
-    return (String) this.userId$delegate.getValue(this, $$delegatedProperties[0]);
+    return this.userId$delegate.getValue(this, $$delegatedProperties[0]);
 }
 ```
 For a `var`, a setter calling `setValue(thisRef, property, value)` is added. The `KProperty`
@@ -3135,10 +3142,11 @@ Parcelize) sat on an unstable internal API. A **compiler plugin** is an add-on t
 the compiler and can add members to your classes; Compose is the best-known one.
 
 On the processing side, KAPT solved "run Java annotation processors against Kotlin" by
-generating Java **stubs** — synthetic `.java` files with real signatures but bodies replaced
-by `throw new RuntimeException("Stub!")`. It worked, but stub generation is a whole extra
-compilation of your module, and the stubs are a lossy projection: Kotlin nullability,
-declaration-site variance, default arguments, and value classes do not survive.
+generating Java **stubs** — synthetic `.java` files with real signatures and dummy bodies such
+as `return null;`. It worked, but stub generation is a whole extra
+compilation of your module, and the stubs are a lossy projection: nullability is left only as
+`@NotNull`/`@Nullable` annotations, and declaration-site variance, default arguments and value
+classes do not survive as such.
 
 ### 3 · Example
 
@@ -3190,7 +3198,8 @@ it would after dexing.
 
 ### 5 · 🏗️ How it works internally
 
-**FIR phases** run in order over the whole module; each phase enriches the tree:
+**FIR phases** run in order over the whole module; each phase enriches the tree. These are the
+main ones in Kotlin 2.5 (a few small helper phases are left out):
 
 `RAW_FIR` (syntax → FIR) → `IMPORTS` → `SUPER_TYPES` → `SEALED_CLASS_INHERITORS` → `TYPES`
 → `STATUS` (modality/visibility) → `EXPECT_ACTUAL_MATCHING` → `CONTRACTS` →
@@ -3208,7 +3217,7 @@ lowering is a tree-to-tree pass:
 | Lowering | Emits |
 |---|---|
 | Default arguments | `foo$default(args…, int mask, Object marker)` + the real `foo` |
-| Inline functions | Callee IR spliced into caller IR (see [inline](#inline-noinline-crossinline-and-reified)) |
+| Inline functions | The callee's body copied into the caller. On the JVM this happens while bytecode is written (see [inline](#inline-noinline-crossinline-and-reified)) |
 | `suspend` | An extra hidden parameter, the `Continuation`, on every suspend function, plus a state-machine class for each one that must resume in the middle. A function whose only suspending call is its last step needs no such class |
 | `@JvmInline value class` | Static methods over the underlying type + name mangling |
 | `object` / companion | A class with one instance, held in a static field: `INSTANCE` in the object's own class, `Companion` in the outer class |
@@ -3252,7 +3261,7 @@ generation is the expensive part and it is *not* incremental in the way KSP is.
   built against a specific Kotlin compiler; a Kotlin upgrade can break them before your code
   breaks. Since Kotlin 2.0 the Compose compiler ships *with* Kotlin, which removes one
   version to pin but couples Compose to your Kotlin version.
-- **`-Xjvm-default`-style flags, `jvmTarget`, and `languageVersion` are module-scoped.** A
+- **`-jvm-default`, `jvmTarget`, and `languageVersion` are module-scoped.** A
   library compiled with different settings still links; the mismatch shows up as
   `NoSuchMethodError` or `AbstractMethodError` at runtime, not at build time.
 
@@ -3263,8 +3272,8 @@ generation is the expensive part and it is *not* incremental in the way KSP is.
   shape is largely the IR backend's business and is broadly the same.
 - *"KSP is just a faster KAPT."* It is a different model. KAPT processors consume
   `javax.lang.model` elements from stubs; KSP processors consume Kotlin symbols. A processor
-  must be *rewritten*, which is why library KSP support arrives per-library (Room, Moshi,
-  Dagger/Hilt from 2.50) rather than automatically.
+  must be *rewritten*, which is why KSP support arrives library by library (Room, Moshi and
+  Dagger/Hilt have it; Dagger calls its own stable from 2.60) rather than automatically.
 - *"Kotlin bytecode is unusual."* It is ordinary JVM bytecode. Everything "Kotlin" about it
   is either a call into `kotlin.jvm.internal.*` or a naming convention.
 
@@ -3410,9 +3419,11 @@ The modifiers exist because inlining a lambda is not always possible or desirabl
 inlines it but forbids non-local return (because it will run on a different call stack).
 
 ### 5 · 🏗️ How it works internally
-- Inlining happens in the **IR backend**, before bytecode generation: the callee's IR subtree
-  is substituted into the caller's IR, with parameters bound to the argument expressions.
-  Lambda arguments are substituted as IR blocks, so no `FunctionN` class is created at all.
+- On the JVM, inlining happens in the compiler backend **while it writes bytecode**: the
+  instructions of the inline function, already compiled if it comes from a library, are copied into
+  the caller, and the lambda's code is written in place of each call to it. No `FunctionN` object
+  is created at all. This is also why the build stops with "Cannot inline bytecode built with JVM
+  target …" when a library's inline function was compiled for a newer JVM target than yours.
 - **Non-local return** works because after substitution the lambda body is literally inside
   the caller's method body, so `return` lowers to a plain `RETURN` instruction. There is no
   exception and no flag. This is why it is impossible for a non-inline lambda.
@@ -3599,7 +3610,7 @@ class RecentsCache {
 | **1** | `val id = UserId("u-42")` | `UserId` (exact non-null) | `String id = UserId.constructor-impl("u-42");` | **No (0 allocs)** — raw `String` reference kept in local slot |
 | **2** | `loadProfile(id)` | `UserId` parameter | `loadProfile-hash(id);` | **No (0 allocs)** — passed as raw `String` |
 | **3** | `val maybeId: UserId? = null` vs `val maybeCents: Cents? = Cents(500L)` | Nullable `UserId?` (non-null ref carrier) vs `Cents?` (primitive carrier) | `String maybeId = null;` vs `Cents maybeCents = Cents.box-impl(500L);` | **`UserId?`: No** (`null` reference represents `null`); **`Cents?`: Yes (+1 `Cents` box)** because primitive `long` has no `null` bit pattern |
-| **4** | `val list = listOf(id)` | `List<UserId>` (erased `List<Object>`) | `Arrays.asList(UserId.box-impl(id));` | **Yes (+1 `UserId` wrapper)** — generic `T` erases to `Object` |
+| **4** | `val list = listOf(id)` | `List<UserId>` (erased `List<Object>`) | `CollectionsKt.listOf(UserId.box-impl(id));` | **Yes (+1 `UserId` wrapper)** — generic `T` erases to `Object` |
 | **5** | `val first = list[0]` | `UserId` (unboxed at read) | `String first = ((UserId) list.get(0)).unbox-impl();` | **No new alloc** — unboxes wrapper back to raw `String` |
 
 `constructor-impl`, `box-impl` and `unbox-impl` are the real names of the generated functions. The first runs your `init` block and returns the plain value, the second wraps it, the third takes it out.
@@ -3652,10 +3663,10 @@ would both erase to `compute(int)`, so the compiler appends a stable hash:
 - **Mangled names break reflection-based frameworks.** A `value class` parameter turns
   `loadProfile` into `loadProfile-abc123`. Anything resolving methods by name (older Gson
   paths, hand-rolled reflection, some test utilities) will not find it.
-- **Room/Moshi/Retrofit need explicit support.** Room needs a `@TypeConverter` (or the
-  value class's underlying type must be directly supported); Retrofit path/query parameters
-  must be unwrapped; kotlinx-serialization supports value classes but writes the *underlying*
-  value, so the JSON shape is the raw type.
+- **Libraries differ, so check each one.** Room supports value classes in entities since 2.6, but
+  only through KSP; with KAPT you need a plain column type. Retrofit has no special support, so
+  pass `id.raw`, or cover the call with a test. kotlinx-serialization supports value classes but
+  writes the *underlying* value, so the JSON shape is the raw type.
 - **Equality is structural, identity is undefined.** Two `UserId("u-1")` instances are `==`
   but `===` won't compile. Anything relying on identity (an `IdentityHashMap`, `WeakHashMap`
   keys) is unsound.
@@ -3859,7 +3870,7 @@ false assumption, and the resulting NPE has no explanation at the crash site.
 - **The compiler does not verify your contract.** It is an unchecked assertion. A wrong
   contract produces a crash at a call site that contains no visible mistake.
 - **Contracts must be the first statement** — not after a log line, not after a `require`.
-  The error message ("Contract description must be at the top of the function body") is clear
+  The error message ("contract should be the first statement") is clear
   but the constraint is easy to break during a refactor.
 - **Not allowed on `open`/`override`/`abstract` functions**, because a subclass could break the
   promise. This rules out contracts on most interface-based APIs.
@@ -4049,7 +4060,7 @@ data class User(
 | Annotation | Its `@Target` | Default landing spot | Do you need `@field:`? |
 |---|---|---|---|
 | Gson `@SerializedName` | `FIELD`, `METHOD` | the **field** (a Java annotation cannot target Kotlin `property`) | **No** — a plain backed property already puts it there. Use `@field:` only for clarity or to resolve an ambiguity. |
-| Moshi `@Json` with `@JsonClass(generateAdapter = true)` | `PROPERTY` (Kotlin) | the property; KSP reads the property/parameter | No |
+| Moshi `@Json` with `@JsonClass(generateAdapter = true)` | none declared | constructor parameter **and** property; the generated adapter is built from those | **No**, and `@field:` puts it where Moshi's Kotlin support does not look |
 | Hilt `@Inject` on a `lateinit var` | `FIELD`, `METHOD`, `CONSTRUCTOR` | the **field** (field injection works) | No for modern Hilt — but `@field:` is harmless and makes the intent explicit |
 | Room `@ColumnInfo` on a constructor `val` | `FIELD` | the field | No |
 | Jakarta/JSR-380 validators (`@NotBlank`, `@Email`) | usually `METHOD`, `FIELD`, `PARAMETER` | param **and** field | Depends on whether your validator reads getters — then `@get:` |
@@ -4310,14 +4321,15 @@ use `::class.java` freely without shipping the heavy machinery.
 | — | Persistence: Room's KSP processor instead of a reflective ORM |
 
 ### 10 · 🔍 How to observe it
-- `./gradlew :app:dependencies --configuration releaseRuntimeClasspath | Select-String reflect`
-  tells you whether `kotlin-reflect` is in the release artifact at all.
+- `./gradlew :app:dependencies --configuration releaseRuntimeClasspath | grep reflect` (in
+  PowerShell, `Select-String` instead of `grep`) tells you whether `kotlin-reflect` is in the
+  release artifact at all.
 - APK Analyzer: look for the `kotlin.reflect.jvm.internal` package — its presence and size is
   the direct measurement.
 - `build/outputs/mapping/release/usage.txt` (what R8 removed) and `seeds.txt` (what your keep
   rules pinned) show the blast radius of each keep rule.
 - Reproduce release-only reflection failures by building `assembleRelease` locally with
-  `minifyEnabled true` and running the release APK — not the debug one.
+  `isMinifyEnabled = true` and running the release APK — not the debug one.
 - Macrobenchmark cold-start comparison with and without a reflective path is the honest way to
   quantify the startup cost.
 
@@ -4394,7 +4406,7 @@ class ConfigStore(private val file: File) {
 }
 // Java:  try { store.read(); } catch (IOException e) { … }
 //        ← without @Throws this is a COMPILE ERROR in Java:
-//          "exception IOException is never thrown in the corresponding try block"
+//          "exception IOException is never thrown in body of corresponding try statement"
 
 // ── @JvmSuppressWildcards: the DI/codegen signature mismatch ─────────────
 // Emitted to Java as: Set<? extends Interceptor>  → Dagger binding does not match
@@ -4407,7 +4419,7 @@ fun installExact(interceptors: Set<@JvmSuppressWildcards Interceptor>) = Unit
 // @file:JvmMultifileClass
 // package com.app.util
 // fun String.slugify(): String = TODO()
-// Java: Strings.slugify("Hello World")   (instead of StringsKtKt / StringUtilKt)
+// Java: Strings.slugify("Hello World")   (instead of StringUtilKt.slugify, for StringUtil.kt)
 
 // ── 🔴 `internal` is not private to Java ─────────────────────────────────
 internal class TokenCache { fun peek(): String? = null }
@@ -4770,8 +4782,8 @@ otherwise, and return types are inferred. In a **library** module both defaults 
 
 - A helper you forgot to mark `internal` is now public API you must support forever.
 - An inferred return type is whatever the implementation happened to produce. Change
-  `listOf(...)` to `buildList { }` and the inferred type may shift from `List<T>` to something
-  else; refactor a return to a subtype and you have silently changed the ABI.
+  `listOf(...)` to `mutableListOf(...)` and the inferred type goes from `List<T>` to
+  `MutableList<T>`. Nobody typed that, and callers can now modify your list.
 
 ### 3 · Example
 
@@ -4847,8 +4859,10 @@ the type *is* the contract, so it must be written down where a reviewer can see 
 - **What it requires:**
   1. An explicit visibility modifier on every declaration that would otherwise be public.
   2. An explicit return type on every public function and property.
-- **What it exempts:** overrides (visibility is inherited), primary-constructor properties whose
-  type is already written, `override` members, and anything already `internal`/`private`.
+- **What it exempts:** overrides (visibility is inherited), primary constructors, the
+  constructor properties of a `data class`, getters and setters, and anything already
+  `internal`/`private`. The constructor properties of an ordinary class are *not* exempt:
+  `public class A(val x: Int)` is reported until you write `public val x`.
 - **What it does *not* do:** it does not change bytecode, does not add checks, and has **zero
   runtime cost**. It is purely a compile-time discipline.
 - **`internal` is not a bytecode guarantee** — it compiles to `public` with a mangled name, so
