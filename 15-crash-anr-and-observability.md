@@ -267,7 +267,7 @@ Two constraints forced the design.
 | `WindowLeaked` | Activity destroyed while a `Dialog`/`PopupWindow` is still attached | Logged by `WindowManagerGlobal`; on some paths it is a logged error rather than a fatal |
 | `DeadObjectException` | The remote end of a Binder call died (subclass of `RemoteException`) | Catch it where an API actually exposes `RemoteException`; many framework facades translate Binder failure into a documented return value or runtime exception |
 | `CursorWindowAllocationException` | A `CursorWindow` could not be allocated or filled (commonly a 2 MB window, but device/framework configuration can vary) | Caused by huge rows/blobs or leaked cursors as well as memory pressure — do not reduce it to one cause |
-| `RemoteServiceException.ForegroundServiceDidNotStartInTimeException` | `startForegroundService()` without a prompt `startForeground()` call (the platform deadline is 5 s) | It is a **crash**, not an ANR — see the ANR section |
+| `RemoteServiceException.ForegroundServiceDidNotStartInTimeException` | `startForegroundService()` without a prompt `startForeground()` call (plan for 5 s) | It is a **crash**, not an ANR — see the ANR section |
 
 ### 6 · ⚠️ Caveats & gotchas
 - **`OutOfMemoryError` reaches your handler with no memory to work with.** Anything that allocates — string building, `UUID.randomUUID()`, JSON encoding, opening a file — can throw again. Pre-allocate before the crash, not during it.
@@ -309,7 +309,7 @@ adb logcat -b crash -v threadtime            # the dedicated crash ring buffer
 adb shell dumpsys dropbox --print data_app_crash | head -100
 adb shell ls -l /data/tombstones             # requires adb root or userdebug build
 adb bugreport bug.zip                        # tombstones + ANR traces + dropbox, on user builds
-$ANDROID_NDK/ndk-stack -sym app/build/intermediates/merged_native_libs/release/out/lib/arm64-v8a -dump tombstone.txt
+$ANDROID_NDK/ndk-stack -sym app/build/intermediates/merged_native_libs/release/mergeReleaseNativeLibs/out/lib/arm64-v8a -dump tombstone.txt   # the folder can differ between AGP versions
 ```
 In-app: `ActivityManager.getHistoricalProcessExitReasons()` ([below](#applicationexitinfo)) is the only supported way to learn *after the fact* that the previous process crashed.
 
@@ -476,7 +476,7 @@ java.lang.NullPointerException
 
 R8, the build tool that makes the app smaller, has replaced your names with short ones. The translation table for *this build* is `mapping.txt`. Every build makes a new one, and the renaming cannot be reversed without it. For native code the counterpart is the library *before* its symbol names were stripped. A crash reporter keeps these files for each version and applies them.
 
-Crashlytics, part of Firebase, is the most common choice and free. The example decodes a crash that happened only in the release build. The explanation is worth remembering: R8 had renamed a class that other code looked up by its name.
+Crashlytics, part of Firebase, is the most common choice and free. The example decodes a crash that happened only in the release build. The explanation is worth remembering: R8 had renamed a field that other code looked up by its name.
 
 ### 3 · Example — a release-only crash, decoded
 
@@ -501,26 +501,38 @@ Fatal Exception: java.lang.NullPointerException
   at com.example.ui.HomeFragment.onViewCreated(HomeFragment.kt:55)
 ```
 
-Two findings, and only the second one is the interesting one:
+Now line 12 can be opened, and it looks impossible:
 
 ```kotlin
-// Finding 1 — the NPE itself. profileImageUrl became nullable in the v4.2 schema.
-// 🔴 before
-fun serialize(user: User): ByteArray = buildPayload(user.profileImageUrl.toUri())
-// 🟢 after
-fun serialize(user: User): ByteArray =
-    buildPayload(user.profileImageUrl?.toUri() ?: Uri.EMPTY)
+data class User(val id: String, val profileImageUrl: String)   // not nullable
+
+buffer.putInt(user.profileImageUrl.length)                     // UserSerializer.kt, line 12
 ```
+
+The field was new in 4.2.0. Its type says that the address is never null, and the server always sends it. Two facts together explain the crash.
+
+**Where the null comes from.** The app reads the server's JSON with Gson. Gson creates the object by reflection, without calling Kotlin's constructor, so Kotlin's null check never runs. A field for which Gson finds nothing in the JSON simply stays `null`, whatever its type says.
+
+**Why only in release.** Gson looks for a JSON entry with the same name as the *field*. R8 had renamed `profileImageUrl` to `a`, and the JSON has no entry called `a`. In the debug build nothing is renamed, so the names match and the value is there.
+
+The repair is to state the JSON name, so that it no longer depends on the field's name:
+
+```kotlin
+data class User(
+    @SerializedName("id") val id: String,
+    @SerializedName("profileImageUrl") val profileImageUrl: String,
+)
+```
+
+Gson 2.11 and newer brings its own keep rules for annotated fields. With an older version, or where you cannot annotate, keep the names yourself:
+
 ```proguard
-# Finding 2 — why only release crashed. This app's legacy adapter registry loads
-# UserSerializer by class-name string; Gson itself does not discover adapters this way.
-# R8 renamed the class, so that registry silently fell back to Gson's default path.
--keep class com.example.app.data.UserSerializer { <init>(...); }
--keepclassmembers class com.example.app.data.model.** {
-    @com.google.gson.annotations.SerializedName <fields>;
-}
+-keepclassmembers class com.example.app.data.model.** { <fields>; }
 ```
-The debug build never crashed because nothing was renamed and nothing was inlined — the release-only shape of the bug *is* the diagnostic clue, not an inconvenience.
+
+New code avoids the trap with `kotlinx.serialization`, which generates its code while the names are still known and reports a missing field as an error ([chapter 12](12-networking-serialization-images.md)).
+
+The debug build never crashed because nothing was renamed. That a bug appears only in release *is* the clue: ask first what R8 changed.
 
 ### 4 · Why it was designed this way
 **Disk first, network later.** The crashing process has seconds at most and may have no connectivity. So the SDK writes a compact session file synchronously in the handler and uploads on the *next* cold start. This is why a crash reported by a user at 09:00 may appear in the dashboard at 14:00 — the app had to be reopened.
@@ -752,7 +764,7 @@ Only this kind, an unanswered touch or key, counts for Google Play's 0.47 % limi
 - **`goAsync()` does not extend the timeout.** It moves work off the main thread while keeping the process alive; the 10 s/60 s clock is unchanged. Failing to call `finish()` can run the receiver into that timeout.
 - **The main thread can be `RUNNABLE` and still ANR.** CPU starvation by your own background threads (or by another app) counts. Look at CPU usage in the ANR header, not only at the stack.
 - **A `ContentProvider` that touches disk in `onCreate()` runs before `Application.onCreate()` is invoked.** Library auto-initialisers (including `androidx.startup`) are a classic cold-start ANR source.
-- **`SharedPreferences.apply()` is not free at lifecycle boundaries.** `QueuedWork.waitToFinish()` is called from `ActivityThread` at `onPause`/`onStop`/service stops and *blocks the main thread* until every pending async write has flushed.
+- **`SharedPreferences.apply()` is not free at lifecycle boundaries.** `QueuedWork.waitToFinish()` is called from `ActivityThread` when an Activity stops and after a service's `onStartCommand` and `onDestroy`. It *blocks the main thread* until every pending async write has flushed.
 - **ANR traces are a snapshot taken after the timeout expired.** The thread may have moved on; a trace showing `main` idle means the block already cleared.
 - **You cannot catch an ANR as an exception.** The supported app-facing evidence is post-hoc (`ApplicationExitInfo`) or externally collected; do not build recovery logic around an in-process "ANR callback".
 
@@ -785,12 +797,12 @@ Only this kind, an unanswered touch or key, counts for Google Play's 0.47 % limi
 
 ### 10 · 🔍 How to observe it
 ```bash
-adb shell am broadcast -a com.example.SYNC --receiver-foreground   # exercise the 10 s path
+adb shell am broadcast -a com.example.SYNC -p com.example.app --receiver-foreground   # the 10 s path
 adb shell dumpsys activity processes | grep -A5 "ANR"
 adb bugreport anr.zip                                              # contains /data/anr traces
 adb shell dumpsys dropbox --print data_app_anr | head -200
 ```
-Play Console → **Android vitals → ANRs**, filtered to *user-perceived*. Perfetto with the `android_anr` and `sched` data sources shows whether the main thread was blocked or merely starved of CPU.
+Play Console → **Android vitals → ANRs**, filtered to *user-perceived*. A Perfetto trace with the `am` and `sched` categories shows whether the main thread was blocked or merely starved of CPU. In its query page, `INCLUDE PERFETTO MODULE android.anrs; SELECT * FROM android_anrs;` lists the ANRs in the trace.
 
 ### 11 · 📚 References
 - ANR overview, rates, thresholds, and trace retrieval: <https://developer.android.com/topic/performance/vitals/anr>
@@ -897,7 +909,7 @@ class BlockingHomeViewModel(
     }
 }
 
-// 🟢 Fix 1 — make the repository main-safe. Do NOT sprinkle Dispatchers.IO at call sites;
+// 🟢 Fix 1 — make the repository main-safe. Do NOT sprinkle Dispatchers.IO at call sites.
 //     A suspend DAO function already runs off the main thread, so prefer those. Then remove
 //     allowMainThreadQueries(), so that the next such call fails on your desk.
 class UserRepository(private val dao: UserDao) {
@@ -929,7 +941,11 @@ class SyncWorker @AssistedInject constructor(
             if (rows.isEmpty()) break
 
             for (row in rows) {
-                api.sync(row)                               // no DB connection is held
+                try {
+                    api.sync(row)                           // no DB connection is held
+                } catch (e: IOException) {
+                    return Result.retry()                   // the rows done so far stay marked
+                }
                 db.withTransaction {
                     dao.markSynced(row.id)                   // short, local commit
                 }
@@ -978,10 +994,10 @@ class SyncWorker @AssistedInject constructor(
 ### 10 · 🔍 How to observe it
 ```bash
 adb bugreport anr.zip                 # unzip; traces live under FS/data/anr/
-adb shell kill -3 <pid>               # SIGQUIT: force a thread dump on a debuggable build
-adb shell dumpsys activity anr        # recent ANR summary
+adb shell run-as com.example.app kill -3 <pid>   # SIGQUIT: thread dump, debuggable builds only
+adb shell dumpsys activity lastanr    # the most recent ANR
 ```
-In Perfetto, enable the `android_anr`, `sched`, `binder_driver`, and `android_frametimeline` data sources; the `ANR` track lines up the timeout with the scheduling picture.
+For the time before the ANR, record a Perfetto trace while you reproduce it, with the categories `am`, `sched`, `gfx`, `view` and `binder_driver`. It shows what the main thread was doing, or waiting for, during the whole five seconds.
 
 ### 11 · 📚 References
 - Diagnosing ANRs, including trace anatomy: <https://developer.android.com/topic/performance/anrs/diagnose-and-fix-anrs>
@@ -1431,7 +1447,7 @@ adb shell dumpsys meminfo com.example.app             # PSS to correlate with RE
 
 ### 11 · 📚 References
 - `ApplicationExitInfo` reference and reason constants: <https://developer.android.com/reference/android/app/ApplicationExitInfo>
-- Android 17 app memory-limit reporting: <https://developer.android.com/about/versions/17/behavior-changes-all#memory-limiter>
+- Android 17 app memory-limit reporting: <https://developer.android.com/about/versions/17/behavior-changes-all#app-memory-limits>
 - `getHistoricalProcessExitReasons` on `ActivityManager`: <https://developer.android.com/reference/android/app/ActivityManager>
 - ANR guidance that recommends it: <https://developer.android.com/topic/performance/vitals/anr>
 - Native tombstone format: <https://source.android.com/docs/core/tests/debug/native-crash>
@@ -1582,14 +1598,14 @@ Play additionally reports an **overall** crash/ANR rate (all crash types, not ju
 | Staged rollout + halt criteria wired to these metrics | Full rollouts of high-risk releases |
 
 ### 10 · 🔍 How to observe it
-Play Console → **Quality → Android vitals**, then **Crashes and ANRs**, **Excessive wake locks**, **Excessive wakeups**, **Slow rendering / Frozen frames**, and **App start-up time**. Filter by app version, Android version, and device model; the per-model view is where OEM regressions show up. The Play Developer Reporting API exposes the same metrics programmatically for dashboards and rollout automation.
+Play Console → **Monitor and improve → Android vitals**, then **Crashes and ANRs**, **Excessive wake locks**, **Excessive wakeups**, **Slow rendering / Frozen frames**, and **App start-up time**. Filter by app version, Android version, and device model; the per-model view is where OEM regressions show up. The Play Developer Reporting API exposes the same metrics programmatically for dashboards and rollout automation.
 
 ### 11 · 📚 References
 - All core vitals and their limits: <https://developer.android.com/google/play/vitals>
 - Crash rate metric and thresholds: <https://developer.android.com/topic/performance/vitals/crash>
 - ANR rate, user-perceived definition, and thresholds: <https://developer.android.com/topic/performance/vitals/anr>
 - Vitals overview: <https://developer.android.com/topic/performance/vitals>
-- Excessive partial wake locks: <https://developer.android.com/topic/performance/vitals/wakelock>
+- Excessive partial wake locks: <https://developer.android.com/topic/performance/vitals/excessive-wakelock>
 - Excessive wakeups: <https://developer.android.com/topic/performance/vitals/wakeup>
 - Rendering and frozen frames: <https://developer.android.com/topic/performance/vitals/render>
 - App start-up time: <https://developer.android.com/topic/performance/vitals/launch-time>
@@ -1620,7 +1636,7 @@ Step 5 surprises people. Google Play cannot take a version back from a phone. "R
 ### 3 · Why it was designed this way
 A staged rollout works like a fuse. A small first group limits the damage while you wait for enough users to judge by. The limits have to be written *before* the release, because during trouble everybody hopes that the numbers will turn out to be harmless.
 
-Rollout percentage cannot be *decreased* on Play, and users who took the new version keep it — so "halt" means stop new users receiving it, not undo. That asymmetry is why the criteria must be conservative and why a forward hotfix is usually faster than any rollback.
+The percentage of a running rollout cannot be *decreased* on Play, and users who took the new version keep it — so "halt" means stop new users receiving it, not undo. A release that has already reached 100 % can be halted too: Play then offers the previous full release to everybody who has not updated yet. (That needs an earlier release to fall back to.) Either way the phones that already have the bad version keep it, which is why the criteria must be conservative and why a forward hotfix is usually faster than any rollback.
 
 ### 4 · 🏗️ How it works internally
 
@@ -1754,7 +1770,7 @@ The business guard on the last branch is the one teams forget: a release can be 
 | Filtering every dashboard by version code | Reading blended-version data during a rollout |
 
 ### 10 · 🔍 How to observe it
-Play Console → **Release → Production** shows the rollout percentage, the per-version Vitals split, and the halt control. The Play Developer Reporting API exposes crash/ANR rate metric sets programmatically for automated gating. Pair it with your crash SDK's velocity alerts (minutes, not days) and a single dashboard that shows crash rate, ANR rate, and one business metric side by side, all filtered by version code.
+Play Console → **Test and release → Production** shows the rollout percentage, the per-version Vitals split, and the halt control. The Play Developer Reporting API exposes crash/ANR rate metric sets programmatically for automated gating. Pair it with your crash SDK's velocity alerts (minutes, not days) and a single dashboard that shows crash rate, ANR rate, and one business metric side by side, all filtered by version code.
 
 ### 11 · 📚 References
 - Vitals metrics used as gates: <https://developer.android.com/topic/performance/vitals/crash> · <https://developer.android.com/topic/performance/vitals/anr>
@@ -2218,8 +2234,8 @@ Both artefacts expose the same `ChuckerInterceptor` type, so the OkHttp wiring c
 | `adb shell dumpsys jobscheduler` | Whether your `WorkManager` job is actually scheduled |
 | `adb shell dumpsys batterystats --charged <pkg>` | Wake locks and wakeups behind Vitals battery warnings |
 | `adb bugreport out.zip` | Everything at once — tombstones, ANR traces, dropbox, dumpsys, logs |
-| `adb shell am start -W -n <pkg>/<activity>` | Cold-start timing (`TotalTime`) |
-| `adb shell am broadcast -a <action> --receiver-foreground` | Exercise the 10 s broadcast ANR path |
+| `adb shell am start -S -W -n <pkg>/<activity>` | Cold-start timing (`TotalTime`). Without `-S` the app may still be in memory |
+| `adb shell am broadcast -a <action> -p <pkg> --receiver-foreground` | Exercise the 10 s broadcast ANR path |
 | `adb shell pm clear <pkg>` / `pm revoke <pkg> <perm>` | First-run and permission-denial states without a reinstall |
 | `adb shell setprop log.tag.<TAG> VERBOSE` | Flip `Log.isLoggable` gates without rebuilding |
 
@@ -2266,7 +2282,7 @@ Both artefacts expose the same `ChuckerInterceptor` type, so the OkHttp wiring c
 ### 10 · 🔍 How to observe it
 ```bash
 adb shell dumpsys package com.example.app | grep -i debuggable   # confirm what you shipped
-adb shell am start -W -n com.example.app/.MainActivity           # TotalTime = cold start
+adb shell am start -S -W -n com.example.app/.MainActivity        # -S stops it first; TotalTime = cold start
 adb shell dumpsys gfxinfo com.example.app framestats | head -40
 adb shell dumpsys jobscheduler | grep -A20 com.example.app
 ```
@@ -3566,7 +3582,7 @@ adb shell am force-stop com.example.app # REASON_USER_REQUESTED -> must classify
 | Test | How |
 |---|---|
 | Forced crash | Debug-only entry point throwing `RuntimeException("test crash")`; verify a `.json` appears **and** the platform crash dialog/log still happens (proves chaining) |
-| Survives process death | Crash, then `adb shell kill -9 <pid>` before restart; the record must still be there |
+| Survives process death | Crash, then restart the phone before you open the app again; the record must still be there |
 | OOM path | Debug stress test that allocates until `OutOfMemoryError`; verify the no-frame fallback when possible, and record loss as an accepted outcome |
 | Byte bound | Property test: random unicode messages of every length must produce parseable JSON ≤ budget |
 | Offline upload | Airplane mode; verify `Result.retry()`, exponential backoff, and deletion only after acks |
@@ -3665,7 +3681,7 @@ A reference list, to come back to. Many arguments about a dashboard are really a
 | **Exit** | The process ceased to exist, for any reason enumerated by `ApplicationExitInfo`. | A crash is one kind of exit. Most exits are perfectly normal cached-process reclamation. |
 | **ANR** | The system observed that your app failed to complete a *specific system-dispatched operation* (input, broadcast, service start, provider publish, job callback) within that operation's timeout, and recorded it. | An ANR is not "the app was slow". It is a missed deadline on a system contract; a busy app that never receives input can be slow forever without an ANR. |
 | **User-perceived ANR** | Currently, only `Input dispatching timed out` ANRs. This is the core vital Play ranks on. | Broadcast/service ANRs still hurt users but are counted separately and do not gate discoverability the same way. |
-| **Jank** | A single frame that missed its presentation deadline (16.6 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz). | Jank is per-frame and recoverable. Tens of thousands of janky frames can occur with zero ANRs. |
+| **Jank** | A single frame that missed its presentation deadline (16.7 ms at 60 Hz, 11.1 ms at 90 Hz, 8.3 ms at 120 Hz). | Jank is per-frame and recoverable. Tens of thousands of janky frames can occur with zero ANRs. |
 | **Frozen frame** | A frame that took longer than 700 ms to render, in Play Vitals terminology. | Feels like a hang, is *not* an ANR, and will never appear in an ANR dashboard. |
 | **User-perceived crash rate (Vitals)** | Percentage of **daily active users** who experienced at least one crash while actively using the app. | Crashlytics' "crash-free users" uses a different window, a different denominator, and only counts crashes its SDK saw. The two numbers will never match. |
 | **Tombstone** | The native crash report `debuggerd`/`crash_dump` writes to `/data/tombstones/`. Android 12+ also writes a protobuf form, which is the form exposed through `ApplicationExitInfo`. | It is not produced by your process; it is produced by a separate process that ptrace-attaches to yours. |
