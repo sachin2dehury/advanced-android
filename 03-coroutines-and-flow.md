@@ -62,6 +62,8 @@ Take the new words one at a time.
 - **`viewModelScope`** is the coroutine's owner. A `ViewModel` is the Android object that holds a screen's data ([chapter 07](07-lifecycle-viewmodel-navigation.md)). When the user leaves the screen for good, this **scope** stops every coroutine started in it.
 - `mutableStateOf` holds a value the screen displays. Chapter 04 explains it; here, read it as "assigning to `status` updates the text on screen".
 
+(This first version assumes that the call succeeds. An exception that nobody catches inside `launch` crashes the app. [Structured concurrency](#structured-concurrency) shows where to catch it.)
+
 A suspend function can only be called from another suspend function or from inside a coroutine. That is why the compiler rejects `shop.price()` in a plain click handler: a plain function has no way to pause.
 
 ### See the pause for yourself
@@ -882,6 +884,7 @@ It must be short because it delays parent completion and can keep a UI scope ali
 
 ### 6 · ⚠️ Caveats & gotchas
 - `catch (Exception)` catches `CancellationException`; rethrow it first.
+- A `CancellationException` does not always mean that *you* were cancelled. Awaiting a `Deferred` that somebody else cancelled throws one too, and rethrowing it would end your coroutine silently. Where that can happen, call `currentCoroutineContext().ensureActive()` in the `catch` block. It throws if you were cancelled; if it returns, treat the exception as an ordinary failure.
 - Keep `NonCancellable` tiny; it delays parent completion.
 - Cancellation cannot interrupt a thread that is blocked in ordinary file or network code. `runInterruptible(Dispatchers.IO) { … }` helps when the blocking call responds to thread interruption.
 
@@ -963,7 +966,11 @@ Why different limits? A phone with 8 cores can calculate 8 things at once, so mo
 Both functions below are main-safe. The second one also limits itself: decoding 200 photos with 64 threads would use a lot of memory at once, so it allows four at a time.
 
 ```kotlin
-class InvoiceRepository(private val dao: InvoiceDao, private val io: CoroutineDispatcher) {
+class InvoiceRepository(
+    private val dao: InvoiceDao,
+    private val pdfWriter: PdfWriter,
+    private val io: CoroutineDispatcher,
+) {
     suspend fun exportInvoice(id: InvoiceId): File = withContext(io) {
         val invoice = dao.loadBlocking(id)
         pdfWriter.write(invoice)
@@ -1244,6 +1251,7 @@ This is why operator order near `flowOn` and `buffer` matters for performance an
 - Hot flows never complete by default.
 - `flowOn` affects only upstream operators.
 - `catch` catches upstream exceptions, not downstream exceptions after it.
+- Inside `flow { }`, do not put `emit` in a `try/catch`. An exception thrown by the collector travels back up through `emit`, so you would catch a bug in the screen as if the source had failed. Wrap only the work before `emit`, or use the `catch` operator.
 
 ### 7 · 🧠 Misconceptions
 | Myth | Reality |
@@ -1380,6 +1388,7 @@ val uiState: StateFlow<FeedUiState> = repository.feedStream
 | `Channel(Channel.BUFFERED).receiveAsFlow()` | one consumer, queued event | multiple collectors compete; process death loses event |
 | `MutableSharedFlow` | broadcast to active collectors | no replay drops during rotation; replay can repeat |
 | events as state | durable, explicit acknowledgement | boilerplate and consumed-state design |
+
 Decide by asking what happens if the user rotates the phone at the worst moment. If a lost event would confuse them or lose money ("payment succeeded"), it must be state, saved if necessary. If it would not matter (a "copied" notice), a channel is fine.
 
 <details>
@@ -1486,6 +1495,8 @@ val results: StateFlow<List<Result>> = query            // a MutableStateFlow<St
 
 Suppose the user types `ko` at 0 ms and `kotlin` at 200 ms. The block for `ko` is cancelled while it is still in `delay`, so `ko` is never sent. At 500 ms the block for `kotlin` gets past its delay, and one request goes out. If the user types more while that request is running, or clears the field, `mapLatest` cancels it at once, so an old answer cannot overwrite a new one.
 
+This version leaves out errors, and a real one must not. If `repository.search` throws, the exception ends the whole pipeline, and in `viewModelScope` it crashes the app. A `catch` after `mapLatest` stops the crash, but the search box is still dead, because `catch` does not restart the source. So handle the failure *inside* the `mapLatest` block: rethrow `CancellationException`, and for anything else return a value that the screen can show as an error.
+
 There is also a `debounce(300)` operator, and you will often see `query.debounce(300).filter { it.isNotBlank() }.mapLatest { … }`. It has a gap: for the first 300 ms after a new letter the old search is still running and may still deliver, and clearing the field cancels nothing, because the blank text is filtered out. `debounce` is a good choice when there is no running work to cancel, for example when saving a draft.
 
 ### 3 · Why it was designed this way
@@ -1511,6 +1522,7 @@ Learn `map`, `filter`, `combine`, `debounce`, `flatMapLatest`, `catch` and `stat
 | `buffer` | let the producer run ahead | slow rendering | keeps order; uses memory; can drop values if told to |
 | `conflate` | keep latest | progress percent | drops intermediate |
 | `collectLatest` | cancel old body | render latest search | body must be cancellable |
+| `mapLatest` (`@ExperimentalCoroutinesApi`) | transform only the newest value | search request | cancels the running transform |
 | `flatMapLatest` (`@ExperimentalCoroutinesApi`) | switch latest inner | query results | cancels previous inner; buffered by default |
 | `flatMapMerge` (`@ExperimentalCoroutinesApi`) | merge inners concurrently | parallel details | interleaves order; default concurrency = **16** |
 | `flatMapConcat` (`@ExperimentalCoroutinesApi`) | inner flows sequentially | ordered writes | slow for many |
@@ -2081,7 +2093,7 @@ class MainDispatcherRule(
 }
 ```
 
-`runTest` then shares that dispatcher's clock. A `stateIn` that uses `WhileSubscribed` starts only when something collects it, so reading `.value` in a test without a collector returns the initial value for ever. Collect it, for example with `backgroundScope.launch { vm.uiState.collect {} }`, before asserting.
+`runTest` then shares that dispatcher's clock. A `stateIn` that uses `WhileSubscribed` starts only when something collects it, so reading `.value` in a test without a collector returns the initial value for ever. Collect it, for example with `backgroundScope.launch { vm.uiState.collect {} }`, and then call `runCurrent()` before asserting, so that the collector and the upstream really start. (`advanceUntilIdle()` is not enough here: it does not wait for work that exists only in `backgroundScope`.)
 
 ### 6 · ⚠️ Caveats & gotchas
 - Do not use `Thread.sleep` for coroutine timing tests; use virtual time.
@@ -2213,7 +2225,7 @@ For the warm phone, the dump or debugger shows a coroutine paused in `collect` o
 - Coroutine debugging docs: <https://kotlinlang.org/docs/coroutine-context-and-dispatchers.html#debugging-coroutines-and-threads>
 - kotlinx.coroutines debug module: <https://github.com/Kotlin/kotlinx.coroutines/tree/master/kotlinx-coroutines-debug>
 - Android tracing docs: <https://developer.android.com/topic/performance/tracing>
-- Android Studio coroutine debugger: <https://developer.android.com/studio/debug/kotlin-coroutines>
+- Coroutine debugger, step by step (the same tool is in Android Studio): <https://kotlinlang.org/docs/debug-coroutines-with-idea.html>
 
 ---
 
@@ -2354,7 +2366,7 @@ class SearchViewModel(private val repository: SearchRepository) : ViewModel() {
     }
 }
 ```
-The result survives rotation because the ViewModel does. For search as you type, use the `mapLatest` pipeline from the [operator section](#flow-operator-field-guide).
+The result survives rotation because the ViewModel does. Error handling is left out to keep the comparison short: catch failures inside the `launch`, as in the [cancellation section](#cancellation-timeouts-and-cleanup), or a failed search crashes the app. For search as you type, use the `mapLatest` pipeline from the [operator section](#flow-operator-field-guide).
 
 ### 6 · ⚠️ Caveats & gotchas
 - Coroutines do not make blocking code non-blocking; they let you move it and suspend around it.
