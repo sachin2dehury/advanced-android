@@ -12,7 +12,7 @@ For looking things up: [Master checklist](#the-master-best-practices-checklist) 
 
 **On a first reading,** do part 1 and the exercises. Then read the topic you need next at work: the design document before a new feature, code review before you review one, the rollout before a release. Part 3 is for when you decide for more than one feature. The master checklist has over a hundred rows and is not meant to be read through.
 
-Checked in December 2026 against the Google Play and Android documentation and the public repositories that are linked. The Android samples were read against current documentation and were not run.
+Checked in December 2026 against the Google Play and Android documentation and the public repositories that are linked. The Android samples were read against current documentation, and the Compose and StrictMode ones were also compiled. None was run on a device.
 
 ---
 
@@ -331,7 +331,7 @@ The complete document for the inbox of the opening, after the review and with th
 - **Privacy/security:** the texts may contain personal data (PII, personally identifiable information). Never logged, never in a crash report, excluded from Android's automatic backup.
 - **Accounts:** rows belong to one account and are deleted at sign-out. A query always filters by the current account.
 - **Accessibility:** unread state must be announced, not only shown as a colour dot; the mark-read action must be reachable without a swipe gesture.
-- **Deadline:** flag-gated; must be mergeable before the Q3 freeze even if the flag stays off.
+- **Deadline:** flag-gated; must be mergeable before this quarter's code freeze even if the flag stays off.
 
 ##### Proposed design — user experience
 
@@ -622,7 +622,7 @@ The decision produces exactly one piece of consumer-visible code, and putting it
 data object InboxRoute : AppNavKey
 ```
 
-> 🟡 *`AppNavKey` here is the project's own marker interface. The exact Navigation 3 key and entry-provider types are library API — verify them against the current Navigation 3 release notes before copying signatures into code.*
+`AppNavKey` is the project's own marker interface, declared once as `interface AppNavKey : NavKey`. `NavKey` is Navigation 3's type for something that can stand in the back stack ([chapter 07](07-lifecycle-viewmodel-navigation.md) shows it at work).
 
 ### 6 · ⚠️ Caveats & gotchas
 
@@ -733,7 +733,7 @@ fun PriceRow(price: Double, onBuy: () -> Unit) {
 fun PriceRow(
     price: Money,                                   // domain type, not Double
     onBuy: () -> Unit,
-    modifier: Modifier = Modifier,                  // hoisted, last, applied to the outermost node
+    modifier: Modifier = Modifier,                  // first optional parameter, applied to the outermost node
 ) {
     Row(
         modifier = modifier
@@ -985,7 +985,7 @@ class StartupBenchmark {
         metrics = listOf(StartupTimingMetric()),
         iterations = 10,
         startupMode = StartupMode.COLD,
-        // Require, not Enable: the test fails if the Baseline Profile is missing,
+        // Require, not UseIfAvailable: the test fails if the Baseline Profile is missing,
         // instead of silently measuring a build users will never install.
         compilationMode = CompilationMode.Partial(BaselineProfileMode.Require),
     ) {
@@ -1354,7 +1354,7 @@ Each step produces an artefact that the next step can be checked against — tha
 | Tech stack | Every default below, with a reason | Decision record | Each row has a named alternative and a trigger to revisit |
 | **Walking skeleton** | Nothing — it proves the seams | One vertical slice in `main` | One end-to-end test passes on a release build |
 | Instrumentation | Event taxonomy, crash/ANR reporting, traces, flags | Dashboards | Crash reporting is live before the first internal build |
-| Release plan | Tracks, ramp, halt criteria, kill switches, rollback | Runbook | The kill switch was toggled once in a rehearsal |
+| Release plan | Tracks, ramp, halt criteria, kill switches, how a corrected version gets out | Runbook | The kill switch was toggled once in a rehearsal |
 
 **Non-functional requirements, concretely.** These are the ones that change the architecture, not the ones that change a config value:
 
@@ -1464,7 +1464,7 @@ fun `network trips reach the ui state through the database`() = runTest {
 }
 ```
 
-(`MainDispatcherRule` is a small test rule that replaces `Dispatchers.Main`; [chapter 17](17-testing.md) shows it. The two fakes are ordinary classes with a list inside.)
+(`MainDispatcherRule` is a small test rule that replaces `Dispatchers.Main`; [chapter 17](17-testing.md) shows it. Keep its default, `StandardTestDispatcher`: with `UnconfinedTestDispatcher` the first value, `Loading`, is replaced before the test can see it. The two fakes are ordinary classes with a list inside.)
 
 That test is the skeleton's contract. Its database is a fake, so add one test on a device that goes through the real one. It fails if the dependency direction is wrong, if the mapping loses a field, if the DAO query does not re-emit, or if `stateIn` is configured so the UI never sees the update.
 
@@ -1546,7 +1546,7 @@ Step 1 is the README, written before any class exists:
 
 ```kotlin
 // README.md — the call site is the design. If this is awkward, the API is wrong.
-val analytics = DeviceAnalytics.create(context.applicationContext)
+val analytics = DeviceAnalytics.create(context)
 analytics.record(DeviceEvent.ScreenView(name = "ProductDetail"))
 ```
 
@@ -1563,8 +1563,9 @@ public interface DeviceAnalytics {
     public fun record(event: DeviceEvent)
 
     public companion object {
-        /** [context] must be an application context; a retained Activity context is a leak. */
-        public fun create(context: Context): DeviceAnalytics = RealDeviceAnalytics(context)
+        /** Any [context] will do. Only its application context is kept. */
+        public fun create(context: Context): DeviceAnalytics =
+            RealDeviceAnalytics(context.applicationContext)
     }
 }
 
@@ -1575,7 +1576,7 @@ public sealed interface DeviceEvent {
 }
 ```
 
-Three deliberate choices are visible: the KDoc states threading and failure behaviour (behavioural contract), `DeviceEvent` avoids `data class` (ABI), and `create` takes a `Context` documented as an application context rather than storing whatever it is given.
+Three deliberate choices are visible: the KDoc states threading and failure behaviour (behavioural contract), `DeviceEvent` avoids `data class` (ABI), and `create` keeps only the application context, so that a caller who passes an Activity does not leak it.
 
 Step 3 — the deprecation, done properly, when the design turns out to be wrong later:
 
@@ -1799,7 +1800,7 @@ class FeatureFlagExpiryTest {
 }
 ```
 
-Gradle skips a test task when none of its inputs changed, and today's date is not one of them. A test that passed yesterday is therefore not run again by itself. Run this one in a daily CI build with `./gradlew :core:common:test --rerun`.
+Gradle skips a test task when none of its inputs changed, and today's date is not one of them. A test that passed yesterday is therefore not run again by itself. Run this one in a daily CI build with `./gradlew :core:common:test --rerun` (in an Android library module the task is `testDebugUnitTest`).
 
 The failure message matters as much as the assertion: it names the required action ("delete, with the dead branch") rather than leaving "extend the date" as the obvious fix.
 
@@ -1899,7 +1900,7 @@ They also show how such files age. On that date, Now in Android's `AGENTS.md` sa
 
 ### 10 · 🔍 How to observe it
 
-- **Is the policy actually centralised?** `Select-String -Path **/build.gradle.kts -Pattern 'compileSdk|minSdk'` — every hit outside `build-logic` is drift.
+- **Is the policy actually centralised?** `git grep -nE 'compileSdk|minSdk' -- '*.gradle.kts'` — every hit outside `build-logic` is drift.
 - **Is the catalog respected?** Grep build files for a version literal inside a dependency declaration; the count should be zero.
 - **Do the documented commands work?** Run exactly what `AGENTS.md` says, from a clean clone, in CI. This is the only way a conventions file stays true.
 - **Are flags being cleaned up?** The expiry test above; plus `git log -S "FeatureFlag." --oneline` to see whether flags are ever actually deleted.
@@ -2040,7 +2041,7 @@ Anti-patterns are not choices to weigh, so this table weighs the *countermeasure
 ### 10 · 🔍 How to observe it
 
 - **Dependency drift:** `./gradlew :app:dependencies --configuration releaseRuntimeClasspath`, a dependency-guard baseline diff, and a merged-manifest diff on every dependency bump.
-- **Build config drift:** `Select-String -Path **/build.gradle.kts -Pattern 'compileSdk|minSdk|targetSdk'` — anything outside `build-logic` is a snowflake.
+- **Build config drift:** `git grep -nE 'compileSdk|minSdk|targetSdk' -- '*.gradle.kts'` — anything outside `build-logic` is a snowflake.
 - **Flake rate:** count re-runs per merged PR in your CI provider. Above a few percent, the build is advisory.
 - **Flag age:** the expiry test from the Team conventions section, plus `git log -S "FeatureFlag." --oneline` to check whether flags are ever deleted rather than only added.
 - **Debt trend:** the size of the detekt/lint baseline files over time, and the count of `TODO(TICKET-…)` comments. Both should be flat or falling.
@@ -2194,7 +2195,7 @@ Run the core journey, count the violations, and record the number in the day-30 
 ### 6 · ⚠️ Caveats & gotchas
 
 - **The dates are a cadence, not a schedule.** Slipping a day is fine; skipping the *measurement* phase is not, because everything after it depends on the baseline.
-- **A baseline taken on a debug build is not a baseline.** Debug numbers can invert the ranking of costs entirely, so days 1, 17, and 26 must all be release-mode measurements.
+- **A baseline taken on a debug build is not a baseline.** Debug numbers can invert the ranking of costs entirely, so days 1 and 17 need a release build. Day 26 is the exception: Android Studio can take a heap dump only from a debuggable app. (Perfetto can record a heap graph from a release build whose manifest has `<profileable android:shell="true" />`, on Android 11 and later.) What a debug build retains is still informative; its timings are not.
 - **Doing this alone caps the return at 30 days.** Phases two and three require other people to accept a gate and change a habit; budget social effort, not only engineering effort.
 - **Findings without tickets evaporate.** Every action above produces an artefact specifically so it survives the week in which you did it.
 - **Do not add gates while CI is untrusted.** If builds are routinely red and routinely ignored, day 50 must be preceded by stabilising the existing signal.
@@ -2267,7 +2268,7 @@ Before a written checklist, a team's standards live in whoever reviewed the last
 
 What is scarce is **attention**, not knowledge. A reviewer starts fresh and tires quickly. So the checklist is built to spend that attention on things only a human can judge, and to push everything mechanical into tooling.
 
-Two tiers exist for the same reason. A flat list of 90 equally-weighted rules is read once and never again, because nothing in it signals where the risk is. Splitting into 🔴 *hard rule* (violation ships a defect) and 🟠 *judgement call* (default with nameable exceptions) makes the list survivable: a reviewer under time pressure can honestly check the 🔴 subset and note that they did.
+Two tiers exist for the same reason. A flat list of a hundred equally-weighted rules is read once and never again, because nothing in it signals where the risk is. Splitting into 🔴 *hard rule* (violation ships a defect) and 🟠 *judgement call* (default with nameable exceptions) makes the list survivable: a reviewer under time pressure can honestly check the 🔴 subset and note that they did.
 
 ### 4 · 🏗️ How it works internally
 
@@ -2556,7 +2557,7 @@ The list below is deduplicated from every chapter's own checklist. Each item is 
 
 | Rule | Item |
 |---|---|
-| 🔴 | Compile and package every `.so` (including third-party prebuilts) with **16 KB ELF `LOAD` alignment** (`-Wl,-z,max-page-size=16384`), and verify with `llvm-objdump` / `zipalign` in CI. |
+| 🔴 | Compile and package every `.so` (including third-party prebuilts) with **16 KB ELF `LOAD` alignment** (the default from NDK r28; with r27 and older pass both `-Wl,-z,max-page-size=16384` and `-Wl,-z,common-page-size=16384`), and verify with `llvm-objdump` / `zipalign` in CI. |
 | 🔴 | Never cache a raw `JNIEnv*` across threads or hold a local `jobject` past the native call return; promote cross-call references with `NewGlobalRef` and pair with `DeleteGlobalRef`. |
 | 🔴 | Always call `imageProxy.close()` in a `finally` / completion callback in CameraX `ImageAnalysis`, and serialise every BLE `BluetoothGatt` read/write/MTU operation through a command queue. |
 
@@ -2593,7 +2594,7 @@ The list below is deduplicated from every chapter's own checklist. Each item is 
 | Situation | Do this | Instead of |
 |---|---|---|
 | Team ≥ 3 engineers, shipping to production | The full tiered list, with 🔴 items promoted to CI gates | Relying on the most experienced reviewer being available |
-| Solo developer, pre-launch prototype | The 🔴 subset for data loss, security, and release only | A 90-item list you will not read |
+| Solo developer, pre-launch prototype | The 🔴 subset for data loss, security, and release only | A list of over a hundred rows that you will not read |
 | A rule you have explained in review 3+ times | Write a lint/detekt rule or a convention-plugin default | A fourth review comment |
 | A rule that needs judgement (module boundary, abstraction) | Keep it human; add it to the design-review prompts instead | Trying to encode taste in a lint rule and getting false positives |
 | A rule with no observable failure | Delete it | Keeping it "for consistency" |
@@ -2603,7 +2604,7 @@ The list below is deduplicated from every chapter's own checklist. Each item is 
 
 - **Is the list actually enforced?** `./gradlew lintRelease detekt checkKotlinAbi`: anything reported here is at stage 3; anything that fails the build is at stage 4.
 - **What escaped?** Search your issue tracker for incidents in the last two quarters and map each to a row above. A row that has caught nothing and prevented nothing is a candidate for deletion; an incident that maps to no row is a missing item.
-- **Is 🔴 inflated?** Count: `Select-String -Path 25-*.md -Pattern '^\| 🔴' | Measure-Object`. When most of a list is 🔴, the colour no longer tells you anything. The list above fails that test, because it joins the hard rules of twenty subjects. Yours should not.
+- **Is 🔴 inflated?** Count: `grep -c '^| 🔴' 25-*.md`. When most of a list is 🔴, the colour no longer tells you anything. The list above fails that test, because it joins the hard rules of twenty subjects. Yours should not.
 - **Are suppressions growing?** `git log -S "@Suppress" --oneline` and the size of your detekt/lint baseline files over time. A baseline that only grows means the tool was neutralised rather than adopted.
 
 ### 11 · 📚 References
