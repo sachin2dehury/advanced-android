@@ -214,7 +214,7 @@ class FeedViewModel(private val source: FeedRemoteDataSource) : ViewModel()
 | Licence | Apache 2.0 | ✅ |
 | Deletable? | Only if feature modules never import `coil3.*` | 🟠 wrap in a design-system `AppImage` |
 
-**Decision:** adopt, but expose it through one design-system composable so `coil3.*` never appears in a feature module. Note two behaviour changes 3.x made deliberately: **HTTP cache-control headers are no longer honoured by default**, and the default `SizeResolver` is `Size.ORIGINAL` rather than waiting for the first draw pass.
+**Decision:** adopt, but expose it through one design-system composable so `coil3.*` never appears in a feature module. Note two behaviour changes 3.x made deliberately: **HTTP cache-control headers are no longer honoured by default**, and `rememberAsyncImagePainter` no longer waits for the first draw to learn the size. It decodes the picture at its original size unless you pass one. `AsyncImage` still uses the size of its layout, so prefer it.
 
 ### 4 · Why it was designed this way
 
@@ -230,7 +230,7 @@ What actually happens between typing a coordinate and shipping it:
 2. **Conflict resolution.** When two paths in the graph demand different versions, Gradle picks **the highest**, not the nearest. A 30 KB analytics helper that declares `okhttp:4.9.0` cannot downgrade you, but one declaring `okhttp:5.x` silently upgrades the HTTP stack for the entire app.
 3. **AAR unpacking.** An `.aar` contributes far more than `classes.jar`: `res/` (merged into your resource table, so ID collisions and theme attribute clashes are possible), `AndroidManifest.xml`, `proguard.txt` (consumer keep rules), `jni/<abi>/*.so`, and `assets/`.
 4. **Manifest merger.** The library's manifest entries are merged into yours. This is how a "logging library" ends up owning a `<provider>` that runs before `Application.onCreate()` — `androidx.startup`'s `InitializationProvider` is the well-behaved version of this pattern, and many libraries ship their own. `tools:node="remove"` is the escape hatch.
-5. **Conversion to dex.** D8 rewrites newer Java features for older phones (**desugaring**) and converts everything to Android's own format. Native `.so` files must be **16 KB page aligned** to load on current devices.
+5. **Conversion to dex.** D8 rewrites newer Java features for older phones (**desugaring**) and converts everything to Android's own format. Native `.so` files must be **16 KB aligned** to run properly on phones whose memory pages are 16 KB ([29](29-ndk-jni-native-and-16kb-pages.md)).
 6. **Shrink.** R8 runs with your rules *unioned with every consumer `proguard.txt` in the graph*. One transitive `-keep class com.vendor.** { *; }` disables shrinking, inlining and renaming for that whole package — invisible unless you read the merged configuration.
 7. **Runtime.** Their code is now your process. If it blocks the main thread, your app freezes. If it crashes, the crash is counted against you in the Play Console.
 
@@ -266,11 +266,11 @@ A **licence** says what you may do with the code. A **copyleft** licence asks yo
 | Gotcha | What actually happens |
 |---|---|
 | Gradle picks the **highest** version, not the nearest | A trivial dependency can upgrade OkHttp, Kotlin stdlib or Guava for the whole app. Check with `dependencyInsight` before, not after, a crash. |
-| Consumer keep rules are invisible | A transitive `proguard.txt` with a broad `-keep` silently un-shrinks a package. `analyzeReleaseR8Config` (AGP 9.3) prints the merged config. |
+| Consumer keep rules are invisible | A transitive `proguard.txt` with a broad `-keep` silently un-shrinks a package. `analyzeReleaseR8Config` (AGP 9.3) reports what each rule holds back, and a release build writes all rules together to `app/build/outputs/mapping/release/configuration.txt`. |
 | Manifest merger injects components | Providers, services, permissions and `<queries>` arrive with the AAR. A startup provider runs before your `Application.onCreate()` and is charged to your cold start. |
 | `api` vs `implementation` in your own modules | `api` re-exports the dependency onto every consumer's compile classpath, turning an internal choice into a module contract. |
 | JitPack / VCS coordinates are not reproducible | A tag can be moved; the artifact can be rebuilt with a different toolchain. Prefer Maven Central coordinates. |
-| Native `.so` and 16 KB pages | A library with unaligned native code fails to load on current devices regardless of your own build settings. |
+| Native `.so` and 16 KB pages | On a phone with 16 KB memory pages, a library with 4 KB alignment runs only in a compatibility mode with a warning, or does not load at all. Your own build settings cannot repair a ready-made `.so`; you need a new version of the library. |
 | Licence scanning on the wrong configuration | Scanning `compileOnly` or debug configurations misses what actually ships. Scan `releaseRuntimeClasspath`. |
 | Resource merging collisions | Library `res/` merges into yours. Two libraries defining the same attr or a same-named drawable produce confusing overrides, not errors. |
 
@@ -318,7 +318,7 @@ Adopting a third-party library **instead of** the platform/AndroidX option:
 | What is actually on the runtime classpath? | `./gradlew :app:dependencies --configuration releaseRuntimeClasspath` |
 | Who dragged in this version? | `./gradlew :app:dependencyInsight --dependency okhttp --configuration releaseRuntimeClasspath` |
 | What is in the shipped artifact? | Android Studio **APK Analyzer** — DEX method counts per package, `lib/`, `res/`, `assets/` |
-| What keep rules am I really running? | `./gradlew :app:analyzeReleaseR8Config` (AGP 9.3+) |
+| What keep rules am I really running? | `app/build/outputs/mapping/release/configuration.txt` after a release build; `./gradlew :app:analyzeReleaseR8Config` (AGP 9.3+) for a report on their effect |
 | Did this PR change the dependency graph? | ✅ `dependency-guard` baseline diff |
 | Are the artifacts the ones I approved? | `./gradlew --write-verification-metadata sha256 help`, then review `gradle/verification-metadata.xml` |
 | Is anything declared but unused? | ✅ Gradle `dependency-analysis` plugin |
@@ -422,7 +422,7 @@ class AndroidFeatureConventionPlugin : Plugin<Project> {
 
 | Option | Tag | Strength | Weakness | Verdict |
 |---|---:|---|---|---|
-| Room | ✅ | AndroidX SQLite layer, compile-time verified SQL, Flow invalidation, migrations | Schema discipline is mandatory | Default relational store. |
+| Room | ✅ | AndroidX SQLite layer, compile-time verified SQL, Flow invalidation, migrations | Schema discipline is mandatory | Default relational store. New code takes Room 3 (`androidx.room3`, 3.0.3); most existing apps still use Room 2 (`androidx.room`), and moving is a migration. |
 | DataStore | ✅ | Coroutine-first; Preferences and typed Proto flavours | Not a database — no queries, no partial writes | Default for settings and small app state; the replacement for `SharedPreferences`. |
 | SQLDelight | 🟠 | SQL-first, typed queries generated from `.sq` files, strong KMP story | You own more of the schema and query surface | Strong choice for shared KMP persistence. |
 | Realm / Atlas Device SDK | 🔴 | Object database with live objects; once known for easy sync | MongoDB deprecated the SDKs and the sync service in September 2024. A community branch without sync remains | Do not start with it. Existing apps need a plan to leave. |
@@ -433,7 +433,7 @@ class AndroidFeatureConventionPlugin : Plugin<Project> {
 |---|---:|---|---|---|
 | Navigation 3 | ✅ | Back stack as owned state, Compose-native, adaptive-friendly | Younger ecosystem of third-party helpers | Default for new Compose apps on this guide's baseline. |
 | Navigation 2 | 🔵 | Mature, ubiquitous in samples and existing apps | Graph-owned back stack fights Compose state | Maintain existing apps; migrate deliberately, not opportunistically. |
-| Voyager | 🔵 | Simple, multiplatform-friendly screen model | Last release in December 2024 | Compare Navigation 3 and Decompose first. |
+| Voyager | 🔵 | Simple, multiplatform-friendly screen model | Last stable release (1.0.1) in December 2024; only pre-releases since, the newest in June 2026 | Compare Navigation 3 and Decompose first. |
 | Decompose | 🟠 | Strong KMP component/navigation architecture; 3.7.0 in December 2026 | A genuinely different mental model | Useful when shared UI *and* navigation are the point. |
 
 **Async** → deep dive: [03 · Coroutines & Flow](03-coroutines-and-flow.md)
@@ -565,6 +565,7 @@ A written stack fixes both. It gives day-one velocity, and it makes "why are we 
 
 ```toml
 # gradle/libs.versions.toml — the stack's single declaration point.
+# Shortened: every name used in a bundle or a version.ref must also be declared, or Gradle stops.
 # Bundles are the part teams skip, and they are what makes the stack usable:
 # a module asks for a *capability*, not for six coordinates it might get wrong.
 [versions]
@@ -631,7 +632,7 @@ dependencies {
 | Networking | Retrofit + OkHttp | ✅ | Or Ktor if you expect to go KMP → [12](12-networking-serialization-images.md) |
 | Serialization | `kotlinx.serialization` | ✅ | Compiler plugin, no reflection, KMP-ready |
 | Images | Coil | ✅ | Compose-first; remember `coil-network-okhttp` |
-| Local DB | Room | ✅ | Compile-time-verified SQL, KMP-capable |
+| Local DB | Room 3 | ✅ | Compile-time-verified SQL, KMP-capable |
 | Key–value | DataStore (Preferences) | ✅ | `SharedPreferences` is the legacy path |
 | Background | WorkManager | ✅ | The only durable option → [13](13-concurrency-and-background-work.md) |
 | Testing | JUnit, Turbine, `kotlinx-coroutines-test`, Compose test, Robolectric | ✅ | → [17](17-testing.md) |
@@ -649,7 +650,7 @@ dependencies {
 | Networking | Keep OkHttp/Retrofit; consolidate to **one** client | ✅ | Two clients means two connection pools and two cache configs |
 | Serialization | Migrate Gson/Jackson → Moshi or `kotlinx.serialization` at boundaries | 🟠 | Gson's reflection is R8-hostile and null-unsafe |
 | KAPT | Migrate to KSP where processors support it | ✅ | The largest single build-time win available |
-| Accompanist | Audit and remove — most modules graduated or were removed | 🔵 | It is pinning your Compose version |
+| Accompanist | Audit and remove — most modules graduated or were removed | 🔵 | Old modules were built against an old Compose and can break when Compose moves on |
 | Stetho / Flipper | **Delete** | 🔴 | Both archived; use Studio Inspectors + Chucker |
 | ThreeTenABP | Replace with desugared `java.time` | 🔵 | Archived; desugaring is the supported path |
 | First tooling to add | dependency-guard, then detekt with a baseline | ✅ | Stop the bleeding before fixing the wound |
@@ -665,7 +666,7 @@ dependencies {
 | Serialization | `kotlinx.serialization` | ✅ | The multiplatform answer |
 | DI | Koin, kotlin-inject or Metro, or passing dependencies by hand | 🟠 | Hilt/Dagger are JVM/Android-only; manual DI in common code is very defensible |
 | Async | Coroutines + `Flow` | ✅ | Fully multiplatform |
-| Persistence | Room (KMP) or SQLDelight | 🟠 | Verify current KMP target coverage for your platform set |
+| Persistence | Room 3 or SQLDelight | 🟠 | Verify current KMP target coverage for your platform set |
 | Key–value | DataStore (multiplatform) | 🟠 | Check target support for your platforms |
 | Date/time | `kotlinx-datetime` | ✅ | `java.time` is JVM-only |
 | Images | Coil 3 | ✅ | v3 is multiplatform; `coil-gif`/`coil-video` remain Android-only |
@@ -690,13 +691,13 @@ dependencies {
 
 ### 4 · Why it was designed this way
 
-Three principles produce every recommendation below.
+Three principles produce every recommendation above.
 
-1. **Prefer the platform/AndroidX solution unless it clearly loses.** It is free, versioned with the OS, documented, and it will outlive your third-party choice.
+1. **Prefer the platform/AndroidX solution unless it clearly loses.** It is free, tested against each new Android version, documented, and will probably outlive your third-party choice.
 2. **Optimise for deletability.** Every dependency should sit behind an interface you own, so replacing it is a module change, not a rewrite. The stack is a starting point, not a marriage.
 3. **Match the stack to the constraint that actually binds.** Greenfield is bound by velocity, legacy by risk of regression, KMP by what compiles on every target, and an SDK by what you force on consumers. The same "best library" answer is wrong in at least two of those four contexts.
 
-The fourth column is the one teams get wrong most often: **an SDK's dependency choices are its consumers' problems**. Every dependency an SDK exposes is a potential version conflict in someone else's app, which is why the correct SDK stack is aggressively minimal and heavily relocated.
+The fourth stack is the one teams get wrong most often: **an SDK's dependency choices are its consumers' problems**. Every dependency an SDK exposes is a potential version conflict in someone else's app, which is why the correct SDK stack is as small as possible, with anything unavoidable hidden or relocated.
 
 ### 5 · 🏗️ How it works internally
 
@@ -715,7 +716,7 @@ A stack is only a stack if it is *mechanically* enforced, otherwise it is a wiki
 | Copying a stack without the constraints | The greenfield stack applied to a legacy app produces a stalled migration; the app stack applied to an SDK produces angry consumers. |
 | No enforcement mechanism | A wiki page is not a stack. Version catalog + convention plugins + dependency-guard are. |
 | Convention plugins that over-apply | If every module gets Compose and Room, pure-Kotlin domain modules pay Android build cost for nothing. |
-| Chucker/LeakCanary in release | Ships an interceptor holding request/response bodies, or a heap-dumping analyser, to users. Always `debugImplementation` + a no-op release artifact. |
+| Chucker/LeakCanary in release | Ships an interceptor holding request/response bodies, or a heap-dumping analyser, to users. Always `debugImplementation`. Chucker also needs its no-op artifact for the release, because your code names its classes; LeakCanary needs nothing there. |
 | One BOM assumed to pin everything | A BOM constrains its own family only; other constraints can still win. Verify with `dependencyInsight`. |
 | "Standard stack" as an argument-ender | If someone has a concrete reason to deviate, the answer is to update the stack or record an exception — not to enforce the page. |
 | SDK stack chosen like an app stack | Every dependency an SDK exposes is a version conflict waiting to happen in a consumer's build. |
@@ -823,6 +824,8 @@ class ScannerScreenController(
     private var preview: Preview? = null
     private var closed = false
 
+    // imageProxy.image is marked experimental, so lint asks for this (androidx.annotation.OptIn).
+    @OptIn(ExperimentalGetImage::class)
     fun start(owner: LifecycleOwner) {
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener({
@@ -880,7 +883,7 @@ class ScannerScreenController(
 }
 ```
 
-In Compose, the preview alone looks like this. **Compiled** with CameraX 1.7.0:
+In Compose, the preview alone looks like this. Show it only after the user has granted `CAMERA`. **Compiled** with CameraX 1.7.0:
 
 ```kotlin
 @Composable
@@ -944,7 +947,7 @@ The pieces:
 
 1. `ProcessCameraProvider.getInstance(context)` initialises the process-level camera graph asynchronously (it returns a `ListenableFuture`).
 2. Each use case is built with a `Builder` and carries a *config* — target rotation, target resolution or aspect ratio, output format, backpressure strategy.
-3. `bindToLifecycle(owner, selector, vararg useCases)` resolves a camera, translates the use-case configs into Camera2 surface configurations, and **validates them against the device's supported stream-combination table for its hardware level**. If the combination is unsupported, binding fails — it does not silently degrade.
+3. `bindToLifecycle(owner, selector, vararg useCases)` resolves a camera, translates the use-case configs into Camera2 surface configurations, and **validates them against the device's supported stream-combination table for its hardware level**. It may settle for lower resolutions, or let `Preview` and `VideoCapture` share one stream, which costs battery and some delay. If nothing fits, binding fails with an exception.
 4. CameraX opens the `CameraDevice`, creates the `CameraCaptureSession`, and applies quirk workarounds for that specific device.
 5. `Preview` streams to the provided `Surface`; `ImageAnalysis` pushes pooled `ImageProxy` frames — each a wrapper around an `android.media.Image` — to your analyzer executor.
 6. The lifecycle observer closes everything on `ON_STOP` and reopens on `ON_START`.
@@ -970,10 +973,10 @@ Frames arrive in a small number of reusable buffers. Your analyzer borrows one, 
 
 | Step | Lifecycle / Caller Trigger | `ProcessCameraProvider` & Camera2 Session State | Frames your analyzer may hold (one at a time) | Analyzer & `Preview` State | Failure Mode if Invariant Is Broken |
 |---:|---|---|---|---|---|
-| **1** | `bindToLifecycle(owner, BACK, preview, imageCapture, imageAnalysis)` while `owner` is `INITIALIZED` | Validates stream combination against hardware level (`LIMITED` / `FULL`); applies OEM quirks | Pool allocated; camera hardware remains **closed** until `ON_START` | `PreviewView` awaits `SurfaceRequest` | Requesting 4 simultaneous high-res streams on a `LEGACY` device throws `IllegalArgumentException` at bind time |
-| **2** | `LifecycleOwner` enters `ON_START` | Opens `CameraDevice`; configures `CameraCaptureSession` with 3 output `Surface`s | none held | `Preview` streams smoothly at 60 fps | — |
+| **1** | `bindToLifecycle(owner, BACK, preview, imageCapture, imageAnalysis)` while `owner` is `INITIALIZED` | Validates stream combination against hardware level (`LIMITED` / `FULL`); applies OEM quirks | Pool allocated; camera hardware remains **closed** until `ON_START` | `PreviewView` awaits `SurfaceRequest` | More streams than the camera can deliver, for example four on a `LEGACY` device, can throw `IllegalArgumentException` at bind time |
+| **2** | `LifecycleOwner` enters `ON_START` | Opens `CameraDevice`; configures `CameraCaptureSession` with 3 output `Surface`s | none held | `Preview` streams, usually at about 30 frames a second | — |
 | **3** | Frame `#101` arrives from camera sensor | HAL writes YUV planes into pooled `ImageReader` surface | `#101` is held as an `ImageProxy` | `analyzer.analyze(imageProxy)` runs on background `Executor`; Frame `#102` arrives and overwrites waiting slot | Doing YUV→Bitmap allocation on main thread causes UI jank |
-| **4** | `analyzer` finishes ML inference and calls `imageProxy.close()` inside `finally` | `ImageReader` buffer returned to HAL queue | none held, so the newest waiting frame (`#102`) is delivered at once | Continuous real-time analysis with zero backlog | **Without `close()` the buffer never comes back**: the analyzer is not called again. In the blocking mode the preview freezes as well |
+| **4** | ML inference finishes and its completion listener calls `imageProxy.close()` (a `finally` if your analysis is synchronous) | `ImageReader` buffer returned to HAL queue | none held, so the newest waiting frame (`#102`) is delivered at once | Continuous real-time analysis with zero backlog | **Without `close()` the buffer never comes back**: the analyzer is not called again. In the blocking mode the preview freezes as well |
 | **5** | User navigates away (`ON_STOP`) | Lifecycle observer automatically closes `CameraCaptureSession` and releases `CameraDevice` | Pool drained and released | Camera indicator light turns off immediately | Manual Camera2 code without lifecycle binding leaks the exclusive camera lock across apps |
 
 **Backpressure is the part that bites.** `ImageAnalysis` has two operating modes:
@@ -992,11 +995,12 @@ That last clause is the one people miss: blocking mode does not block only your 
 | A missed `ImageProxy.close()` | No new frame reaches your analyzer. **No crash, no log**: the preview keeps moving and the scanner is dead (in the blocking mode the preview freezes too). Close in a `finally` or a completion listener, on every path including exceptions. |
 | `STRATEGY_BLOCK_PRODUCER` blocks the camera device | Preview and capture stall, not just analysis. Only choose it when dropping a frame is genuinely unacceptable. |
 | `setImageQueueDepth()` in non-blocking mode | Has no effect. The buffer is one deep and is overwritten. |
-| Four use cases bound at once | `Preview + ImageCapture + ImageAnalysis + VideoCapture` exceeds what many devices support. Binding throws rather than degrading. |
+| Four use cases bound at once | `Preview + ImageCapture + ImageAnalysis + VideoCapture` asks more than many cameras can deliver at full resolution. CameraX may lower sizes or share one stream between preview and video, at a cost in battery and delay; where nothing fits, binding throws. Test it on cheap phones. |
 | Rotation | Sensor orientation, display rotation and `targetRotation` are three different things. Use `imageProxy.imageInfo.rotationDegrees` as metadata; rotating pixels per frame is an allocation and CPU disaster. |
 | Front camera mirroring | The preview is mirrored for the user; captured stills may not be. `ImageCapture.Metadata.isReversedHorizontal` controls the saved orientation. |
-| The analysis executor | Supply a single-threaded executor and shut it down. A leaked pool keeps the process alive and holds `ImageProxy` references. |
+| The analysis executor | Supply a single-threaded executor and shut it down. One that is never shut down keeps its thread, and whatever that thread refers to, in memory. |
 | Extensions availability | Bokeh/HDR/Night exist only where the OEM implements them, and enabling one can restrict which other use cases can bind. Query availability; never assume. |
+| Opening the phone's camera app when your manifest declares `CAMERA` | If the manifest names the permission and the user has not granted it, `ACTION_IMAGE_CAPTURE` throws `SecurityException`. An app that never declares `CAMERA` does not need it for this. |
 | Permission revoked mid-session | The user can revoke `CAMERA` from settings while your Activity is stopped. Re-check on every resume rather than caching the grant. |
 | `PreviewView` mode is not free | `PERFORMANCE` prefers `SurfaceView`, which composites in a separate layer — cheaper, but historically awkward for rotation, animation and overlays. |
 | Output to storage | Use `ImageCapture.OutputFileOptions` with a `MediaStore` `ContentValues` target. Scoped storage means raw file paths are not yours to assume. |
@@ -1035,7 +1039,7 @@ That last clause is the one people miss: blocking mode does not block only your 
 | One profile photo, no custom UX | 🔴 Don't build a camera | ✅ `ACTION_IMAGE_CAPTURE`, or the Photo Picker if existing media is acceptable |
 | Selecting existing photos | 🔴 Don't build a camera | ✅ `ActivityResultContracts.PickVisualMedia` — usually removes storage permissions entirely |
 | RAW (`DngCreator`), manual exposure/focus curves, per-frame `CaptureRequest` control | 🟠 CameraX + `Camera2Interop`, or Camera2 | Camera2 directly when the whole app is capture-controls |
-| Four simultaneous use cases on low-end hardware | 🔺 Rarely works | Bind the minimum set and switch sets on demand |
+| Four simultaneous use cases on low-end hardware | 🔺 Do not count on it | Bind the minimum set and switch sets on demand |
 | Screen recording or capture from another app | 🔴 Wrong API entirely | `MediaProjection` |
 
 ### 10 · 🔍 How to observe it
@@ -1092,6 +1096,9 @@ Media3 is the consolidation: ExoPlayer, `MediaSession`, `MediaController`, UI an
 
 ```kotlin
 // Background audio playback: one service owns the player and the session.
+// The OkHttp data source and DefaultLoadControl are marked unstable, hence the opt-in
+// (androidx.annotation.OptIn). Needs the module media3-datasource-okhttp.
+@OptIn(UnstableApi::class)
 @AndroidEntryPoint
 class PlaybackService : MediaSessionService() {
 
@@ -1104,8 +1111,14 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
 
         val player = ExoPlayer.Builder(this)
-            // Route media over the app's OkHttp stack so auth, timeouts and
-            // certificate pinning are configured in exactly one place.
+            // Pause for a phone call, and when the headphones are pulled out.
+            // Neither is on by default.
+            .setAudioAttributes(AudioAttributes.DEFAULT, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)     // keep CPU and Wi-Fi awake while streaming
+            // Route media over the app's OkHttp stack so timeouts and certificate pinning
+            // are configured in one place. An interceptor that adds the user's token must
+            // check the host first, or it also sends the token to the media CDN.
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(OkHttpDataSource.Factory(okHttpClient)),
             )
@@ -1224,7 +1237,7 @@ The buffer settings are those of the example above. The defaults in Media3 1.11 
 | **2** | `DefaultTrackSelector` + `BandwidthMeter` | Still **`STATE_BUFFERING`** | `800 ms` buffered; initial throughput estimated at `6.2 Mbps` | Selects `1080p @ 4.5 Mbps` video `TrackGroup` + stereo AAC audio | Viewport constraints keep a 400×400 thumbnail from wastefully decoding 4K |
 | **3** | `LoadControl.shouldStartPlayback()` | **`STATE_BUFFERING`** → **`STATE_READY`**; because `play()` was called and nothing holds playback back, `isPlaying` becomes `true` | Crosses **`2,500 ms`** (`bufferForPlaybackMs`); continues filling toward `minBufferMs` (`30,000 ms`) | `MediaCodecVideoRenderer` queues input buffers and renders first frame to `Surface` | Tuning `bufferForPlaybackMs` trades time-to-first-frame against immediate stall risk |
 | **4** | User enters subway tunnel (network drops to `900 Kbps`) | Remains **`STATE_READY`** while buffer drains; if `0 ms` → **`STATE_BUFFERING`** | Buffer drains below safe horizon; on stall, requires **`5,000 ms`** (`bufferForPlaybackAfterRebufferMs`) to resume | ABR down-switches to `480p @ 750 Kbps` at next HLS segment boundary | Seamless codec adaptation avoids re-initializing `MediaCodec` when format switching is supported |
-| **5** | `PlaybackService.onDestroy()` | **`STATE_READY`** → released (`STATE_IDLE`) | All ring buffers freed | `player.release()` **then** `mediaSession.release()` | Releasing in reverse order or leaking `ExoPlayer` exhausts hardware `MediaCodec` instances system-wide |
+| **5** | `PlaybackService.onDestroy()` | **`STATE_READY`** → released (`STATE_IDLE`) | All ring buffers freed | `player.release()` **then** `mediaSession.release()` | A player that is never released keeps its hardware `MediaCodec`, and the phone has only a few for all apps |
 
 | Protocol | Tag | Module | Notes |
 |---|---:|---|---|
@@ -1255,7 +1268,7 @@ The level is a property of the device, not of your code. Your job is to detect i
 | `LoadControl` tuned for one content type | Long buffers smooth playback but delay first frame and hold memory; short buffers start fast and rebuffer on the train. Tune per content type, and measure both metrics. |
 | DRM level assumed | Widevine L3 devices are common; requesting an HD rendition on one fails licence acquisition rather than degrading. Query the level and pick a policy. |
 | Offline downloads without `DownloadService` requirements | `DownloadManager` needs a foreground `DownloadService`, `Requirements` (network type, charging) and a notification, or downloads stop silently in the background. |
-| Assuming `onTaskRemoved` stops playback | By default the service keeps running if playback is ongoing. If you want swipe-to-dismiss to stop audio, override it (`pauseAllPlayersAndStopSelf()` is the current helper, marked `@UnstableApi`). |
+| Assuming `onTaskRemoved` stops playback | By default the service keeps running if playback is ongoing, and stops otherwise. If you want swipe-to-dismiss to stop audio, override it (`pauseAllPlayersAndStopSelf()` is the current helper, marked `@UnstableApi`). |
 | `@UnstableApi` surfaces | Media3 marks a large part of its API unstable; using it requires opt-in and accepts breakage across minor versions. Isolate those call sites. |
 | Playing a tiny UI sound with ExoPlayer | Initialising a full player costs far more than the sound. Use `SoundPool`. |
 
@@ -1342,7 +1355,7 @@ query BookCard($id: ID!) {
 
 and get an answer of the same shape. If your server speaks REST, stop here; Retrofit is the right tool, and no client library turns one into the other. If it speaks GraphQL, the choices are Apollo, or, for one or two queries, sending the text yourself as an ordinary POST request.
 
-Hand-writing a GraphQL client means hand-writing the query string, a request DTO, a response DTO, and the nullability rules — for every operation — and then keeping all four in sync with a schema you do not control. GraphQL's whole premise is that the client picks the fields, which means the response shape is different for every call site. Reflection-based JSON mapping cannot express that; only codegen can.
+Hand-writing a GraphQL client means hand-writing the query string, a request DTO, a response DTO, and the nullability rules — for every operation — and then keeping all four in sync with a schema you do not control. GraphQL's whole premise is that the client picks the fields, which means the response shape is different for every call site. Writing those classes by hand for every query is possible but tedious and easy to get wrong, so they are generated.
 
 The second problem is caching, and it is the interesting one. REST caching is URL-keyed: `GET /feed` and `GET /article/42` are two independent cache entries even when the feed response embedded the full article 42. Update the article and you must know, by hand, which endpoints to invalidate. In GraphQL it is worse, because every screen asks for its own set of fields — the same `Article` appears inside dozens of query shapes.
 
@@ -1375,9 +1388,10 @@ class ApolloFeedRepository(
         apolloClient.query(FeedQuery())
             .fetchPolicy(FetchPolicy.CacheAndNetwork)
             .watch()
-            .map { response ->
-                response.data?.feed?.map { it.toDomain() }.orEmpty()
-            }
+            // On a first start the cache has nothing: that answer has data == null. Skip it, or
+            // the screen flashes "no articles". A failed request has null data too; a real
+            // app also reads response.exception and shows it.
+            .mapNotNull { response -> response.data?.feed?.map { it.toDomain() } }
 
     // The mutation returns the updated Article. Because it is normalized under the same
     // cache ID, every live watcher above sees the change with no manual invalidation.
@@ -1456,7 +1470,7 @@ That design has one hard requirement, and it is the crux of every Apollo adoptio
 | Network efficiency | Client selects exactly the fields it renders | Deep selections and fragments make responses harder to reason about |
 | Build time | — | Codegen is a real task on every schema/operation change |
 | Binary size | Generated adapters are compact and reflection-free | Grows linearly with operation count; a small feature can add a lot of generated code |
-| Offline | SQLite normalized cache gives genuine offline reads | Another persistent store to migrate, trim and test |
+| Offline | The SQLite cache can answer without a network | The file is in the app's cache directory, which Android may empty; it is a convenience, not storage. Also one more thing to trim and test |
 | Testability | `ApolloClient` can be pointed at MockWebServer; test builders exist | Cache behaviour needs its own tests — it is state, not a function |
 
 ### 9 · 🎯 When to use / avoid
@@ -1508,7 +1522,7 @@ That design has one hard requirement, and it is the crux of every Apollo adoptio
 | You need to see everything, also from other libraries | A proxy such as Charles or mitmproxy on your own network and your own app |
 | In production | None of these. Record error codes and timings on the server and in your analytics |
 
-Network bugs are reported by people who are not sitting at your desk. A tester says "the feed was empty on the 08:14 to Reading" and you have no capture. The desktop options all assume proximity: the Network Inspector needs a USB-attached debuggable process; a proxy like Charles needs the device on your Wi-Fi *and* a user-installed CA that, since API 24, apps do not trust unless `network_security_config` explicitly opts in with `<debug-overrides>`.
+Network bugs are reported by people who are not sitting at your desk. A tester says "the feed was empty on the 08:14 to Reading" and you have no capture. The desktop options all assume proximity: the Network Inspector needs a debuggable app on a phone connected to Android Studio; a proxy like Charles needs the device on your Wi-Fi *and* a user-installed CA that, since API 24, apps do not trust unless `network_security_config` explicitly opts in with `<debug-overrides>`.
 
 The naive alternative — `HttpLoggingInterceptor` at `Level.BODY` — writes full request and response bodies to logcat. That works, and it is also how bearer tokens, session cookies, addresses and payment metadata end up in bug-report attachments, OEM log collectors and any `adb logcat` running on any machine the device is plugged into.
 
@@ -1577,7 +1591,7 @@ Understanding **where** to place it requires OkHttp's two-layer interceptor mode
 
 | Layer | Sees | Runs |
 |---|---|---|
-| Application interceptor | The request you built and the final response | **Once** per call — not per redirect, not per retry. Does not see the `Content-Encoding: gzip` that `BridgeInterceptor` adds and transparently decompresses. |
+| Application interceptor | The request you built and the final response | **Once** per call — not per redirect, not per retry. Does not see the `Accept-Encoding: gzip` header that OkHttp's `BridgeInterceptor` adds, nor the compressed body, which it has already unpacked. |
 | Network interceptor | The bytes actually on the wire, including added headers and compressed bodies | **Once per network request** — so twice across a redirect, again on a retry |
 
 ### 5 · 🏗️ How it works internally
@@ -1696,6 +1710,7 @@ private class CrashReportingTree : Timber.Tree() {
     }
 
     private fun priorityChar(priority: Int): Char = when (priority) {
+        Log.ASSERT -> 'A'
         Log.ERROR -> 'E'
         Log.WARN -> 'W'
         else -> 'I'
@@ -1706,6 +1721,8 @@ private class CrashReportingTree : Timber.Tree() {
 ```kotlin
 // Watch objects LeakCanary does not know about — a leak-prone cache entry, a
 // presenter, a disposable session object. This is the one API most teams never use.
+// LeakCanary is a debugImplementation, so AppWatcher does not exist in a release build: keep
+// this call in src/debug behind an interface of your own, with an empty version in src/release.
 class ImageCacheEntry(val bitmap: Bitmap) {
     fun evict() {
         bitmap.recycle()
@@ -1727,7 +1744,7 @@ class ImageCacheEntry(val bitmap: Bitmap) {
 
 **Timber**
 
-- `Timber` holds a `CopyOnWriteArrayList<Tree>` plus a cached array for fast iteration; every `Timber.x()` call fans out to all planted trees.
+- `Timber` holds a list of trees, guarded by a lock, plus an array copy for fast iteration; every `Timber.x()` call fans out to all planted trees.
 - `Tree.log(priority, tag, message, throwable)` is the single abstract sink. `Timber.tag("X")` sets a one-shot tag via a `ThreadLocal`.
 - `DebugTree` derives the tag automatically from the **stack trace** — it constructs a throwable and reads the calling class name. That is why the tag is free at the call site and why you should not use `DebugTree` in release: reading the stack is the cost.
 - Because Android's log buffer truncates long entries, `DebugTree` splits messages longer than **4000 characters**, breaking on newlines, and emits them as several entries.
@@ -1975,6 +1992,8 @@ The second problem is immutable updates. Changing one field five levels deep in 
 ### 3 · Example
 
 ```kotlin
+import arrow.core.Either
+import arrow.core.raise.Raise
 import arrow.core.raise.context.ensure      // the versions of these functions for context parameters
 import arrow.core.raise.context.bind
 import arrow.core.raise.either
@@ -1997,6 +2016,8 @@ suspend fun checkout(cart: Cart, card: Card): Receipt {
         inventory.reserve(item).bind()
     }
 
+    // If this fails, the items above stay reserved. A real checkout releases them here,
+    // or the server lets reservations expire.
     val auth = payments.authorize(cart.total, card)
         .mapLeft { CheckoutError.PaymentDeclined(it.code) }
         .bind()
@@ -2172,7 +2193,8 @@ val elapsedMs = SystemClock.elapsedRealtime() - start
 
 ```kotlin
 // Injecting the clock is what makes time-dependent logic testable.
-// In production this is Clock.systemUTC(); in tests it is Clock.fixed(...).
+// In tests it is Clock.fixed(...). In production Clock.systemUTC() is the phone's own clock,
+// which the user can change: use this to decide what to show, and let the server decide access.
 class TrialGate(private val clock: Clock) {
     fun isExpired(startedAt: Instant, trial: Duration): Boolean =
         Instant.now(clock) >= startedAt.plus(trial)
@@ -2200,13 +2222,13 @@ The Android problem was that `java.time` needed API 26, and apps supported API 2
 
 ### 5 · 🏗️ How it works internally
 
-- **Core library desugaring** is a rewriting step during the build (done by D8 and R8), not a library that you call. Enable `isCoreLibraryDesugaringEnabled = true` and add `coreLibraryDesugaring(...)`; D8 rewrites references to `java.time.*` (and `java.util.stream`, `java.util.Optional`, `ConcurrentHashMap` and more) into a bundled backport under the `j$.` package namespace, and packages the implementation into your DEX. On API 26+ the rewritten calls delegate to the platform. See [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md).
-- **Cost:** desugaring adds DEX. It is charged once for the whole app, and it also unlocks `java.util.stream`, `Optional` and try-with-resources on `AutoCloseable`, so the marginal cost of `java.time` specifically is small.
-- **Time-zone data.** On API 26+ `java.time` reads the platform's tzdb, which is updated by OS updates and, on supported releases, Google Play system updates/Mainline modules. Political time-zone changes therefore arrive without an app release on modern devices.
+- **Core library desugaring** is a rewriting step during the build (done by D8 and R8), not a library that you call. Enable `isCoreLibraryDesugaringEnabled = true` and add `coreLibraryDesugaring(...)`; D8 rewrites references to `java.time.*` (and `java.util.stream`, `java.util.Optional`, `ConcurrentHashMap` and more) into a bundled backport under the `j$.` package namespace, and packages the implementation into your DEX. If your `minSdk` is below 26, the backport is used on **every** phone, also on new ones; from `minSdk` 26 the platform's own `java.time` is used. See [16 · Gradle, Build, R8 & Delivery](16-gradle-build-r8-delivery.md).
+- **Cost:** desugaring adds DEX. It is charged once for the whole app, and it also unlocks `java.util.stream`, `Optional` and more, so the marginal cost of `java.time` specifically is small.
+- **Time-zone data.** The platform's `java.time` (API 26+) reads the time-zone data on the phone, which is updated by OS updates and, on supported releases, Google Play system updates/Mainline modules. Political time-zone changes therefore arrive without an app release on modern devices.
 
-  > 🟡 *Verify: how the desugared library sources tzdb rules on **pre-API-26** devices (bundled snapshot vs platform data) determines whether an old device can be stale after a time-zone law change. Confirm against the current desugaring documentation and release notes before relying on either behaviour; the safe engineering answer is to never let the client be the authority on time.*
+  The desugared version carries no time-zone data of its own. Its source builds the rules from `java.util.TimeZone`, so it too uses what the phone has. An old phone that no longer gets updates can therefore be wrong after a country changes its rules. If the exact local time matters, let the server calculate it.
 
-- **`kotlinx-datetime`** provides `Instant`, `LocalDate`, `LocalDateTime`, `LocalTime`, `TimeZone`, `DateTimePeriod`, `DatePeriod` and `DateTimeUnit` in common code, backed by `java.time` on JVM/Android, Foundation on Darwin, and its own implementation elsewhere. It is deliberately **smaller** than `java.time`: it covers what mobile apps actually need rather than the whole JSR-310 surface.
+- **`kotlinx-datetime`** provides `Instant`, `LocalDate`, `LocalDateTime`, `LocalTime`, `TimeZone`, `DateTimePeriod`, `DatePeriod` and `DateTimeUnit` in common code, backed by `java.time` on JVM and Android, and by its own code (based on the ThreeTen backport) on the other platforms, iPhone included. It is deliberately **smaller** than `java.time`: it covers what mobile apps actually need rather than the whole JSR-310 surface.
 
   `Instant` and `Clock` have moved into Kotlin's standard library, as `kotlin.time.Instant` and `kotlin.time.Clock`. Import those. In `kotlinx-datetime` keep using `LocalDate`, `TimeZone` and the rest. Libraries built for the old location can be supported for a while with the `-0.6.x-compat` versions of the library.
 
@@ -2365,7 +2387,7 @@ The charting story is different: charts are so app-specific that no library beco
 - **`PickVisualMedia`.** `registerForActivityResult(ActivityResultContracts.PickVisualMedia())` → `launch(PickVisualMediaRequest(ImageOnly))` starts the system picker. The result is a content URI with permission to read that one item until the phone restarts or your app stops. If you need it longer, call `contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)`; an app can hold up to 5,000 of these, and the oldest are dropped after that. Copy the bytes if you need the picture even after the user deletes it. `PickMultipleVisualMedia` handles multi-select; `isPhotoPickerAvailable()` reports availability. Because the picker runs out-of-process, no permission is requested and no Play Console declaration is triggered.
 - **ConstraintLayout Compose.** `ConstraintLayout { }` creates refs via `createRefs()` and applies `Modifier.constrainAs(ref) { }`; the solver runs during measurement. `ConstraintSet`s can be swapped and animated (`MotionLayout` in Compose is built on this). It is a *second* layout algorithm inside Compose's measurement pass — powerful and not free.
 - **Coil (3.x).** Compose-first, coroutine-based, `Flow`-friendly. The v3 rename is the thing that trips people up: coordinates moved from `io.coil-kt` to `io.coil-kt.coil3`, the package from `coil` to `coil3`, `coil-base` → `coil-core`, and `coil-compose-base` → `coil-compose-core`. **`coil-core` no longer has a network dependency**: you add `coil-network-okhttp` (or the Ktor artifact) explicitly, and forgetting to is the number-one v3 migration failure. Fetchers/decoders auto-register through a `ServiceLoader`. Format artifacts are opt-in: `coil-svg` (KMP), `coil-gif` and `coil-video` (Android-only). The singleton moved from `Coil` to `SingletonImageLoader`, `Drawable` became `Image`, `android.net.Uri` became `coil3.Uri`, and `Context` became `PlatformContext` — all consequences of becoming multiplatform. Full treatment in [12 · Networking, Serialization & Images](12-networking-serialization-images.md).
-- **Charting.** Rendering is `Canvas` drawing plus hit-testing plus accessibility. Compose-native options (e.g. Vico) draw with `DrawScope`; View-based veterans (e.g. MPAndroidChart) draw on `android.graphics.Canvas` and need an `AndroidView` wrapper. Evaluate them on **accessibility** and **maintenance**, because that is where they usually fail — not on looks.
+- **Charting.** Rendering is `Canvas` drawing plus hit-testing plus accessibility. Compose-native options (e.g. Vico) draw with `DrawScope`; View-based veterans (e.g. MPAndroidChart) draw on `android.graphics.Canvas` and need an `AndroidView` wrapper, yours or the library's. Evaluate them on **accessibility** and **maintenance**, because that is where they usually fail — not on looks.
 
 ### 6 · ⚠️ Caveats & gotchas
 
@@ -2408,7 +2430,7 @@ The charting story is different: charts are so app-specific that no library beco
 
 ### 9 · 🎯 When to use / avoid
 
-**Which chart library?** The two you will meet most are **Vico** (3.4.0, November 2026; made for Compose, 15 modules *measured*) and **MPAndroidChart** (4.0.1, September 2026; made for Views, after several years without a release). For a single simple line, thirty lines with Compose's `Canvas` are often less trouble than either. Whatever you choose, write a sentence that says what the chart shows ("Spending rose from ₹4,200 in May to ₹6,100 in June"), and give it to the screen reader.
+**Which chart library?** The two you will meet most are **Vico** (3.4.0, November 2026; made for Compose, 15 modules *measured*) and **MPAndroidChart** (4.0.1, September 2026, after several years without a release; made for Views, with a separate module for Compose). MPAndroidChart is published on JitPack, not on Maven Central; see the warning about JitPack under [How to evaluate a library](#how-to-evaluate-a-library). For a single simple line, thirty lines with Compose's `Canvas` are often less trouble than either. Whatever you choose, write a sentence that says what the chart shows ("Spending rose from ₹4,200 in May to ₹6,100 in June"), and give it to the screen reader.
 
 **Cost to adopt and remove:** the photo picker comes with `androidx.activity`, which you have; a newer family, `androidx.photopicker`, adds a picker inside your own screen. ConstraintLayout for Compose is two modules, and leaves screen by screen. A chart library is the one to keep behind your own composable, because its data classes like to spread.
 
@@ -2535,7 +2557,7 @@ Artifacts: `com.facebook.stetho:stetho`, `stetho-okhttp3`, `stetho-urlconnection
 |---|---|
 | It is **archived** | No fixes, no security patches, no `targetSdk` compatibility work. Anything it reflects into can break on the next platform release with no recourse. |
 | Debug-only is a convention, not a guarantee | A `implementation` instead of `debugImplementation`, or a library that transitively depends on it, ships a debug socket server in your release APK. |
-| It opens a socket in your process | On a shared or rooted device, anything that can reach the abstract socket namespace can talk to it. |
+| It opens a socket in your process | Any app on the phone can try to connect to it. Stetho checks that the caller holds a permission that ADB has and normal apps do not, so one check in unmaintained code is all that protects the app's data. |
 | Reflection-based inspection | View-tree and database inspection depend on framework internals; hidden-API restrictions from API 28 onward are the reason it degraded rather than being "fixed". |
 | `StethoURLConnectionManager` sizes | Reported payload sizes are wrong unless you add `Accept-Encoding: gzip` and decompress yourself — documented, and easy to misread as a network bug. |
 | Leftover keep rules | Removing the dependency but leaving `-keep class com.facebook.stetho.**` keeps a hole in your shrinking configuration forever. |
@@ -2661,7 +2683,7 @@ That makes Accompanist unusual and important to read correctly: **its success co
 
 ### 5 · 🏗️ How it works internally
 
-The graduation mechanism is versioning, not code. Each Accompanist release pins to a specific Compose UI version and pulls it transitively, so a mismatched Accompanist version silently upgrades your Compose libraries. When a module graduates, the Accompanist artifact is deprecated with `@Deprecated` pointing at the AndroidX replacement, then removed in a later release; the docs site keeps a migration guide per module.
+The graduation mechanism is versioning, not code. Each Accompanist release is built against one Compose version and asks for at least that version, so a newer Accompanist can silently upgrade your Compose libraries. When a module graduates, the Accompanist artifact is deprecated with `@Deprecated` pointing at the AndroidX replacement, then removed in a later release; the docs site keeps a migration guide per module.
 
 **Module-by-module status.** The newest release is 0.37.3, from April 2025. Three modules are still shipped; three are explicitly marked *Deprecated & Removed* on the docs site; the rest were removed in earlier releases after graduating.
 
@@ -2687,9 +2709,9 @@ The graduation mechanism is versioning, not code. Each Accompanist release pins 
 
 | Gotcha | What actually happens |
 |---|---|
-| Accompanist pulls Compose transitively | Each release pins a Compose UI version. Upgrading Accompanist can upgrade Compose for the whole app — and downgrade it if you pick an old Accompanist. |
+| Accompanist pulls Compose transitively | Each release asks for a minimum Compose version. Upgrading Accompanist can upgrade Compose for the whole app. An old Accompanist does not pull Compose down, because Gradle takes the highest version, but it then runs on a Compose it was never tested with. |
 | Mixed old and new APIs | Keeping `accompanist-pager` alongside `foundation.pager` puts two pager implementations and two state classes in one APK, and reviewers cannot tell which one a snippet uses. |
-| "Deprecated & Removed" means gone | The artifact stops receiving releases. Pinning an old version pins an old Compose too — the dependency does not stand still, it rots. |
+| "Deprecated & Removed" means gone | The artifact stops receiving releases. An old version still downloads, but it was compiled against an old Compose. When you upgrade Compose, it can compile and then crash with `NoSuchMethodError`. |
 | `accompanist-permissions` is not the primitive | It wraps the Activity Result APIs. Permission state lives in the OS and can change while your process is stopped; a `remember`ed value can be stale on resume. |
 | `systemuicontroller` removal is not cosmetic | It set status/navigation bar colours — a model the platform replaced with edge-to-edge and insets. At `targetSdk` 36 edge-to-edge is enforced, so the old approach is not merely deprecated, it is wrong. |
 | `accompanist-placeholder` has no successor | If you are migrating off it, budget for writing a shimmer, not for a find-and-replace. |
@@ -2701,7 +2723,7 @@ The graduation mechanism is versioning, not code. Each Accompanist release pins 
 |---|---|
 | "Accompanist is abandoned." | It is *working as designed*. Modules leave because they graduated into AndroidX; three modules are still actively shipped. |
 | "Accompanist is an AndroidX library." | It is a Google-maintained project outside AndroidX precisely so it can break APIs. That is the whole point. |
-| "If it still compiles, it's fine." | It compiles because you pinned an old version — which pins an old Compose, which blocks every other Compose upgrade in the app. |
+| "If it still compiles, it's fine." | Your code compiles, but the old library was compiled against an old Compose. After a Compose upgrade it can fail while the app runs, so in practice teams put the upgrade off. |
 | "`rememberSystemUiController` is the way to theme system bars." | Edge-to-edge plus insets is. At `targetSdk` 36 the system draws behind the bars regardless of what you set. |
 | "`accompanist-permissions` is deprecated too." | It is still shipped. It is a convenience over the Activity Result APIs, and using either is defensible. |
 | "Every Accompanist module has an AndroidX replacement." | `placeholder` does not. Check before promising a mechanical migration. |
@@ -2712,14 +2734,14 @@ The graduation mechanism is versioning, not code. Each Accompanist release pins 
 |---|---|---|
 | Time to feature | A working implementation of a real gap, today | The gap may already be closed in AndroidX — check first |
 | API stability | Explicitly none; that is the contract | Every graduation is a migration you did not schedule |
-| Compose coupling | Version pinning keeps a consistent set | It transitively controls your Compose version |
+| Compose coupling | Each release names the Compose version it was tested with | It can raise your Compose version, and old modules can break on a new one |
 | Binary size | Small per module | Duplicated implementations if you keep both old and new |
 | Longevity | Google-maintained while it exists | Designed to be deleted; plan for that from day one |
 | Signal value | Its module list is a live map of Compose's remaining gaps | Requires re-reading the docs each release, not trusting memory |
 
 ### 9 · 🎯 When to use / avoid
 
-**Cost to adopt:** small per module, but each version is tied to a Compose version and can move yours. **Cost to remove:** low, one screen at a time. The table above names the replacement for each module.
+**Cost to adopt:** small per module, but each version asks for a minimum Compose version and can move yours up. **Cost to remove:** low, one screen at a time. The table above names the replacement for each module.
 
 | Situation | Decision | Use instead |
 |---|---|---|
@@ -2771,6 +2793,8 @@ disposables += queryChanges
 
 It works and has for years. Each line will look familiar if you know `Flow`; the names differ, and `disposables` is a list of running work that somebody must remember to clear.
 
+It also hides a trap. If one search fails, the error travels down the chain and **ends the whole stream**: `showError` runs once, and typing does nothing any more. The error has to be caught inside, for each search: `repository.search(text).onErrorReturnItem(emptyList())`, or better a result type that can carry the error to the screen.
+
 In 2014 the alternatives were `AsyncTask` (leaks the Activity, serial executor, swallowed exceptions), raw `Thread` + `Handler`, or a callback pyramid. None of them composed. If you needed "search-as-you-type, debounced 300 ms, cancel the in-flight request, retry twice with backoff, merge two sources, and deliver on the main thread", you wrote a hundred lines of stateful, untestable code — and got the cancellation wrong.
 
 RxJava expressed all of that as a declarative pipeline with **first-class cancellation** (`Disposable`), **first-class error propagation** (errors travel down the chain like values), and **explicit threading** (`subscribeOn` / `observeOn`). Nothing else on the platform offered that combination.
@@ -2817,8 +2841,13 @@ class ProfileRepository(private val api: ProfileApi) : LegacyProfileRepository {
 RxJavaPlugins.setErrorHandler { throwable ->
     val cause = (throwable as? UndeliverableException)?.cause ?: throwable
     when (cause) {
-        is IOException, is SocketException -> Timber.w(cause, "undeliverable network error")
-        is InterruptedException -> Thread.currentThread().interrupt()
+        is IOException -> Timber.w(cause, "undeliverable network error")
+        is InterruptedException -> Unit      // dispose() interrupted a blocking call; expected
+        // These are bugs in the app. Let it crash as usual instead of hiding them.
+        is NullPointerException, is IllegalArgumentException, is IllegalStateException -> {
+            val thread = Thread.currentThread()
+            thread.uncaughtExceptionHandler?.uncaughtException(thread, cause)
+        }
         else -> Timber.e(cause, "undeliverable Rx error")
     }
 }
@@ -2964,22 +2993,27 @@ subprojects {
             ktlint("<version>")          // style itself is configured in .editorconfig
             licenseHeaderFile(rootProject.file("spotless/copyright.kt"))
         }
-        kotlinGradle { target("**/*.gradle.kts"); ktlint("<version>") }
+        kotlinGradle { target("*.gradle.kts"); ktlint("<version>") }
     }
-}
 
-detekt {
-    buildUponDefaultConfig = true
-    config.setFrom(rootProject.file("config/detekt.yml"))
-    // Freeze existing violations so the gate applies to *new* code only.
-    baseline = rootProject.file("config/detekt-baseline.xml")
+    // Applied to each module: on the root project alone, detekt would not see the modules' code.
+    apply(plugin = "io.gitlab.arturbosch.detekt")
+    detekt {
+        buildUponDefaultConfig = true
+        config.setFrom(rootProject.file("config/detekt.yml"))
+        // Freeze existing violations so the gate applies to *new* code only. One file per
+        // module: with a shared file each module would overwrite the others' list.
+        baseline = file("detekt-baseline.xml")
+    }
 }
 ```
 
 ```kotlin
 // app/build.gradle.kts — dependency-guard turns the resolved tree into a reviewable file.
 // `./gradlew dependencyGuardBaseline` regenerates it; CI fails when a PR changes it silently.
-apply(plugin = "com.dropbox.dependency-guard")
+plugins {
+    id("com.dropbox.dependency-guard") version "<version>"
+}
 
 dependencyGuard {
     configuration("releaseRuntimeClasspath")
@@ -3036,7 +3070,7 @@ The design principle across this category is **fail in CI, fix locally, never ar
 
 | Tool | What it *is* | Mechanism | When to adopt |
 |---|---|---|---|
-| ✅ **KSP** (KSP2) | Kotlin symbol-processing API for codegen (Room, Hilt, Moshi, Glide, Epoxy) | Compiler plugin reading Kotlin symbols directly; incremental | Immediately — migrate off KAPT wherever the processor supports it |
+| ✅ **KSP** (KSP2) | Kotlin symbol-processing API for codegen (Room, Hilt, Moshi, Glide, Epoxy) | Reads Kotlin symbols directly through the compiler's analysis API; incremental. (KSP1 was a compiler plugin; KSP2 runs on its own) | Immediately — migrate off KAPT wherever the processor supports it |
 | ✅ **ktlint** | Opinionated Kotlin linter **+ formatter** | `.editorconfig`-driven; CLI/jar; pluggable rule sets | Day one of any Kotlin project |
 | ✅ **Spotless** | Multi-language format *harness* | Gradle plugin; `spotlessApply` / `spotlessCheck`; delegates to ktlint, google-java-format, prettier… | When you need one command for Kotlin + XML + Markdown + licence headers |
 | ✅ **detekt** | Static analysis for smells, complexity, forbidden patterns | Analyses Kotlin PSI (+ optional type resolution); baseline file for legacy debt | Once the codebase is big enough that "we'll catch it in review" stops being true |
@@ -3149,14 +3183,18 @@ Three concrete failure modes recur across the industry: a **compromised or hijac
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        google {
-            // Only allow Google's repo to serve Google/AndroidX groups.
-            content {
-                includeGroupByRegex("com\\.android.*")
-                includeGroupByRegex("com\\.google.*")
-                includeGroupByRegex("androidx.*")
+        // exclusiveContent works both ways: these groups come from Google and from nowhere else.
+        // A plain content { } filter only limits Google's repository; the others could still
+        // serve a false androidx artifact.
+        exclusiveContent {
+            forRepository { google() }
+            filter {
+                includeGroupAndSubgroups("androidx")
+                includeGroupAndSubgroups("com.android")
             }
         }
+        // com.google.* is split: Play services and Firebase live here, Dagger and Gson on Central.
+        google { content { includeGroupAndSubgroups("com.google") } }
         mavenCentral()
         // No mavenLocal(), no dynamic-version snapshot repos in a release build.
     }
@@ -3210,7 +3248,7 @@ The deeper design point is that **`implementation` vs `api` is a supply-chain co
 - **Dependency verification.** `./gradlew --write-verification-metadata sha256 help` generates `gradle/verification-metadata.xml` listing checksums for every resolved artifact. Subsequent builds fail if any artifact's bytes differ. **The trust-on-first-use hazard is real:** the file is generated from whatever is in your caches at that moment, so if the cache was already poisoned you have just blessed the poison. Generate it on a clean machine with an empty cache, and treat every change to that file as a security review, not a chore.
 - **Dependency locking.** `dependencyLocking { lockAllConfigurations() }` plus `--write-locks` writes `gradle.lockfile` per project. Later resolutions must produce exactly those versions or fail, which kills the "works on my machine, different transitive on CI" class of bug — especially with dynamic versions or `+` ranges (which you should not use anyway).
 - **dependency-guard** snapshots the fully resolved list for a configuration into a checked-in baseline. Because it is a plain text file, a transitive change shows up as a **PR diff a human can review** — the difference between "a version number changed" and "a new artifact from a new group appeared".
-- **`--dry-run` dependency insight.** `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` explains *why* a version won: which module requested it and which constraint or platform forced it.
+- **Dependency insight.** `./gradlew :app:dependencyInsight --dependency <name> --configuration releaseRuntimeClasspath` explains *why* a version won: which module requested it and which constraint or platform forced it.
 - **Version catalogs and platforms.** `libs.versions.toml` centralises versions; a Gradle `platform()`/BOM applies aligned constraints across a family (Compose, Firebase, OkHttp). This converts "seventeen files to bump" into one.
 - **The Play SDK Index** flags SDK versions that Google has marked as outdated or policy-violating, and Android Studio surfaces those warnings inline in the build file — a free external signal about a dependency's health.
 - **Configuration cache and plugin trust.** A build plugin runs with your credentials at configuration time. Prefer plugins from the version catalog with pinned versions, avoid `buildscript` blocks pulling dynamic versions, and be aware that a compromised plugin is a far worse outcome than a compromised runtime library.
@@ -3260,10 +3298,10 @@ The deeper design point is that **`implementation` vs `api` is a supply-chain co
 | Practice | ✅ Benefit | ❌ Cost |
 |---|---|---|
 | Dependency verification | Detects tampered or substituted artifacts | Metadata churn on every bump; trust-on-first-use hazard |
-| Dependency locking | Byte-identical resolution across machines and CI | Lockfiles to update; friction on every legitimate bump |
+| Dependency locking | The same versions on every machine and in CI | Lockfiles to update; friction on every legitimate bump |
 | dependency-guard baseline | Tree changes become reviewable PR diffs | Only works if reviewers actually read the diff |
 | Version catalog + BOMs | One place to bump; aligned families | Indirection; a BOM can still be overridden by another constraint |
-| Repository content filtering | An attacker cannot serve `androidx.*` from an untrusted repo | Filters need maintenance as groups are added |
+| Repository content filtering (`exclusiveContent`) | Another repository cannot serve `androidx.*` | Filters need maintenance as groups are added |
 | Scheduled dependency updates | Small, reviewable, continuous bumps | Constant PR noise; needs a triage owner |
 | Licence scanning | Catches copyleft before it ships | False positives on multi-licensed artifacts |
 | Vendoring a fork | Full control when upstream dies | You now own the maintenance and the security patching |
@@ -3447,7 +3485,7 @@ Deep dives live in the sibling guide: [Creational](https://github.com/sachin2deh
   `MediaPlayer` is implemented in the platform, so its behaviour is frozen per OS version and fixes ship on a multi-year cycle you cannot influence. Adaptive streaming (DASH/HLS), pluggable DRM and custom buffering all needed to evolve much faster than that. ExoPlayer moved playback into the app as a library, so bugs are fixed by a dependency bump. Media3 is the consolidation step: `MediaPlayer`, the old `MediaSession` and ExoPlayer had three overlapping surfaces, and Media3 unified them under a single `Player` interface — which is what makes `MediaController` a transparent remote proxy for the real player.
 
 - **4 · Your barcode scanner reads one code and then never another. The preview still moves. Diagnose it.**
-  Almost certainly a missing `imageProxy.close()`. The analyzer holds images from a small, fixed pool; with `STRATEGY_KEEP_ONLY_LATEST` the pipeline is effectively one-deep, so an unclosed proxy means no buffer is available and frame delivery stops. The moving preview tells you that the camera itself is fine. If the preview had frozen as well, you would suspect the blocking mode. Fix: `close()` in a `finally` so it runs on every path including exceptions. The related trap is `STRATEGY_BLOCK_PRODUCER`, which blocks the **camera device** rather than just the analysis queue — so a slow analyzer stalls the bound `Preview` as well.
+  Almost certainly a missing `imageProxy.close()`. The analyzer holds images from a small, fixed pool; with `STRATEGY_KEEP_ONLY_LATEST` the pipeline is effectively one-deep, so an unclosed proxy means no buffer is available and frame delivery stops. The moving preview tells you that the camera itself is fine. If the preview had frozen as well, you would suspect the blocking mode. Fix: `close()` on every path including exceptions: in a `finally` when the analysis is synchronous, in the completion listener when it is not (as with ML Kit). The related trap is `STRATEGY_BLOCK_PRODUCER`, which blocks the **camera device** rather than just the analysis queue — so a slow analyzer stalls the bound `Preview` as well.
 
 - **5 · Background audio stops when the user swipes the app away. Diagnose it.**
   Work through the chain in order. Is playback in a `MediaSessionService` rather than tied to an Activity? Does the manifest declare `FOREGROUND_SERVICE` **and** `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, with `foregroundServiceType="mediaPlayback"` on the service? Is `onGetSession` returning a non-null `MediaSession`? Is the notification actually posted so the service is genuinely foreground? Then check `onTaskRemoved` — the default behaviour keeps the service alive while playback is ongoing, so an overridden version that calls `stopSelf()` unconditionally is a common self-inflicted cause. Finally check OEM battery restrictions, which are the invisible variable in every "works on Pixel, fails on that brand" report.
@@ -3486,12 +3524,12 @@ Deep dives live in the sibling guide: [Creational](https://github.com/sachin2deh
 
 ## ✅ Best practices checklist
 
-- 🔴 **Check AndroidX and the platform first.** If the platform solution exists and does not clearly lose, use it. It is free, versioned with the OS, and will outlive any third-party choice.
+- 🔴 **Check AndroidX and the platform first.** If the platform solution exists and does not clearly lose, use it. It is free, tested against each new Android version, and will probably outlive a third-party choice.
 - 🔴 **Measure binary cost after R8, never from the JAR size.** Build a release APK with and without the dependency and compare DEX in APK Analyzer.
 - 🔴 **Verify status before asserting it.** Archived is a checkable GitHub flag. Stetho, Flipper and ThreeTenABP are archived; treat "maintenance mode" claims about anything else as unverified until checked.
-- 🔴 **Never ship debug tooling in release.** Chucker and LeakCanary go in `debugImplementation` with the no-op artifact in `releaseImplementation`. Verify by searching a **release** APK's DEX for their package names.
+- 🔴 **Never ship debug tooling in release.** Chucker and LeakCanary go in `debugImplementation`; Chucker's no-op artifact goes in `releaseImplementation`. Verify by searching a **release** APK's DEX for their package names.
 - 🔴 **Gate `HttpLoggingInterceptor` at `BODY` level to debug builds only** — it writes tokens and personal data to the log, which ends up in bug reports and on any computer the phone is connected to.
-- 🔴 **Always `close()` an `ImageProxy`**, in a `finally`. One missed close stalls the whole CameraX analysis pipeline.
+- 🔴 **Always `close()` an `ImageProxy`**: in a `finally`, or in the completion listener if the analysis is asynchronous. One missed close stalls the whole CameraX analysis pipeline.
 - 🔴 **Run background playback in a `MediaSessionService`** with `FOREGROUND_SERVICE_MEDIA_PLAYBACK` and `foregroundServiceType="mediaPlayback"`. Follow the documented release order: release the player, then the session.
 - 🔴 **Use `implementation` by default; `api` only when the type is genuinely in your public API.** In a published library, every `api` entry is a permanent compatibility promise.
 - 🔴 **Never trust the device clock** for trials, licensing or rate limits, and never use the wall clock to measure elapsed time — use `SystemClock.elapsedRealtime()` or a monotonic `TimeSource`.
@@ -3499,7 +3537,7 @@ Deep dives live in the sibling guide: [Creational](https://github.com/sachin2deh
 - 🔴 **No dynamic versions (`1.+`, `latest.release`) in a release build.** They make the build irreproducible and let anyone who can publish a higher version number into your APK.
 - 🟠 **Wrap every non-trivial dependency behind an interface you own**, so replacing it is a module change rather than a rewrite. Apply the "can I delete this in a year?" test before adopting.
 - 🟠 **Prefer `ActivityResultContracts.PickVisualMedia` over storage permissions.** It usually removes `READ_MEDIA_*` entirely — better UX, less data access, one less Play declaration.
-- 🟠 **Audit for Accompanist on every Compose upgrade.** Most modules graduated or were removed, and a pinned Accompanist version pins your Compose version with it.
+- 🟠 **Audit for Accompanist on every Compose upgrade.** Most modules graduated or were removed, and an old module can break at run time on a newer Compose.
 - 🟠 **Migrate KAPT to KSP wherever the processor supports it**, and audit every module — a single KAPT holdout keeps stub generation alive and erases most of the win.
 - 🟠 **Run ktlint through Spotless** rather than an unofficial Gradle plugin, and make `.editorconfig` the single source of truth so the IDE, CLI and CI agree.
 - 🟠 **Adopt detekt with a baseline**, gate new code, and track the baseline's size — a baseline that only grows means the tool has been neutralised.
