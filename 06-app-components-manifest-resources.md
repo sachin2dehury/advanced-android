@@ -14,7 +14,7 @@ For looking things up later: [Definitions](#precise-definitions) · [Patterns](#
 
 **On a first reading**, do part 1, then in parts 2 and 4 read subsections 1 to 3 of each section (what it is, the problem, the example) and the exercises. Subsections 4 and 5 explain the design and the internals. Come back for those, and for part 3, once you have built something with two or three screens.
 
-Checked in December 2026 against Android 17 (API 37) and Android Gradle Plugin 9.5.3, with `targetSdk` 36, the level Google Play requires. Commands are written for a Windows terminal; on macOS or Linux, use `grep -i` where you see `findstr`.
+Checked in December 2026 against Android 17 (API 37) and Android Gradle Plugin 9.5.3, with `targetSdk` 36, the level Google Play requires. Commands are written for a Windows terminal. `findstr /i "one two"` keeps the lines that contain either word, so on macOS or Linux write `grep -iE "one|two"` instead, and `cat` for `type`. Where a command ends in `\` and goes on below, type it as one line on Windows, without the `\`.
 
 ---
 
@@ -199,18 +199,27 @@ Your app should appear when the user shares a photo from another app. That needs
 // </activity>
 class ReceiveShareActivity : ComponentActivity() {
 
+    private val viewModel: ShareViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // ❌ Never: intent.getStringExtra("path").let { File(it).readBytes() }
         //    A caller from any UID controls that string.
-        // ✅ Accept only a URI you can read through the grant the sender attached.
+        // ✅ Accept only a content:// URI that belongs to somebody else.
         val shared: Uri? = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-        if (shared == null || shared.scheme != ContentResolver.SCHEME_CONTENT) {
+        if (shared == null || shared.scheme != ContentResolver.SCHEME_CONTENT || isOurs(shared)) {
             finish()
             return
         }
         viewModel.importSharedImage(shared)
+    }
+
+    // The sender can also name one of YOUR private files, for example through your own
+    // FileProvider. You may read it, so your app would hand out its own secret.
+    private fun isOurs(uri: Uri): Boolean {
+        val authority = uri.authority?.substringAfterLast('@') ?: return true   // "0@name" = user 0
+        return packageManager.resolveContentProvider(authority, 0)?.packageName == packageName
     }
 }
 ```
@@ -580,8 +589,9 @@ Suppose `ShareActivity` declares `<action android:name="android.intent.action.SE
 ### 6 · ⚠️ Caveats & gotchas
 - `setData()` clears the type and `setType()` clears the data. Only `setDataAndType()` sets both — a silent, filter-level failure with no exception at the call site.
 - `resolveActivity()` is subject to package visibility, so a null return means "not visible to you", not "not installed". Prefer `try { startActivity() } catch (ActivityNotFoundException)` over pre-checking.
-- Extras from an exported component are attacker-controlled. Validate URIs (`scheme == content`), never dereference a caller-supplied file path, and never trust a caller-supplied package name.
+- Extras from an exported component are attacker-controlled. Validate URIs: the scheme must be `content`, and the provider must not be one of your own, or a sender can make your app read its own private files. From API 35, `android:requireContentUriPermissionFromCaller="read"` on the `<activity>` makes the system refuse a caller that cannot read the URI itself. Never dereference a caller-supplied file path, and never trust a caller-supplied package name.
 - An intent carrying another intent (`putExtra(EXTRA_INTENT, inner)`) that your app then starts is **intent redirection** — the classic Android privilege-escalation bug. Never start an intent you received from outside without checking its component.
+- For `ACTION_SEND`, `ACTION_SEND_MULTIPLE` and `ACTION_IMAGE_CAPTURE` the system has added the URI permission flags for you, so code that forgets them still works. The documentation says this ends with Android 18. Set the flags yourself, as the examples do; on Android 17, StrictMode's `detectImplicitUriPermissionGrant()` finds the places that do not.
 - `Intent` extras are lazily unparcelled: a `BadParcelableException` for a class the receiving process cannot load surfaces at the first `getExtra` call, not at delivery.
 
 ### 7 · 🧠 Misconceptions
@@ -700,7 +710,7 @@ The token is deliberately opaque and lives in `system_server`, not in the holder
 Which immediately creates the classic capability hazard. If the wrapped `Intent` has unset fields, `Intent.fillIn()` lets the holder supply them at send time — and now an untrusted process is partially authoring an operation that runs with your identity. That is a **confused deputy**. API 31 forced everyone to state their intent by making one of `FLAG_IMMUTABLE` / `FLAG_MUTABLE` mandatory: the default was too dangerous to leave implicit.
 
 ### 5 · 🏗️ How it works internally
-`PendingIntent.getActivity/getBroadcast/getService(context, requestCode, intent, flags)` performs a Binder call into `ActivityManagerService`, which creates or looks up a `PendingIntentRecord` keyed by a tuple of **creator package + type + request code + the intent's action, data, type, class, categories and (for some types) the target component** — but **not** the extras. It returns a token wrapping an `IIntentSender` Binder proxy.
+`PendingIntent.getActivity/getBroadcast/getService(context, requestCode, intent, flags)` performs a Binder call into `ActivityManagerService`, which creates or looks up a `PendingIntentRecord` keyed by a tuple of **creator package + kind (activity, broadcast, service) + request code + the intent's action, data, type, identifier, package, component and categories** — but **not** the extras. It returns a token wrapping an `IIntentSender` Binder proxy.
 
 Two consequences that cause real bugs:
 
@@ -723,9 +733,9 @@ Since `targetSdk` 31, omitting both mutability flags throws `IllegalArgumentExce
 ### 6 · ⚠️ Caveats & gotchas
 - Extras are **not** part of the record key. Reusing `requestCode = 0` across notifications makes them all open the last one added.
 - Cancelling requires reconstructing an equal `PendingIntent` (same request code and same base intent fields) — if you cannot reproduce it, you cannot cancel the alarm.
-- Since API 31 a notification may not use a "trampoline": tapping cannot go through your `BroadcastReceiver`/`Service` to then call `startActivity()`. Point the `PendingIntent` at the Activity directly.
+- For apps that target API 31+, a notification may not use a "trampoline": tapping cannot go through your `BroadcastReceiver`/`Service` to then call `startActivity()`. Point the `PendingIntent` at the Activity directly.
 - **Opening an Activity through a `PendingIntent` needs somebody's permission to do so from the background.** A notification tap is fine, because the system sends it. When an *app* sends the token, an app targeting API 34+ no longer lends its own right to open screens unless it opts in with `ActivityOptions.setPendingIntentBackgroundActivityStartMode(…)`; from API 35 the creator must opt in too, with `setPendingIntentCreatorBackgroundActivityStartMode(…)`. At least one of the two must have opted in *and* be allowed to launch at that moment. Prefer `MODE_BACKGROUND_ACTIVITY_START_ALLOW_IF_VISIBLE` (API 36). A blocked launch shows only as a line in Logcat.
-- `PendingIntent`s survive app upgrade but are cancelled on uninstall and on `clear data`. Since Android 15 they are also cancelled when the user force-stops the app, which greys out its widgets. Your app receives `BOOT_COMPLETED` when the user next opens it, so that you can register them again.
+- `PendingIntent`s survive an app upgrade and are cancelled on uninstall. (Clearing the app's data removes its *alarms*, so set them again when the app next starts.) Since Android 15 they are also cancelled when the user force-stops the app, which greys out its widgets. Your app receives `BOOT_COMPLETED` when the user next opens it, so that you can register them again.
 
 ### 7 · 🧠 Misconceptions
 - *"It is just a wrapped `Intent`."* — It is a reference to a record in `system_server` that carries your identity. Holding it is holding a slice of your app's authority.
@@ -817,7 +827,7 @@ class HomeActivity : ComponentActivity() {
 
 // The notification. Prefer flags at the call site over a manifest launchMode: they affect
 // this one start and nothing else. orderPendingIntent() from the previous section sets
-// FLAG_ACTIVITY_CLEAR_TOP or FLAG_ACTIVITY_SINGLE_TOP.
+// both FLAG_ACTIVITY_CLEAR_TOP and FLAG_ACTIVITY_SINGLE_TOP.
 val tap: PendingIntent = orderPendingIntent(context, orderId)
 ```
 
@@ -918,9 +928,9 @@ adb shell dumpsys activity activities | findstr /i "Task{ ActivityRecord{"
 
 # Reproduce a notification tap without the server:
 adb shell am start -n com.example.shop/.HomeActivity --es order_id A-1729 \
-    -f 0x04000000     # FLAG_ACTIVITY_CLEAR_TOP
+    -f 0x24000000     # CLEAR_TOP (0x04000000) + SINGLE_TOP (0x20000000)
 ```
-Developer options → **Show taps** plus the Recents screen shows the task/document split directly. `am start -W` reports `LaunchState: WARM` when an existing instance was reused.
+Developer options → **Show taps** plus the Recents screen shows the task/document split directly. `am start -W` reports `LaunchState: HOT` when an existing instance was brought back, and `WARM` when the process was alive but the Activity had to be created.
 
 ### 11 · 📚 References
 - <https://developer.android.com/guide/components/activities/tasks-and-back-stack>
@@ -1286,12 +1296,14 @@ class OrderListFragment : Fragment(R.layout.fragment_order_list) {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         _binding = FragmentOrderListBinding.bind(view)
+        val orders = OrderAdapter()          // local: an adapter keeps hold of its list view
+        binding.list.adapter = orders
 
         // ❌ viewLifecycleOwner replaced by `this` here would register a NEW observer
         //    on every return from the back stack, each holding a dead view tree.
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.orders.collect { binding.list.submitList(it) }
+                viewModel.orders.collect { orders.submitList(it) }
             }
         }
 
@@ -1445,7 +1457,9 @@ class ExportService : LifecycleService() {
     // API 35+: dataSync is capped at 6h/24h. Handle it or the system kills us.
     override fun onTimeout(startId: Int, fgsType: Int) {
         exporter.checkpoint()
-        stopSelf(startId)
+        // Not stopSelf(startId): if a newer start exists, that would leave the service
+        // running, and the system then crashes the app.
+        stopSelf()
     }
 }
 ```
@@ -1587,7 +1601,9 @@ class BootReceiver : BroadcastReceiver() {
             "resync-after-boot",
             ExistingWorkPolicy.KEEP,
             OneTimeWorkRequestBuilder<ResyncWorker>()
-                .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED))
+                .setConstraints(
+                    Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build(),
+                )
                 .build(),
         )
     }
@@ -1704,7 +1720,10 @@ API 34 then closed the other hole: a context-registered receiver was implicitly 
 # Registered receivers, pending broadcasts, and the historical broadcast log:
 adb shell dumpsys activity broadcasts | findstr /i com.example.app
 
-# Send a test broadcast to your own component (explicit, so the ban does not apply):
+# Send a test broadcast to your own component (explicit, so the ban does not apply).
+# Only the system may send BOOT_COMPLETED, and the receiver is not exported, so this needs
+# root: an emulator image WITHOUT the Play Store. On a real phone, restart it instead.
+adb root
 adb shell am broadcast -a android.intent.action.BOOT_COMPLETED -n com.example.app/.boot.BootReceiver
 
 # Broadcast ANRs name the receiver:
@@ -1887,14 +1906,14 @@ Note `exported="false"` **and** `grantUriPermissions="true"`: nobody may query i
 # Every provider your process publishes — including the ones libraries added:
 adb shell dumpsys package com.example.app | findstr /i "Provider"
 
-# Query your own provider from the shell:
+# Query your own provider from the shell (it must be exported, or you get a SecurityException):
 adb shell content query --uri content://com.example.app.export/reports
 
 # Prove the startup cost: providers appear inside bindApplication, before
 # any Application.onCreate slice, in a Perfetto startup trace.
 adb shell am start -W -S -n com.example.app/.HomeActivity
 ```
-`StrictMode.VmPolicy.detectFileUriExposure()` turns silent `file://` leakage into a crash in debug builds.
+An app that targets API 24+ crashes with `FileUriExposedException` as soon as it sends a `file://` URI to another app, so this mistake shows itself. `StrictMode`'s `detectContentUriWithoutPermission()` (API 26+) reports the quieter one: a `content://` URI sent without the grant flag.
 
 ### 11 · 📚 References
 - <https://developer.android.com/guide/topics/providers/content-provider-basics>
@@ -2439,7 +2458,9 @@ class ShopApplication : Application() {
         val process = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) getProcessName()
                       else File("/proc/self/cmdline").readText().trim('\u0000')
 
-        // Crash reporting belongs in EVERY process, tagged so you can tell them apart.
+        // Crash reporting belongs in EVERY process, tagged so you can tell them apart. The
+        // isolated :render process below has no files and no network, so a reporter that
+        // needs either must be skipped there (Process.isIsolated(), API 28+).
         CrashReporter.install(this, processTag = process.substringAfter(':', "main"))
 
         when (process) {
@@ -2852,7 +2873,7 @@ AGP can generate this from your `values-*` directories with `androidResources { 
 **`Locale.getDefault()` on background threads.** `Locale.getDefault()` returns a **process-wide** default. Under per-app languages, AppCompat updates it as part of activity creation on the main thread — so a background thread, a `Worker`, or a `ContentProvider.onCreate()` running *before* any activity can legitimately observe the system locale rather than the app's. The reliable sources are `LocaleManager.getApplicationLocales()` / `AppCompatDelegate.getApplicationLocales()`, or `context.resources.configuration.locales[0]` from a UI context. Note also that `Locale.getDefault(Locale.Category.FORMAT)` and `Category.DISPLAY` can differ.
 
 ### 6 · ⚠️ Caveats & gotchas
-- `getQuantityString` needs the quantity **and** the format argument. Passing it once compiles and prints a stray count or throws at runtime.
+- `getQuantityString` needs the quantity **and** the format argument. Passing it once compiles, and the user reads the raw text `%1$d unread messages`.
 - CLDR `one` is not "exactly 1": in French `0` is `one`; in Russian `21` is `one`. Never reason about the keys as numbers.
 - `values-in` (Indonesian), `values-iw` (Hebrew) and `values-ji` (Yiddish) are older ISO codes that Android resource folders still use. `values-id`, `values-he` or `values-yi` builds without complaint but may never be chosen; Lint reports it as `LocaleFolder`.
 - Without `android:supportsRtl="true"`, all your `start`/`end` attributes behave as `left`/`right` and RTL testing shows nothing wrong.
@@ -3100,7 +3121,7 @@ Full pattern write-ups live in the sibling guide: [Creational](https://github.co
 - 🟠 Factor deep-link routing into a `handleIntent()` called from both `onCreate` and `onNewIntent`, and call `setIntent()` in `onNewIntent`.
 - 🟠 Ship verified HTTPS App Links with the **Play App Signing** fingerprint; keep custom schemes off anything a third party can trigger.
 - 🟠 Declare a narrow `<queries>` block; treat `QUERY_ALL_PACKAGES` as requiring a Play policy justification.
-- 🟠 Return `START_NOT_STICKY` unless redelivery is genuinely required, and stop with `stopSelf(startId)`.
+- 🟠 Return `START_NOT_STICKY` unless redelivery is genuinely required, and stop with `stopSelf(startId)`; in `onTimeout()`, use `stopSelf()`.
 - 🟠 Keep `onReceive` under ~10 ms; hand off to `WorkManager`, or `goAsync()` and always `finish()` the `PendingResult`.
 - 🟠 Add `android:process` only for crash containment, a reclaimable memory peak, or `isolatedProcess` — never for background reliability.
 - 🟠 Mark optional hardware `<uses-feature android:required="false">` so Play does not delist device classes.

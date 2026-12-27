@@ -203,13 +203,13 @@ class FrameBudgetGauge(context: Context) : View(context) {
     @Volatile
     private var fraction = 0f
 
-    // ❌ Broken: setting layoutParams triggers requestLayout() -> full measure+layout of the
-    //    whole window on every frame, for a change that never alters this view's bounds.
+    // ❌ Broken: setting layoutParams triggers requestLayout() -> a measure+layout pass from
+    //    the root on every frame, when the bar could be drawn shorter in a view of fixed size.
     fun setFractionBroken(value: Float) {
         layoutParams = layoutParams.also { it.width = (parentWidth * value).toInt() }
     }
 
-    // ✅ Fixed: geometry is unchanged, only pixels are stale -> draw pass only.
+    // ✅ Fixed: the view keeps its size, only pixels are stale -> draw pass only.
     fun setFraction(value: Float) {
         fraction = value.coerceIn(0f, 1f)
         invalidate()
@@ -269,7 +269,7 @@ At the chapter's targetSdk floor (36), a `0dp` + weight child under an `EXACTLY`
 
 | Call | Dirty flag set | Bubbles to | Passes that run | Thread |
 |---|---|---|---|---|
-| `requestLayout()` | `PFLAG_FORCE_LAYOUT` | root (`ViewRootImpl`) | measure + layout + draw | UI only |
+| `requestLayout()` | `PFLAG_FORCE_LAYOUT` | root (`ViewRootImpl`) | measure + layout, then draw for views whose bounds changed. If yours may keep its bounds, call `invalidate()` as well | UI only |
 | `invalidate()` | `PFLAG_DIRTY` + dirty rect | nearest ancestor that can absorb it | draw only | UI only |
 | `postInvalidate()` | — (posts invalidation work) | through the attached view root | draw only, later event-loop cycle | any thread while attached |
 
@@ -489,7 +489,7 @@ fun hideError() {
 - **"`ViewStub` saves memory."** It saves *inflation time and object allocation* on the path where the content is not needed. Once inflated it costs exactly the same as a normal view.
 - **"`<merge>` improves performance on its own."** It removes one `ViewGroup` level. That matters when the removed level was a measuring container; it is noise when it was not.
 - **"Flat is always faster."** A 60-child flat `ConstraintLayout` with barriers and ratios can be slower than a 3-deep nested layout. Depth is a proxy for cost, not the cost itself.
-- **"`GONE` views are free."** They are skipped in measure and layout, but they were still inflated, still allocated, still hold references, and still participate in `findViewById` and accessibility traversal.
+- **"`GONE` views are free."** They are skipped in measure and layout, but they were still inflated, still allocated, still hold references, and are still found by `findViewById`. (TalkBack does skip them.)
 - **"`<include>` copies the layout at build time."** It is resolved at inflation time by `LayoutInflater`, at runtime, with full resource-qualifier resolution.
 
 ### 8 · ✅❌ Pros & cons
@@ -1047,7 +1047,7 @@ The chain is **Chain of Responsibility** with a twist: a normal chain passes a r
 - **`View.dispatchTouchEvent`** checks in this order: `mOnTouchListener` (if the view is `ENABLED` and the listener returns `true`, the event is consumed and **`onTouchEvent` never runs**), then `onTouchEvent(ev)`. A consuming listener therefore prevents the view's normal touch handling from synthesizing a click for that stream.
 - **The `DOWN` commitment.** Returning `false` from `onTouchEvent` for `ACTION_DOWN` removes the view from the entire gesture — it will not receive `MOVE` or `UP`. This is the single most common custom-view touch bug.
 - **`requestDisallowInterceptTouchEvent(true)`** sets `FLAG_DISALLOW_INTERCEPT` on the parent and recurses to *its* parent, so the whole ancestor chain stops calling `onInterceptTouchEvent` for the rest of this stream. Cleared by `resetTouchState()` on `UP`/`CANCEL` and again on the next `DOWN`.
-- **`GestureDetector`** is a state machine over the raw stream: it tracks the down event, a `Handler` for `TAP`/`LONG_PRESS` timeouts (`ViewConfiguration.getTapTimeout()`, `getLongPressTimeout()` ≈ 500 ms, `getDoubleTapTimeout()` ≈ 300 ms), and a `VelocityTracker` for flings. Feed it every event from `onTouchEvent` and let it call back into `SimpleOnGestureListener`. The `androidx.core.view.GestureDetectorCompat` wrapper is no longer needed — use the platform `GestureDetector`.
+- **`GestureDetector`** is a state machine over the raw stream: it tracks the down event, a `Handler` for `TAP`/`LONG_PRESS` timeouts (`ViewConfiguration.getTapTimeout()`, `getLongPressTimeout()`, 400 ms by default on current versions and adjustable by the user, `getDoubleTapTimeout()` ≈ 300 ms), and a `VelocityTracker` for flings. Feed it every event from `onTouchEvent` and let it call back into `SimpleOnGestureListener`. The `androidx.core.view.GestureDetectorCompat` wrapper is no longer needed — use the platform `GestureDetector`.
 - **Nested scrolling** is the cooperative alternative to stealing. `NestedScrollingChild3`/`NestedScrollingParent3` let a child *offer* scroll deltas to its parent before consuming them (`dispatchNestedPreScroll`) and offer the leftovers afterwards (`dispatchNestedScroll`). `RecyclerView`, `NestedScrollView`, `SwipeRefreshLayout`, `MotionLayout`, and `CoordinatorLayout` behaviours all implement it. This is how a collapsing toolbar consumes the first 200 px of a list scroll without any interception at all.
 
 ### 6 · ⚠️ Caveats & gotchas
@@ -1359,6 +1359,7 @@ This two-coordinate-space design is what makes *predictive* animations possible:
 - A full `notifyItemChanged(position)` may trigger `DefaultItemAnimator`'s change path and visible cross-fade during scrolling. A meaningful non-null payload lets the animator reuse the holder and supports a partial bind.
 - Calling `notifyDataSetChanged()` invalidates attached and cached holders and forces visible content to rebind. `mCachedViews` is cleared immediately when the adapter lacks stable IDs; with stable IDs, invalid cached holders may remain for ID-based reuse, but still require validation/rebinding.
 - A `ViewHolder` must not hold a reference to the `Adapter`'s data list; it holds views. Data lives in the adapter.
+- An adapter holds a reference to every `RecyclerView` it is attached to. If a Fragment keeps the adapter in a field, the old view tree stays in memory while the Fragment is on the back stack. Create the adapter in `onViewCreated`, or set `recyclerView.adapter = null` in `onDestroyView`.
 - **The list jumps to the top after a rotation.** RecyclerView restores its scroll position at the first layout. If your data arrives a moment later, that first layout is empty and the position is lost. Set `adapter.stateRestorationPolicy = PREVENT_WHEN_EMPTY`, and it waits until there is at least one item.
 
 ### 7 · 🧠 Misconceptions
@@ -1956,16 +1957,18 @@ That invoice screen. The detail to watch is *position*. In a joined list each it
 ```kotlin
 class InvoiceListFragment : Fragment(R.layout.fragment_invoice_list) {
 
-    private val headerAdapter = InvoiceHeaderAdapter()
-    private val invoiceAdapter = InvoiceAdapter(::onInvoiceClicked)
-    private val footerAdapter = LoadStateFooterAdapter()
-
     override fun onViewCreated(
         view: View,
         savedInstanceState: Bundle?,
     ) {
         val binding = FragmentInvoiceListBinding.bind(view)
         val list = binding.invoiceList
+
+        // Local, not fields of the Fragment: an attached adapter refers to its list, so an
+        // adapter kept in a field would keep the destroyed views alive on the back stack.
+        val headerAdapter = InvoiceHeaderAdapter()
+        val invoiceAdapter = InvoiceAdapter(::onInvoiceClicked)
+        val footerAdapter = LoadStateFooterAdapter()
 
         list.layoutManager = GridLayoutManager(requireContext(), SPAN_COUNT).apply {
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
@@ -2137,7 +2140,7 @@ Because a wrapped adapter no longer knows its offset in the merged list, `ViewHo
 | Dividers, gutters, sticky headers | ✅ `ItemDecoration` | Padding/margins in the item layout for simple uniform spacing |
 | Swipe-to-delete, drag-to-reorder | ✅ `ItemTouchHelper` | An explicit "Edit" mode with buttons when discoverability matters more than gesture polish |
 | Arc, cover-flow or physics-driven layout | 🟡 Custom `LayoutManager` | Compose `LazyLayout`, which expresses custom layout far more cheaply |
-| A new screen in a Compose codebase | ❌ Avoid all of it | `LazyColumn`/`LazyVerticalGrid` + `snapFlingBehavior` |
+| A new screen in a Compose codebase | ❌ Avoid all of it | `LazyColumn`/`LazyVerticalGrid` + `rememberSnapFlingBehavior` |
 
 ### 10 · 🔍 How to observe it
 
@@ -2888,7 +2891,7 @@ Three deliberate decisions:
 
 Key runtime and build mechanics:
 
-- **Generated naming.** Generated classes are named with a trailing underscore (`headerModel_`, `PhotoCarouselViewModel_`) precisely so the DSL reads as a builder call.
+- **Generated naming.** Generated classes are named with a trailing underscore (`ListingHeaderModel_`, `ListingPhotoModel_`) precisely so the DSL reads as a builder call.
 - **The controller.** `EpoxyController.buildModels()` is your declaration site. You never call it directly; you call `requestModelBuild()` and the controller schedules it. `TypedEpoxyController<T>` (and its 2- and 3-argument variants) adds `setData(...)`, which stores the data and requests a build in one step.
 - **The diffing pipeline.** After `buildModels()` produces a new list, the controller compares it with the previous list. Models are matched by their stable `id` (assigned explicitly via `id(...)` or derived from the data); content equality comes from the generated `equals`. The result is dispatched as granular `notifyItemInserted/Removed/Moved/Changed` calls to the internal adapter. Epoxy also supports moving both the model-building and the diffing work off the main thread by supplying background handlers to the controller — configured through the async-utility helpers rather than by overriding anything.
 - **View types come from layout resources.** `getItemViewType()` returns the model's layout resource id, so two models sharing a layout automatically share pool entries. No integer constants, no collisions.
@@ -3244,7 +3247,7 @@ class FriendsActivity : AppCompatActivity(R.layout.activity_friends) {
 }
 ```
 
-If a tap logs two binds for the same position, that is the default change animation, which fades from an old row to a new one. If creates keep growing, something prevents recycling; look for an animation still running on a row. If one tap binds every row, look at `areContentsTheSame`: the item is probably not a `data class`. If the position is lost, the data arrived after the first layout; set `stateRestorationPolicy = PREVENT_WHEN_EMPTY`, and keep the list in a `ViewModel`.
+The first tap may also log one extra create. That is the default change animation, which fades from the old row to a second one and therefore needs a second holder. If creates keep growing, something prevents recycling; look for an animation still running on a row. If one tap binds every row, look at `areContentsTheSame`: the item is probably not a `data class`. If the position is lost, the data arrived after the first layout; set `stateRestorationPolicy = PREVENT_WHEN_EMPTY`, and keep the list in a `ViewModel`.
 
 </details>
 

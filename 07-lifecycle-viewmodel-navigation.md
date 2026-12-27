@@ -233,10 +233,11 @@ The design is a deliberate **forcing function**. Because recreation happens cons
 - The system diffs old and new `Configuration` (`Configuration.diff()`), masks out the bits you declared, and if anything remains it schedules a **relaunch**: `ActivityThread.handleRelaunchActivity` performs `handleDestroyActivity` followed by `handleLaunchActivity` reusing the same `ActivityClientRecord`.
 - Two payloads cross that gap, and they are completely different mechanisms:
   1. **`NonConfigurationInstances`** — a plain object reference stored on the `ActivityClientRecord` in *your process*. The platform wrapper carries the Activity's retained value; AndroidX's retained wrapper includes the `ViewModelStore`, through which modern `FragmentManager` non-config state is retained. No serialization or Binder boundary is involved.
-  2. **The `Bundle`** from `onSaveInstanceState`, parcelled over Binder into `system_server`. Serialized, size-limited, survives the process.
+  2. **The `Bundle`** from `onSaveInstanceState`. During a relaunch it too is handed over inside your process. When the Activity is *stopped*, for example because the user pressed Home, a copy is parcelled over Binder into `system_server`: serialized, size-limited, and able to survive the process.
 - `androidx.activity.ComponentActivity` makes `onRetainNonConfigurationInstance()` **final** — it packs the `ViewModelStore` into its own `NonConfigurationInstances` and delegates to the app-overridable `onRetainCustomNonConfigurationInstance()` 🔵. Activity-scoped ViewModels are a safe API over this handoff; custom `ViewModelStoreOwner`s are responsible for their own retention.
 - `isChangingConfigurations()` reads a flag set by `ActivityThread` before the relaunch. It is how `ComponentActivity` decides whether `onDestroy` should clear the `ViewModelStore` or hand it over.
 - With `android:configChanges` matching, no relaunch happens: you get `onConfigurationChanged(newConfig)` with the **whole** new `Configuration` (not a delta), and `onSaveInstanceState` is not called for that change. Already-inflated Views keep their old resource values until you re-resolve them yourself. Compose is much better positioned here because `LocalConfiguration` is a composition local — recomposition re-reads everything derived from it.
+- **Android 17 recreates less often.** From API 37 the system no longer recreates an Activity by default when only the keyboard, the keyboard's availability, the navigation method, the touchscreen or the colour mode changes, or when the device enters or leaves desk mode. The Activity stays and gets `onConfigurationChanged()`, as if you had declared those axes yourself. If a screen depends on a full restart to load the right resources, list the changes in `android:recreateOnConfigChanges="keyboard|navigation"` on that `<activity>`. Rotation, window size, language, dark mode and font size still recreate it.
 - **API 36 / Android 16 behaviour change.** For apps targeting SDK 36, on displays whose smallest width is **≥ 600 dp**, orientation, resizability and aspect-ratio restrictions are ignored by default. A temporary compatibility opt-out can be declared under `<activity>` or `<application>` as `<property android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY" android:value="true" />`. The documentation explicitly warns that this property does **not** lock display orientation or prevent rotation. For apps targeting API 37, the opt-out is unavailable.
 
 ### 6 · ⚠️ Caveats & gotchas
@@ -573,7 +574,7 @@ adb shell am kill com.example.app
 6. The `ViewModel` constructor runs with a fully populated `SavedStateHandle` — which is why reading it in a property initialiser is safe.
 
 #### Survival matrix
-| Mechanism | Rotation / config change | Process death + task restore | Cold start from launcher | Correct use |
+| Mechanism | Rotation / config change | Process death, then the same task is reopened | New task (first launch, or after a swipe in Recents) | Correct use |
 |---|---|---|---|---|
 | Plain field in an Activity/Fragment | ❌ | ❌ | ❌ | Nothing |
 | `remember { }` in Compose | ❌ | ❌ | ❌ | Derived/transient UI state |
@@ -591,7 +592,7 @@ Trace a `SearchViewModel` holding both an in-memory `resultsCache: List<Hit>` (V
 | Step | Event | `Activity` Instance | `ViewModelStore` (in-process heap) | `SavedStateHandle["query"]` | `system_server` Task `Bundle` | User-Visible Outcome |
 |---|---|---|---|---|---|---|
 | **1. Initial input** | User types `"compose"`; search completes | `Activity@101` (`RESUMED`) | `Store@A` holds `SearchVM@501` (`resultsCache` = 20 hits) | `"compose"` (in-memory map) | Empty (not yet saved) | 20 results shown on screen |
-| **2a. Device rotates** | `onStop` → `onSaveInstanceState` → `onDestroy` (`isChangingConfigurations = true`) → `onCreate` | `Activity@101` destroyed; `Activity@202` created | **Retained!** `Store@A` handed directly to `Activity@202` via `NonConfigurationInstances`; `onCleared()` **not** called | `"compose"` (same `SearchVM@501` instance) | Serialized `Bundle` (`query="compose"`) recorded | Instant render from `SearchVM@501.resultsCache` with zero network/DB re-query |
+| **2a. Device rotates** | `onStop` → `onSaveInstanceState` → `onDestroy` (`isChangingConfigurations = true`) → `onCreate` | `Activity@101` destroyed; `Activity@202` created | **Retained!** `Store@A` handed directly to `Activity@202` via `NonConfigurationInstances`; `onCleared()` **not** called | `"compose"` (same `SearchVM@501` instance) | Not updated. The new `Bundle` (`query="compose"`) goes straight to `Activity@202` inside the process | Instant render from `SearchVM@501.resultsCache` with zero network/DB re-query |
 | **2b. Background + LMKD Kill** | User presses Home (`onStop` + `performSave`), then OS sends `SIGKILL` (`adb shell am kill`) | Process `PID 4100` killed without `onDestroy` | **Destroyed!** `Store@A` and `SearchVM@501` vanish with the process heap | Gone from app RAM, but preserved in `system_server` | Holds parcelled `Bundle` (`query="compose"`) in `ActivityRecord` | App is in background; user is in another app |
 | **2c. Return from Recents after kill** | User selects app in Recents; Zygote forks `PID 5200`; `onCreate(savedInstanceState)` | Fresh `Activity@303` in new process `PID 5200` | Fresh `Store@B` creates new `SearchVM@602` | `performRestore` + `createSavedStateHandle()` pre-populates `"compose"` before constructor body | Handed back to `PID 5200` over Binder | `SearchVM@602` reads `"compose"` immediately and re-queries `repository.search("compose")` |
 | **2d. Explicit `finish()`** *(on Android 12+, system Back at the root launcher activity only moves the task to background)* | `finish()` → `onDestroy` (`isChangingConfigurations = false`) | `Activity@303` destroyed | `Store@B.clear()` runs → `viewModelScope` cancelled → `onCleared()` runs | Cleared with `SearchVM@602` | Record removed from `system_server` | Next launch starts clean (`query = ""`) |
@@ -601,16 +602,17 @@ Trace a `SearchViewModel` holding both an in-memory `resultsCache: List<Hit>` (V
 - **There is no safe per-screen byte ceiling.** The whole saved-state tree — every Fragment, nav entry and `rememberSaveable` value — contributes to a Binder transaction that shares the process's fixed ~1 MB buffer with other in-flight transactions. Keep it small and measure representative worst cases.
 - **Only saved-state-compatible values when assigned directly.** Primitives, `String`, arrays, `Parcelable`, `Serializable`, `Binder`. A kotlinx `@Serializable` class is **not** automatically safe for `handle[key] = value`; use `@Parcelize`, an explicit conversion, or the serialization-aware saved-state APIs.
 - **No defensive copy.** `savedState["filters"] = mutableListOf(...)` stores the reference; mutating that list later changes what gets saved, with no signal.
+- **A text field fed by a flow can lag behind the keyboard.** The typed letter goes to the handle and comes back through a collected `StateFlow`, slightly later, and with some keyboards fast typing then loses letters or moves the cursor. The examples here do it this way to keep the saving visible. In a real app keep the text in a `TextFieldState`; [chapter 05](05-compose-ui-performance-and-adaptive.md) shows how. If you must keep `value`/`onValueChange`, hold the text in `mutableStateOf(savedState["query"] ?: "")` in the ViewModel, and write to both the state and the handle in the same callback.
 - **Arguments and your own keys share one namespace.** If a nav argument and a value you save are both called `query`, writing one overwrites the other, and that is what comes back after a restore.
 - **`adb shell am force-stop` is the wrong tool.** It behaves like the user pressing "Force stop": it clears the task's saved state and puts the app into the stopped state. Only `am kill` simulates LMKD.
 - **"Don't keep activities" is close but not equal.** It destroys Activities on stop, so it exercises the `savedInstanceState` restore path and clears the `ViewModelStore` — but the *process* survives, so DI graphs, singletons and in-memory caches still hold data that would be gone after a real kill.
-- **Writing on every keystroke is cheap; saving is not.** Each write is a map put, but at save time the whole map is parcelled. A 10 000-character draft is re-parcelled on every configuration change.
+- **Writing on every keystroke is cheap; saving is not.** Each write is a map put, but the whole map is saved at every configuration change and stop, and parcelled at every stop. A 10 000-character draft goes with it each time the user leaves the app.
 - **`SavedStateHandle` in an Activity-scoped ViewModel** reads the Activity's state and Intent extras, not the current screen's arguments.
 
 ### 7 · 🧠 Misconceptions
 | Misconception | Reality |
 |---|---|
-| "Swiping the app away from Recents tests process death" | It deletes the saved `Bundle` too. That is a cold start. Use `adb shell am kill` after backgrounding. |
+| "Swiping the app away from Recents tests process death" | It deletes the saved `Bundle` too, so you are testing a fresh start. Use `adb shell am kill` after backgrounding. |
 | "Process death is rare enough to ignore" | It is the normal end of a backgrounded session on memory-constrained devices. The user never learns it happened; they only see that your app forgot their input. |
 | "`SavedStateHandle` and `ViewModel` are alternatives" | They are complements with different survival domains: the ViewModel keeps *work and derived state* alive across rotation, the handle keeps *reconstruction hints* alive across process death. |
 | "The Bundle can hold a screen's worth of data" | It crosses Binder through a shared fixed-size buffer. There is no fixed safe per-screen threshold; save reconstruction keys, not loaded content. |
@@ -906,10 +908,15 @@ class RepeatOnLifecycleTrackingFragment : Fragment(R.layout.fragment_tracking) {
     }
 }
 
-// The producer that makes the difference observable.
+// The producer that makes the difference observable. The app must already hold the
+// ACCESS_FINE_LOCATION permission, or requestLocationUpdates throws a SecurityException.
+@RequiresPermission(Manifest.permission.ACCESS_FINE_LOCATION)
 fun LocationManager.locationFlow(): Flow<Location> = callbackFlow {
     val listener = LocationListener { trySend(it) }
-    requestLocationUpdates(LocationManager.GPS_PROVIDER, 1_000L, 0f, listener)
+    // Naming the main looper lets this flow be collected from any thread.
+    requestLocationUpdates(
+        LocationManager.GPS_PROVIDER, 1_000L, 0f, listener, Looper.getMainLooper(),
+    )
     // repeatOnLifecycle reaches this at ON_STOP. launchWhenStarted normally
     // leaves it until owner destruction or some other cancellation.
     awaitClose { removeUpdates(listener) }
