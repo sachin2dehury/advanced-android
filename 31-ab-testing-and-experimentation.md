@@ -413,8 +413,8 @@ data class ExperimentConfig(
     val minVersionCode: Long,
 )
 
-/** A run that is over. From now on, everybody gets this arm. */
-data class Finished(val key: String, val runId: String, val arm: String)
+/** A run that is over. From now on, everybody gets this arm. Versions below `minVersionCode` may not have it. */
+data class Finished(val key: String, val runId: String, val arm: String, val minVersionCode: Long)
 
 /** One complete download. A higher revision is newer. */
 data class ConfigSet(
@@ -423,7 +423,10 @@ data class ConfigSet(
     val finished: List<Finished> = emptyList(),              // the ended ones, newest last
 ) {
     fun live(key: String) = experiments.firstOrNull { it.key == key }
-    fun finalArm(key: String) = finished.lastOrNull { it.key == key }?.arm
+
+    /** The endings that this build can show, oldest first. */
+    fun endings(experiment: Experiment<*>) =
+        finished.filter { end -> end.key == experiment.key && experiment.variants.any { it.key == end.arm } }
 }
 
 /**
@@ -458,7 +461,8 @@ fun <V : Variant> assign(
     versionCode: Long,
 ): Decision<V> {
     val byKey = experiment.variants.associateBy { it.key }
-    val usual = byKey[configs.finalArm(experiment.key)] ?: experiment.control    // the winner, once there is one
+    val winner = configs.endings(experiment).lastOrNull()?.arm                   // of the last run, if there was one
+    val usual = byKey[winner] ?: experiment.control
     fun out(reason: String) = Decision(usual, enrolled = false, reason)
 
     val config = configs.live(experiment.key) ?: return out("no_live_run")
@@ -968,13 +972,17 @@ class ExperimentConfigs(
         val old = latest.live(experiment.key)
         val next = new.live(experiment.key)
         val usable = next == null || versionCode < next.minVersionCode || isUsable(experiment, next)
-        val keepsEndings = latest.finished.filter { it.key == experiment.key }.all { it in new.finished }
+        val before = latest.endings(experiment)
+        val keepsEndings = new.endings(experiment).take(before.size) == before        // only added to, at the end
+        val newest = new.finished.lastOrNull { it.key == experiment.key }
+        val canShowIt = newest == null || versionCode < newest.minVersionCode ||
+            experiment.variants.any { it.key == newest.arm }
         val runGoesOnOrEnded = when {
             old == null -> true
             old.runId == next?.runId -> next.ramp >= old.ramp && next.copy(ramp = old.ramp) == old
             else -> new.finished.any { it.key == old.key && it.runId == old.runId }
         }
-        return usable && keepsEndings && runGoesOnOrEnded
+        return usable && keepsEndings && canShowIt && runGoesOnOrEnded
     }
 }
 ```
@@ -986,6 +994,7 @@ The class looks strict, and each rule answers a real accident:
 - **All or nothing.** If one entry is unreadable and you simply skip it, that experiment disappears. Its people fall back to the old checkout in the middle of the test, and the phone has forgotten what the run looked like.
 - **Within a run, nothing changes** except the ramp, upwards. If somebody only *swaps the order* of the two arms in the server console, everyone changes sides, and no error appears anywhere. For any other change, start a new run.
 - **A run ends only with a `Finished` record** for this key and run. If the entry is simply missing, or the key comes back with another run, the download is refused. The record stays in every later download as long as any supported version contains the experiment. A phone that was offline for weeks and missed the release then still learns how the run ended. Versions that no longer contain it do not care.
+- **Endings are only added, at the end of the list.** The last one decides what everybody sees, so a changed or reordered list would silently change the winner. If the newest ending names an arm that this version should have but does not, it is a typing error, and the download is refused. A version that is too old for the arm accepts the list, and keeps the last winner it can show.
 - **Only a newer revision counts, and one refresh at a time.** Otherwise a slow answer from earlier could overwrite a newer one.
 - **Disk first, then memory.** After a restart the phone must not know less than before.
 
@@ -1273,7 +1282,7 @@ A config waits for the next session. A kill switch must not. So it is a separate
 
 What happens to somebody who is already on the one page when the switch is thrown? Decide it once. At Kirana Cart the page stays open, and the *server* refuses the order politely if the fault concerns payments. A person whose treatment was switched off still belongs to the treatment arm, since the coin was tossed. [Section 10](#everybody-assigned-or-only-the-exposed) explains why.
 
-The switch changes only what people see. To *end* the test, also replace the live run on the server by `Finished(…, arm = "three_step")`. From the next session with this config on, people get the old checkout, and nobody is enrolled. Setting the ramp back to 0 does not work, because phones refuse a smaller ramp within a run.
+The switch changes only what people see. To *end* the test, also replace the live run on the server by `Finished(…, arm = "three_step", …)`. From the next session with this config on, people get the old checkout, and nobody is enrolled. Setting the ramp back to 0 does not work, because phones refuse a smaller ramp within a run.
 
 ### See both arms, and test both arms
 
@@ -1284,6 +1293,7 @@ The whole path from config to gate is plain Kotlin, so it can be tested without 
 - seven kinds of broken config, an old version, no live run, no account and no consent all give "not enrolled",
 - a download with one unreadable entry, swapped arms, a smaller ramp, or a run that is missing or replaced without a `Finished` record is refused, and the last good config stays, also after a restart,
 - a phone that missed the release accepts a much later config with the record and shows the winner; the same key with a new run is accepted only with the record of the old one,
+- a changed winner, reordered endings or an unknown arm in the newest ending is refused, and the corrected list is accepted; a version too old for the arm keeps its last winner and still gets every later config,
 - of two refreshes at once, the one with the older content changes nothing,
 - the snapshot keeps its answer when the config changes; sign-in sees the new one; a new session after 31 minutes away, none after 29,
 - **for one account of each arm**: the exposure is stored before the gate answers; twice in one session is one row; after a restart a new tap is a second row with the same arm; a full disk gives the old checkout and no row,
@@ -1782,7 +1792,7 @@ And one ending without a drawing: **the check of the data fails.** Then there is
 
 The experiment is not over when the decision is made. While both checkouts exist, each change must be made twice and tested twice.
 
-1. **Release.** On the server, replace the live run by `Finished("one_page_checkout", "opc-2026-07-06", "one_page")`. A phone with version 5.9 or newer shows the one page to everybody, also to people who never took part, as soon as a session begins with this config. The first session after 17 August often still begins with the saved, older one, and may even record an exposure. That does no harm, because the period of the analysis is over. The kill switch still works, since the old checkout is still in the app.
+1. **Release.** On the server, replace the live run by `Finished("one_page_checkout", "opc-2026-07-06", "one_page", 590)`. A phone with version 5.9 or newer shows the one page to everybody, also to people who never took part, as soon as a session begins with this config. The first session after 17 August often still begins with the saved, older one, and may even record an exposure. That does no harm, because the period of the analysis is over. The kill switch still works, since the old checkout is still in the app.
 2. **Watch for two weeks**, counted from the day on which most active phones have the new config, as after any full release ([25](25-best-practices-and-design-process.md#team-conventions)).
 3. **Delete.** In the next version, delete `ThreeStepCheckout`, its tests, its strings, the `when` and the entry in `Experiments`. A nightly test that fails when `expiresOn` has passed makes sure that somebody does it. *This* kill switch goes too, since there is nothing left to switch back to. The permanent one, "ordering is paused, please try again later", stays.
 4. **Leave the `Finished` record** on the server as long as any supported version contains the experiment. Without it, a new installation of such a version shows *its* default, the old checkout, and a phone that still has the live run refuses every later config.
