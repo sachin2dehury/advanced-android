@@ -1,86 +1,296 @@
 # 30 · Custom Graphics, AGSL Shaders, CameraX & Device Hardware (BLE · NFC)
 
-> **Canvas, Camera, and Bluetooth are NOT ordinary synchronous Kotlin function calls — they are command channels to independent hardware co-processors.**
-> When you draw a custom UI effect, analyze a live camera feed, or write to a Bluetooth sensor, your code is negotiating with the **GPU** (via `RenderThread`), the **Image Signal Processor (`ISP`)** (via shared `HardwareBuffer` pools), and a **`2.4 GHz` or `13.56 MHz` radio controller** (via `BluetoothGatt` and `NfcService`). Every "mysterious" production bug in this space — `120 Hz` animation jank, a camera analyzer that silently freezes after the very first leaked frame, a BLE write that returns `false` with no exception, or an NFC tap that times out mid-handshake — happens when Kotlin code violates a co-processor's **buffer-ownership** or **single-in-flight state invariant**.
+> Drawing, the camera and Bluetooth look like unrelated subjects. In each of them your Kotlin code gives orders to another piece of hardware, which works at its own speed and answers later. This chapter makes the first contact with each: one circle, one shaded pixel, one camera picture, one number from a heart-rate strap. Then it goes on to what a finished app needs.
 
-**In this chapter:** [Beginner mental model](#-beginner-mental-model--60-second-intuition) · [Precise definitions](#precise-definitions) · [Compose graphics, RenderNode & AGSL shaders](#compose-custom-graphics-rendernode-drawwithcache--agsl-shaders) · [CameraX, Camera2, ImageProxy & YUV strides](#camerax--camera2-pipeline--lifecycles-imageproxy-backpressure--yuv_420_888-strides) · [BLE permissions, CompanionDeviceManager & GATT queue](#bluetooth-low-energy-ble--permissions-companiondevicemanager--the-gatt-command-queue-invariant) · [NFC (NDEF & HCE) & sensor FIFO batching](#nfc-ndef--host-card-emulation--high-rate-sensor-batching) · [Design patterns](#-design-patterns-in-play) · [Senior questions](#-senior-level-questions) · [Best practices](#-best-practices-checklist)
+You need Compose ([04](04-compose-internals-and-state.md), [05](05-compose-ui-performance-and-adaptive.md)), coroutines ([03](03-coroutines-and-flow.md)), the lifecycle ([07](07-lifecycle-viewmodel-navigation.md)) and runtime permissions ([18](18-security-and-privacy.md)). You need no knowledge of graphics, cameras or radio. The four subjects do not depend on one another, so after the opening read only the ones you need.
+
+1. **Start here:** [one shape, one shaded pixel, one camera preview, one Bluetooth reading](#-beginner-mental-model--60-second-intuition).
+2. **Graphics:** [Custom drawing, layers & AGSL shaders](#compose-custom-graphics-rendernode-drawwithcache--agsl-shaders)
+3. **Camera:** [CameraX, frames & image memory](#camerax--camera2-pipeline--lifecycles-imageproxy-backpressure--yuv_420_888-strides)
+4. **Bluetooth:** [Permissions, pairing & the command queue](#bluetooth-low-energy-ble--permissions-companiondevicemanager--the-gatt-command-queue-invariant)
+5. **NFC and sensors:** [Tags, card emulation & motion data](#nfc-ndef--host-card-emulation--high-rate-sensor-batching)
+
+For looking things up later: [Exercises](#exercises) · [Precise definitions](#precise-definitions) · [Design patterns](#-design-patterns-in-play) · [Senior questions](#-senior-level-questions) · [Checklist](#-best-practices-checklist)
+
+**On a first reading**, do the opening and the exercises for the subject you came for. In the section itself read the problem, the example and the caveats, and leave the internals for a second visit.
+
+Checked in December 2026 with CameraX 1.7.0 and the documentation for Android 17. Cameras, radios and graphics chips differ between phones more than anything else in this guide, and the samples were checked by reading, not run on a device. Try them on two or three real phones before you rely on them.
 
 ---
 
 ## 🌱 Beginner Mental Model & 60-Second Intuition
 
-> 🌍 **Real-world analogy:** Imagine your app's Main Thread as a **busy restaurant manager** coordinating three specialized workshops next door:
-> 1. **GPU `RenderNode` + AGSL Shaders = A Stencil Blueprint executed on 1,000 parallel airbrushes.** Instead of the manager hand-painting two million pixels one by one with a tiny brush (`Bitmap.setPixel` on the CPU), the manager hands a compact vector blueprint (`RenderNode` display list) and a math rule (`RuntimeShader`) to the GPU workshop (`RenderThread`), where thousands of airbrush nozzles spray every pixel simultaneously in under `1 ms`.
-> 2. **CameraX `ImageProxy` = A Sushi Conveyor Belt with a strict 1-plate table limit.** The camera's Image Signal Processor (`ISP`) chef cycles fresh frames through a small `HardwareBuffer` ring (`3–6` plates), while CameraX's default `STRATEGY_KEEP_ONLY_LATEST` waiter (`ImageAnalysisNonBlockingAnalyzer`) serves your table **at most `1` plate (`mPostedImage`) at a time** — swapping newer frames onto a side tray (`mCachedImage`) until yours comes back. **You must return that plate via `imageProxy.close()`** (`imageProxy.use { ... }`): if an early `return` leaks **even Frame #1**, the waiter waits forever and **never calls `analyze()` again**! (Meanwhile, under `STRATEGY_BLOCK_PRODUCER` or raw `ImageReader.acquireLatestImage()`, leaking all `3–6` `maxImages` plates drains the entire kitchen ring and stalls the chef!)
-> 3. **BLE GATT = A Walkie-Talkie on a single half-duplex radio channel.** Only one GATT request (`requestMtu`, `discoverServices`, `readCharacteristic`, `writeDescriptor`) can be in the air per `BluetoothGatt` connection at a time. If two coroutines press the talk button back-to-back without waiting for the `on...` confirmation callback, Android's Bluetooth stack **silently drops the second transmission** and returns `false`.
+### Draw one shape
 
-Use this 5-row compass to jump straight to what you are building or debugging:
+A game needs a ball. In Compose, `Canvas` gives you an empty rectangle and a set of drawing commands:
 
-| What you are building / debugging | Section to read | One rule to remember |
-|---|---|---|
-| Smooth `120 Hz` custom charts, transitions, or frosted-glass/ripple shaders | [Compose graphics & AGSL](#compose-custom-graphics-rendernode-drawwithcache--agsl-shaders) | Cache `Path`/`Brush`/`Shader` in `drawWithCache` and mutate transforms inside `graphicsLayer { }` so you skip recomposition and re-recording. |
-| QR scanner, ML Kit / TFLite vision analyzer, or custom camera viewfinder | [CameraX & YUV strides](#camerax--camera2-pipeline--lifecycles-imageproxy-backpressure--yuv_420_888-strides) | Wrap every `ImageProxy` in `.use { }` so the `ImageReader` ring buffer never starves, and always read `rowStride`/`pixelStride` on `YUV_420_888` planes. |
-| Pairing a fitness band, medical sensor, IoT lock, or OBD-II dongle over BLE | [BLE & GATT queue](#bluetooth-low-energy-ble--permissions-companiondevicemanager--the-gatt-command-queue-invariant) | Serialize every `BluetoothGatt` read/write/MTU/descriptor call through a single per-connection `Mutex` queue, and always call `gatt.close()` after disconnect. |
-| Reading NFC tags (`NDEF`) or turning the phone into a tap badge / transit card (`HCE`) | [NFC & HCE](#nfc-ndef--host-card-emulation--high-rate-sensor-batching) | Use `enableReaderMode` while foregrounded; in `HostApduService`, return `null` and call `sendResponseApdu()` asynchronously if crypto signing exceeds a few milliseconds. |
-| Step tracking, workout motion logging, or `60–200 Hz` IMU head/tilt tracking | [Sensor FIFO batching](#nfc-ndef--host-card-emulation--high-rate-sensor-batching) | Pass `maxReportLatencyUs > 0` whenever UI is not rendering live motion so the low-power Sensor Hub batches samples while the main CPU sleeps. |
+```kotlin
+@Composable
+fun Ball() {
+    Canvas(Modifier.size(100.dp)) {
+        drawCircle(
+            color = Color(0xFF3366FF),
+            radius = size.minDimension / 2,
+            center = center,
+        )
+    }
+}
+```
+
+Inside the braces everything is in **pixels**, not `dp`. On a phone with density 3, 100 dp are 300 pixels, so `size` is 300 × 300, `center` is (150, 150) and the radius is 150. The point (0, 0) is the top left corner; x grows to the right and y grows *downwards*.
+
+You see a flat blue disc. Your code did not colour it in. It ran once on the main thread and left an instruction, "a circle here, this blue", in a list. Another thread of your app, the **render thread**, hands such lists to the **GPU**, the graphics chip, which works out the colour of each pixel. The list for one piece of the screen is called a **display list**, and the object that holds it is a **`RenderNode`**.
+
+That division explains most performance advice about drawing. If only the *position* of the ball changes, the list can be used again and the main thread has almost nothing to do.
+
+One thing the GPU cannot do for you: a screen reader sees nothing in a `Canvas`. If the drawing means something, say it with `Modifier.semantics { contentDescription = "…" }`.
+
+### Shade it, and work out one pixel by hand
+
+The disc looks flat because every pixel got the same blue. For a ball, the middle should be bright and the rim darker. No drawing command asks for that. We need a rule that says, for any pixel, what its colour is. Such a rule is a small program that runs on the GPU, called a **shader**. Android's language for it is **AGSL** (*Android Graphics Shading Language*, Android 13 and later):
+
+```glsl
+uniform float2 resolution;                          // set from Kotlin: width, height
+
+half4 main(float2 p) {                              // p: the pixel we are asked about
+    float2 middle = resolution / 2.0;
+    float d = distance(p, middle) / middle.x;       // 0 in the middle, 1 at the rim
+    float light = 1.0 - 0.5 * d;                    // 1 in the middle, 0.5 at the rim
+    return half4(half3(0.2, 0.4, 1.0) * half(light), 1.0);
+}
+```
+
+`float2` is a pair of numbers, `half4` four numbers of lower precision: red, green, blue and *alpha*, the opacity, each from 0 to 1. A **`uniform`** is a value that Kotlin sets and that is the same for all pixels.
+
+Work it out for the pixel at (75, 150), halfway between the left rim and the middle, on our 300 × 300 canvas:
+
+```text
+middle  = (150, 150)
+d       = distance((75,150), (150,150)) / 150 = 75 / 150 = 0.5
+light   = 1 − 0.5 × 0.5 = 0.75
+colour  = (0.2 × 0.75, 0.4 × 0.75, 1.0 × 0.75) = (0.15, 0.30, 0.75), alpha 1
+on the usual scale of 0 to 255: about (38, 77, 191), a darker blue
+```
+
+In the middle `d` is 0 and the colour is the full (51, 102, 255). At the rim `light` is 0.5 and the colour is half of that. (The GPU asks about the *centre* of each pixel, such as (75.5, 150.5), so real values differ by a hair.)
+
+Notice what the program does not contain: a loop. It answers for one pixel. The GPU runs it for all of them, many at the same time, and that is why it is fast.
+
+Now use it as the paint for the circle:
+
+```kotlin
+@RequiresApi(33)
+@Composable
+fun ShadedBall() {
+    val shader = remember { RuntimeShader(BALL_AGSL) }     // BALL_AGSL: the text above, as a String
+    Box(
+        Modifier.size(100.dp).drawWithCache {
+            shader.setFloatUniform("resolution", size.width, size.height)
+            val paint = ShaderBrush(shader)
+            onDrawBehind { drawCircle(paint) }
+        }
+    )
+}
+```
+
+`drawWithCache` runs its outer part only when the size changes, and `onDrawBehind` at every drawing. An error in the shader text is found when `RuntimeShader(...)` is created, as an exception with the line. On Android 12 and older there is no AGSL; `Brush.radialGradient` gives nearly the same ball there.
+
+One rule surprises everyone once. If a pixel is to be half transparent, you must multiply the colour by the alpha yourself: for our pixel at half opacity return (0.075, 0.15, 0.375, 0.5), not (0.15, 0.30, 0.75, 0.5). This is called **premultiplied alpha**. Forget it and transparent edges glow.
+
+### Open the camera
+
+The camera needs the user's permission. Put `<uses-permission android:name="android.permission.CAMERA" />` in the manifest and ask when the user opens the camera screen ([chapter 18](18-security-and-privacy.md) shows the request). Then, with the library **CameraX** (`camera-camera2`, `camera-lifecycle` and `camera-compose`, all 1.7.0):
+
+```kotlin
+@Composable
+fun CameraScreen() {                                  // show only after CAMERA was granted
+    val context = LocalContext.current
+    val owner = LocalLifecycleOwner.current
+    var request by remember { mutableStateOf<SurfaceRequest?>(null) }
+
+    LaunchedEffect(owner) {
+        val provider = ProcessCameraProvider.awaitInstance(context.applicationContext)
+        val preview = Preview.Builder().build()
+        preview.setSurfaceProvider { request = it }   // "I need somewhere to put pictures"
+        try {
+            provider.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, preview)
+            awaitCancellation()
+        } finally {
+            provider.unbind(preview)
+        }
+    }
+    request?.let { CameraXViewfinder(surfaceRequest = it, modifier = Modifier.fillMaxSize()) }
+}
+```
+
+You should see what the camera sees. Read it as a conversation. You tell CameraX *what you want*, here a `Preview`; it calls such a wish a **use case**. `bindToLifecycle` ties the camera to the screen: it opens when the screen starts and closes when the screen stops, so another app can use it. CameraX answers with a **surface request**: it needs a place where the camera can put its pictures. The viewfinder supplies one, and from then on pictures flow from the camera to the screen without passing through your code.
+
+If the viewfinder stays black, check in this order: was the permission granted, is another app using the camera, and does Logcat show a line from CameraX about an unsupported combination of use cases.
+
+**Looking at the pictures yourself.** A QR scanner needs the pixels. It adds a second use case, `ImageAnalysis`, and gets one picture after another as an **`ImageProxy`**. The word *proxy* matters: it is a loan. The camera has only a few buffers, which it fills again and again, and it wants each one back:
+
+```kotlin
+// in the LaunchedEffect above, before `try`
+val executor = Executors.newSingleThreadExecutor()    // pictures are examined off the main thread
+val analysis = ImageAnalysis.Builder().build()
+analysis.setAnalyzer(executor) { image ->
+    image.use {                                       // gives the buffer back, whatever happens
+        val y = it.planes[0]
+        Log.d("Camera", "row length ${y.rowStride}, width ${it.width}")
+    }
+}
+
+try {
+    // this line replaces the earlier bindToLifecycle
+    provider.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+    awaitCancellation()
+} finally {
+    provider.unbind(preview, analysis)
+    executor.shutdown()
+}
+```
+
+Forget to close one and no further picture ever arrives. There is no error.
+
+The picture is not stored as red, green and blue. It has one block, or **plane**, with the brightness of each pixel, called Y, and two smaller ones for colour. And here is the trap that ruins many first scanners: rows may be longer in memory than in the picture. Suppose a tiny picture is 8 pixels wide, and the hardware likes rows of 12 bytes, so 4 bytes at the end of each row are filler. Where is the pixel in column 3 of row 2?
+
+```text
+right:  row × rowStride + column = 2 × 12 + 3 = 27
+wrong:  row × width     + column = 2 ×  8 + 3 = 19
+```
+
+Byte 19 lies in row 1 (`19 − 12 = 7`), column 7. The mistake grows with every row, and the picture comes out slanted. On a phone where the two lengths happen to be equal it works, which is why the bug is found by users.
+
+### Read one number over Bluetooth
+
+A heart-rate strap has a battery, and we want to show how full it is. The strap speaks **Bluetooth Low Energy** (**BLE**), a kind of radio made for small devices that send little.
+
+First the words. The strap **advertises**: several times a second it sends out a short message, "I exist, I measure heart rate". The phone **scans** to hear such messages, and then **connects**. A connected device offers a kind of table, called **GATT**. The table has chapters, called **services**, and each contains values, called **characteristics**. Both have numbers fixed by the Bluetooth standard: the battery service is `180F` and the battery level in it is `2A19`, one byte from 0 to 100.
+
+So the plan is: scan, connect, ask for the table, read `2A19`. Each step is a request, and the answer comes in a callback. **Start the next step only when the answer to the last one has arrived.**
+
+```kotlin
+fun bleId(short: String): UUID = UUID.fromString("0000$short-0000-1000-8000-00805f9b34fb")
+
+@RequiresApi(33)                      // the read callback below exists from Android 13
+@SuppressLint("MissingPermission")    // BLUETOOTH_SCAN and BLUETOOTH_CONNECT were granted before
+class BatteryReader(private val context: Context, private val onLevel: (Int) -> Unit) {
+    private val scanner =
+        context.getSystemService(BluetoothManager::class.java)?.adapter?.bluetoothLeScanner
+    private val timer = Handler(Looper.getMainLooper())
+    private var gatt: BluetoothGatt? = null
+    @Volatile private var stopped = false                         // for one reading; then make a new one
+
+    fun start() {
+        val heartRateStraps = ScanFilter.Builder().setServiceUuid(ParcelUuid(bleId("180d"))).build()
+        scanner?.startScan(listOf(heartRateStraps), ScanSettings.Builder().build(), scanCallback)
+        timer.postDelayed(::stop, 20_000)                         // give up after 20 seconds
+    }
+
+    fun stop() {                                                  // call it when the screen closes, too
+        stopped = true
+        timer.removeCallbacksAndMessages(null)
+        scanner?.stopScan(scanCallback)
+        gatt?.close()
+        gatt = null
+    }
+
+    private val scanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            if (stopped || gatt != null) return                   // too late, or already on our way
+            scanner?.stopScan(this)
+            gatt = result.device.connectGatt(                     // step 1
+                context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        }
+    }
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            val connected = !stopped && status == BluetoothGatt.GATT_SUCCESS &&
+                newState == BluetoothProfile.STATE_CONNECTED
+            if (!connected || !g.discoverServices()) finish()                        // step 2
+        }
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            val level = g.getService(bleId("180f"))?.getCharacteristic(bleId("2a19"))
+            val ready = !stopped && status == BluetoothGatt.GATT_SUCCESS && level != null
+            if (!ready || !g.readCharacteristic(level)) finish()                     // step 3
+        }
+        override fun onCharacteristicRead(
+            g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int,
+        ) {
+            if (status == BluetoothGatt.GATT_SUCCESS && value.isNotEmpty()) {
+                val percent = value[0].toInt() and 0xFF                              // step 4
+                timer.post { onLevel(percent) }                   // back to the main thread
+            }
+            finish()
+        }
+    }
+
+    private fun finish() = timer.post(::stop)
+}
+```
+
+If the strap answers with the byte `57` in hexadecimal, that is `5 × 16 + 7 = 87`, and the app shows 87%. (`and 0xFF` turns Kotlin's signed byte into a number from 0 to 255.) The GATT callbacks do not run on the main thread, which is why the result and the clean-up go through `timer`. If nothing arrives in 20 seconds, the strap is out of range, asleep, or connected to another phone; a real app would say so.
+
+Now make the mistake on purpose. Call `readCharacteristic` twice in a row, for the battery and for the device's name. The second call returns `false`, and its answer never comes. The connection carries **one request at a time**, and Android does not queue the second one for you. A great many BLE bugs are a version of this. The Bluetooth section builds the queue.
+
+And always finish with `close()`. It is in `stop()` above. A connection that was only disconnected still occupies a place in the phone's Bluetooth system, which has a limited number of them. After enough forgotten ones, `connectGatt` fails with the famous and uninformative `status = 133`.
+
+### What the three have in common
 
 ```mermaid
 flowchart LR
-    CPU["App Process (Kotlin / Main & Coroutines)"] --> RN["RenderThread (RenderNode + AGSL)"]
-    RN --> GPU["GPU Shader Cores (< 8.3 ms @ 120 Hz)"]
-    ISP["Camera ISP Hardware"] --> HB["HardwareBuffer Ring (3-6 Slots)"]
-    HB --> CPU
-    CPU -. "imageProxy.close()" .-> HB
-    CPU --> GQ["Serialized GATT Mutex Queue"]
-    GQ --> BLE["BLE Radio (1 In-Flight Op)"]
-    NFC["13.56 MHz NFC Controller"] --> HCE["HostApduService / ReaderMode"]
-    HCE --> CPU
+    A["Your Kotlin code"] -->|"drawing commands"| G["Graphics chip"]
+    G --> S["Screen"]
+    C["Camera"] -->|"a buffer, on loan"| A
+    A -->|"close(): give it back"| C
+    A -->|"one request"| B["Bluetooth device"]
+    B -->|"answer, later"| A
 ```
 
----
+In each case something is shared with hardware that does not wait for you. Give the GPU a list and let it work. Give the camera its buffer back. Ask the radio one thing at a time. When something in this area goes silent without an exception, look first for the borrowed thing that was not returned or the answer that was not awaited.
 
-## Precise definitions
-
-Hardware and graphics bugs thrive on vague or overloaded vocabulary. Pin down every term in plain English first, then note the senior-level distinction that prevents production bugs:
-
-| Term | Plain-English meaning (for beginners) | Senior distinction / Why mixing it up causes bugs |
+| What you are building or debugging | Go to | The rule to remember |
 |---|---|---|
-| **`DrawScope` (`Canvas { }`) vs `Modifier.drawWithCache`** | `DrawScope` is Compose's 2D drawing surface where you draw lines, arcs, paths, and gradients. `drawWithCache` adds a preparation block right before drawing that remembers objects until the box size or read state changes. | Code inside `Canvas { }` runs on **every animation frame (`120` times/sec)**. Allocating `Path()`, `Paint()`, or `LinearGradient` inside `Canvas { }` triggers GC pauses; `drawWithCache` allocates them once and reuses them inside `onDrawBehind` / `onDrawWithContent`. |
-| **`RenderNode` & `DisplayList` (`hwui` / `RenderThread`)** | A lightweight native C++ recording of drawing commands ("draw circle at `(x, y)`, draw text") captured on the Main Thread and executed on Android's dedicated `RenderThread`. | Updating a `RenderNode`'s transform properties (`alpha`, `translationY`, `scaleX`, `rotationZ`, `renderEffect`) lets `RenderThread` re-composite cached GPU commands **without re-running Kotlin draw code**. |
-| **`Modifier.graphicsLayer { }`** | A Compose modifier that isolates a composable into its own `RenderNode` layer and lets you transform or filter its rendered output. | Always prefer the **lambda overload** `graphicsLayer { alpha = animatedAlpha }` over the parameter overload `graphicsLayer(alpha = animatedAlpha)`: reading `State` inside the lambda defers invalidation all the way to the Draw/RenderNode phase, skipping Composition and Layout completely. |
-| **AGSL (`Android Graphics Shading Language`) & `RuntimeShader`** | A C-like mini-program (`API 33+`) based on Skia SL that runs directly on GPU cores to compute the output color (`half4`) of every pixel in parallel. | AGSL is a **fragment/pixel shader** (computing pixel colors in top-left canvas pixel coordinates), not a 3D vertex shader. Unlike OpenGL GLSL, `(0, 0)` is top-left, alpha is **premultiplied**, and `content.eval(coord)` samples child composable pixels. |
-| **`half4` (AGSL `fp16` Color Vector)** | A 4-channel GPU vector `(r, g, b, a)` stored in 16-bit half-precision floats (`0.0..1.0`), returned by every AGSL `main(float2 fragCoord)` pixel shader. | Mobile GPUs run 16-bit `half` math at `2×` throughput and half the register pressure of 32-bit `float`. Use `half` / `half4` for premultiplied colors (`rgb <= a`), and keep 32-bit `float` / `float2` for coordinates (`fragCoord`) and `timeSeconds` where `fp16` loses sub-pixel precision above `1024 px`. |
-| **`HardwareBuffer` (`AHardwareBuffer`)** | A chunk of `gralloc`-allocated memory shared directly across hardware blocks (Camera ISP, MediaCodec, GPU, NDK) via kernel file descriptors. | Zero-copy pipeline backbone: a `4K` camera frame (`~12 MB` in `YUV` or `~33 MB` in `RGBA`) moves from the camera ISP straight into a GPU texture without ever touching the ART Java heap or triggering GC. |
-| **CameraX `UseCase`** | A plug-and-play declaration of *what* you want from the camera: `Preview` (screen viewfinder), `ImageCapture` (high-res photo), `ImageAnalysis` (CPU/GPU/ML frame stream), or `VideoCapture` (encoded recording). | CameraX merges active `UseCase`s into a single underlying `Camera2` `CameraCaptureSession` bound to a `LifecycleOwner`, automatically negotiating resolution streams within the device's hardware level (`LIMITED`, `FULL`, `LEVEL_3`). |
-| **`ImageProxy` & `YUV_420_888` Planes (`rowStride` vs `pixelStride`)** | `ImageProxy` is a leased wrapper around one camera frame buffer containing `1` full-resolution brightness plane (`Y`) and `2` half-resolution color planes (`U` and `V`). | `rowStride` is the byte distance from the start of row `N` to row `N + 1` (often padded to `64`/`128` bytes by the ISP!); `pixelStride` is the byte step between adjacent values in a row (`1` if planar, `2` if `U`/`V` bytes are interleaved like `NV21`). Assuming `rowStride == width` shears the image diagonally. |
-| **BLE Central vs Peripheral (and GATT Client vs Server)** | **Peripheral** advertises its presence (e.g., heart-rate strap, smart lock); **Central** scans and initiates the radio connection (usually the Android phone). | Connection role (Central/Peripheral) is independent of data role (GATT Client requests data; GATT Server holds the attribute table), though in most mobile apps the Android phone acts as **both Central and GATT Client**. |
-| **GATT (`Service` -> `Characteristic` -> `CCCD Descriptor`)** | The hierarchical folder tree exposed by a BLE device: a **Service** (`UUID`) groups related **Characteristics** (readable/writable/notifiable data values), which carry metadata **Descriptors**. | Calling `gatt.setCharacteristicNotification(char, true)` only enables routing inside Android's local Bluetooth stack! The peripheral hardware will **never** push notifications until you also write `0x01 0x00` (or `0x02 0x00` for indications) to its `0x2902` **CCCD** (`Client Characteristic Configuration Descriptor`). |
-| **ATT MTU (`Maximum Transmission Unit`)** | The maximum size of a single logical BLE Attribute Protocol packet—defaulting to **`23` bytes** (`3` bytes ATT header + **`20` bytes** usable payload), negotiable up to **`517` bytes** (`514` bytes notification payload, `512` bytes max attribute value). | BLE 4.0 **ATT MTU exchange** (`gatt.requestMtu(517)`; negotiated **automatically to `517` on Android 14+ / `API 34+`**) raises the logical L2CAP/ATT packet ceiling, whereas **BLE 4.2 Data Length Extension (`DLE`)** separately expands physical Link-Layer radio frames (`27 -> 251` bytes) below GATT so a `517`-byte ATT packet crosses the air in `3` radio bursts instead of `20`. |
-| **`CompanionDeviceManager`** | An Android system API (`API 26+`, enhanced in `API 31–34`) where the OS displays a single-device picker dialog on your app's behalf and associates the chosen BLE/Wi-Fi accessory. | Eliminates scary `BLUETOOTH_SCAN` and GPS `ACCESS_FINE_LOCATION` permission prompts completely, and unlocks OS-managed presence callbacks (`CompanionDeviceService.onDeviceAppeared`) when the accessory comes in range. |
-| **NFC `NDEF` vs `HCE` (`HostApduService`) & `APDU`** | **`NDEF`** (`NFC Data Exchange Format`) is passive structured data stored on stickers/tags (URLs, plain text, vCards). **`HCE`** (`Host Card Emulation`) lets the Android CPU impersonate an active smart card speaking **ISO-7816 `APDU`** byte commands (`SELECT AID` -> response + `90 00`). | `NDEF` requires your app to read a passive tag; `HCE` responds to an external powered terminal (transit gate, POS reader, door lock) via `HostApduService` **even when your app UI is not open**. |
-| **`ISO-DEP` (`ISO/IEC 14443-4`) & `AID` (`Application Identifier`)** | **`ISO-DEP`** is the `13.56 MHz` smart-card wireless transport layer (`106–424 kbps` over NFC-A/NFC-B) that frames and retries `APDU` exchanges. An **`AID`** is a `5`-to-`16`-byte hex address (e.g., `F0394148148100`) identifying one specific card applet. | External terminals send `SELECT AID` over `ISO-DEP` first; `NfcService` looks up its **AID Routing Table** (`apduservice.xml`) to bind the matching app's `HostApduService` (or replies `6A 82` *Not Found*) without colliding with Google Wallet. |
-
-> 🧠 **Reframe:** Across all four subsystems in this chapter, **performance and reliability come from respecting ownership boundaries**: let the GPU keep pixels (`RenderNode` / AGSL / `HardwareBuffer`), give leased buffers back immediately (`ImageProxy.use`), talk one turn at a time on half-duplex buses (`BluetoothGatt`), and let low-power silicon sleep (`Sensor` hardware FIFO).
+| Charts, animated drawings, glass or ripple effects | [Graphics & AGSL](#compose-custom-graphics-rendernode-drawwithcache--agsl-shaders) | Prepare objects in `drawWithCache`; move and fade in `graphicsLayer { }` |
+| A viewfinder, a scanner, photos, image recognition | [CameraX](#camerax--camera2-pipeline--lifecycles-imageproxy-backpressure--yuv_420_888-strides) | Close every `ImageProxy`; use `rowStride` |
+| A watch, a strap, a lock, a medical sensor | [Bluetooth](#bluetooth-low-energy-ble--permissions-companiondevicemanager--the-gatt-command-queue-invariant) | One operation at a time, and `close()` at the end |
+| Reading a tag, or making the phone act as a card | [NFC](#nfc-ndef--host-card-emulation--high-rate-sensor-batching) | Reader mode while your screen is visible; answer a terminal at once |
+| Steps, movement, tilt | [Sensors](#nfc-ndef--host-card-emulation--high-rate-sensor-batching) | Let the sensor chip collect samples when nobody is watching |
 
 ---
 
 ## Compose Custom Graphics, RenderNode, drawWithCache & AGSL Shaders
 
-🟢 **Do this:** isolate `120 Hz` visual transforms inside `Modifier.graphicsLayer { }`, cache all drawing allocations inside `Modifier.drawWithCache`, and push per-pixel math to **AGSL `RuntimeShader`** on `API 33+` with a lightweight `drawWithCache` fallback for older devices.
+The ball from the opening is drawn once. Now it should fade in and out for ever. The first version most people write is this:
+
+```kotlin
+// fragment
+val alpha by transition.animateFloat(0.5f, 1f, infiniteRepeatable(tween(800), RepeatMode.Reverse))
+Box(Modifier.size(100.dp).alpha(alpha)) { ... }
+```
+
+It looks right on the screen. Underneath, `alpha` is read while the composable runs, so the whole composable runs again for every new value, up to 120 times a second. One small change repairs it:
+
+```kotlin
+Box(Modifier.size(100.dp).graphicsLayer { this.alpha = alpha }) { ... }
+```
+
+Now the value is read in a lambda that runs later, when the drawing list is updated. The list of the ball itself is not recorded again; only the number "how opaque" beside it changes. (With `by`, reading happens where the name is used, and here that is inside the lambda.)
+
+This section is about that difference: which work happens once, which happens every frame, and on which thread.
 
 ### 1 · In one line
-Compose's Draw phase does not paint pixels on the Main Thread — it records compact drawing commands into a native **`RenderNode` display list** that Android's **`RenderThread` (`hwui`)** executes via Skia/Vulkan on the GPU, while **AGSL `RuntimeShader`** runs custom parallel pixel programs across millions of pixels in sub-millisecond GPU passes.
-
-> 🌍 **Real-world analogy:** Think of `Canvas { }` on the Main Thread as writing down a **recipe card** ("draw a blue rounded box at `(0, 0)`, apply radial gradient"), `RenderNode` as laminating that recipe card so the kitchen (`RenderThread`) can re-plate it at new angles (`graphicsLayer`) without bothering the chef, and an **AGSL shader** as a programmable prism mounted directly over the camera lens that bends light across all two million pixels simultaneously at the speed of optics.
+🟢 Your drawing code records commands on the main thread, and the render thread and the GPU carry them out. Create expensive objects in `drawWithCache`, change position, size and opacity in `graphicsLayer { }`, and leave rules about single pixels to a shader.
 
 ### 2 · The problem it solves
-On modern flagship and mid-range phones running ProMotion / LTPO displays at **`120 Hz`**, the entire frame pipeline has **`8.33 ms`** from `Choreographer` VSYNC to frame submission. Teams building custom audio waveforms, stock candlesticks, celebration confetti, or glassmorphic blur cards routinely hit three self-inflicted bottlenecks:
+A display that refreshes 120 times a second leaves 1000 ÷ 120 = **8.33 ms** for each frame. Three habits use it up:
 
 | Naive / Legacy approach | What it actually costs you in production |
 |---|---|
 | **Reading animated `State` at the top of a `@Composable`** (`val alpha by animateFloatAsState(...)` passed to `Modifier.alpha(alpha)`) | Triggers **Composition -> Layout -> Draw** on every `8.33 ms` tick instead of mutating a single native float on the cached `RenderNode`. |
-| **Allocating `Path()`, `Paint()`, `Brush.linearGradient()`, or `TextLayoutResult` inside `Canvas { }`** | Allocates dozens of heap objects and native JNI peers **`120` times per second**, triggering ART young-generation GC pauses and dropped frames during scroll or gesture animations. |
-| **Computing pixel effects on the CPU (`Bitmap.getPixels` / Kotlin nested `for` loops)** | On a `1080 × 2400` surface (`2,592,000` pixels), just `20` floating-point ops per pixel equals **`5.18 × 10⁷` sequential CPU operations** plus a `10.3 MB` CPU-to-GPU texture upload — stalling `80–150 ms` (`10–18` dropped frames!). |
+| **Creating `Path()`, `Paint()`, `Brush.linearGradient()` or a `TextLayoutResult` inside `Canvas { }`** | In an animation the block runs up to `120` times a second. The garbage collector then has work to do in the middle of the animation. For a drawing that never changes, it does not matter. |
+| **Computing pixel effects on the CPU (`Bitmap.getPixels` / Kotlin nested `for` loops)** | On a `1080 × 2400` surface (`2,592,000` pixels), just `20` floating-point ops per pixel equals **`5.18 × 10⁷` sequential CPU operations** plus a `10.3 MB` CPU-to-GPU texture upload — and that takes far longer than one frame. How long depends on the phone. |
 
 ### 3 · Why it was designed this way
 - **The forcing constraint:** A `120 Hz` display leaves **`8.33 ms` per frame** shared across input dispatch, animation evaluation, Compose phases, `RenderThread` command submission, and GPU rasterization, while screen resolutions exceed **`2.5 × 10⁶` pixels** (`~10.3 MB` per `ARGB_8888` frame buffer, or **`1.24 GB/s`** of raw pixel bandwidth at `120 Hz`).
@@ -107,14 +317,14 @@ flowchart LR
 |---|---|---|---|
 | `Canvas { }` / `Modifier.drawBehind { }` | Main Thread | Every Draw invalidation (`120 Hz` if reading animated state) | Records `DrawScope` commands into `RenderNode`; anything instantiated inside is allocated **every frame**. |
 | `Modifier.drawWithCache { ... onDrawBehind { } }` | Main Thread (cache block + draw lambda) | **Cache block:** only when `size`, layout direction, density, or `State` read *inside* the cache scope changes.<br>**`onDrawBehind`:** every Draw tick. | Allocates `Path`, `Shader`, `Brush`, `Paint`, or `TextLayoutResult` **once** in the cache scope; replays cheap draw calls in `onDrawBehind`. |
-| `Modifier.graphicsLayer { ... }` (lambda form) | Main Thread (lambda) -> `RenderThread` | Lambda runs on state change during Draw/layer update; **child's `onDraw` is NOT re-run!** | Mutates native `RenderNode` properties (`translationX/Y`, `scaleX/Y`, `rotationX/Y/Z`, `cameraDistance`, `alpha`, `renderEffect`). |
+| `Modifier.graphicsLayer { ... }` (lambda form) | Main Thread (lambda) -> `RenderThread` | Lambda runs on state change during Draw/layer update; **child's `onDraw` is NOT re-run.** | Mutates native `RenderNode` properties (`translationX/Y`, `scaleX/Y`, `rotationX/Y/Z`, `cameraDistance`, `alpha`, `renderEffect`). |
 | `CompositingStrategy.Offscreen` / `ModulateAlpha` | `RenderThread` + GPU | Whenever layer draws with overlapping children + `alpha < 1f` or `BlendMode` | `Auto` allocates an offscreen GPU texture when `alpha < 1f` + overlapping content exists; `Offscreen` forces an intermediate texture (needed for `BlendMode.Clear`/`SrcIn` cutouts). |
 | **AGSL `RuntimeShader` + `RenderEffect`** (`API 33+`) | GPU Fragment Cores | Uniforms updated per frame on Main Thread; pixel math executed on GPU | Compiles SkSL/SPIR-V program once; executes `half4 main(float2 fragCoord)` in parallel across GPU SIMD warps/wavefronts. |
 
 **Key AGSL vs OpenGL GLSL differences you must know before writing shaders:**
-1. **Coordinate space:** In AGSL, `(0.0, 0.0)` is the **top-left pixel** of the composable (`fragCoord.x` runs `0..width`, `fragCoord.y` runs `0..height`). In OpenGL GLSL, `(0, 0)` is bottom-left!
+1. **Coordinate space:** In AGSL, `(0.0, 0.0)` is the **top-left pixel** of the composable (`fragCoord.x` runs `0..width`, `fragCoord.y` runs `0..height`). In OpenGL GLSL, `(0, 0)` is bottom-left.
 2. **Premultiplied alpha:** AGSL `half4(r, g, b, a)` outputs **premultiplied** color components (`rgb` already multiplied by `a`). Returning `half4(1.0, 0.0, 0.0, 0.2)` is invalid over-bright red; write `half4(0.2, 0.0, 0.0, 0.2)` (`color.rgb * alpha`).
-3. **Sampling child content:** When wrapping a composable via `RenderEffect.createRuntimeShaderEffect(shader, "content")`, declare `uniform shader content;` in AGSL and sample any pixel coordinate with `content.eval(sampleCoord)` — enabling distortion, frosted glass, liquid ripples, and chromatic aberration over *any* Compose UI tree (text, images, buttons, video)!
+3. **Sampling child content:** When wrapping a composable via `RenderEffect.createRuntimeShaderEffect(shader, "content")`, declare `uniform shader content;` in AGSL and sample any pixel coordinate with `content.eval(sampleCoord)` — enabling distortion, frosted glass, liquid ripples, and chromatic aberration over *any* Compose UI tree (text, images, buttons, video).
 
 ```glsl
 // Minimal 6-line AGSL fragment shader anatomy (top-left pixel space + premultiplied half4 output)
@@ -345,13 +555,13 @@ fun LiquidShaderWaveCard(
 | Step | Event / VSYNC Tick | Main Thread Work (`LiquidShaderWaveCard`) | `RenderThread` & GPU Work | Allocations / Verdict |
 |---:|---|---|---|---|
 | **0** | Initial mount (`t = 0.0 ms`, `1080 × 540 px`) | Runs Composition (`1×`), Layout (`1×`), compiles `RuntimeShader` (`1×`), runs `drawWithCache` builder (`Path`, `Stroke`, `2× Brush`), records child `Text` + `onDrawBehind` into `RenderNode`. | Uploads glyph atlas & executes initial `DisplayList` + AGSL fragment shader across `583,200` pixels. | Cold setup complete; cached objects retained in DrawModifier node. |
-| **1** | Next VSYNC (`t = 8.33 ms`, `elapsedPhase = 0.021`) | **0 Recomposition, 0 Layout!** `graphicsLayer` updates 3 shader uniforms + `renderEffect`; outer `Box`'s `DisplayList` re-records its `onDrawBehind` backdrop (`cachedWavePath.rewind()` + `cubicTo()`), while **child `Text` is NOT recomposed, re-measured, or re-shaped!** | `syncFrameState` copies updated uniforms + backdrop commands; GPU runs `LIQUID_RIPPLE_AGSL` over the cached child layer in `< 0.6 ms`. | **`0` `Path`/`Brush` allocations** (`< 1.2 ms` total frame time). |
-| **2** | User taps `(620f, 290f)` (`t = 16.66 ms`) | `touchOrigin` state updates; read only inside `graphicsLayer` (and fallback branch on `< 33`). Still **0 Recomposition** of `LiquidShaderWaveCard` or `Text`! | `touchCenter` uniform shifts to `(620, 290)`; GPU warps R/G/B sample coordinates around new center. | Instant `120 Hz` response with zero bitmap copy. |
-| **3** | Foldable pane resizes to `1600 × 540 px` | `size` changes -> invalidates `drawWithCache` builder once to recreate size-dependent gradients; `RuntimeShader` instance stays remembered! | Allocates resized offscreen layer texture once; resumes zero-alloc `120 Hz` loop. | Cache invalidates strictly on `size` boundary, never per tick. |
+| **1** | Next VSYNC (`t = 8.33 ms`, `elapsedPhase = 0.021`) | **0 Recomposition, 0 Layout.** `graphicsLayer` updates 3 shader uniforms + `renderEffect`; outer `Box`'s `DisplayList` re-records its `onDrawBehind` backdrop (`cachedWavePath.rewind()` + `cubicTo()`), while **child `Text` is NOT recomposed, re-measured, or re-shaped.** | `syncFrameState` copies updated uniforms + backdrop commands; GPU runs `LIQUID_RIPPLE_AGSL` over the cached child layer. | **`0` `Path`/`Brush` allocations** (times in this table are illustrative; measure on your phone). |
+| **2** | User taps `(620f, 290f)` (`t = 16.66 ms`) | `touchOrigin` state updates; read only inside `graphicsLayer` (and fallback branch on `< 33`). Still **0 Recomposition** of `LiquidShaderWaveCard` or `Text`. | `touchCenter` uniform shifts to `(620, 290)`; GPU warps R/G/B sample coordinates around new center. | Instant `120 Hz` response with zero bitmap copy. |
+| **3** | Foldable pane resizes to `1600 × 540 px` | `size` changes -> invalidates `drawWithCache` builder once to recreate size-dependent gradients; `RuntimeShader` instance stays remembered. | Allocates resized offscreen layer texture once; resumes zero-alloc `120 Hz` loop. | Cache invalidates strictly on `size` boundary, never per tick. |
 
 ### 6 · ⚠️ Caveats & gotchas
-- **Updating `RuntimeShader` uniforms alone does not automatically invalidate `RenderNode` on all Android 13+ builds!** `RuntimeShader.setFloatUniform(...)` mutates native Skia shader state, so inside `graphicsLayer { }` you must re-assign `renderEffect = RenderEffect.createRuntimeShaderEffect(runtimeShader, "content").asComposeRenderEffect()` (or draw a `ShaderBrush` inside `onDrawBehind` reading the animated `State`) so Compose marks the layer dirty for `syncFrameState`.
-- **`Path.rewind()` vs `Path.reset()`:** Inside `onDrawBehind`, call **`cachedWavePath.rewind()`**, not `reset()`. `rewind()` clears vertices while keeping the allocated internal native `SkPath` point array capacity; `reset()` frees internal buffers and forces re-allocation on the very next frame!
+- **Updating `RuntimeShader` uniforms alone does not automatically invalidate `RenderNode` on all Android 13+ builds.** `RuntimeShader.setFloatUniform(...)` mutates native Skia shader state, so inside `graphicsLayer { }` you must re-assign `renderEffect = RenderEffect.createRuntimeShaderEffect(runtimeShader, "content").asComposeRenderEffect()` (or draw a `ShaderBrush` inside `onDrawBehind` reading the animated `State`) so Compose marks the layer dirty for `syncFrameState`.
+- **`Path.rewind()` vs `Path.reset()`:** Inside `onDrawBehind`, call **`cachedWavePath.rewind()`**, not `reset()`. `rewind()` clears vertices while keeping the allocated internal native `SkPath` point array capacity; `reset()` frees internal buffers and forces re-allocation on the very next frame.
 - **Class-verification trap on `API < 33`:** Holding a raw `RuntimeShader` property directly on a class loaded on Android 12 (`API 32`) can trigger ART class-verification slowdowns or `NoClassDefFoundError` if R8 inlines across `@RequiresApi` boundaries. Encapsulating the `RuntimeShader` inside a dedicated `@RequiresApi(33)` helper class/holder (as shown in `RippleShaderHolder` above) keeps class verification clean on `minSdk = 24..32`.
 - **`CompositingStrategy.Offscreen` memory cost:** Every `RenderEffect` or `CompositingStrategy.Offscreen` layer allocates a GPU texture matching the composable's pixel bounds (`width × height × 4` bytes for `RGBA_8888`, or `× 8` bytes for `RGBA_F16` HDR). Applying a shader to `50` items simultaneously inside a `LazyColumn` can spike `dumpsys meminfo` `Graphics` memory by `100+ MB` and blow the GPU fill-rate budget.
 - **Dynamic loops in AGSL:** GPU shader compilers require bounded loop conditions (compile-time constant bounds) on many mobile GPUs; data-dependent `while` loops can fail `RuntimeShader` compilation at runtime with `IllegalArgumentException`.
@@ -370,7 +580,7 @@ fun LiquidShaderWaveCard(
 | Technique | ✅ Benefit | ❌ Cost / Constraint |
 |---|---|---|
 | `Modifier.graphicsLayer { }` transforms | Skips Composition, Layout, and child `DisplayList` re-recording | Offscreen layer textures cost `width × height × 4` bytes of GPU VRAM when clipped/filtered |
-| `Modifier.drawWithCache` | Zero per-frame `Path` / `Brush` / `Shader` / `TextLayoutResult` allocations | Cache block re-runs if you accidentally read fast-ticking `State` inside `drawWithCache` instead of inside `onDrawBehind`! |
+| `Modifier.drawWithCache` | Zero per-frame `Path` / `Brush` / `Shader` / `TextLayoutResult` allocations | Cache block re-runs if you accidentally read fast-ticking `State` inside `drawWithCache` instead of inside `onDrawBehind`. |
 | AGSL `RuntimeShader` + `RenderEffect` | Parallel GPU pixel effects (`< 1 ms` for `2M+` pixels) over any Compose subtree | Requires **Android 13 (`API 33+`)**; needs visual fallback for `API <= 32` |
 | `TextMeasurer` cached in `drawWithCache` | Crisp text labels on custom charts/axes without composable node overhead | Must invalidate cache if `TextStyle`, font scale, or locale changes |
 
@@ -380,7 +590,7 @@ fun LiquidShaderWaveCard(
 - **🚫 Avoid AGSL / `RenderEffect` when:** a simple `Brush.linearGradient`, `BlendMode.SrcAtop`, or static vector drawable achieves the visual goal across all API levels without allocating an offscreen FBO texture, or inside dozens of simultaneously visible scrolling list rows.
 
 ### 10 · 🔍 How to observe it
-- **Layout Inspector recomposition counts:** Open **Tools -> Layout Inspector** with *Show Recomposition Counts* enabled while `LiquidShaderWaveCard` animates — both **Recomposed** and **Skipped** counts must stay at **`0`** during the continuous `120 Hz` loop!
+- **Layout Inspector recomposition counts:** Open **Tools -> Layout Inspector** with *Show Recomposition Counts* enabled while `LiquidShaderWaveCard` animates — both **Recomposed** and **Skipped** counts must stay at **`0`** during the continuous `120 Hz` loop.
 - **Perfetto (`gfx` + `view` categories):** Inspect your app's `UI Thread` vs `RenderThread` tracks. With `graphicsLayer { }`, you will see tiny `< 0.5 ms` `Choreographer#doFrame` slices and `DrawFrame` slices on `RenderThread` without `Compose:recompose` slices.
 - **GPU memory & overdraw:** Run `adb shell dumpsys gfxinfo <pkg>` to inspect `RenderNode` pipeline frame histograms (`50th`/`90th`/`95th`/`99th` percentile ms) and `adb shell dumpsys meminfo <pkg>` (`Graphics` row) to verify offscreen `RenderEffect` layers are released when screens leave the back stack.
 
@@ -393,25 +603,43 @@ fun LiquidShaderWaveCard(
 
 ## CameraX & Camera2 Pipeline — Lifecycles, ImageProxy Backpressure & YUV_420_888 Strides
 
-🟢 **Do this:** bind **CameraX** `UseCase`s directly to `LifecycleOwner` (dropping down to `Camera2Interop` only for surgical `CaptureRequest` keys), **always close every `ImageProxy` via `.use { }`**, and copy `YUV_420_888` buffers using **`rowStride` and `pixelStride`** while passing `rotationDegrees` as metadata instead of rotating bitmaps on the CPU.
+The opening put the camera on the screen and printed the length of a row. Two things are missing for a real app: taking a photo, and looking at pictures without losing them or garbling them. A photo is one more use case, passed to `bindToLifecycle` beside the preview:
+
+```kotlin
+// fragment
+val capture = ImageCapture.Builder().build()
+provider.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture)
+
+val file = File(context.filesDir, "photo-${System.currentTimeMillis()}.jpg")
+capture.takePicture(
+    ImageCapture.OutputFileOptions.Builder(file).build(),
+    ContextCompat.getMainExecutor(context),
+    object : ImageCapture.OnImageSavedCallback {
+        override fun onImageSaved(results: ImageCapture.OutputFileResults) { showPhoto(file) }
+        override fun onError(exception: ImageCaptureException) { showMessage("Photo failed") }
+    },
+)
+```
+
+The file belongs to your app and needs no storage permission. The picture arrives complete, with its rotation noted in the file.
+
+Analysis is harder, because pictures keep coming, 30 a second, and your code must keep up. The rest of the section is mostly about that.
 
 ### 1 · In one line
-CameraX orchestrates `Camera2`'s multi-stream `BufferQueue` pipeline behind lifecycle-aware `UseCase`s (`Preview`, `ImageCapture`, `ImageAnalysis`, `VideoCapture`), leasing fixed-pool **`HardwareBuffer` frames (`ImageProxy`)** in **`YUV_420_888`** hardware-aligned memory that freezes permanently if a single code path leaks `close()`.
-
-> 🌍 **Real-world analogy:** Imagine a factory conveyor where the **camera sensor & ISP** cycle reusable steel trays (`HardwareBuffer`s, `maxImages = 3–6`) at `30` frames per second. One conveyor branch sends trays straight to a glass display window (`Preview` GPU texture — zero copies). Another branch feeds your quality inspector (`ImageAnalysis.Analyzer`). Under CameraX's default `STRATEGY_KEEP_ONLY_LATEST` (`ImageAnalysisNonBlockingAnalyzer`), a dispatcher hands your inspector **at most `1` tray (`mPostedImage`) at a time** while swapping newer arrivals in a single holding slot (`mCachedImage`). If the inspector spots a blurry label and walks out early (`if (!valid) return`) while still holding **Frame #1**, `mPostedImage` never clears and **CameraX never calls `analyze()` again**! (Meanwhile, under `STRATEGY_BLOCK_PRODUCER` or raw `ImageReader.acquireLatestImage()`, leaking `3–6` trays drains every `maxImages` slot in the ring and stalls the conveyor in dead silence!)
+🟢 Tell CameraX what you want and tie it to the lifecycle. Return every `ImageProxy` with `use { }`. Read rows with `rowStride` and colour values with `pixelStride`. Pass the rotation along as a number and do not turn the picture yourself.
 
 ### 2 · The problem it solves
-Raw `android.hardware.camera2` exposed full per-frame ISP control (`CameraDevice` -> `CameraCaptureSession` -> `CaptureRequest` repeating bursts), but building a reliable production camera screen required **`800+` lines of state-machine ceremony** and broke across OEMs:
+Under CameraX lies **Camera2**, Android's older and lower-level camera API. It gives full control and asks for a great deal of code. CameraX exists because of the first two rows; the last two are faults you can still make with it:
 
 | Raw `Camera2` / Naive Camera Pipeline Trap | What it actually cost you in production |
 |---|---|
-| **Manual lifecycle & thread choreography** (`onResume` / `SurfaceTextureListener` / `CameraDevice.StateCallback` / `CameraCaptureSession.StateCallback`) | Race conditions when users rotated the screen, locked the phone, or folded/unfolded a multi-window device (`CameraAccessException`, black viewfinder, or camera-in-use lockups). |
+| **Manual lifecycle & thread choreography** (`onResume` / `SurfaceTextureListener` / `CameraDevice.StateCallback` / `CameraCaptureSession.StateCallback`) | Race conditions when users rotated the screen, locked the phone, or folded/unfolded a multi-window device (`CameraAccessException`, a black viewfinder, or a camera that stays in use). |
 | **OEM hardware-level & quirk fragmentation** (`INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY`, `LIMITED`, `FULL`, `LEVEL_3`) | Stream combinations (`Preview` + `YUV` + `JPEG` + `MediaRecorder`) worked on Pixel (`LEVEL_3`) and crashed `createCaptureSession` on budget Samsung/Xiaomi/Motorola (`LIMITED`) devices without CameraX's internal `camera-core` quirk database. |
 | **Missing `ImageProxy.close()` on early return or async ML callback** | Under `STRATEGY_KEEP_ONLY_LATEST`, `ImageAnalysisNonBlockingAnalyzer` holds the leaked `mPostedImage`, caches/replaces incoming frames internally, and **never dispatches `analyze()` again after Frame #1 leaks** (whereas `STRATEGY_BLOCK_PRODUCER` or raw `ImageReader` exhausts all `3–6` `maxImages` pool slots and stalls the producer) — all with zero exception. |
 | **Assuming `YUV_420_888` plane bytes equal `width * height`** | ISP row padding (`rowStride > width`) shifts each scanline horizontally, producing **diagonally sheared or neon-green corrupted frames** on Qualcomm Adreno and ARM Mali chipsets, or throwing `BufferUnderflowException` on the final row. |
 
 ### 3 · Why it was designed this way
-- **The forcing constraint:** A `1080p` (`1920 × 1080`) stream at `30 fps` produces `3,110,400` bytes per `YUV_420` frame (**`93.3 MB/s`**) or `8,294,400` bytes per `RGBA_8888` frame (**`248.8 MB/s`**); at `4K60`, bandwidth exceeds **`746 MB/s`**. Copying frames through the ART Java heap or allocating fresh buffers every `33 ms` would saturate memory bandwidth, overheat the SoC, and trigger constant GC pauses.
+- **The forcing constraint:** A `1080p` (`1920 × 1080`) stream at `30 fps` produces `3,110,400` bytes per `YUV_420` frame (**`93.3 MB/s`**) or `8,294,400` bytes per `RGBA_8888` frame (**`248.8 MB/s`**); at `4K60`, bandwidth exceeds **`746 MB/s`**. Copying frames through the ART Java heap or allocating fresh buffers every `33 ms` would keep the memory and the garbage collector busy and warm up the phone.
 - **The invariant:** **The `ImageReader` ring buffer holds a strictly bounded `N` (`typically 3–6`) `AHardwareBuffer` slots shared between the producer (`Camera HAL / ISP`) and consumer (`ImageAnalysis.Analyzer`); `acquiredBuffers + freeBuffers == N` at all times, and a slot transitions back to `freeBuffers` if and only if `ImageProxy.close()` is invoked.**
 - **Why hardware stride padding exists:** Mobile ISPs and GPU DMA engines transfer memory in aligned burst transactions (`64`-byte or `128`-byte cache-line multiples). Padding a `720`-pixel row out to `768` bytes (`rowStride = 768`) lets the ISP write every scanline in aligned hardware bursts without unaligned memory stalls.
 
@@ -456,9 +684,9 @@ planes[1] & planes[2] (uPlane & vPlane — 2x2 subsampled 4x2 chroma):
 
 Three details in that diagram explain classic field crashes:
 1. **Why `get(rowStart + chromaCol * pixelStride)` steps by `2` in Case B:** Because `uBuffer` and `vBuffer` are `ByteBuffer` slices over the **exact same** interleaved memory block shifted by `1` byte (`7` bytes each), stepping by `pixelStride = 2` (`indices 0, 2, 4, 6`) hops over the opposite channel's interleaved byte so `uBuffer` picks strictly `[U00, U01, U02, U03]` and `vBuffer` picks strictly `[V00, V01, V02, V03]`.
-2. **Last-row short length:** On the final row (`Row 3`), `yPlane.buffer` is only guaranteed to contain `frameWidth` (`8`) bytes, **not** `yRowStride` (`12`) bytes! Calling `yBuffer.get(rowTemp, 0, yRowStride)` on the last row throws **`BufferUnderflowException`**. Always read `frameWidth` bytes per row after positioning to `rowIndex * yRowStride`.
+2. **Last-row short length:** On the final row (`Row 3`), `yPlane.buffer` is only guaranteed to contain `frameWidth` (`8`) bytes, **not** `yRowStride` (`12`) bytes. Calling `yBuffer.get(rowTemp, 0, yRowStride)` on the last row throws **`BufferUnderflowException`**. Always read `frameWidth` bytes per row after positioning to `rowIndex * yRowStride`.
 3. **Backpressure modes (`ImageAnalysisNonBlockingAnalyzer` vs `BlockingAnalyzer`):**
-   - `ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST` (default, non-blocking): `ImageAnalysisNonBlockingAnalyzer` posts `1` frame (`mPostedImage`) to `analyze()` and holds at most `1` newer frame in `mCachedImage` (closing superseded cached frames automatically so your analyzer sees the freshest scene) — **if `mPostedImage` is never closed, `analyze()` is never dispatched again!**
+   - `ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST` (default, non-blocking): `ImageAnalysisNonBlockingAnalyzer` posts `1` frame (`mPostedImage`) to `analyze()` and holds at most `1` newer frame in `mCachedImage` (closing superseded cached frames automatically so your analyzer sees the freshest scene) — **if `mPostedImage` is never closed, `analyze()` is never dispatched again.**
    - `ImageAnalysis.STRATEGY_BLOCK_PRODUCER` (sequential): queues up to `imageQueueDepth` (`maxImages`) frames in order and stalls the camera producer once all slots are leased — use only when **every** frame must be processed sequentially without drops, and only if your analyzer consistently finishes faster than `33.3 ms` (`30 fps`).
 
 ### 5 · 💻 Example & 🔍 Step-by-step dry-run trace
@@ -495,6 +723,7 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CaptureRequest
 import android.util.Range
+import androidx.annotation.MainThread
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -502,7 +731,9 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCase
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.lifecycle.awaitInstance
 import androidx.lifecycle.LifecycleOwner
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -520,7 +751,10 @@ class SafeCameraAnalyzerPipeline(
 ) {
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var reusableNv21Buffer: ByteArray = ByteArray(0)
+    private var boundProvider: ProcessCameraProvider? = null
+    private var boundUseCases: List<UseCase> = emptyList()
 
+    /** Call from the main thread. */
     @OptIn(ExperimentalCamera2Interop::class)
     suspend fun bindCamera(
         appContext: Context,
@@ -535,7 +769,7 @@ class SafeCameraAnalyzerPipeline(
         Camera2Interop.Extender(previewBuilder)
             .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(30, 30))
         val previewUseCase = previewBuilder.build().also { preview ->
-            preview.surfaceProvider = surfaceProvider
+            preview.setSurfaceProvider(surfaceProvider)
         }
 
         val analysisUseCase = ImageAnalysis.Builder()
@@ -572,7 +806,9 @@ class SafeCameraAnalyzerPipeline(
                 }
             }
 
-        cameraProvider.unbindAll()
+        unbindCamera() // only our own use cases; unbindAll() would also stop another screen's camera
+        boundProvider = cameraProvider
+        boundUseCases = listOf(previewUseCase, analysisUseCase)
         cameraProvider.bindToLifecycle(
             lifecycleOwner,
             CameraSelector.DEFAULT_BACK_CAMERA,
@@ -581,8 +817,16 @@ class SafeCameraAnalyzerPipeline(
         )
     }
 
+    @MainThread
+    private fun unbindCamera() {
+        boundProvider?.unbind(*boundUseCases.toTypedArray())
+        boundUseCases = emptyList()
+    }
+
+    @MainThread
     fun shutdown() {
-        analysisExecutor.shutdown()
+        unbindCamera()               // no more pictures ...
+        analysisExecutor.shutdown()  // ... then no more thread for them
     }
 
     companion object {
@@ -671,24 +915,24 @@ Compare what happens inside `ImageAnalysisNonBlockingAnalyzer` when `isScanningA
 | Step | Time (`30 fps`) | ISP Event | `🔴 Buggy` State (`return@Analyzer` without `close()`) | `🟢 Safe` State (`frameProxy.use { ... }`) | Why this transition happens |
 |---:|---|---|---|---|---|
 | **0** | `0 ms` | Session starts | `mPostedImage = null, mCachedImage = null` | `mPostedImage = null, mCachedImage = null` | Analyzer idle; `ImageReader` `HardwareBuffer` slots are free. |
-| **1** | `33 ms` | Frame #1 (`F1`) arrives | Dispatches `analyze(F1)` -> early `return` -> **`F1` (`mPostedImage`) leaked!** | Dispatches `analyze(F1)` -> `return@use` runs `finally { F1.close() }` -> `mPostedImage = null` | Kotlin `.use` triggers `CacheAnalyzingImageProxy` close listener even on early `return@use`. |
-| **2** | `66 ms` | Frame #2 (`F2`) arrives | `mPostedImage != null` -> caches `mCachedImage = F2`; **`analyze()` NOT called!** | Dispatches `analyze(F2)` -> `return@use` -> closed (`mPostedImage = null`) | While `F1` remains unclosed, CameraX assumes your analyzer is still busy on Frame #1! |
-| **3** | `100 ms` | Frame #3 (`F3`) arrives | Closes superseded `F2`, sets `mCachedImage = F3`; **`analyze()` still NOT called!** | Dispatches `analyze(F3)` -> `return@use` -> closed (`mPostedImage = null`) | `KEEP_ONLY_LATEST` recycles `mCachedImage`, **never** the unclosed `mPostedImage`. |
-| **4** | `133 ms+` | User taps "Resume Scan" (`isScanningActive = true`) | **PERMANENT SILENT FREEZE:** `analyze()` is **never called from Frame #2 onward**! | Frame #4 dispatches `analyze(F4)`, converts `YUV_420_888`, emits `FrameInspectionResult`, closes `F4`! | One leaked `ImageProxy` permanently wedges `ImageAnalysisNonBlockingAnalyzer`! |
+| **1** | `33 ms` | Frame #1 (`F1`) arrives | Dispatches `analyze(F1)` -> early `return` -> **`F1` (`mPostedImage`) leaked.** | Dispatches `analyze(F1)` -> `return@use` runs `finally { F1.close() }` -> `mPostedImage = null` | Kotlin `.use` triggers `CacheAnalyzingImageProxy` close listener even on early `return@use`. |
+| **2** | `66 ms` | Frame #2 (`F2`) arrives | `mPostedImage != null` -> caches `mCachedImage = F2`; **`analyze()` NOT called.** | Dispatches `analyze(F2)` -> `return@use` -> closed (`mPostedImage = null`) | While `F1` remains unclosed, CameraX assumes your analyzer is still busy on Frame #1. |
+| **3** | `100 ms` | Frame #3 (`F3`) arrives | Closes superseded `F2`, sets `mCachedImage = F3`; **`analyze()` still NOT called.** | Dispatches `analyze(F3)` -> `return@use` -> closed (`mPostedImage = null`) | `KEEP_ONLY_LATEST` recycles `mCachedImage`, **never** the unclosed `mPostedImage`. |
+| **4** | `133 ms+` | User taps "Resume Scan" (`isScanningActive = true`) | **PERMANENT SILENT FREEZE:** `analyze()` is **never called from Frame #2 onward**. | Frame #4 dispatches `analyze(F4)`, converts `YUV_420_888`, emits `FrameInspectionResult`, closes `F4`. | One leaked `ImageProxy` permanently wedges `ImageAnalysisNonBlockingAnalyzer`. |
 
 > 📌 **Contrast with `STRATEGY_BLOCK_PRODUCER` and raw `ImageReader.acquireLatestImage()`:** Under `STRATEGY_BLOCK_PRODUCER` (or a raw `Camera2` `ImageReader`), there is no `mPostedImage` single-dispatch gate — instead, each leaked frame consumes `1` of the `maxImages` (`3–6`) `HardwareBuffer` slots until `freeBuffers == 0`, starving the `BufferQueue` and stalling the producer after `3–6` leaked frames.
 
 ### 6 · ⚠️ Caveats & gotchas
-- **Async ML Kit / TFLite handoff trap:** If you pass `frameProxy.image` (`android.media.Image`) into an asynchronous API like ML Kit's `BarcodeScanner.process(inputImage)`, **do NOT wrap `process()` inside `.use { }`**! `.use { }` will close the `ImageProxy` the microsecond `process()` returns a `Task`, while ML Kit's background worker is still reading native `YUV` pointers (`IllegalStateException: Image is already closed`). Instead, attach `.addOnCompleteListener { frameProxy.close() }` (which runs on success, failure, AND cancellation) and guard the setup code before `process()` with `try / catch { frameProxy.close(); throw e }`.
-- **Sensor orientation (`rotationDegrees = 90` or `270`):** Almost every smartphone mounts its physical CMOS sensor **landscape** relative to a portrait screen. When holding a phone upright in portrait, a `1920 × 1080` `ImageProxy` arrives with `width = 1920, height = 1080, rotationDegrees = 90`. Never allocate a second `1080 × 1920` `Bitmap` + `Matrix` on the CPU every frame just to rotate pixels; pass `rotationDegrees` directly to `InputImage.fromMediaImage(mediaImage, rotationDegrees)` or `ImageProcessOptions` in MediaPipe/LiteRT!
-- **Simultaneous `UseCase` hardware limits:** Binding `Preview` + `ImageCapture` + `ImageAnalysis` + `VideoCapture` (`4` simultaneous hardware streams!) fails with `IllegalArgumentException` on `LIMITED`-level devices (which only guarantee up to `3` concurrent surfaces). Check `CameraInfo` capabilities or use CameraX **`StreamSharing` / `UseCaseGroup`** when combining `VideoCapture` with `ImageAnalysis` on mid-range hardware.
-- **Compose camera preview:** Prefer **`androidx.camera:camera-viewfinder-compose` (`CameraXViewfinder`)** with `Preview`'s `SurfaceRequest` Flow in Compose-first screens, or `AndroidView` wrapping `PreviewView` (`ImplementationMode.COMPATIBLE` uses `TextureView` for smooth Compose clipping/animations; `ImplementationMode.PERFORMANCE` uses `SurfaceView` for lowest-power Hardware Composer overlay).
+- **Async ML Kit / TFLite handoff trap:** If you pass `frameProxy.image` (`android.media.Image`) into an asynchronous API like ML Kit's `BarcodeScanner.process(inputImage)`, **do NOT wrap `process()` inside `.use { }`**. `.use { }` will close the `ImageProxy` the microsecond `process()` returns a `Task`, while ML Kit's background worker is still reading native `YUV` pointers (`IllegalStateException: Image is already closed`). Instead, attach `.addOnCompleteListener { frameProxy.close() }` (which runs on success, failure, AND cancellation) and guard the setup code before `process()` with `try / catch { frameProxy.close(); throw e }`.
+- **Sensor orientation (`rotationDegrees = 90` or `270`):** Almost every smartphone mounts its physical CMOS sensor **landscape** relative to a portrait screen. When holding a phone upright in portrait, a `1920 × 1080` `ImageProxy` arrives with `width = 1920, height = 1080, rotationDegrees = 90`. Never allocate a second `1080 × 1920` `Bitmap` + `Matrix` on the CPU every frame just to rotate pixels; pass `rotationDegrees` directly to `InputImage.fromMediaImage(mediaImage, rotationDegrees)` or `ImageProcessOptions` in MediaPipe/LiteRT.
+- **Simultaneous `UseCase` hardware limits:** Binding `Preview` + `ImageCapture` + `ImageAnalysis` + `VideoCapture` (`4` simultaneous hardware streams) fails with `IllegalArgumentException` on `LIMITED`-level devices (which only guarantee up to `3` concurrent surfaces). CameraX can feed preview and video from one shared stream by itself when the hardware has too few (it calls this *stream sharing*). A `UseCaseGroup` is something else: it gives several use cases the same crop. Catch the exception, and bind fewer use cases on such phones. From CameraX 1.5 a `SessionConfig` groups the use cases of one session, and Google's current samples use it with `bindToLifecycle`.
+- **Compose camera preview:** Prefer **`CameraXViewfinder`** from `androidx.camera:camera-compose` in Compose screens, as in the opening. It uses a separate surface (`EXTERNAL`) where it can, and you choose `EMBEDDED` if you rotate, fade or clip the preview. From 1.7 it has tap-to-focus and pinch-to-zoom built in, or `AndroidView` wrapping `PreviewView` (`ImplementationMode.COMPATIBLE` uses `TextureView` for smooth Compose clipping/animations; `ImplementationMode.PERFORMANCE` uses `SurfaceView` for lowest-power Hardware Composer overlay).
 
 ### 7 · 🧠 Misconceptions
 
 | Common belief | What is actually true |
 |---|---|
-| *"`STRATEGY_KEEP_ONLY_LATEST` drops frames automatically even if I forget `imageProxy.close()`."* | False! Inside `ImageAnalysisNonBlockingAnalyzer`, while an unclosed `mPostedImage` is held by your app, CameraX merely swaps/closes newer arrivals inside `mCachedImage` and **never calls `analyze()` again after Frame #1 leaks** (while `STRATEGY_BLOCK_PRODUCER` or raw `ImageReader.acquireLatestImage()` exhausts all `3–6` `maxImages` pool slots and stalls the producer). |
+| *"`STRATEGY_KEEP_ONLY_LATEST` drops frames automatically even if I forget `imageProxy.close()`."* | False. Inside `ImageAnalysisNonBlockingAnalyzer`, while an unclosed `mPostedImage` is held by your app, CameraX merely swaps/closes newer arrivals inside `mCachedImage` and **never calls `analyze()` again after Frame #1 leaks** (while `STRATEGY_BLOCK_PRODUCER` or raw `ImageReader.acquireLatestImage()` exhausts all `3–6` `maxImages` pool slots and stalls the producer). |
 | *"Choosing `OUTPUT_IMAGE_FORMAT_RGBA_8888` on `ImageAnalysis` gives free RGB straight from the camera sensor."* | Most Android camera HALs output native `YUV_420_888`; requesting `RGBA_8888` makes CameraX run a Color-Space conversion pass (`libyuv` / RenderScript replacement) and increases buffer footprint from **`1.5` bytes/pixel to `4` bytes/pixel (`2.67×` larger)**. |
 | *"I have to rewrite the whole feature in raw `Camera2` if I need manual exposure compensation or `60 fps`."* | CameraX provides `CameraControl.setExposureCompensationIndex()`, `FocusMeteringAction`, `ZoomState`, and `Camera2Interop` / `Camera2CameraControl` so you can set raw `CaptureRequest` keys while keeping CameraX's lifecycle and OEM quirk protections. |
 
@@ -699,7 +943,7 @@ Compare what happens inside `ImageAnalysisNonBlockingAnalyzer` when `isScanningA
 | **CameraX (`camera-camera2` + `camera-lifecycle`)** | Lifecycle-safe session binding, vast Google lab-tested OEM quirk table, `Preview` + `ImageAnalysis` + HDR/Night extensions in ~60 lines | Slight abstraction indirection when building exotic multi-camera RAW (`DNG`) computational photography pipelines |
 | **Raw `Camera2` API** | Direct per-frame `CaptureRequest` burst templates, `RAW_SENSOR` DNG readout, multi-physical-sensor sync | `800+` lines of error-prone callback state machines; you own every OEM `LEGACY`/`LIMITED` bug yourself |
 | **`PreviewView` `PERFORMANCE` (`SurfaceView`)** | Dedicated SurfaceFlinger hardware overlay plane -> lowest GPU & battery draw | Separate window layer makes rounded-corner Compose clipping or alpha fades trickier prior to modern API compositing |
-| **`CameraXViewfinder` / `COMPATIBLE` (`TextureView`)** | Participates directly in the Compose `RenderNode` tree (clips, scales, and even takes AGSL `RenderEffect` shaders!) | Extra GPU texture sampling pass (`~5–15%` higher GPU bandwidth than HWC overlay) |
+| **`CameraXViewfinder` in `EMBEDDED` mode / `PreviewView` `COMPATIBLE` (`TextureView`)** | Participates directly in the Compose `RenderNode` tree (clips, scales, and even takes AGSL `RenderEffect` shaders) | Extra GPU texture sampling pass (`~5–15%` higher GPU bandwidth than HWC overlay) |
 
 ### 9 · 🎯 When to use / avoid
 - **✅ Use CameraX by default for:** `99%` of Android camera features — QR/document scanners, KYC selfie verification, social photo/video capture, real-time ML vision overlays, and foldable Tabletop mode.
@@ -707,8 +951,8 @@ Compare what happens inside `ImageAnalysisNonBlockingAnalyzer` when `isScanningA
 - **🚫 Drop to raw `Camera2` only when:** building a pro manual RAW photography app (`ImageFormat.RAW_SENSOR` + custom ISP demosaicing) or custom multi-lens stereo depth capture not exposed by CameraX `ConcurrentCamera`.
 
 ### 10 · 🔍 How to observe it
-- **Inspect active streams, `ImageReader` queues, and HAL hardware level:** Run `adb shell dumpsys media.camera` while the camera screen is open — it prints the active `CameraDevice` ID, `ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL`, configured stream dimensions/formats (`0x23 = YUV_420_888`, `0x22 = IMPLEMENTATION_DEFINED`), and real-time frame drop counters!
-- **Detect leaked `ImageProxy` handles immediately in debug builds:** Enable `StrictMode.VmPolicy.Builder().detectLeakedClosableObjects().penaltyLog().build()` — if an `ImageProxy` / `ImageReader` buffer is garbage-collected without `close()`, StrictMode logs the exact allocation stack trace!
+- **Inspect active streams, `ImageReader` queues, and HAL hardware level:** Run `adb shell dumpsys media.camera` while the camera screen is open — it prints the active `CameraDevice` ID, `ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL`, configured stream dimensions/formats (`0x23 = YUV_420_888`, `0x22 = IMPLEMENTATION_DEFINED`), and real-time frame drop counters.
+- **Detect leaked `ImageProxy` handles immediately in debug builds:** Enable `StrictMode.VmPolicy.Builder().detectLeakedClosableObjects().penaltyLog().build()` — if an `ImageProxy` / `ImageReader` buffer is garbage-collected without `close()`, StrictMode logs the exact allocation stack trace.
 - **Perfetto `camera` + `gfx` trace:** Record `camera gfx view sched` to watch ISP frame timestamps flow through `BufferQueue` into `SurfaceFlinger` and your `analysisExecutor` thread.
 
 ### 11 · 📚 References
@@ -720,21 +964,30 @@ Compare what happens inside `ImageAnalysisNonBlockingAnalyzer` when `isScanningA
 
 ## Bluetooth Low Energy (BLE) — Permissions, CompanionDeviceManager & the GATT Command Queue Invariant
 
-🟢 **Do this:** prefer **`CompanionDeviceManager`** (zero runtime Bluetooth scan or Location permission!) or `BLUETOOTH_SCAN` with `neverForLocation` on Android 12+, **serialize every `BluetoothGatt` command through a single per-connection coroutine `Mutex` queue**, and always call **`gatt.close()`** after `disconnect()` so you never exhaust Android's ~32-client registration pool (`GATT_ERROR = 133`).
+The opening read one byte and hung up. A fitness app stays connected, wants to be told about every heartbeat, and must survive the user walking away. Being told, and not asking, is called a **notification**, and the strap sends them only after you have written `01 00` into a small setting that belongs to the value, its *descriptor* `2902`. We want that for the heart rate and for the battery. The natural way to extend the simple version fails:
+
+```kotlin
+// fragment
+gatt.writeDescriptor(heartRateSetting, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+gatt.writeDescriptor(batterySetting, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+// the second call returns ERROR_GATT_WRITE_REQUEST_BUSY and sends nothing
+```
+
+Each line is correct. Together they break the rule of one request at a time. No exception is thrown, and the battery level never changes on the screen.
+
+In the version later in this section each step is a `suspend` function that returns when its answer has come. The steps then stand below each other as in ordinary code, and a lock makes sure that nobody else can start one in between.
 
 ### 1 · In one line
-Android's `BluetoothGatt` client is an **unqueued, single-in-flight asynchronous state machine** over a `2.4 GHz` radio link: issuing a second read, write, descriptor update, or MTU negotiation before the previous callback arrives silently drops the command and returns `false`.
-
-> 🌍 **Real-world analogy:** Imagine communicating with a submarine (`BLE Peripheral`) over a **single-channel acoustic modem (`BluetoothGatt`)**. Every command you send ("negotiate `517`-byte packet size", "list onboard sensors", "turn on heart-rate alerts via `0x2902` CCCD") must travel through the water and echo back an acknowledgement callback (`onMtuChanged`, `onServicesDiscovered`, `onDescriptorWrite`) before the modem unlocks for the next message. If two crew members shout into the microphone `1 ms` apart, the modem drops the second message on the floor without throwing an exception — and if you hang up the phone (`disconnect()`) without returning the modem badge to the front desk (`close()`), after `~32` trips nobody on the ship can open a radio channel at all (`status = 133`)!
+🟢 Send one GATT operation, wait for its callback, then send the next. Give every step a time limit. Close the connection when you are done. And let the system's own pairing dialog find the device, so that you need no permission to scan.
 
 ### 2 · The problem it solves
-BLE looks deceptively simple in tutorials (`connectGatt` -> `discoverServices` -> `readCharacteristic`), yet Bluetooth connectivity routinely tops crash-free bug reports in health, automotive, POS, and smart-home apps for three concrete reasons:
+Three mistakes account for much of the trouble:
 
 | Naive BLE pattern | What it actually costs you in production |
 |---|---|
 | **Requesting `ACCESS_FINE_LOCATION` on Android 12–16 just to pair headphones or a heart-rate strap** | Users see *"Allow FitnessApp to access this device's precise GPS location?"*, suspect spyware, deny the prompt, and churn during onboarding. |
-| **Calling `gatt.requestMtu(517)` + `gatt.discoverServices()`, or enabling `2` characteristic notifications back-to-back** | `BluetoothGatt`'s internal `mDeviceBusy` flag is `true` from the first call; the second call **silently returns `false`** and its `BluetoothGattCallback` **never fires**, hanging your UI spinner forever. |
-| **Calling `gatt.disconnect()` on retry/dispose while forgetting `gatt.close()`** | Leaks a system-wide `mClientIf` GATT client interface slot inside `com.android.bluetooth` (capped at `~32` across the entire OS!), causing subsequent `connectGatt` calls to fail immediately with undocumented **`status = 133` (`GATT_ERROR`)**. |
+| **Calling `gatt.requestMtu(517)` + `gatt.discoverServices()`, or enabling `2` characteristic notifications back-to-back** | For reads and writes, `BluetoothGatt` keeps a flag, `mDeviceBusy`: the second call is refused, with `false` or `ERROR_GATT_WRITE_REQUEST_BUSY`, and its callback **never comes**. `requestMtu` and `discoverServices` do not check that flag, so both may return `true`; what then happens is left to the phone's Bluetooth stack and is not promised anywhere. Waiting for each answer is the only order that is safe everywhere. |
+| **Calling `gatt.disconnect()` on retry/dispose while forgetting `gatt.close()`** | Leaks a GATT client slot (`mClientIf`) in the phone's Bluetooth process. The number of slots is limited for the whole phone, about 32 on many versions, causing subsequent `connectGatt` calls to fail immediately with undocumented **`status = 133` (`GATT_ERROR`)**. |
 
 ### 3 · Why it was designed this way
 - **The forcing constraint:** The BLE Attribute Protocol (**ATT**, Core Spec Vol 3, Part F) is strictly **sequential request-response per bearer**: a GATT Client may have **at most one ATT request pending** (`Exchange MTU Request`, `Read By Group Type Request`, `Read Request`, `Write Request`) until the Peripheral replies with the matching ATT Response or an `ATT_TIMEOUT` (`30 seconds`) expires.
@@ -765,7 +1018,7 @@ Before Android 12, scanning BLE advertisements required `ACCESS_FINE_LOCATION` b
 </manifest>
 ```
 
-Even better, when the user is pairing a **single personal accessory** (watch, bike trainer, glucose monitor, smart lock), **`CompanionDeviceManager`** (`API 26+`) lets the Android OS run the BLE scan and render a system device-chooser dialog — requiring **zero `BLUETOOTH_SCAN` and zero Location permissions** (`BLUETOOTH_CONNECT` is only requested once the user picks their device to open GATT):
+Even better, when the user is pairing a **single personal accessory** (watch, bike trainer, glucose monitor, smart lock), **`CompanionDeviceManager`** (`API 26+`) lets the Android OS run the BLE scan and render a system device-chooser dialog — requiring **no `BLUETOOTH_SCAN` and no location permission** (`BLUETOOTH_CONNECT` is only requested once the user has picked the device). Two conditions come with it: the manifest declares `<uses-feature android:name="android.software.companion_device_setup"/>`, and the phone's location *setting* must be switched on, even though your app gets no location:
 
 ```kotlin
 // fragment
@@ -797,6 +1050,7 @@ fun launchZeroPermissionBlePairing(
             override fun onAssociationPending(intentSender: android.content.IntentSender) {
                 onSenderReady(intentSender) // Launch with ActivityResultContracts.StartIntentSenderForResult()
             }
+            override fun onAssociationCreated(associationInfo: android.companion.AssociationInfo) { /* Chosen */ }
             override fun onFailure(errorMessage: CharSequence?) { /* Surface user cancellation / failure */ }
         },
     )
@@ -816,12 +1070,12 @@ flowchart LR
 ```
 
 Notice three critical protocol rules across Steps 2, 4, and 6:
-1. **BLE 4.0 ATT MTU Exchange vs BLE 4.2 Data Length Extension (`DLE`) — and Android 14+ (`API 34+`) Auto-MTU:**
-   - **BLE 4.0 ATT MTU** (`gatt.requestMtu(517)`) negotiates the logical L2CAP/ATT packet ceiling (`23 -> 517` bytes). Starting in **Android 14 (`API 34+`)**, Android's Bluetooth stack **automatically initiates `MTU = 517`** on GATT connection — calling `requestMtu(desiredMtu)` explicitly remains safe across all API levels and delivers the peripheral's actual negotiated ceiling in `onMtuChanged`.
+1. **BLE 4.0 ATT MTU Exchange vs BLE 4.2 Data Length Extension (`DLE`), and the change in Android 14:**
+   - **BLE 4.0 ATT MTU** (`gatt.requestMtu(517)`) negotiates the logical L2CAP/ATT packet ceiling (`23 -> 517` bytes). From **Android 14**, the *first* app that calls `requestMtu(n)` on a connection makes the phone ask for 517, whatever `n` is, and later requests on the same connection are ignored. You must still call it: without a request the size stays 23. The result is what both sides accept, and it arrives in `onMtuChanged`.
    - **BLE 4.2 Data Length Extension (`DLE`)** is a separate **Link-Layer** negotiation managed automatically by the radio controller (`LL_LENGTH_REQ`), growing physical over-the-air packets from `27` bytes to `251` bytes so a `517`-byte ATT notification takes `3` physical bursts instead of `20`.
 2. **Enabling Notifications is a Two-Step Operation:**
-   - `gatt.setCharacteristicNotification(characteristic, true)` is a **purely local synchronous call** telling Android's Bluetooth stack to route incoming packets for that handle to your callback. It sends **zero bytes** over the radio!
-   - You **must** then look up descriptor `00002902-0000-1000-8000-00805f9b34fb` (**CCCD**) on that characteristic and execute an asynchronous `gatt.writeDescriptor(cccd, ENABLE_NOTIFICATION_VALUE)` (waiting for `onDescriptorWrite` before touching `gatt` again!).
+   - `gatt.setCharacteristicNotification(characteristic, true)` is a **purely local synchronous call** telling Android's Bluetooth stack to route incoming packets for that handle to your callback. It sends **zero bytes** over the radio.
+   - You **must** then look up descriptor `00002902-0000-1000-8000-00805f9b34fb` (**CCCD**) on that characteristic and execute an asynchronous `gatt.writeDescriptor(cccd, ENABLE_NOTIFICATION_VALUE)` (waiting for `onDescriptorWrite` before touching `gatt` again).
 3. **Android 13 (`API 33`) Thread-Safe Write Signatures:**
    - Pre-API 33, you mutated a shared object (`characteristic.value = payload; gatt.writeCharacteristic(characteristic)`), which caused nasty byte-array overwrite races if any code touched the characteristic before transmission completed.
    - Starting in Android 13 (`API 33`), `gatt.writeCharacteristic(characteristic, payload, writeType)` and `gatt.writeDescriptor(descriptor, payload)` pass immutable payload buffers directly and return an `Int` `BluetoothStatusCodes` status (`BluetoothStatusCodes.SUCCESS == 0`).
@@ -833,15 +1087,15 @@ Notice three critical protocol rules across Steps 2, 4, and 6:
 // 🔴 Buggy BLE GATT setup: FAILS SILENTLY IN PRODUCTION!
 override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
     if (newState == BluetoothProfile.STATE_CONNECTED) {
-        gatt.requestMtu(517)       // Starts async ATT Exchange MTU Request (mDeviceBusy = true!)
-        gatt.discoverServices()    // 🔴 SILENTLY RETURNS FALSE! Services are NEVER discovered!
+        gatt.requestMtu(517)       // Starts async ATT Exchange MTU Request
+        gatt.discoverServices()    // 🔴 Did not wait for onMtuChanged: nothing promises that both will be answered
     } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-        // 🔴 Forgot gatt.close()! Leaks 1 of ~32 system-wide client slots -> status 133 storm!
+        // 🔴 Forgot gatt.close()! Leaks one of the phone's few client slots -> status 133 later
     }
 }
 
 override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-    // 🔴 Even if discoverServices worked, writing 2 CCCDs back-to-back drops the second one!
+    // 🔴 Writing 2 CCCDs back-to-back drops the second one!
     enableCccdWithoutWaiting(gatt, heartRateChar)   // mDeviceBusy = true
     enableCccdWithoutWaiting(gatt, batteryLevelChar) // 🔴 SILENTLY DROPPED! Battery never updates!
 }
@@ -887,6 +1141,7 @@ class SerializedBleGattSession(
     private val gattMutex = Mutex()
     @Volatile private var activeGatt: BluetoothGatt? = null
     @Volatile private var isConnected: Boolean = false
+    private var wasUsed = false // guarded by gattMutex
 
     @Volatile private var pendingConnect: CompletableDeferred<BluetoothGatt>? = null
     @Volatile private var pendingMtu: CompletableDeferred<Int>? = null
@@ -990,6 +1245,9 @@ class SerializedBleGattSession(
         desiredMtu: Int = 517,
         notifiableCharacteristics: List<Pair<UUID, UUID>>,
     ): Int = gattMutex.withLock {
+        // One object, one connection. A late callback can then never belong to an earlier one.
+        check(!wasUsed) { "Create a new SerializedBleGattSession for each connection" }
+        wasUsed = true
         isConnected = false
         val connectDeferred = CompletableDeferred<BluetoothGatt>()
         pendingConnect = connectDeferred
@@ -1007,16 +1265,16 @@ class SerializedBleGattSession(
             val gatt = withTimeout(CONNECT_TIMEOUT_MS) { connectDeferred.await() }
 
             // Step 1 (Serialized): Negotiate ATT MTU and WAIT for onMtuChanged.
-            // (On Android 14+ / API 34+, calling requestMtu() requests 517 regardless of the value
-            // passed, and reports the peripheral's negotiated ceiling via onMtuChanged!)
-            val negotiatedMtu = runGattStep(
+            // (On Android 14+ the first request asks for 517 whatever value is passed, and later
+            // ones are ignored. onMtuChanged reports what both sides agreed on.)
+            val negotiatedMtu = runGattStep<Int>(
                 assignSlot = { pendingMtu = it },
                 clearSlot = { pendingMtu = null },
                 trigger = { gatt.requestMtu(desiredMtu) },
             )
 
             // Step 2 (Serialized): Discover GATT service table and WAIT for onServicesDiscovered
-            runGattStep(
+            runGattStep<Unit>(
                 assignSlot = { pendingServices = it },
                 clearSlot = { pendingServices = null },
                 trigger = { gatt.discoverServices() },
@@ -1065,7 +1323,7 @@ class SerializedBleGattSession(
             )
         }
 
-        runGattStep(
+        runGattStep<Unit>(
             assignSlot = { pendingDescriptorWrite = it },
             clearSlot = { pendingDescriptorWrite = null },
             trigger = { writeDescriptorCompat(gatt, cccdDescriptor, cccdPayload) },
@@ -1118,7 +1376,7 @@ class SerializedBleGattSession(
         } finally {
             pendingDisconnect = null
             isConnected = false
-            gatt.close() // Frees the scarce mClientIf registration slot in system_server!
+            gatt.close() // Frees the scarce client slot in the phone's Bluetooth process!
         }
     }
 
@@ -1137,28 +1395,30 @@ class SerializedBleGattSession(
 |---:|---|---|---|---|
 | **0** | `connectGatt(..., autoConnect = false, TRANSPORT_LE)` | Locked; `pendingConnect` armed | `false` (`mClientIf = 6` allocated) | Direct foreground scan/connect (`autoConnect = false`) uses fast scan window instead of slow background duty cycle. |
 | **1** | Binder fires `onConnectionStateChange(SUCCESS, STATE_CONNECTED)` | `pendingConnect` completes | `false` | Radio link established at default **`MTU = 23`** (`20`-byte payload). |
-| **2** | `gatt.requestMtu(517)` invoked | `pendingMtu` armed | `true` -> ATT `Exchange MTU Req` | Only **1** ATT request is in the air. |
-| **3** | Peripheral replies `onMtuChanged(mtu = 247, SUCCESS)` | `pendingMtu` resumes (`247`) | `false` | Peripheral capped MTU at `247` (`244` payload bytes); lock advances cleanly to Step 4! |
-| **4** | `gatt.discoverServices()` invoked -> `onServicesDiscovered(SUCCESS)` | `pendingServices` awaits & resumes | `true` -> `false` | Service/Characteristic/Descriptor handle cache populated in `BluetoothGatt`. |
-| **5** | Heart-Rate (`0x2A37`): `setCharacteristicNotification(true)` + `writeDescriptor(0x2902, 01 00)` | `pendingDescriptorWrite` awaits `onDescriptorWrite` | `true` -> `false` | Battery CCCD write **waits** until Heart-Rate `onDescriptorWrite` completes — zero dropped commands! |
+| **2** | `gatt.requestMtu(517)` invoked | `pendingMtu` armed | unchanged; ATT `Exchange MTU Req` is on the air | Only **1** ATT request is in the air. |
+| **3** | Peripheral replies `onMtuChanged(mtu = 247, SUCCESS)` | `pendingMtu` resumes (`247`) | `false` | Peripheral capped MTU at `247` (`244` payload bytes); lock advances cleanly to Step 4. |
+| **4** | `gatt.discoverServices()` invoked -> `onServicesDiscovered(SUCCESS)` | `pendingServices` awaits & resumes | unchanged (`discoverServices` does not use the flag; our mutex does the waiting) | Service/Characteristic/Descriptor handle cache populated in `BluetoothGatt`. |
+| **5** | Heart-Rate (`0x2A37`): `setCharacteristicNotification(true)` + `writeDescriptor(0x2902, 01 00)` | `pendingDescriptorWrite` awaits `onDescriptorWrite` | `true` -> `false` | Battery CCCD write **waits** until Heart-Rate `onDescriptorWrite` completes — zero dropped commands. |
 | **6** | Battery (`0x2A19`): `setCharacteristicNotification(true)` + `writeDescriptor(0x2902, 01 00)` | `pendingDescriptorWrite` awaits `onDescriptorWrite` | `true` -> `false` | Both notifications active; `gattMutex` unlocks. |
-| **7** | Peripheral pushes HR packets at `1 Hz` | `onCharacteristicChanged` copies bytes -> `_notifications.tryEmit` | `false` (unsolicited HVX packet) | Server-initiated notifications do **not** collide with client mutex; Binder thread never blocks! |
-| **8** | Screen closes -> `closeSession()` | `gatt.disconnect()` -> `STATE_DISCONNECTED` -> **`gatt.close()`** | `mClientIf = 6` **freed** | Graceful radio tear-down followed by deterministic slot release; zero `status 133` leak! |
+| **7** | Peripheral pushes HR packets at `1 Hz` | `onCharacteristicChanged` copies bytes -> `_notifications.tryEmit` | `false` (unsolicited HVX packet) | Server-initiated notifications do **not** collide with client mutex; Binder thread never blocks. |
+| **8** | Screen closes -> `closeSession()` | `gatt.disconnect()` -> `STATE_DISCONNECTED` -> **`gatt.close()`** | `mClientIf = 6` **freed** | Graceful radio tear-down followed by deterministic slot release; zero `status 133` leak. |
 
 ### 6 · ⚠️ Caveats & gotchas
-- **`kotlinx.coroutines.sync.Mutex` is non-reentrant (self-deadlock trap!):** Unlike `synchronized` or `ReentrantLock`, if a coroutine already inside `gattMutex.withLock { ... }` calls *another* `suspend` method that also acquires `gattMutex.withLock` (for instance, calling `closeSession()` instead of the lock-free helper `disconnectAndCloseInternal()` inside `connectAndConfigure()`'s `catch` block!), the coroutine **suspends waiting on itself forever**. Acquire `gattMutex` strictly at outer public entry points and keep private `...Locked` / `...Internal` helpers lock-free.
-- **BLE Scan Throttling (The `5`-Scans-Per-`30`-Seconds Trap):** Since Android 7.0, starting and stopping `BluetoothLeScanner.startScan()` more than **`5` times within any `30`-second window** silently converts your scan into an opportunistic no-op that returns zero results! Start one filtered scan (`ScanFilter` by Service UUID), collect results, and stop once before `connectGatt` (active scanning competes with connection establishment for the shared `2.4 GHz` antenna!).
+- **`kotlinx.coroutines.sync.Mutex` is non-reentrant (self-deadlock trap):** Unlike `synchronized` or `ReentrantLock`, if a coroutine already inside `gattMutex.withLock { ... }` calls *another* `suspend` method that also acquires `gattMutex.withLock` (for instance, calling `closeSession()` instead of the lock-free helper `disconnectAndCloseInternal()` inside `connectAndConfigure()`'s `catch` block), the coroutine **suspends waiting on itself forever**. Acquire `gattMutex` strictly at outer public entry points and keep private `...Locked` / `...Internal` helpers lock-free.
+- **BLE Scan Throttling (The `5`-Scans-Per-`30`-Seconds Trap):** Since Android 7.0, starting and stopping `BluetoothLeScanner.startScan()` more than **`5` times within any `30`-second window** makes the system refuse the scan, so no results arrive. Older versions say so only in Logcat; newer ones call `onScanFailed` with `SCAN_FAILED_SCANNING_TOO_FREQUENTLY`. Start one filtered scan (`ScanFilter` by Service UUID), collect results, and stop once before `connectGatt` (active scanning competes with connection establishment for the shared `2.4 GHz` antenna).
 - **`autoConnect = false` vs `autoConnect = true`:** Use **`autoConnect = false`** for immediate user-initiated foreground connections (fast high-duty scan, fails after `~10–30 s` if out of range). Reserve **`autoConnect = true`** for background reconnection to an already-known/bonded address (does *not* time out, uses ultra-low-power controller whitelist scanning, and can take several seconds even when the device sits nearby).
+- **`connectGatt(Context, …)` is deprecated in API 37.** All its versions are replaced by `connectGatt(BluetoothGattConnectionSettings, Executor, BluetoothGattCallback)`, where the settings object holds `autoConnect` and the transport, and the executor decides on which thread the callbacks run. The old form still works, and you need it on earlier versions, so put the call in one function that checks `Build.VERSION.SDK_INT`.
+- **A lost bond is now repaired by the system.** If a paired device forgets its keys, Android 17 asks the user and pairs again by itself, and sends `ACTION_KEY_MISSING` only if that fails. Test that your app and the device's firmware cope with it.
 - **GATT Service Caching Trap (`refresh()`):** Android caches a bonded peripheral's GATT table across connections. If an IoT peripheral updates its GATT layout during firmware development without implementing the standard **`0x2A05` Service Changed** characteristic, `discoverServices()` returns stale cached services until Bluetooth is toggled or the bond is cleared. Ship `0x2A05` Service Changed on your firmware rather than relying on hidden-API reflection (`BluetoothGatt.refresh()`).
-- **Callback Threading:** `BluetoothGattCallback` methods run on an **internal Binder thread** inside your process. Never block that thread with `runBlocking` or heavy disk/DB I/O — blocking one Binder callback stalls delivery of subsequent GATT callbacks (including the very `onDescriptorWrite` or `STATE_DISCONNECTED` event you may be waiting for!).
+- **Callback Threading:** `BluetoothGattCallback` methods run on an **internal Binder thread** inside your process. Never block that thread with `runBlocking` or heavy disk/DB I/O — blocking one Binder callback stalls delivery of subsequent GATT callbacks (including the very `onDescriptorWrite` or `STATE_DISCONNECTED` event you may be waiting for).
 
 ### 7 · 🧠 Misconceptions
 
 | Common belief | What is actually true |
 |---|---|
-| *"Calling `gatt.setCharacteristicNotification(char, true)` subscribes to BLE notifications."* | It only flips a local routing boolean inside Android's Bluetooth stack. Without writing `0x0100` (or `0x0200` for indications) to the `0x2902` CCCD descriptor over the air, the peripheral never transmits a single notification packet. |
-| *"`gatt.requestMtu(517)` guarantees `517`-byte packets."* | `requestMtu` is a **negotiation**; the effective MTU is `min(phoneMax, peripheralMax)` returned in `onMtuChanged(gatt, mtu, status)`. Always chunk outgoing writes using `negotiatedMtu - 3`! |
-| *"`GATT_ERROR` (`status = 133`) is random Android Bluetooth flakiness you can only fix with `delay(500)`."* | `133` (`0x85`) is a generic catch-all code in `gatt_api.h`, most commonly triggered by **leaked unclosed `BluetoothGatt` clients**, **forgetting `TRANSPORT_LE`** on dual-mode chips, **scanning while connecting**, or **RF range loss during connection handshake**. Fixing those four deterministic bugs eliminates the vast majority of `133` errors. |
+| *"Calling `gatt.setCharacteristicNotification(char, true)` subscribes to BLE notifications."* | It only flips a local routing boolean inside Android's Bluetooth stack. Without writing the bytes `01 00` (or `02 00` for indications) to the `0x2902` CCCD descriptor over the air, the peripheral never transmits a single notification packet. |
+| *"`gatt.requestMtu(517)` guarantees `517`-byte packets."* | `requestMtu` is a **negotiation**; the effective MTU is `min(phoneMax, peripheralMax)` returned in `onMtuChanged(gatt, mtu, status)`. Cut outgoing writes into pieces of `minOf(negotiatedMtu - 3, 512)`: three bytes are for the header, and no value may be longer than 512 bytes. |
+| *"`GATT_ERROR` (`status = 133`) is random Android Bluetooth flakiness you can only fix with `delay(500)`."* | `133` (`0x85`) is a generic catch-all code in `gatt_api.h`, most commonly triggered by **leaked unclosed `BluetoothGatt` clients**, **forgetting `TRANSPORT_LE`** on dual-mode chips, **scanning while connecting**, or **RF range loss during connection handshake**. Rule those four out first. What remains is often the radio itself, so also retry a few times, with a growing pause. |
 
 ### 8 · ✅❌ Pros & cons
 
@@ -1171,11 +1431,11 @@ class SerializedBleGattSession(
 ### 9 · 🎯 When to use / avoid
 - **✅ Use BLE GATT when:** exchanging structured sensor telemetry, control commands, keys, or firmware chunks (`<= ~100–200 KB/s` with `2M PHY` + `517 MTU`) at milliwatt power budgets.
 - **✅ Use BLE L2CAP Connection-Oriented Channels (`BluetoothDevice.createL2capChannel(psm)` on `API 29+`) when:** streaming larger binary logs/files over BLE without per-characteristic ATT overhead.
-- **🚫 Avoid BLE GATT when:** transferring multi-megabyte camera rolls or continuous lossless audio — negotiate **Wi-Fi Aware / Wi-Fi Direct (`Peer-to-Peer`)** (bootstrapping credentials over BLE or NFC!) or **LE Audio Isochronous Channels**.
+- **🚫 Avoid BLE GATT when:** transferring multi-megabyte camera rolls or continuous lossless audio — negotiate **Wi-Fi Aware / Wi-Fi Direct (`Peer-to-Peer`)** (bootstrapping credentials over BLE or NFC) or **LE Audio Isochronous Channels**.
 
 ### 10 · 🔍 How to observe it
-- **Bluetooth HCI Snoop Log + Wireshark (The Ultimate Truth):** Enable *Developer Options -> Enable Bluetooth HCI snoop log*, reproduce the issue, run `adb bugreport`, extract `btsnoop_hci.log` (`FS/data/misc/bluetooth/logs/`), and open it in **Wireshark** (`btatt` filter). You can inspect every exact ATT `Exchange MTU`, `Write Request (0x2902)`, and `Handle Value Notification` packet over the `2.4 GHz` air interface!
-- **Check leaked `mClientIf` GATT registrations live:** Run `adb shell dumpsys bluetooth_manager` (look under the `GATT` client map section) — if your package lists multiple stale client entries after leaving the screen, you have a `gatt.close()` leak!
+- **Bluetooth HCI Snoop Log + Wireshark (The Ultimate Truth):** Enable *Developer Options -> Enable Bluetooth HCI snoop log*, reproduce the issue, run `adb bugreport`, extract `btsnoop_hci.log` (`FS/data/misc/bluetooth/logs/`), and open it in **Wireshark** (`btatt` filter). You can inspect every exact ATT `Exchange MTU`, `Write Request (0x2902)`, and `Handle Value Notification` packet over the `2.4 GHz` air interface.
+- **Check leaked `mClientIf` GATT registrations live:** Run `adb shell dumpsys bluetooth_manager` (look under the `GATT` client map section) — if your package lists multiple stale client entries after leaving the screen, you have a `gatt.close()` leak.
 
 ### 11 · 📚 References
 - [Bluetooth Low Energy (BLE) Overview](https://developer.android.com/develop/connectivity/bluetooth/ble/ble-overview) — official GATT client setup, scanning rules, and data transfer guide.
@@ -1186,21 +1446,37 @@ class SerializedBleGattSession(
 
 ## NFC (NDEF & Host Card Emulation) & High-Rate Sensor Batching
 
-🟢 **Do this:** use **`NfcAdapter.enableReaderMode()`** when scanning NFC tags in the foreground, keep **`HostApduService.processCommandApdu()`** non-blocking (`return null` + async `sendResponseApdu()` for Keystore crypto) with `requireDeviceUnlock="true"`, and pass **`maxReportLatencyUs > 0`** on background/logging **`SensorManager`** listeners so the hardware FIFO lets the main CPU sleep.
+Two kinds of hardware are left. They share a section because each is small, not because they are related.
+
+**NFC** is radio over a few centimetres. The user holds the phone against something, and there are two quite different cases. The thing may be a *tag*, a sticker without a battery that holds a little text; then your app **reads**. Or it may be a *terminal*, such as the reader beside an office door; then the terminal asks and your phone **answers as if it were a card**. The second is called **host card emulation** (**HCE**).
+
+A terminal speaks in short byte messages called **APDUs**. The first always names the application it wants, by a number called an **AID**:
+
+```text
+door → phone   00 A4 04 00  07  F0394148148100      "select application F0394148148100"
+phone → door   ... 90 00                            "...and yes" (90 00 means OK)
+```
+
+Android compares the number with those that apps have registered and wakes the right service, even when no screen of the app is open. The user holds the phone there for a fraction of a second, so the answer must be ready at once. A request to a server does not fit in.
+
+**Motion sensors** report how the phone moves, for example 50 times a second. The question here is not how to read them but how often to wake up for it:
+
+```text
+50 samples a second, delivered one by one   → the main processor is woken 50 times a second
+50 samples a second, delivered every 10 s   → once in 10 s, with 500 samples, each with its own time
+```
+
+A small separate chip collects the samples in a memory called a **FIFO** (*first in, first out*). You ask for this with the last argument of `registerListener`, `maxReportLatencyUs`.
 
 ### 1 · In one line
-NFC pairs **`13.56 MHz` inductive reader polling (`enableReaderMode` / `NDEF`)** with **OS-routed smart-card emulation (`HostApduService` speaking ISO-7816 `APDU` frames within a `~200 ms` physical tap window)**, while `SensorManager` decouples **sensor sampling rate** from **CPU wakeup rate** via on-chip hardware FIFO batching.
-
-> 🌍 **Real-world analogy:**
-> - **NFC `NDEF` vs `HCE`:** Reading an `NDEF` sticker is like scanning a **printed QR business card** lying on a desk; **Host Card Emulation (`HCE`)** turns your phone into an **interactive diplomatic passport** where the border gate (`NFC terminal`) shouts a cryptographic riddle (`APDU` challenge) powered by a `4 cm` magnetic field, and `NfcService` wakes your `HostApduService` back-office clerk to sign the answer before the traveller lifts their hand away (`~200 ms`)!
-> - **Sensor Hardware FIFO Batching:** Instead of a night watchman (`MEMS accelerometer`) banging on the CEO's bedroom door (`Main SoC CPU`) `50` times every second to report *"still walking"*, the watchman jots `500` readings onto a **clipboard (`Sensor Hub Hardware FIFO`)** and slides the full clipboard under the door once every `10` seconds (`maxReportLatencyUs = 10_000_000`), letting the CEO sleep uninterrupted!
+🟢 Read tags with `enableReaderMode` while your screen is open. As a card, answer immediately and never wait for a network. For motion data that nobody is watching live, ask for batches.
 
 ### 2 · The problem it solves
 
 | Naive NFC / Sensor implementation | What it actually costs you in production |
 |---|---|
 | **Relying solely on Manifest `ACTION_NDEF_DISCOVERED` while your scanner screen is already open** | Tapping a tag re-launches/new-intents the `Activity`, plays default system sounds, or pops an OS app-chooser dialog right over your checkout UI, while calling `ndef.readNdefMessage()` on the Main Thread risks I/O stalls on slow Type 2/4 tags. |
-| **Static replayable badge ID or blocking disk/network calls inside `HostApduService.processCommandApdu()`** | Static UIDs can be cloned by any `$30` NFC tool; blocking `processCommandApdu()` (which runs on the **Main Thread**!) stalls UI or misses the terminal's `~100–300 ms` RF field window before `DEACTIVATION_LINK_LOSS`. |
+| **Static replayable badge ID or blocking disk/network calls inside `HostApduService.processCommandApdu()`** | Static UIDs can be cloned by any `$30` NFC tool; blocking `processCommandApdu()` (which runs on the **Main Thread**) stalls UI or misses the terminal's `~100–300 ms` RF field window before `DEACTIVATION_LINK_LOSS`. |
 | **Registering `SensorManager` with `SENSOR_DELAY_GAME` (`maxReportLatencyUs = 0`) for step/workout logging** | Interrupts the main Application Processor `50` times per second continuously, blocking kernel suspend and triggering Play Vitals excessive battery/sensor drain flags. |
 
 ### 3 · Why it was designed this way
@@ -1209,12 +1485,12 @@ NFC pairs **`13.56 MHz` inductive reader polling (`enableReaderMode` / `NDEF`)**
   2. **SoC Standby Power Budget:** Keeping the main multi-core Application Processor awake burns **`150–600 mW`**, whereas the dedicated Cortex-M / Hexagon **Sensor Hub DSP** samples MEMS accelerometers/gyroscopes into SRAM FIFO buffers at **`< 2 mW`**.
 - **The invariants:**
   1. **HCE AID Routing Invariant:** `NfcService` binds your `HostApduService` upon receiving an ISO/IEC 7816-4 `SELECT AID` (`00 A4 04 00 <Lc> <AID>`) matching your declared `<aid-filter>`, routes every subsequent `APDU` on that logical channel to that same service, and guarantees `onDeactivated(reason)` when another AID is selected or the RF field drops.
-  2. **Sensor FIFO Batching Invariant:** Every physical sample at `samplingPeriodUs` is timestamped cleanly at hardware capture time (`SensorEvent.timestamp` in `elapsedRealtimeNanos`), regardless of how many seconds later `maxReportLatencyUs` flushes the batch to Kotlin!
+  2. **Sensor FIFO Batching Invariant:** Every physical sample at `samplingPeriodUs` is timestamped cleanly at hardware capture time (`SensorEvent.timestamp` in `elapsedRealtimeNanos`), regardless of how many seconds later `maxReportLatencyUs` flushes the batch to Kotlin.
 
 ### 4 · 🏗️ How it works internally
 
 #### Part A: NFC Tag Reading (`enableReaderMode`) vs Host Card Emulation (`HostApduService`)
-When your scanner UI is visible in the foreground, **`NfcAdapter.enableReaderMode(activity, callback, flags, extras)`** overrides system intent dispatch and delivers `Tag` objects directly to a **background Binder reader thread** — where you can safely perform blocking `Ndef.get(tag)?.use { it.connect(); it.ndefMessage }` calls without touching the Main Thread!
+When your scanner UI is visible in the foreground, **`NfcAdapter.enableReaderMode(activity, callback, flags, extras)`** overrides system intent dispatch and delivers `Tag` objects directly to a **background Binder reader thread** — where you can safely perform blocking `Ndef.get(tag)?.use { it.connect(); it.ndefMessage }` calls without touching the Main Thread.
 
 ```kotlin
 // fragment
@@ -1277,8 +1553,8 @@ sequenceDiagram
     participant K as Coroutine + Keystore Signer
     R->>N: 1. SELECT AID (00 A4 04 00 07 F0394148148100)
     N->>S: processCommandApdu(selectBytes)
-    S-->>N: badgeId + freshNonce + 90 00 (Immediate)
-    N-->>R: badgeId + freshNonce + 90 00
+    S-->>N: freshNonce + 90 00 (Immediate)
+    N-->>R: freshNonce + 90 00
     R->>N: 2. SIGN CHALLENGE (80 CA 00 00 10 <terminalNonce>)
     N->>S: processCommandApdu(challengeBytes)
     S-->>N: return null (Non-blocking!)
@@ -1298,7 +1574,25 @@ sequenceDiagram
 | **Success Status (`SW1 SW2`)** | `90 00` | **OK (`SW_OK`)** — trailing `2`-byte status word appended to every valid response (`[payload \|\| 90 00]`, like HTTP `200 OK`). | `<8B phoneNonce> 90 00` · `<ECDSA sig> 90 00` |
 | **Error Statuses (`SW1 SW2`)** | `6A 82` · `69 85` · `6F 00` | **`6A 82`** = Not Found (unknown `AID`, like `404`); **`69 85`** = Conditions Not Satisfied (`SIGN` before `SELECT AID`, like `409`); **`6F 00`** = Internal Error (like `500`). | `6A 82` on wrong `AID`; `69 85` if `currentTapNonce == null`; `6F 00` on crypto error |
 
-You register your AIDs with Android's NFC router in `res/xml/apduservice.xml` and `AndroidManifest.xml`:
+A **nonce** is a random number used once. Each side sends one, and the phone signs both. A recording of an old conversation is then worthless, because next time the numbers differ.
+
+The door must be able to check the signature, so something has to happen *before* the first tap. When the user enrols, the app creates a key pair in the Android Keystore ([chapter 18](18-security-and-privacy.md)) and sends the **public** key to your server, which passes it to the doors. The private key never leaves the phone:
+
+```kotlin
+// fragment: once, at enrolment
+val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
+generator.initialize(
+    KeyGenParameterSpec.Builder("corporate_access_badge_ecdsa", KeyProperties.PURPOSE_SIGN)
+        .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+        .setDigests(KeyProperties.DIGEST_SHA256)
+        .build(),
+)
+val publicKey = generator.generateKeyPair().public
+```
+
+A door that serves many people also needs to know *whose* key to use, so a real badge sends an identifier along with its nonce. The sample leaves it out to stay short. Without the enrolment step its signing fails and it answers `6F 00`.
+
+Both uses of NFC need `<uses-permission android:name="android.permission.NFC" />` in the manifest. It is granted at installation. You register your AIDs with Android's NFC router in `res/xml/apduservice.xml` and `AndroidManifest.xml`:
 
 ```xml
 <!-- res/xml/apduservice.xml -->
@@ -1337,7 +1631,7 @@ Compare the two timing arguments in `sensorManager.registerListener(listener, se
 
 | Use case | Sensor type | `samplingPeriodUs` | `maxReportLatencyUs` | Hardware behavior |
 |---|---|---|---|---|
-| **Live AR overlay / 3D compass** | `TYPE_GAME_ROTATION_VECTOR` | `16_667` (`60 Hz`) | **`0`** (streaming) | Immediate delivery per sample; only keep active between `ON_START` and `ON_STOP`! |
+| **Live AR overlay / tilt view** | `TYPE_GAME_ROTATION_VECTOR` | `16_667` (`60 Hz`) | **`0`** (streaming) | Immediate delivery per sample; only keep active between `ON_START` and `ON_STOP`. |
 | **Workout motion / gesture classifier** | `TYPE_LINEAR_ACCELERATION` | `20_000` (`50 Hz`) | **`10_000_000`** (`10 s` FIFO) | Sensor Hub buffers up to `sensor.fifoMaxEventCount` events in SRAM while main CPU sleeps. |
 | **All-day pedometer** | `TYPE_STEP_COUNTER` (`ACTIVITY_RECOGNITION` perm) | `SENSOR_DELAY_NORMAL` | **`60_000_000`** (`60 s` FIFO) | Hardware step detector counts steps completely on the DSP at microwatt power. |
 
@@ -1372,6 +1666,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.nfc.cardemulation.HostApduService
 import android.os.Bundle
+import android.util.Log
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.Signature
@@ -1383,7 +1678,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.channels.onFailure
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 
@@ -1520,7 +1817,7 @@ fun SensorManager.imuOrientationFlow(
                     timestampNanos = event.timestamp,
                     rotationVector = event.values.copyOf(),
                 ),
-            )
+            ).onFailure { Log.w("Imu", "Collector too slow: a sample was lost") }
         }
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
     }
@@ -1539,32 +1836,33 @@ fun SensorManager.imuOrientationFlow(
     awaitClose {
         unregisterListener(sensorListener)
     }
-}
+}.buffer(capacity = 2_048) // a batch arrives in one burst; the default of 64 would lose most of it
 ```
 
 #### 🔍 Step-by-Step Dry-Run APDU Wire Trace (`13.56 MHz` Door Access Tap)
 
 | Step | Elapsed Tap Time | Wire Direction & Hex Payload | Service State (`currentTapNonce`) | Verdict / Security Guarantee |
 |---:|---:|---|---|---|
-| **0** | `0 ms` | Phone enters door reader RF field (unlocked screen) | `null` | `requireDeviceUnlock="true"` causes `NfcService` to reject taps while phone is locked in a pocket! |
+| **0** | `0 ms` | Phone enters door reader RF field (unlocked screen) | `null` | `requireDeviceUnlock="true"` causes `NfcService` to reject taps while phone is locked in a pocket. |
 | **1** | `8 ms` | Reader -> Phone: `00 A4 04 00 07 F0 39 41 48 14 81 00` | Generates `8`-byte nonce `A1..F8` | Matches `<aid-filter>`; replies `A1..F8 90 00` in `< 1 ms`. |
 | **2** | `16 ms` | Reader -> Phone: `80 CA 00 00 10 <16B readerChallenge>` | `A1..F8` snapshotted; returns `null` | Main Thread returns immediately (`0` UI jank); Keystore ECDSA job starts on background pool. |
-| **3** | `34 ms` | Phone -> Reader (`sendResponseApdu`): `<70B DER ECDSA Sig> 90 00` | Still `A1..F8` | Door verifies signature over `(A1..F8 \|\| readerChallenge)` offline — **total tap time `34 ms` (`< 200 ms` budget)**! |
-| **4** | `190 ms` | User pulls phone away (`onDeactivated(LINK_LOSS)`) | Zeroed (`00..00`) & set to `null` | Replay of `80 CA` without a fresh `SELECT AID` now fails immediately with `69 85` (`SW_CONDITIONS_NOT_SATISFIED`)! |
+| **3** | `34 ms` | Phone -> Reader (`sendResponseApdu`): `<70B DER ECDSA Sig> 90 00` | Still `A1..F8` | Door verifies signature over `(A1..F8 \|\| readerChallenge)` offline — **total tap time `34 ms` (`< 200 ms` budget)**. |
+| **4** | `190 ms` | User pulls phone away (`onDeactivated(LINK_LOSS)`) | Zeroed (`00..00`) & set to `null` | Replay of `80 CA` without a fresh `SELECT AID` now fails immediately with `69 85` (`SW_CONDITIONS_NOT_SATISFIED`). |
 
 ### 6 · ⚠️ Caveats & gotchas
-- **`SensorEvent.values` array pooling bug:** Just like `MotionEvent`, Android's `SensorManager` reuses the same `SensorEvent` object and mutates its `float[] values` array in place across deliveries! Emitting `event.values` directly into a coroutine `Flow` without `.copyOf()` causes downstream collectors to read overwritten future coordinates.
+- **`SensorEvent.values` array pooling bug:** Just like `MotionEvent`, Android's `SensorManager` reuses the same `SensorEvent` object and mutates its `float[] values` array in place across deliveries. Emitting `event.values` directly into a coroutine `Flow` without `.copyOf()` causes downstream collectors to read overwritten future coordinates.
+- **Batching does not by itself survive sleep.** Most sensors are **non-wake-up** sensors: when the main processor is asleep they keep collecting, but they do not wake it, and when the FIFO is full the oldest samples are overwritten. For a log without gaps use the wake-up version, `getDefaultSensor(type, true)`, where the device has one, and choose a latency shorter than `fifoMaxEventCount ÷ sampling rate`. Also, since Android 9 an app in the background gets no events from continuous sensors such as the accelerometer. A workout recorder therefore needs a foreground service.
 - **`HIGH_SAMPLING_RATE_SENSORS` on Android 12+ (`API 31+`):** Requesting `samplingPeriodUs < 5_000` (`> 200 Hz` IMU rate, sometimes abused for acoustic side-channel attacks) throws a `SecurityException` on `targetSdk >= 31` unless `<uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />` is declared in `AndroidManifest.xml` (an install-time normal permission).
-- **Never depend on network connectivity — or slow StrongBox signing — during an NFC HCE tap:** Subway turnstiles, underground parking gates, and hotel elevators frequently have zero cellular reception, and even a fast `150 ms` TLS handshake blows half the `~200 ms` physical tap window. Likewise, prefer **TEE-backed Android Keystore keys (`~5–25 ms` ECDSA sign)** over discrete **StrongBox (`50–300 ms` over slow SPI/I²C buses)** so hardware-isolated offline signing completes with ample RF margin!
-- **`TYPE_GAME_ROTATION_VECTOR` vs `TYPE_ROTATION_VECTOR`:** `TYPE_ROTATION_VECTOR` fuses accelerometer + gyroscope + **magnetometer** (true magnetic North, which jumps wildly near steel elevator doors, car dashboards, or MagSafe magnets!). For AR viewports, tilt controls, and relative 3D UI parallax, always prefer **`TYPE_GAME_ROTATION_VECTOR`** (accelerometer + gyroscope only — smooth and immune to magnetic interference).
+- **Never depend on network connectivity — or slow StrongBox signing — during an NFC HCE tap:** Subway turnstiles, underground parking gates, and hotel elevators frequently have zero cellular reception, and even a fast `150 ms` TLS handshake blows half the `~200 ms` physical tap window. Likewise, prefer **TEE-backed Android Keystore keys (`~5–25 ms` ECDSA sign)** over discrete **StrongBox (`50–300 ms` over slow SPI/I²C buses)** so hardware-isolated offline signing completes with ample RF margin.
+- **`TYPE_GAME_ROTATION_VECTOR` vs `TYPE_ROTATION_VECTOR`:** `TYPE_ROTATION_VECTOR` fuses accelerometer + gyroscope + **magnetometer** (magnetic north, which jumps wildly near steel elevator doors, car dashboards, or MagSafe magnets). For AR viewports, tilt controls, and relative 3D UI parallax, always prefer **`TYPE_GAME_ROTATION_VECTOR`** (accelerometer + gyroscope only — smooth and immune to magnetic interference). It has no idea where north is, so a compass needs `TYPE_ROTATION_VECTOR`.
 
 ### 7 · 🧠 Misconceptions
 
 | Common belief | What is actually true |
 |---|---|
-| *"Host Card Emulation (`HCE`) stores my keys inside a hardware NFC Secure Element (`eSE`)."* | No — **HCE routes APDUs directly to your Android app on the host CPU** (that is literally what *Host* Card Emulation means!). To keep private keys hardware-isolated while meeting `< 200 ms` transit/access tap budgets, generate signing keys in **TEE-backed Android Keystore (`~5–25 ms` sign)** rather than StrongBox (`50–300 ms`). |
-| *"`SensorManager.flush()` discards buffered sensor events."* | Opposite! `flush(listener)` **delivers** all currently queued events in the hardware FIFO immediately (followed by `onFlushCompleted`), discarding nothing — essential right before saving a workout summary! |
-| *"Checking `packageManager.hasSystemFeature(FEATURE_NFC)` guarantees HCE works."* | A few devices support NFC reader mode without HCE; always verify **`FEATURE_NFC_HOST_CARD_EMULATION`** specifically before enrolling a virtual tap card! |
+| *"Host Card Emulation (`HCE`) stores my keys inside a hardware NFC Secure Element (`eSE`)."* | No — **HCE routes APDUs directly to your Android app on the host CPU** (that is literally what *Host* Card Emulation means). To keep private keys hardware-isolated while meeting `< 200 ms` transit/access tap budgets, generate signing keys in **TEE-backed Android Keystore (`~5–25 ms` sign)** rather than StrongBox (`50–300 ms`). |
+| *"`SensorManager.flush()` discards buffered sensor events."* | Opposite. `flush(listener)` **delivers** all currently queued events in the hardware FIFO immediately (followed by `onFlushCompleted`), discarding nothing — essential right before saving a workout summary. |
+| *"Checking `packageManager.hasSystemFeature(FEATURE_NFC)` guarantees HCE works."* | A few devices support NFC reader mode without HCE; always verify **`FEATURE_NFC_HOST_CARD_EMULATION`** specifically before enrolling a virtual tap card. |
 
 ### 8 · ✅❌ Pros & cons
 
@@ -1572,7 +1870,7 @@ fun SensorManager.imuOrientationFlow(
 |---|---|---|
 | **Foreground `NfcAdapter.enableReaderMode`** | Zero Activity re-launch flicker, background-thread tag callback, customizable polling tech flags | Active only while the hosting resumed `Activity` stays in the foreground |
 | **Host Card Emulation (`HostApduService`)** | Works with screen UI closed, no carrier/SIM gatekeeping, standard ISO-7816 terminal compatibility | Requires unlocked screen (`requireDeviceUnlock="true"` recommended); cannot emulate legacy non-ISO-DEP MIFARE Classic cards |
-| **Hardware FIFO Sensor Batching (`maxReportLatencyUs > 0`)** | Huge standby battery savings while retaining exact nanosecond hardware sample timestamps | `sensor.fifoMaxEventCount` is finite (`0` on rare sensors without hardware FIFO — check `fifoMaxEventCount > 0`) |
+| **Hardware FIFO Sensor Batching (`maxReportLatencyUs > 0`)** | Large battery savings, and every sample keeps the time at which it was measured | `sensor.fifoMaxEventCount` is finite, and `0` on sensors without a FIFO. Samples can be lost during sleep (see the caveats) |
 
 ### 9 · 🎯 When to use / avoid
 - **✅ Use `enableReaderMode` when:** your user is actively on a "Tap card / Scan NFC sticker / Pair speaker" screen.
@@ -1580,14 +1878,151 @@ fun SensorManager.imuOrientationFlow(
 - **🚫 Avoid raw `SensorManager` accelerometer math for step counting or sleep/driving detection:** use hardware **`TYPE_STEP_COUNTER`** or Play Services **Activity Recognition Transition API** / **Health Connect**, which run on ultra-low-power vendor DSP models at a fraction of custom Kotlin loop battery cost.
 
 ### 10 · 🔍 How to observe it
-- **Inspect HCE AID routing table & NFC controller state:** Run `adb shell dumpsys nfc` — inspect the **AID Routing Table** section to confirm `F0394148148100` is registered to your `AccessBadgeApduService`, check available routing table bytes, and verify default payment vs `"other"` category resolution!
-- **Inspect active sensor listeners, sampling rates, and hardware FIFO depth:** Run `adb shell dumpsys sensorservice` — it lists every sensor's `fifoMaxEventCount`, `fifoReservedEventCount`, and **every currently active app listener** along with its exact `samplingPeriodUs` and `maxReportLatencyUs` (making leaked listeners immediately obvious!).
+- **Inspect HCE AID routing table & NFC controller state:** Run `adb shell dumpsys nfc` — inspect the **AID Routing Table** section to confirm `F0394148148100` is registered to your `AccessBadgeApduService`, check available routing table bytes, and verify default payment vs `"other"` category resolution.
+- **Inspect active sensor listeners, sampling rates, and hardware FIFO depth:** Run `adb shell dumpsys sensorservice` — it lists every sensor's `fifoMaxEventCount`, `fifoReservedEventCount`, and **every currently active app listener** along with its exact `samplingPeriodUs` and `maxReportLatencyUs` (making leaked listeners immediately obvious).
 
 ### 11 · 📚 References
 - [Host-based Card Emulation (HCE) Overview](https://developer.android.com/develop/connectivity/nfc/hce) — official AID routing rules, `HostApduService` threading contract, and security guidance.
 - [Advanced NFC & `enableReaderMode`](https://developer.android.com/develop/connectivity/nfc/advanced-nfc) — foreground tag polling and tech-specific I/O.
 - [Sensors Overview & Hardware FIFO Batching](https://developer.android.com/develop/sensors-and-location/sensors/sensors_overview) and [`SensorManager.registerListener` Reference](https://developer.android.com/reference/android/hardware/SensorManager#registerListener(android.hardware.SensorEventListener,%20android.hardware.Sensor,%20int,%20int)) — official `maxReportLatencyUs` and `HIGH_SAMPLING_RATE_SENSORS` contract.
 - [18 · Security & Privacy](18-security-and-privacy.md) for TEE-backed vs StrongBox Android Keystore key generation.
+
+---
+
+## Exercises
+
+The first three need only the opening of the chapter. The fourth also needs the start of the Bluetooth section, and the last two the sections on graphics and sensors.
+
+**1.** Use the ball shader from the opening with a canvas of 200 × 200 pixels. What colour does it give for the pixel at (100, 20), on the scale of 0 to 255? What would you change so that the light seems to come from the upper left?
+
+<details>
+<summary>Answer</summary>
+
+The middle is (100, 100). The distance is 80, so `d = 80 / 100 = 0.8` and `light = 1 − 0.5 × 0.8 = 0.6`. The colour is `(0.2, 0.4, 1.0) × 0.6 = (0.12, 0.24, 0.6)`, which is about (31, 61, 153).
+
+Measure the distance from a point that is not the middle, for example `float2 lamp = resolution * float2(0.35, 0.35);`. The distance to the far rim is now larger than the radius: from (0.35, 0.35) to the lower right rim it is about 1.42 radii, so `light` there is `1 − 0.71 = 0.29`. Use `max(light, 0.3)` or a smaller factor if that is too dark.
+
+</details>
+
+**2.** A camera picture is 720 pixels wide with `rowStride = 768`. At which byte is the brightness of the pixel in column 100 of row 10? By how many pixels is row 10 shifted if you wrongly use the width?
+
+<details>
+<summary>Answer</summary>
+
+`10 × 768 + 100 = 7,780`. With the width you would read `10 × 720 + 100 = 7,300`, which is 480 bytes too early. Each row adds 48 (`768 − 720`), so row 10 is shifted by `10 × 48 = 480` pixels.
+
+</details>
+
+**3.** This scanner works until the user turns the torch on, and then never again. Why?
+
+```kotlin
+analysis.setAnalyzer(executor) { image ->
+    if (torchIsWarmingUp) return@setAnalyzer
+    image.use { scan(it) }
+}
+```
+
+<details>
+<summary>Answer</summary>
+
+While the torch warms up, the function returns before `use`, so that picture is never closed. CameraX waits for it to come back and delivers no other. There is no error to see. Move the check inside: `image.use { if (!torchIsWarmingUp) scan(it) }`.
+
+</details>
+
+**4.** An app connects to a strap and wants heart rate notifications *and* the battery level. It calls `setCharacteristicNotification(heartRate, true)` and then `readCharacteristic(battery)`. The battery level arrives and the heart rate never does. What is missing, and in which order should the operations run?
+
+<details>
+<summary>Answer</summary>
+
+`setCharacteristicNotification` only tells the *phone* to pass notifications on to you. It sends nothing by radio. The strap starts sending when you write the value `01 00` into the characteristic's descriptor `2902`.
+
+The order: connect, wait; discover services, wait; `setCharacteristicNotification`, which answers at once; write the descriptor, wait for `onDescriptorWrite`; read the battery, wait for `onCharacteristicRead`. Doing the last two without waiting would lose the second.
+
+</details>
+
+**5.** A frosted-glass effect made with `RenderEffect` is on every card of a list. One card is 1,000 × 600 pixels, and 12 are alive at once. Roughly how much graphics memory do the extra layers need at 4 bytes per pixel? The main thread is almost idle, yet scrolling is rough. Where do you look?
+
+<details>
+<summary>Answer</summary>
+
+`1,000 × 600 × 4 = 2.4 MB` for one layer, so about 29 MB for twelve, and more if the effect needs intermediate pictures.
+
+The work is on the render thread and the GPU, which the main thread's timing does not show. Record a Perfetto trace and look at the `RenderThread` track and at how long the GPU takes. The usual repairs are one effect on the container and not one per card, a smaller blurred background picture, or no effect while the list moves.
+
+</details>
+
+**6.** A step logger samples the accelerometer at 50 Hz and asks for a batch every 10 seconds. The sensor reports `fifoMaxEventCount = 300` and `isWakeUpSensor = false`. How often will the batches really come while the phone is awake? What happens to the data when it sleeps?
+
+<details>
+<summary>Answer</summary>
+
+Ten seconds at 50 Hz are 500 samples and only 300 fit, so a batch comes at the latest every `300 ÷ 50 = 6` seconds. The memory may be shared with other sensors, so it can be sooner.
+
+This is not a wake-up sensor. When the processor sleeps, it is not woken for the full memory, and new samples overwrite the oldest. After an hour asleep you get only the last 6 seconds. Use the wake-up version of the sensor, `getDefaultSensor(type, true)`, if there is one, or a hardware step counter, which keeps its count while the phone sleeps.
+
+</details>
+
+---
+
+## Precise definitions
+
+The words of this chapter together, each with its meaning and with what a professional has to know about it.
+
+**`DrawScope` (`Canvas { }`) vs `Modifier.drawWithCache`**. `DrawScope` is Compose's 2D drawing surface where you draw lines, arcs, paths, and gradients. `drawWithCache` adds a preparation block right before drawing that remembers objects until the box size or read state changes.
+
+*In practice:* Code inside `Canvas { }` runs whenever that drawing has to be recorded again, which in an animation that it reads can be `120` times a second. Creating a `Path()`, `Paint()` or `LinearGradient` there makes garbage each time; `drawWithCache` allocates them once and reuses them inside `onDrawBehind` / `onDrawWithContent`.
+
+**`RenderNode` & `DisplayList` (`hwui` / `RenderThread`)**. A lightweight native C++ recording of drawing commands ("draw circle at `(x, y)`, draw text") captured on the Main Thread and executed on Android's dedicated `RenderThread`.
+
+*In practice:* Updating a `RenderNode`'s transform properties (`alpha`, `translationY`, `scaleX`, `rotationZ`, `renderEffect`) lets `RenderThread` re-composite cached GPU commands **without re-running Kotlin draw code**.
+
+**`Modifier.graphicsLayer { }`**. A Compose modifier that isolates a composable into its own `RenderNode` layer and lets you transform or filter its rendered output.
+
+*In practice:* Always prefer the **lambda overload** `graphicsLayer { alpha = animatedAlpha }` over the parameter overload `graphicsLayer(alpha = animatedAlpha)`: reading `State` inside the lambda defers invalidation all the way to the Draw/RenderNode phase, skipping Composition and Layout completely.
+
+**AGSL (`Android Graphics Shading Language`) & `RuntimeShader`**. A C-like mini-program (`API 33+`) based on Skia SL that runs directly on GPU cores to compute the output color (`half4`) of every pixel in parallel.
+
+*In practice:* AGSL is a **fragment/pixel shader** (computing pixel colors in top-left canvas pixel coordinates), not a 3D vertex shader. Unlike OpenGL GLSL, `(0, 0)` is top-left, alpha is **premultiplied**, and `content.eval(coord)` samples child composable pixels.
+
+**`half4` (AGSL `fp16` Color Vector)**. A 4-channel GPU vector `(r, g, b, a)` stored in 16-bit half-precision floats (`0.0..1.0`), returned by every AGSL `main(float2 fragCoord)` pixel shader.
+
+*In practice:* Many mobile GPUs calculate faster with 16-bit `half` than with 32-bit `float`. Use `half` / `half4` for premultiplied colors (`rgb <= a`), and keep 32-bit `float` / `float2` for coordinates (`fragCoord`) and `timeSeconds` where `fp16` loses sub-pixel precision above `1024 px`.
+
+**`HardwareBuffer` (`AHardwareBuffer`)**. A chunk of `gralloc`-allocated memory shared directly across hardware blocks (Camera ISP, MediaCodec, GPU, NDK) via kernel file descriptors.
+
+*In practice:* Zero-copy pipeline backbone: a `4K` camera frame (`~12 MB` in `YUV` or `~33 MB` in `RGBA`) moves from the camera ISP straight into a GPU texture without ever touching the ART Java heap or triggering GC.
+
+**CameraX `UseCase`**. A plug-and-play declaration of *what* you want from the camera: `Preview` (screen viewfinder), `ImageCapture` (high-res photo), `ImageAnalysis` (CPU/GPU/ML frame stream), or `VideoCapture` (encoded recording).
+
+*In practice:* CameraX merges active `UseCase`s into a single underlying `Camera2` `CameraCaptureSession` bound to a `LifecycleOwner`, automatically negotiating resolution streams within the device's hardware level (`LIMITED`, `FULL`, `LEVEL_3`).
+
+**`ImageProxy` & `YUV_420_888` Planes (`rowStride` vs `pixelStride`)**. `ImageProxy` is a leased wrapper around one camera frame buffer containing `1` full-resolution brightness plane (`Y`) and `2` half-resolution color planes (`U` and `V`).
+
+*In practice:* `rowStride` is the byte distance from the start of row `N` to row `N + 1` (often padded to `64`/`128` bytes by the ISP); `pixelStride` is the byte step between adjacent values in a row (`1` if planar, `2` if `U`/`V` bytes are interleaved like `NV21`). Assuming `rowStride == width` shears the image diagonally.
+
+**BLE Central vs Peripheral (and GATT Client vs Server)**. **Peripheral** advertises its presence (e.g., heart-rate strap, smart lock); **Central** scans and initiates the radio connection (usually the Android phone).
+
+*In practice:* Connection role (Central/Peripheral) is independent of data role (GATT Client requests data; GATT Server holds the attribute table), though in most mobile apps the Android phone acts as **both Central and GATT Client**.
+
+**GATT (`Service` -> `Characteristic` -> `CCCD Descriptor`)**. The hierarchical folder tree exposed by a BLE device: a **Service** (`UUID`) groups related **Characteristics** (readable/writable/notifiable data values), which carry metadata **Descriptors**.
+
+*In practice:* Calling `gatt.setCharacteristicNotification(char, true)` only enables routing inside Android's local Bluetooth stack. The peripheral hardware will **never** push notifications until you also write `0x01 0x00` (or `0x02 0x00` for indications) to its `0x2902` **CCCD** (`Client Characteristic Configuration Descriptor`).
+
+**ATT MTU (`Maximum Transmission Unit`)**. The maximum size of a single logical BLE Attribute Protocol packet—defaulting to **`23` bytes** (`3` bytes ATT header + **`20` bytes** usable payload), negotiable up to **`517` bytes** (which leaves `514` bytes after the header, of which a value may use at most `512`).
+
+*In practice:* BLE 4.0 **ATT MTU exchange** (`gatt.requestMtu(517)`; from Android 14 the first request on a connection always asks for `517`) raises the logical L2CAP/ATT packet ceiling, whereas **BLE 4.2 Data Length Extension (`DLE`)** separately expands physical Link-Layer radio frames (`27 -> 251` bytes) below GATT so a `517`-byte ATT packet crosses the air in `3` radio bursts instead of `20`.
+
+**`CompanionDeviceManager`**. An Android system API (`API 26+`, enhanced in `API 31–34`) where the OS displays a single-device picker dialog on your app's behalf and associates the chosen BLE/Wi-Fi accessory.
+
+*In practice:* Eliminates scary `BLUETOOTH_SCAN` and GPS `ACCESS_FINE_LOCATION` permission prompts completely, and unlocks OS-managed presence callbacks (`CompanionDeviceService.onDeviceAppeared`) when the accessory comes in range.
+
+**NFC `NDEF` vs `HCE` (`HostApduService`) & `APDU`**. **`NDEF`** (`NFC Data Exchange Format`) is passive structured data stored on stickers/tags (URLs, plain text, vCards). **`HCE`** (`Host Card Emulation`) lets the Android CPU impersonate an active smart card speaking **ISO-7816 `APDU`** byte commands (`SELECT AID` -> response + `90 00`).
+
+*In practice:* `NDEF` requires your app to read a passive tag; `HCE` responds to an external powered terminal (transit gate, POS reader, door lock) via `HostApduService` **even when your app UI is not open**.
+
+**`ISO-DEP` (`ISO/IEC 14443-4`) & `AID` (`Application Identifier`)**. **`ISO-DEP`** is the `13.56 MHz` smart-card wireless transport layer (`106–424 kbps` over NFC-A/NFC-B) that frames and retries `APDU` exchanges. An **`AID`** is a `5`-to-`16`-byte hex address (e.g., `F0394148148100`) identifying one specific card applet.
+
+*In practice:* External terminals send `SELECT AID` over `ISO-DEP` first; `NfcService` looks up its **AID Routing Table** (`apduservice.xml`) to bind the matching app's `HostApduService` (or replies `6A 82` *Not Found*) without colliding with Google Wallet.
 
 ---
 
@@ -1622,22 +2057,22 @@ flowchart TB
    **A.** `Modifier.alpha(animatedValue)` reads `State<Float>.value` inside the `@Composable` function body, subscribing the current `RecomposeScope` so Compose re-runs Composition, Layout, and Draw every `8.33 ms`. Passing a lambda to `Modifier.graphicsLayer { alpha = state.value }` defers reading `state.value` until the Draw/layer-property phase, updating only the native `RenderNode` alpha property synced to `RenderThread` while skipping Composition, Layout, and even re-recording the child's `DisplayList`.
 
 2. **`[Mid]` Why does allocating a `Path()` inside `Canvas { }` hurt `120 Hz` scrolling/animation even though a Kotlin `Path` wrapper object is tiny?**
-   **A.** The `Canvas { }` draw lambda executes on **every rendered frame (`120` times/sec)**. Beyond heap churn on the ART young generation, `androidx.compose.ui.graphics.AndroidPath` allocates a native C++ `SkPath` peer tracked by `NativeAllocationRegistry` / cleaners. Allocating and rewinding a single `Path` inside `Modifier.drawWithCache` (using `path.rewind()`, not `path.reset()`) keeps both managed and native buffer capacity stable at zero allocations per frame.
+   **A.** The `Canvas { }` lambda runs each time the drawing is recorded again. If it reads an animated value, that is every frame, up to `120` times a second. (If only a `graphicsLayer` around it moves, it does not run.) Beyond heap churn on the ART young generation, `androidx.compose.ui.graphics.AndroidPath` allocates a native C++ `SkPath` peer tracked by `NativeAllocationRegistry` / cleaners. Allocating and rewinding a single `Path` inside `Modifier.drawWithCache` (using `path.rewind()`, not `path.reset()`) keeps both managed and native buffer capacity stable at zero allocations per frame.
 
 3. **`[Mid]` On Android 12+ (`API 31+`), how do you connect to a BLE fitness sensor without prompting the user for GPS Location permission — or even without `BLUETOOTH_SCAN` at all?**
-   **A.** Two options: (1) Declare `<uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />` plus `BLUETOOTH_CONNECT` (scoping legacy `ACCESS_FINE_LOCATION` to `android:maxSdkVersion="30"`), which tells Android you do not infer physical location from BLE beacons. (2) Better yet, use **`CompanionDeviceManager.associate()`** with a `BluetoothLeDeviceFilter`, where the OS runs the scan and presents a single-device system sheet — requiring **zero `BLUETOOTH_SCAN` and zero Location permission**!
+   **A.** Two options: (1) Declare `<uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />` plus `BLUETOOTH_CONNECT` (scoping legacy `ACCESS_FINE_LOCATION` to `android:maxSdkVersion="30"`), which tells Android you do not infer physical location from BLE beacons. (2) Better yet, use **`CompanionDeviceManager.associate()`** with a `BluetoothLeDeviceFilter`, where the OS runs the scan and presents a single-device system sheet — requiring **zero `BLUETOOTH_SCAN` and zero Location permission**.
 
 4. **`[Senior]` A QA tester reports that your CameraX barcode scanner (`STRATEGY_KEEP_ONLY_LATEST`) scans barcodes fine at first, but the instant it points at a blank wall, it freezes forever and never scans another barcode until the Activity is restarted — with zero crash in Logcat. What is the bug?**
-   **A.** An **`ImageProxy.close()` leak** on an early-exit branch (such as `if (barcodes.isEmpty()) return` when pointed at a blank wall). Under CameraX's default `STRATEGY_KEEP_ONLY_LATEST`, `ImageAnalysisNonBlockingAnalyzer` holds the unclosed `mPostedImage` from that **very first leaked blank-wall frame**, caches/replaces incoming frames internally in `mCachedImage`, and **never dispatches `analyze()` again**! (By contrast, under `STRATEGY_BLOCK_PRODUCER` or raw `ImageReader.acquireLatestImage()`, `3–6` leaked frames exhaust all `maxImages` `HardwareBuffer` slots and stall the producer.) Fix by wrapping synchronous analyzers in `imageProxy.use { ... }` or closing inside `.addOnCompleteListener { imageProxy.close() }` for async ML tasks.
+   **A.** An **`ImageProxy.close()` leak** on an early-exit branch (such as `if (barcodes.isEmpty()) return` when pointed at a blank wall). Under CameraX's default `STRATEGY_KEEP_ONLY_LATEST`, `ImageAnalysisNonBlockingAnalyzer` holds the unclosed `mPostedImage` from that **very first leaked blank-wall frame**, caches/replaces incoming frames internally in `mCachedImage`, and **never dispatches `analyze()` again**. (By contrast, under `STRATEGY_BLOCK_PRODUCER` or raw `ImageReader.acquireLatestImage()`, `3–6` leaked frames exhaust all `maxImages` `HardwareBuffer` slots and stall the producer.) Fix by wrapping synchronous analyzers in `imageProxy.use { ... }` or closing inside `.addOnCompleteListener { imageProxy.close() }` for async ML tasks.
 
 5. **`[Senior]` Your custom C++/Kotlin vision model receives `ImageFormat.YUV_420_888` frames from CameraX. On a Pixel `1080p` stream it looks crisp, but on a `720p` Qualcomm tablet the image looks diagonally slanted with green streaks, and occasionally crashes with `BufferUnderflowException`. Diagnose both bugs.**
-   **A.** Both stem from ignoring `ImageProxy.PlaneProxy` strides! First, the tablet's ISP pads `720`-px rows to a `768`-byte hardware alignment (`yPlane.rowStride == 768`, so `paddingBytes = 48`): copying `width * height` contiguous bytes without skipping row padding shifts row `r` horizontally by a **cumulative `r * paddingBytes`** (`r * 48` bytes — `0` on row `0`, `48` on row `1`, `96` on row `2`, ...), slanting vertical edges into a diagonal shear; meanwhile, assuming planar chroma (`pixelStride == 1`) when the HAL outputs semi-planar interleaved `UV` (`pixelStride == 2`) corrupts colors into green/magenta streaks. Second, on the final row (`height - 1`), `yPlane.buffer` omits trailing row padding and contains only `width` bytes — reading `rowStride` bytes on the last row throws `BufferUnderflowException`.
+   **A.** Both stem from ignoring `ImageProxy.PlaneProxy` strides. First, the tablet's ISP pads `720`-px rows to a `768`-byte hardware alignment (`yPlane.rowStride == 768`, so `paddingBytes = 48`): copying `width * height` contiguous bytes without skipping row padding shifts row `r` horizontally by a **cumulative `r * paddingBytes`** (`r * 48` bytes — `0` on row `0`, `48` on row `1`, `96` on row `2`, ...), slanting vertical edges into a diagonal shear; meanwhile, assuming planar chroma (`pixelStride == 1`) when the HAL outputs semi-planar interleaved `UV` (`pixelStride == 2`) corrupts colors into green/magenta streaks. Second, on the final row (`height - 1`), `yPlane.buffer` omits trailing row padding and contains only `width` bytes — reading `rowStride` bytes on the last row throws `BufferUnderflowException`.
 
 6. **`[Senior]` In BLE, you call `gatt.setCharacteristicNotification(hrChar, true)` and immediately call `gatt.readCharacteristic(batteryChar)`. Neither heart-rate notifications nor the battery read ever fire callbacks. Why?**
-   **A.** Two separate BLE protocol violations collided: (1) `setCharacteristicNotification` only enables local callback routing in Android's Bluetooth stack — it never writes `ENABLE_NOTIFICATION_VALUE` (`0x0100`) to the peripheral's `0x2902` **CCCD descriptor**, so the sensor never starts transmitting notifications. (2) Even once you add `gatt.writeDescriptor(cccd, ...)`, calling `gatt.readCharacteristic(batteryChar)` before `onDescriptorWrite` fires violates `BluetoothGatt`'s **single-in-flight operation invariant** (`mDeviceBusy == true`), causing `readCharacteristic` to silently return `false`.
+   **A.** The first line explains only the missing heart rate: `setCharacteristicNotification` is local routing and sends nothing, so without a write of the bytes `01 00` to the `0x2902` **CCCD descriptor** the sensor never starts. It does not make the `BluetoothGatt` busy, so it cannot be the reason for the failed read. For that, look at what else is in flight, at the value `readCharacteristic` returned, and at whether the characteristic can be read at all. In code like this there is usually a `writeDescriptor` for the CCCD just before, and *that* sets `mDeviceBusy`, so the read returns `false`. Wait for `onDescriptorWrite` before reading.
 
 7. **`[Senior]` What is the difference between `BluetoothGatt.disconnect()` and `BluetoothGatt.close()`, and how does confusing them trigger `status = 133` (`GATT_ERROR`)?**
-   **A.** `disconnect()` initiates an asynchronous Link-Layer radio disconnection (`STATE_DISCONNECTED` arrives later on `onConnectionStateChange`) while keeping the `mClientIf` client registration open in `system_server` (for potential reconnects). `close()` unregisters `mClientIf` and releases all Binder/framework resources. Android caps total registered GATT client interfaces system-wide at `~32`; leaking `BluetoothGatt` instances without `close()` exhausts that table so subsequent `connectGatt()` calls fail immediately with `status = 133`.
+   **A.** `disconnect()` initiates an asynchronous Link-Layer radio disconnection (`STATE_DISCONNECTED` arrives later on `onConnectionStateChange`) while keeping the `mClientIf` client registration open in the Bluetooth process (for potential reconnects). `close()` unregisters `mClientIf` and releases all Binder/framework resources. Android caps total registered GATT client interfaces system-wide at `~32`; leaking `BluetoothGatt` instances without `close()` exhausts that table so subsequent `connectGatt()` calls fail immediately with `status = 133`.
 
 8. **`[Senior]` How does an AGSL `RuntimeShader` (`API 33+`) differ from an OpenGL ES fragment shader, and what happens if you forget premultiplied alpha?**
    **A.** Three core differences: (1) AGSL `fragCoord` is in **top-left canvas pixel coordinates** (`0..width`, `0..height`), whereas OpenGL `gl_FragCoord` starts at the **bottom-left**. (2) AGSL integrates directly into Skia's `RenderNode` pipeline via `uniform shader content; content.eval(xy)` without setting up an `EGLContext`, vertex buffers, or `GLSurfaceView`. (3) AGSL expects **premultiplied alpha** (`half4(rgb * a, a)`): returning unpremultiplied `half4(1.0, 1.0, 1.0, 0.1)` causes additive/over-bright halo artifacts when Skia composites the layer over dark backgrounds.
@@ -1649,10 +2084,10 @@ flowchart TB
     **A.** Main-thread recording is cheap because `RenderEffect` simply attaches a shader pointer to each card's `RenderNode`. The bottleneck moved to **`RenderThread` and GPU VRAM/fill-rate**: every card with a `RenderEffect` forces an offscreen FBO texture allocation (`cardWidth × cardHeight × 4..8` bytes) plus multi-tap texture sampling per pixel on the GPU. Twenty visible/prefetched cards easily consume `150–400 MB` of `Graphics` buffers and stall GPU fence waits past `8.33 ms`. Fix by applying a single shared backdrop shader container rather than per-row `RenderEffect` layers, disabling heavy shaders during fast fling velocity, or baking static blur/tint gradients into `drawWithCache` brushes.
 
 11. **`[Staff]` Why does `SensorManager.registerListener` take both `samplingPeriodUs` and `maxReportLatencyUs`, and why is `SensorEvent.timestamp` still accurate when events arrive `10` seconds late?**
-    **A.** `samplingPeriodUs` sets the physical MEMS ADC rate on the low-power Sensor Hub DSP, while `maxReportLatencyUs` allows the DSP to store samples inside its on-chip SRAM **hardware FIFO** (`Sensor.getFifoMaxEventCount()`) without waking the main Application Processor on every sample. Each sample's `event.timestamp` (`SystemClock.elapsedRealtimeNanos()` clock domain) is latched in hardware at the instant of physical measurement, so downstream signal-processing filters (`dt = (t_i - t_{i-1}) * 1e-9f`) remain mathematically exact even when `500` samples arrive in one burst `10` seconds later.
+    **A.** `samplingPeriodUs` asks for a sampling rate (a request: the system may deliver faster or somewhat slower), while `maxReportLatencyUs` allows the DSP to store samples inside its on-chip SRAM **hardware FIFO** (`Sensor.getFifoMaxEventCount()`) without waking the main Application Processor on every sample. Each sample's `event.timestamp` (`SystemClock.elapsedRealtimeNanos()` clock domain) is latched in hardware at the instant of physical measurement, so downstream signal-processing filters (`dt = (t_i - t_{i-1}) * 1e-9f`) remain mathematically exact even when `500` samples arrive in one burst `10` seconds later.
 
 12. **`[Staff]` Why does `PreviewView` offer both `ImplementationMode.PERFORMANCE` (`SurfaceView`) and `COMPATIBLE` (`TextureView`), and how does that choice interact with Compose clipping, animations, and battery?**
-    **A.** `PERFORMANCE` (`SurfaceView`) punches a transparent hole in the app window and routes camera `HardwareBuffer`s directly to **SurfaceFlinger / Hardware Composer (`HWC`)** as an independent hardware overlay plane — bypassing app GPU composition for the lowest latency and `15–25%` lower display pipeline power. `COMPATIBLE` (`TextureView` / `CameraXViewfinder` embedded mode) imports each camera buffer as a `GL_TEXTURE_EXTERNAL_OES` / Vulkan image inside your Compose `RenderNode` tree — paying one extra GPU sampling pass, in exchange for exact frame-synchronized Compose animations, rounded-corner clipping on older API levels, and even live AGSL `RenderEffect` shaders over the camera feed.
+    **A.** `PERFORMANCE` (`SurfaceView`) punches a transparent hole in the app window and routes camera `HardwareBuffer`s directly to **SurfaceFlinger / Hardware Composer (`HWC`)** as an independent hardware overlay plane — bypassing app GPU composition for the lowest latency and `15–25%` lower display pipeline power. `COMPATIBLE` (`TextureView`, or `EMBEDDED` for `CameraXViewfinder`) imports each camera buffer as a `GL_TEXTURE_EXTERNAL_OES` / Vulkan image inside your Compose `RenderNode` tree — paying one extra GPU sampling pass, in exchange for exact frame-synchronized Compose animations, rounded-corner clipping on older API levels, and even live AGSL `RenderEffect` shaders over the camera feed.
 
 ---
 
@@ -1668,14 +2103,14 @@ flowchart TB
 - 🟠 **Cache `Path`, `Paint`, `Brush`, `Shader`, and `TextLayoutResult` inside `Modifier.drawWithCache`** (calling `path.rewind()`, never `path.reset()`) so `120 Hz` animations allocate zero objects per frame.
 - 🟠 **Use the lambda form `Modifier.graphicsLayer { ... }`** whenever animating `alpha`, `scale`, `rotation`, `translation`, or `renderEffect` so Compose skips Recomposition, Layout, and child re-drawing.
 - 🟠 **Gate AGSL `RuntimeShader` & `RenderEffect` behind `Build.VERSION.SDK_INT >= 33`**, isolate the `@RequiresApi(33)` class reference for clean ART verification, and provide a lightweight `drawWithCache` fallback for `API <= 32`.
-- 🟠 **Prefer `CompanionDeviceManager`** for single-accessory BLE pairing (zero scan/location permissions!), or add `android:usesPermissionFlags="neverForLocation"` to `BLUETOOTH_SCAN` on Android 12+.
+- 🟠 **Prefer `CompanionDeviceManager`** for single-accessory BLE pairing (zero scan/location permissions), or add `android:usesPermissionFlags="neverForLocation"` to `BLUETOOTH_SCAN` on Android 12+.
 - 🟠 **Pass `BluetoothDevice.TRANSPORT_LE`** to `connectGatt()` and stop active `BluetoothLeScanner` scans *before* connecting to avoid dual-mode routing bugs and `2.4 GHz` radio contention (`status = 133`).
 - 🟠 **Remember that `setCharacteristicNotification(char, true)` is local-only** — always follow it with a serialized write to the `0x2902` CCCD descriptor (checking `PROPERTY_NOTIFY` before `PROPERTY_INDICATE`).
-- 🟠 **Request `requestMtu(517)` right after `STATE_CONNECTED`** (note Android 14+ / `API 34+` auto-initiates `MTU = 517`), then chunk payloads strictly by **`negotiatedMtu - 3`** returned in `onMtuChanged` rather than assuming `517` was accepted.
+- 🟠 **Request `requestMtu(517)` right after `STATE_CONNECTED`** (on Android 14+ the first request always asks for `517`), then cut payloads into pieces of **`minOf(negotiatedMtu - 3, 512)`**, using the value from `onMtuChanged` and not assuming that `517` was accepted.
 - 🟠 **Pass `imageProxy.imageInfo.rotationDegrees` as metadata** to ML Kit / LiteRT / OpenGL shaders rather than allocating and rotating multi-megabyte `Bitmap`s on the CPU every frame.
 - 🟠 **Use `NfcAdapter.enableReaderMode()`** whenever an in-app tag-scanning screen is visible in the foreground to avoid Activity re-launch flicker and keep NDEF reads off the Main Thread.
 - 🟠 **Pass `maxReportLatencyUs > 0`** to `SensorManager.registerListener()` whenever motion data is logged rather than rendered live, and unregister strictly in `ON_STOP` / `awaitClose`.
-- 🟢 **Use `TYPE_GAME_ROTATION_VECTOR`** instead of `TYPE_ROTATION_VECTOR` for tilt/AR UI whenever true magnetic North is unnecessary, avoiding indoor magnetic distortion spikes.
+- 🟢 **Use `TYPE_GAME_ROTATION_VECTOR`** instead of `TYPE_ROTATION_VECTOR` for tilt/AR UI whenever you do not need magnetic north, avoiding indoor magnetic distortion spikes.
 - 🟢 **Verify BLE bugs with Bluetooth HCI Snoop Logs in Wireshark (`btatt`)**, camera streams with `adb shell dumpsys media.camera`, NFC AID tables with `dumpsys nfc`, and sensor FIFOs with `dumpsys sensorservice`.
 - 🟢 **Avoid attaching `RenderEffect` shaders to dozens of scrolling `LazyColumn` items simultaneously**; verify `Graphics` VRAM footprint in `adb shell dumpsys meminfo <pkg>` and GPU frame p99 in Perfetto.
 
