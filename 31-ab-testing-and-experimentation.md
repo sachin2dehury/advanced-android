@@ -153,7 +153,7 @@ Each guardrail needs an exact definition, like the primary metric. Kirana Cart h
 | Guardrail | Exactly | Limit | Why this limit |
 |---|---|---|---|
 | Regret | Share of people who cancelled such an order within 48 hours of their first tap; source: server | +0.7 pp | It would eat about half of the planned gain |
-| Stability | Share of people whose app crashed or froze within 24 hours of the tap; source: the phone's own record, sent at the next start. Whoever never starts the app again is judged by the worst case | +0.3 pp | Only severe damage can be seen in a test; single new crashes are caught by the rule for stopping |
+| Stability | Share of people whose app crashed or froze within 24 hours of the tap; source: an independent, validated record that covers the whole 24 hours, also offline and after the checkout. In treatment, an account without this record counts as harmed | +0.3 pp | Only severe damage can be seen in a test; single new crashes are caught by the rule for stopping |
 | Speed | 90th percentile of the time from tap to usable page, over all openings in the first 24 hours of a third of the accounts, chosen by a separate draw | +100 ms | Nobody had complained about differences of this size |
 
 (A frozen app is an **ANR**, "application not responding"; see [15](15-crash-anr-and-observability.md#anrs). The **90th percentile**, or p90, is the time that 90% of openings stay within. An opening that is not usable after 3 seconds counts as endless, so giving up cannot make a page look fast. Each opening has its own record with a start and, if it came so far, an end, separate from the exposure.)
@@ -193,12 +193,13 @@ COUNTED      From a person's first tap on "Checkout" in this run, logged in both
              anything loads. Whoever first tapped during the ramp is left out, in both arms.
 PRIMARY      Share of these people with an order accepted within 24 h of that tap.
 GUARDRAILS   Cancelled within 48 h: limit +0.7 pp.   Crash or freeze within 24 h: +0.3 pp,
-             also in the worst case for people we never hear from again.
+             also if every treatment account without a full record counts as harmed.
              p90 from tap to usable: +100 ms.
 WATCHED      Revenue per person, uninstalls, support messages.
 SIZE         20,000 people per arm. If the gain is really +1.5 pp and nothing gets worse, the
              test ends with SHIP in about 84 % of cases, daily stops for harm included. If
-             nothing changes at all, in 2 to 3 %. Both assume that the data is sound.
+             nothing changes at all, in 2 to 3 %. Both assume complete and sound data, and no
+             emergency stop.
 TIME         Mon 6 Jul to Sun 9 Aug 2026, five whole weeks. Read on Fri 14 Aug, not before.
 
 FIRST        The data must be sound: arm sizes fit 50 / 50 (p ≥ 0.001), nobody in two arms.
@@ -283,7 +284,7 @@ ramp 10% -> 50%: enrolled 100279 -> 500149, people who left or changed arm: 0
 arms at 50%: 249698 / 250451, size check 1.13 (alarm above 10.83)
 one layer, two experiments: people in both 0
 test vectors for opc-2026-07-06:arm: acct-1 9792, acct-2 150, acct-3 5439, नेहा 7818
-config, session, gate, outbox, consent, account and forced-variant checks passed
+config, session, gate, consent, account and forced-variant checks passed
 ```
 
 Read it line by line, because these are the tests you should run on your own code.
@@ -308,7 +309,8 @@ fun main() {
         weights = listOf("three_step" to 5_000, "one_page" to 5_000), minVersionCode = 590,
     )
     fun ask(id: String, ramp: Int) =
-        assign(Experiments.Checkout, config(ramp), Subject(id, mayTakePart = true), 590)
+        assign(Experiments.Checkout, ConfigSet(1, listOf(config(ramp))),
+            Subject(id, mayTakePart = true, consentRevision = 1), 590)
 
     // uniform: 100 cells, about 10,000 people in each
     val cells = IntArray(100)
@@ -409,11 +411,26 @@ data class ExperimentConfig(
     val ramp: Int,                                           // 0..10,000: share of its slots taking part
     val weights: List<Pair<String, Int>>,                    // arm key to share; adds up to 10,000
     val minVersionCode: Long,
-    val released: String? = null,                            // after the decision: this arm for everybody
 )
 
-/** Who is asking. `mayTakePart`: an adult who has agreed to analytics. */
-data class Subject(val accountId: String, val mayTakePart: Boolean)
+/** A run that is over. From now on, everybody gets this arm. */
+data class Finished(val key: String, val runId: String, val arm: String)
+
+/** One complete download. A higher revision is newer. */
+data class ConfigSet(
+    val revision: Long,
+    val experiments: List<ExperimentConfig> = emptyList(),   // the live runs
+    val finished: List<Finished> = emptyList(),              // the ended ones, newest last
+) {
+    fun live(key: String) = experiments.firstOrNull { it.key == key }
+    fun finalArm(key: String) = finished.lastOrNull { it.key == key }?.arm
+}
+
+/**
+ * Who is asking. `consentRevision` goes up whenever this account gives or withdraws consent,
+ * so two equal subjects mean: the same person, under the same permission.
+ */
+data class Subject(val accountId: String, val mayTakePart: Boolean, val consentRevision: Long)
 ```
 
 And the assignment. Each reason for *not* taking part has a name, because you will want to count them:
@@ -431,26 +448,22 @@ fun isUsable(experiment: Experiment<*>, config: ExperimentConfig): Boolean {
         config.weights.all { it.second in 0..10_000 } &&
         config.weights.sumOf { it.second } == 10_000 &&
         config.ramp in 0..10_000 &&
-        config.layerSlots.first in 0..9_999 && config.layerSlots.last in config.layerSlots.first..9_999 &&
-        (config.released == null || config.released in known)
+        config.layerSlots.first in 0..9_999 && config.layerSlots.last in config.layerSlots.first..9_999
 }
 
 fun <V : Variant> assign(
     experiment: Experiment<V>,
-    config: ExperimentConfig?,
+    configs: ConfigSet,
     subject: Subject?,
     versionCode: Long,
 ): Decision<V> {
-    fun out(reason: String) = Decision(experiment.control, enrolled = false, reason)
+    val byKey = experiment.variants.associateBy { it.key }
+    val usual = byKey[configs.finalArm(experiment.key)] ?: experiment.control    // the winner, once there is one
+    fun out(reason: String) = Decision(usual, enrolled = false, reason)
 
-    if (config == null) return out("no_config")
+    val config = configs.live(experiment.key) ?: return out("no_live_run")
     if (versionCode < config.minVersionCode) return out("old_version")
     if (!isUsable(experiment, config)) return out("bad_config")
-
-    val byKey = experiment.variants.associateBy { it.key }
-    if (config.released != null) {
-        return Decision(byKey.getValue(config.released), enrolled = false, "released")
-    }
     if (subject == null) return out("signed_out")
     if (!subject.mayTakePart) return out("may_not_take_part")
 
@@ -474,7 +487,7 @@ Two details deserve a second look.
 
 **A config with one fault must be refused completely.** Suppose the server adds an arm `two_page` that version 5.9 has never heard of. If the app only rejected people drawn for `two_page` and kept the others, one arm would lose exactly the people on 5.9. The sides would be different kinds of people. So `isUsable` looks at the whole config first, and one unknown arm means that nobody on this build takes part.
 
-The field `released` is not part of the experiment. After the decision, it shows the winner to everybody, enrolled or not. Section 8 uses it.
+A run ends with a `Finished` record. From then on, its arm is what everybody sees, enrolled or not, and also the people who do not take part in a later run with the same key. Section 8 uses it.
 
 Now everyone has a side. The next question is how many people have to pass through before the difference between the sides means anything.
 
@@ -804,22 +817,24 @@ def alarm(a, b, n):
     return min(a, b) >= 10 and (b - a) / n > 3 * sqrt(2 * p * (1 - p) / n)
 
 
-def ships(blocks, order, cancel, slower, trials=10_000):
-    """Count people block by block. One block: only the final checks. 35 blocks: every day."""
-    yes = 0
+def ships(blocks, order, cancel, slower, trials=20_000):
+    """How often the four final checks pass, and how often they pass with no daily stop before."""
+    final = daily = 0
     for _ in range(trials):
         c, t, n, stopped = [0, 0, 0], [0, 0, 0], 0, False
         for people in blocks:
             n += people
             c = [x + y for x, y in zip(c, new_people(people, 0.60, 0.03))]
             t = [x + y for x, y in zip(t, new_people(people, order, cancel))]
-            stopped = stopped or alarm(c[1], t[1], n) or alarm(c[2], t[2], n)
-        yes += (not stopped
-                and interval(c[0], t[0], n)[0] > 0
-                and interval(c[1], t[1], n)[1] < 0.007
-                and interval(c[2], t[2], n)[1] < 0.003
-                and random.gauss(slower, P90_SE) + 1.96 * P90_SE < 100)
-    return yes / trials
+            if len(blocks) > 1:
+                stopped = stopped or alarm(c[1], t[1], n) or alarm(c[2], t[2], n)
+        passed = (interval(c[0], t[0], n)[0] > 0
+                  and interval(c[1], t[1], n)[1] < 0.007
+                  and interval(c[2], t[2], n)[1] < 0.003
+                  and random.gauss(slower, P90_SE) + 1.96 * P90_SE < 100)
+        final += passed
+        daily += passed and not stopped
+    return final / trials, daily / trials
 
 
 print("\nhow often the test ends with SHIP          four final checks       with daily stop")
@@ -829,8 +844,9 @@ for name, order, cancel, slower in (
         ("orders +1.5, nothing worse", 0.615, 0.0300, 0),
         ("orders +1.5, cancelled +0.1, p90 +25 ms", 0.615, 0.0310, 25),
         ("orders +1.5, cancelled +0.7 (at the limit)", 0.615, 0.0370, 0)):
-    print(f"{name:<43}{ships([17_067], order, cancel, slower):>8.1%}"
-          f"{ships([20_000], order, cancel, slower):>9.1%}{ships(DAILY, order, cancel, slower):>22.1%}")
+    small, _ = ships([17_067], order, cancel, slower)
+    final, daily = ships(DAILY, order, cancel, slower)       # both answers from the SAME simulated tests
+    print(f"{name:<43}{small:>8.1%}{final:>9.1%}{daily:>22.1%}")
 ```
 
 ```text
@@ -839,20 +855,22 @@ for name, order, cancel, slower in (
 
 how often the test ends with SHIP          four final checks       with daily stop
 people per arm                               17,067   20,000                20,000
-no difference anywhere                         2.0%     2.3%                  2.3%
-orders +1.5, nothing worse                    76.9%    84.5%                 83.9%
-orders +1.5, cancelled +0.1, p90 +25 ms       70.7%    79.9%                 78.7%
-orders +1.5, cancelled +0.7 (at the limit)     2.0%     2.0%                  1.8%
+no difference anywhere                         2.2%     2.4%                  2.4%
+orders +1.5, nothing worse                    77.0%    84.7%                 83.6%
+orders +1.5, cancelled +0.1, p90 +25 ms       71.4%    80.1%                 78.9%
+orders +1.5, cancelled +0.7 (at the limit)     1.9%     2.1%                  2.0%
 ```
 
 Read the four rows as four worlds, and the last column as the test that is really run: it counts a "ship" only if no daily check for harm has stopped the test and all four final checks pass.
 
+All percentages assume complete reports, sound data and no emergency stop.
+
 - **Nothing differs.** The test ends with "ship" in 2 to 3% of the cases. That is the false alarm that matters here. More conditions can only make it rarer.
-- **The planned gain, and nothing gets worse.** With 17,067 people per arm, the number from the formula, all four checks pass in only 77% of the tests, and not in the 80% you thought you had bought. With 20,000 it is about 84%. The daily check for harm costs less than one point, because it seldom stops a good page.
+- **The planned gain, and nothing gets worse.** With 17,067 people per arm, the number from the formula, all four checks pass in only 77% of the tests, and not in the 80% you thought you had bought. With 20,000 and the daily check for harm it is about 84%. The last two columns come from the same simulated tests, so their difference is the price of the daily check: about one point here.
 - **The planned gain with small costs**, which is more realistic: a few more cancellations, simply because there are more orders, and 25 ms more loading time. With 20,000 people, 79%.
 - **The planned gain, but the cancellations are really at the limit.** This passes in about 2% of the tests. That is what a guardrail is for.
 
-"100%" in the first lines is rounded and not a guarantee. And the script knows nothing about broken data or late reports. If the check of the data fails, there is no result at all, however good the plan was.
+"100%" in the first lines is rounded and not a guarantee. If you expect gaps in the crash record, add them as harm to the script. And if the check of the data fails, there is no result at all, however good the plan was.
 
 So the team chose **20,000 per arm**. Had revenue been a fourth guardrail with a limit of ₹6, it alone would have failed a harmless page in 59% of the tests. If your chance comes out too low, you have four honest remedies: more people, a wider limit that you can defend, less noise ([CUPED](#cuped-use-what-you-already-knew)), or moving a guardrail to "watched", if everyone can live with not knowing. Decide it now. After the result, each of them is an excuse.
 
@@ -905,9 +923,6 @@ sequenceDiagram
 Three small parts hand the config on. The first keeps the last good one, in memory and on disk, and refuses everything that would break a running experiment:
 
 ```kotlin
-/** One complete download. A higher revision is newer. */
-data class ConfigSet(val revision: Long, val experiments: List<ExperimentConfig>)
-
 /** Keeps the last good configs. A download is accepted as a whole or not at all. */
 class ExperimentConfigs(
     private val known: List<Experiment<*>>,
@@ -918,14 +933,13 @@ class ExperimentConfigs(
     private val fetch: suspend () -> String,                 // from the server
 ) {
     @Volatile
-    var latest: Map<String, ExperimentConfig> = emptyMap()
+    var latest = ConfigSet(revision = -1)
         private set
-    private var revision = -1L
     private val oneAtATime = Mutex()
 
     suspend fun load() = oneAtATime.withLock {
         val saved = read()?.let(::decodeOrNull)
-        if (saved != null && isAcceptable(saved)) publish(saved)
+        if (saved != null && isAcceptable(saved)) latest = saved
     }
 
     /** True if something new was accepted. A network or disk failure is thrown as an IOException. */
@@ -934,36 +948,34 @@ class ExperimentConfigs(
         val new = decodeOrNull(text)
         if (new == null || !isAcceptable(new)) return false  // the last good set stays, here and on disk
         write(text)                                          // disk first: a restart must not know less
-        publish(new)
+        latest = new
         true
     }
 
     private fun decodeOrNull(text: String): ConfigSet? =
         try { decode(text) } catch (e: IllegalArgumentException) { null }        // report this
 
-    private fun publish(new: ConfigSet) {
-        revision = new.revision
-        latest = new.experiments.associateBy { it.key }
-    }
-
     private fun isAcceptable(new: ConfigSet): Boolean {
-        val byKey = new.experiments.associateBy { it.key }
-        return new.revision > revision &&
-            byKey.size == new.experiments.size &&                                // no key twice
-            latest.values.all { it.key in byKey || it.released != null } &&      // no live run just vanishes
-            new.experiments.all { config ->
-                val experiment = known.firstOrNull { it.key == config.key }
-                val concernsThisBuild = experiment != null && versionCode >= config.minVersionCode
-                (!concernsThisBuild || isUsable(experiment, config)) && continues(latest[config.key], config)
-            }
+        val ended = new.finished.map { it.key to it.runId }
+        return new.revision > latest.revision &&
+            new.experiments.distinctBy { it.key }.size == new.experiments.size &&         // no key twice
+            ended.distinct().size == ended.size &&
+            new.experiments.none { (it.key to it.runId) in ended } &&                     // over is over
+            known.all { fits(it, new) }                      // experiments that this build lacks do not matter
     }
 
-    /** Within one run, the ramp may only grow, and a winner may be released once. */
-    private fun continues(old: ExperimentConfig?, new: ExperimentConfig): Boolean =
-        old == null || old.runId != new.runId ||
-            (new.ramp >= old.ramp &&
-                (old.released == null || new.released == old.released) &&
-                new.copy(ramp = old.ramp, released = old.released) == old)
+    private fun fits(experiment: Experiment<*>, new: ConfigSet): Boolean {
+        val old = latest.live(experiment.key)
+        val next = new.live(experiment.key)
+        val usable = next == null || versionCode < next.minVersionCode || isUsable(experiment, next)
+        val keepsEndings = latest.finished.filter { it.key == experiment.key }.all { it in new.finished }
+        val runGoesOnOrEnded = when {
+            old == null -> true
+            old.runId == next?.runId -> next.ramp >= old.ramp && next.copy(ramp = old.ramp) == old
+            else -> new.finished.any { it.key == old.key && it.runId == old.runId }
+        }
+        return usable && keepsEndings && runGoesOnOrEnded
+    }
 }
 ```
 
@@ -972,8 +984,8 @@ class ExperimentConfigs(
 The class looks strict, and each rule answers a real accident:
 
 - **All or nothing.** If one entry is unreadable and you simply skip it, that experiment disappears. Its people fall back to the old checkout in the middle of the test, and the phone has forgotten what the run looked like.
-- **Within a run, nothing changes** except the ramp, upwards, and once the release of a winner. If somebody only *swaps the order* of the two arms in the server console, everyone changes sides, and no error appears anywhere. For any other change, start a new run.
-- **A live run cannot vanish.** It ends with `released`. After that, the entry may be removed.
+- **Within a run, nothing changes** except the ramp, upwards. If somebody only *swaps the order* of the two arms in the server console, everyone changes sides, and no error appears anywhere. For any other change, start a new run.
+- **A run ends only with a `Finished` record** for this key and run. If the entry is simply missing, or the key comes back with another run, the download is refused. The record stays in every later download as long as any supported version contains the experiment. A phone that was offline for weeks and missed the release then still learns how the run ended. Versions that no longer contain it do not care.
 - **Only a newer revision counts, and one refresh at a time.** Otherwise a slow answer from earlier could overwrite a newer one.
 - **Disk first, then memory.** After a restart the phone must not know less than before.
 
@@ -1004,7 +1016,7 @@ class ExperimentSnapshot(
     val sessionId: String,
     val subject: Subject?,
     val versionCode: Long,
-    private val configs: Map<String, ExperimentConfig>,
+    private val configs: ConfigSet,
     private val forced: Map<String, String> = emptyMap(),    // filled only in internal builds
 ) {
     operator fun <V : Variant> get(experiment: Experiment<V>): Decision<V> {
@@ -1012,10 +1024,10 @@ class ExperimentSnapshot(
         experiment.variants.firstOrNull { it.key == wanted }?.let {
             return Decision(it, enrolled = false, "forced")
         }
-        return assign(experiment, configs[experiment.key], subject, versionCode)
+        return assign(experiment, configs, subject, versionCode)
     }
 
-    fun runId(experiment: Experiment<*>): String? = configs[experiment.key]?.runId
+    fun runId(experiment: Experiment<*>): String? = configs.live(experiment.key)?.runId
 }
 
 /** Decides when a new session, and so a new snapshot, begins. Main thread only. */
@@ -1027,32 +1039,21 @@ class ExperimentSessions(
     var current: ExperimentSnapshot = create()
         private set
     private var leftAt: Long? = null
-    private var checkoutOpen = false
-    private var renewLater = false
 
     fun onBackground() { leftAt = now() }
 
     fun onForeground() {
         val away = leftAt?.let { now() - it } ?: return
         leftAt = null
-        if (away >= timeoutMs) { if (checkoutOpen) renewLater = true else renew() }
-    }
-
-    fun onCheckoutOpened() { checkoutOpen = true }
-
-    fun onCheckoutClosed() {
-        checkoutOpen = false
-        if (renewLater) renew()
+        if (away >= timeoutMs) current = create()
     }
 
     /** Sign-in, sign-out, or a changed consent: another person, or other rules. */
-    fun onSubjectChanged() { checkoutOpen = false; renew() }
-
-    private fun renew() { renewLater = false; current = create() }
+    fun onSubjectChanged() { current = create() }
 }
 ```
 
-What is a "session"? An Android process can live for days, so "until the process ends" is too long. Here, a new session begins when somebody returns after at least 30 minutes away. If the checkout is open, it waits until the checkout is closed. And it always begins when the person or their consent changes; the app then closes an open checkout. `now` should be `SystemClock.elapsedRealtime()`, which counts steadily, because the user can move the wall clock ([02](02-kotlin-stdlib-and-apis.md#the-three-android-clocks)).
+What is a "session"? An Android process can live for days, so "until the process ends" is too long. Here, a new session begins when somebody returns after at least 30 minutes away. An open checkout does not notice, because it carries its layout with it, as you will see. And a new session always begins when the person or their consent changes; then an open checkout is closed. `now` should be `SystemClock.elapsedRealtime()`, which counts steadily, because the user can move the wall clock ([02](02-kotlin-stdlib-and-apis.md#the-three-android-clocks)).
 
 The third part ties them together at start:
 
@@ -1060,7 +1061,7 @@ The third part ties them together at start:
 // Android sample, not compiled for this chapter. Started once from Application.onCreate.
 class ExperimentStartup(
     private val configs: ExperimentConfigs,
-    private val accounts: Accounts,                  // account id, consent and age of the current user
+    private val accounts: Accounts,                  // who is signed in, and the state of their consent
     private val appScope: CoroutineScope,            // Dispatchers.Main.immediate + SupervisorJob
 ) {
     val sessions = CompletableDeferred<ExperimentSessions>()      // whoever needs it early waits for it
@@ -1070,7 +1071,7 @@ class ExperimentStartup(
         sessions.complete(ExperimentSessions(now = SystemClock::elapsedRealtime) {
             ExperimentSnapshot(
                 sessionId = UUID.randomUUID().toString(),
-                subject = accounts.current(),        // null when signed out
+                subject = accounts.current(),        // null when signed out; see the consent table below
                 versionCode = BuildConfig.VERSION_CODE.toLong(),
                 configs = configs.latest,            // whatever is newest at this moment
             )
@@ -1082,7 +1083,7 @@ class ExperimentStartup(
 
 `create` reads `configs.latest` each time. So a config that arrives in the middle of a session waits, and the next session has it. Call `refresh()` again whenever a new session begins, because a process can live for days.
 
-**The first launch.** A new installation has no config. The answer is `no_config`: the old checkout, not enrolled. For Kirana Cart that is harmless. The config arrives while the person looks at groceries, and signing in calls `onSubjectChanged()`, which makes a new snapshot that already contains it. If the network is too slow even for that, the person takes part in the next session.
+**The first launch.** A new installation has no config. The answer is `no_live_run`: the old checkout, not enrolled. For Kirana Cart that is harmless. The config arrives while the person looks at groceries, and signing in calls `onSubjectChanged()`, which makes a new snapshot that already contains it. If the network is too slow even for that, the person takes part in the next session.
 
 For an experiment on *onboarding* it is fatal, since the first launch is the experiment. You have three honest choices:
 
@@ -1104,105 +1105,121 @@ data class Exposure(
     val variant: String,                                     // the arm that was DRAWN
     val shown: String,                                       // differs only when the kill switch is on
     val accountId: String,
+    val consentRevision: Long,                               // the permission under which it was recorded
     val versionCode: Long,
     val tappedAtMs: Long,
 )
 
-/** Writes to disk before it returns. Fails with an IOException, for example when the disk is full. */
-fun interface ExposureOutbox { suspend fun add(exposure: Exposure) }
+/**
+ * Writes to disk before it returns. False: this permission is no longer valid, nothing was written.
+ * Fails with an IOException, for example when the disk is full.
+ */
+fun interface ExposureOutbox { suspend fun add(exposure: Exposure): Boolean }
 
-/** What the checkout screen needs. It belongs to one person. */
-data class CheckoutEntry(val layout: CheckoutLayout, val accountId: String?)
+/** What the checkout screen needs. It belongs to one person under one permission. */
+data class CheckoutEntry(val layout: CheckoutLayout, val subject: Subject?)
 
 /** The single way into the checkout. Call it when the person taps "Checkout". */
 class CheckoutGate(
+    private val appScope: CoroutineScope,                    // lives as long as the app
     private val sessions: suspend () -> ExperimentSessions,  // waits until the saved config is loaded
     private val outbox: ExposureOutbox,
+    private val currentSubject: () -> Subject?,
     private val onePageSwitchedOff: () -> Boolean,           // the kill switch, read live
     private val wallClock: () -> Long,
 ) {
-    /** Null: the person changed while we were writing. Then nothing opens. */
-    suspend fun open(): CheckoutEntry? {
+    /** The caller waits for the result. If the caller goes away, the record is written all the same. */
+    fun tap(): Deferred<CheckoutEntry?> {
+        val subject = currentSubject()                       // both are taken before anything can wait
         val tappedAt = wallClock()
-        val sessions = sessions()
-        val snapshot = sessions.current
-        val account = snapshot.subject?.accountId
+        return appScope.async { open(subject, tappedAt) }
+    }
+
+    /** Null: it is no longer the person who tapped, or no longer the same permission. */
+    private suspend fun open(subject: Subject?, tappedAt: Long): CheckoutEntry? {
+        val snapshot = sessions().current
+        if (snapshot.subject != subject) return null
+
         val decision = snapshot[Experiments.Checkout]
         var layout = if (onePageSwitchedOff()) CheckoutLayout.ThreeStep else decision.variant
-
-        if (decision.enrolled) {                             // so there is an account and a run
+        if (decision.enrolled && subject != null) {
             val run = snapshot.runId(Experiments.Checkout)!!
+            val exposure = Exposure("$run/${subject.accountId}/${snapshot.sessionId}", run,
+                Experiments.Checkout.key, decision.variant.key, layout.key,
+                subject.accountId, subject.consentRevision, snapshot.versionCode, tappedAt)
             try {
-                outbox.add(
-                    Exposure("$run/$account/${snapshot.sessionId}", run, Experiments.Checkout.key,
-                        decision.variant.key, layout.key, account!!, snapshot.versionCode, tappedAt)
-                )
+                if (!outbox.add(exposure)) return null
             } catch (e: IOException) {
                 layout = CheckoutLayout.ThreeStep            // no record: the old checkout, in both arms
             }
         }
-        if (sessions.current !== snapshot) return null       // signed out, or consent withdrawn, meanwhile
-        return CheckoutEntry(layout, account)
+        return if (currentSubject() == subject) CheckoutEntry(layout, subject) else null
     }
 }
 ```
 
-Follow the order inside `open()`. The time of the tap is taken. The layout is looked up. The exposure is **written to disk**, with the same code for both arms. Only then does the function return, and only then does anything of the new or old checkout load. If the process dies a second later, or the person leaves for a UPI app and never returns, the record is safe.
+Follow the order. At the tap, before anything can wait, the gate notes *who* is asking and *when*. Then it looks up the layout and **writes the exposure to disk**, with the same code for both arms. Only then does it answer, and only then does anything of the new or old checkout load.
 
 - **`variant` and `shown`** are different things. The first is the draw, and the analysis uses it. The second tells you what the kill switch did at this tap.
 - **`eventId`** is built from run, account and session. A second quick tap, or a second try at sending, has the same id, and the repeat changes nothing. After a restart there is a new session, so a new tap is a new row. That is harmless too, because the analysis uses only the first tap of each person.
+- **The write belongs to the app and not to the cart.** Somebody who taps and at once goes back has tapped, and must be counted. If the write ran in the cart's own scope, leaving the cart would cancel it, and only the impatient people would be lost.
+- **One comparison protects the person.** A `Subject` is the account together with a number that goes up whenever this account gives or withdraws consent. While the gate waits, Asha may sign out and Ravi sign in, or she may withdraw her consent. Then the subject is no longer equal to the one at the tap, and nothing opens. If she only signed out, her record stays, because she did tap.
 - **If the disk is full**, the old checkout opens in both arms, without a record. The path is the same for both, but do not assume that the losses are equal: compare with the server's list of taps, as in section 7.
-- **The person can change while the record is being written.** Asha taps, and in the same moment her session ends and Ravi signs in. Her record is correct, since she did tap. But the screen must not open for him. So the gate compares the snapshot again at the end, and returns `null` if there is a new one. For the same reason the answer contains the account it was made for.
 
 The outbox is a small Room table with `eventId` as its key. WorkManager sends the rows in batches, the server ignores ids that it already has, and the app deletes a row when the server has confirmed it ([13](13-concurrency-and-background-work.md#workmanager)).
 
 <details>
-<summary>Production listing: the outbox with a full disk and a withdrawn consent</summary>
+<summary>Production listing: consent and exposures in one database</summary>
 
-Two accidents need care. The first: somebody withdraws consent while a row is being written. If the app deletes the rows first and the late write finishes afterwards, the row survives. So writing and forgetting take turns, and the consent is checked inside:
+Consent and exposures live in the same database, so that they can change *together*. Each row remembers the consent revision under which it was written.
 
 ```kotlin
-/** The table on disk. */
-interface ExposureTable {
-    suspend fun insertIfNew(exposure: Exposure)
-    suspend fun deleteAllOf(accountId: String)
-}
+// Android sample, not compiled for this chapter. The SQL was run in SQLite.
+@Dao
+interface ExposureDao {
+    @Query("SELECT COUNT(*) FROM consent WHERE accountId = :account AND revision = :revision AND allowed = 1")
+    suspend fun isAllowed(account: String, revision: Long): Int
 
-/** Insert and withdrawal take turns, so a late insert cannot survive a withdrawal. */
-class ConsentAwareOutbox(
-    private val table: ExposureTable,
-    private val mayMeasure: (accountId: String) -> Boolean,  // the stored consent of this account
-) : ExposureOutbox {
-    private val takingTurns = Mutex()
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insert(row: ExposureRow)
 
-    override suspend fun add(exposure: Exposure) = takingTurns.withLock {
-        if (mayMeasure(exposure.accountId)) table.insertIfNew(exposure)
+    @Transaction
+    suspend fun addIfAllowed(row: ExposureRow): Boolean {
+        if (isAllowed(row.accountId, row.consentRevision) == 0) return false
+        insert(row)
+        return true
     }
 
-    /** Call it AFTER the withdrawal has been stored, so that mayMeasure already says no. */
-    suspend fun forget(accountId: String) = takingTurns.withLock { table.deleteAllOf(accountId) }
+    @Query("UPDATE consent SET allowed = 0, revision = revision + 1 WHERE accountId = :account")
+    suspend fun revoke(account: String)
+
+    @Query("DELETE FROM exposures WHERE accountId = :account")
+    suspend fun deleteRowsOf(account: String)
+
+    @Transaction
+    suspend fun withdraw(account: String) { revoke(account); deleteRowsOf(account) }
+
+    /** The upload asks this immediately before sending. Rows of an older consent never appear. */
+    @Query("""SELECT e.* FROM exposures e JOIN consent c
+              ON c.accountId = e.accountId AND c.revision = e.consentRevision AND c.allowed = 1
+              ORDER BY e.tappedAtMs LIMIT 100""")
+    suspend fun nextBatch(): List<ExposureRow>
+}
+
+val outbox = ExposureOutbox { exposure ->
+    try {
+        dao.addIfAllowed(exposure.toRow())
+    } catch (e: SQLiteFullException) {               // a RuntimeException: without this, the app would crash at the tap
+        throw IOException("exposure table: disk full", e)
+    }
 }
 ```
 
-On withdrawal: store the "no", call `onSubjectChanged()`, then `forget(accountId)`. Before each upload, ask `mayMeasure` again.
+A transaction happens completely or not at all. So there is no moment at which the "no" is stored and the rows are still there, not even if the process dies in between. A later "yes" also raises the revision, and nothing written before can come back.
 
-The second: Room reports a full disk as an `SQLiteFullException`. That is a `RuntimeException` and *not* an `IOException`, so the gate would not catch it, and the app would crash at the tap. The table translates it:
+`SQLiteFullException` belongs to Android's own SQLite. If you gave Room another SQLite driver, look up what that one throws, and fill a real database once to see it (`PRAGMA max_page_count` makes it small).
 
-```kotlin
-// Android sample, not compiled for this chapter.
-class RoomExposureTable(private val dao: ExposureDao) : ExposureTable {
-    override suspend fun insertIfNew(exposure: Exposure) {
-        try {
-            dao.insert(exposure.toEntity())          // @Insert(onConflict = OnConflictStrategy.IGNORE)
-        } catch (e: SQLiteFullException) {
-            throw IOException("exposure table: disk full", e)
-        }
-    }
-    override suspend fun deleteAllOf(accountId: String) = dao.deleteAllOf(accountId)
-}
-```
-
-This is the exception of Android's own SQLite. If you gave Room another SQLite driver, look up what that one throws. A test with a fake that throws an `IOException` proves nothing here; fill a real database once (`PRAGMA max_page_count` makes it small).
+**What this sample does not handle.** If the process dies in the few milliseconds before the write is complete, the tap is lost. So compare the first taps with the server's list before you decide, those of the ramp included. A batch that was already on its way when somebody withdrew consent cannot be called back; the server has to delete it. And until a phone hears of the kill switch or of the end of the run, it shows what it knew last.
 
 </details>
 
@@ -1218,20 +1235,21 @@ The cart asks the gate and passes the answer on in the navigation route:
 
 ```kotlin
 // Android sample, not compiled for this chapter.
-@Serializable data class CheckoutRoute(val layout: String, val accountId: String?)
+@Serializable data class CheckoutRoute(val layout: String, val accountId: String?, val consentRevision: Long?)
 
 fun onCheckoutTapped() {                             // in the cart's ViewModel
     if (opening?.isActive == true) return            // a second tap
+    val entry = gate.tap()                           // runs on, even if the cart is closed now
     opening = viewModelScope.launch {
-        val entry = gate.open() ?: return@launch     // the person changed: stay in the cart
-        startup.sessions.await().onCheckoutOpened()
-        navigation.send(CheckoutRoute(entry.layout.key, entry.accountId))
+        val (layout, subject) = entry.await() ?: return@launch        // no longer the same person: stay
+        navigation.send(CheckoutRoute(layout.key, subject?.accountId, subject?.consentRevision))
     }
 }
 
 @Composable
-fun Checkout(route: CheckoutRoute, currentAccount: String?, close: () -> Unit) {
-    if (route.accountId != currentAccount) {         // also after a restart, before anything is shown
+fun Checkout(route: CheckoutRoute, now: Subject?, close: () -> Unit) {
+    val samePerson = route.accountId == now?.accountId && route.consentRevision == now?.consentRevision
+    if (!samePerson) {                               // checked at every display, also after a restart
         LaunchedEffect(Unit) { close() }
         return
     }
@@ -1243,7 +1261,7 @@ fun Checkout(route: CheckoutRoute, currentAccount: String?, close: () -> Unit) {
 ```
 
 - **No flicker.** The layout is known before the checkout is composed. The common mistake is `val flag by flags.collectAsStateWithLifecycle(initialValue = false)`. Compose draws the old checkout first and replaces it a few frames later, *only in the treatment*. You would measure the jump along with the page. If you test a screen that is there from the start, show a neutral placeholder in both arms until the snapshot exists.
-- **Process death.** Android saves the route with the back stack ([07](07-lifecycle-viewmodel-navigation.md#savedstatehandle--process-death)). A restored checkout has the layout into which Asha had typed, also if the config has changed since. The gate does not run again, and it need not: the exposure was on disk before the screen opened. The account in the route is compared with the signed-in one before anything is shown.
+- **Process death.** Android saves the route with the back stack ([07](07-lifecycle-viewmodel-navigation.md#savedstatehandle--process-death)). A restored checkout has the layout into which Asha had typed, also if the config has changed since. The gate does not run again, and it need not: the exposure was on disk before the screen opened. Before anything is shown, the account and the consent revision in the route are compared with the present ones.
 - **Every way in** must go through the gate. A deep link to the checkout opens the cart first, or calls the gate itself, in both arms alike.
 - **Clean-up.** When the test ends, you delete one `when` and one package.
 
@@ -1255,7 +1273,7 @@ A config waits for the next session. A kill switch must not. So it is a separate
 
 What happens to somebody who is already on the one page when the switch is thrown? Decide it once. At Kirana Cart the page stays open, and the *server* refuses the order politely if the fault concerns payments. A person whose treatment was switched off still belongs to the treatment arm, since the coin was tossed. [Section 10](#everybody-assigned-or-only-the-exposed) explains why.
 
-The switch changes only what people see. To *end* the test, also set `released = "three_step"` on the server. From the next session with this config on, people get the old checkout, and nobody is enrolled. Setting the ramp back to 0 does not work, because phones refuse a smaller ramp within a run.
+The switch changes only what people see. To *end* the test, also replace the live run on the server by `Finished(…, arm = "three_step")`. From the next session with this config on, people get the old checkout, and nobody is enrolled. Setting the ramp back to 0 does not work, because phones refuse a smaller ramp within a run.
 
 ### See both arms, and test both arms
 
@@ -1263,13 +1281,15 @@ QA must be able to choose an arm, and these people must never be counted. The sn
 
 The whole path from config to gate is plain Kotlin, so it can be tested without a phone. These are the checks behind the last line of the output in section 3. Copy the list:
 
-- eight kinds of broken config, an old version, no config, no account and no consent all give "not enrolled",
-- a download with one unreadable entry, swapped arms, a smaller ramp, a vanished live run, or a release that changes or is taken back is refused, and the last good config stays, also after a restart,
+- seven kinds of broken config, an old version, no live run, no account and no consent all give "not enrolled",
+- a download with one unreadable entry, swapped arms, a smaller ramp, or a run that is missing or replaced without a `Finished` record is refused, and the last good config stays, also after a restart,
+- a phone that missed the release accepts a much later config with the record and shows the winner; the same key with a new run is accepted only with the record of the old one,
 - of two refreshes at once, the one with the older content changes nothing,
-- the snapshot keeps its answer when the config changes; sign-in sees the new one,
-- a new session after 31 minutes away, none after 29, and none in an open checkout until it is closed,
-- **for one account of each arm**: the exposure is stored before `open()` returns; twice in one session is one row; after a restart a new tap is a second row with the same arm; a full disk gives the old checkout and no row,
-- while the write is still waiting, another account signs in: nothing opens, and the row belongs to the first person; or the consent is withdrawn: nothing opens, and no row is left,
+- the snapshot keeps its answer when the config changes; sign-in sees the new one; a new session after 31 minutes away, none after 29,
+- **for one account of each arm**: the exposure is stored before the gate answers; twice in one session is one row; after a restart a new tap is a second row with the same arm; a full disk gives the old checkout and no row,
+- another person signs in while the start or the write is still pending: nothing opens, and a finished row belongs to the first person,
+- consent is withdrawn and given again, during the write or with old rows present: nothing old can be sent, and a new tap can,
+- the cart is closed during the write: the row is there, and nobody navigates,
 - a forced variant leaves no row,
 - with the kill switch on, `variant` is still the draw and `shown` is the old checkout.
 
@@ -1301,14 +1321,17 @@ In the app, the variant is an ordinary Remote Config parameter with a safe defau
 
 ```kotlin
 // Firebase sample, not compiled for this chapter.
-/** At start, and at EVERY change of account or consent. The library remembers the last setting. */
-fun onSubjectChanged(subject: Subject?) =
-    Firebase.analytics.setAnalyticsCollectionEnabled(subject?.mayTakePart == true)
+/** The layout of this session, and for whom it was fetched. Null: nothing is measured. */
+class Measured(val layout: CheckoutLayout, val subject: Subject)
+var measured: Measured? = null
 
-/** Null: may not take part, or the setup failed. Then the old layout is shown and nothing is counted. */
-suspend fun layoutForThisSession(config: FirebaseRemoteConfig, subject: Subject?): CheckoutLayout? {
-    if (subject?.mayTakePart != true) return null
-    return withTimeoutOrNull(2_000) {
+/** At start, and at EVERY change of account or consent. The library remembers the last setting. */
+suspend fun onSubjectChanged(config: FirebaseRemoteConfig) {
+    measured = null
+    val subject = currentSubject()
+    Firebase.analytics.setAnalyticsCollectionEnabled(subject?.mayTakePart == true)
+    if (subject?.mayTakePart != true) return
+    val layout = withTimeoutOrNull(2_000) {
         try {
             config.setDefaultsAsync(mapOf("checkout_layout" to "three_step")).await()
             config.activate().await()        // what the last run fetched becomes valid now
@@ -1316,12 +1339,14 @@ suspend fun layoutForThisSession(config: FirebaseRemoteConfig, subject: Subject?
             CheckoutLayout.entries.firstOrNull { it.key == key }
         } catch (e: FirebaseException) { null }
     }
+    if (layout != null && currentSubject() == subject) measured = Measured(layout, subject)
 }                                            // afterwards, fetch() in the background for next time
 
-fun onCheckoutTapped(layout: CheckoutLayout?) {      // the layout that was fixed for this session
-    if (layout == null) return openCheckout(CheckoutLayout.ThreeStep)
+fun onCheckoutTapped() {
+    val now = measured?.takeIf { it.subject == currentSubject() }
+    if (now == null) return openCheckout(CheckoutLayout.ThreeStep)
     Firebase.analytics.logEvent("checkout_opened", null)              // same place in both arms
-    openCheckout(layout)
+    openCheckout(now.layout)
 }
 ```
 
@@ -1470,7 +1495,7 @@ fun srmChiSquare(control: Long, treatment: Long): Double {
 **Where to look on Android, in this order:**
 
 1. **Is the exposure at the same place in both arms?** After a load, inside a composable that appears late, in only one ViewModel?
-2. **Are the assigned counts even, and only the exposed ones uneven?** Then the draw is fine and the fault lies between draw and event. If the assigned counts are uneven, look at the hash, the salt and the ramp.
+2. **Where do the arms part?** Compare the numbers of different accounts at each step: assigned, tapped according to the server, recorded. Look for losses, for duplicates, and for anything in the variant that changes who reaches the tap. Even assigned counts alone do not name the cause. If they are uneven already, look at the hash, the salt and the ramp.
 3. **Does one arm crash, freeze or end the process** before the event is on disk?
 4. **Which versions?** Look at the ratio for each version code. A build without one arm shows itself here.
 5. **Old configs.** Was the split changed while some phones still held the old config?
@@ -1542,7 +1567,7 @@ With one look, 5.0% false alarms, as promised. With a look every day and "stop w
 
 Each line is one experiment without any effect. The red dots mark the first day on which somebody who looks daily would have shouted "significant". Early on, the lines jump about because few people have been counted.
 
-So the rule for a normal test is: **choose the end before the start, and decide only then.** You may look at the sizes of the arms every day. You may also look for *harm* every day, if the limit is high enough. The line with z > 3 shows 1.1% false stops for one metric like orders. The page watches two others, cancellations and crashes, and `plan.py` has shown what that costs in total: less than one point of the chance to ship. That is a price worth paying for being able to stop.
+So the rule for a normal test is: **choose the end before the start, and decide only then.** You may look at the sizes of the arms every day. You may also look for *harm* every day, if the limit is high enough. The line with z > 3 shows 1.1% false stops for one metric like orders. The page watches two others, cancellations and crashes, and `plan.py` has shown what that costs in total: about one point of the chance to ship. That is a price worth paying for being able to stop.
 
 A related temptation is to *extend* a test that ended at p = 0.07 "until it is significant". That is one more look, with the same problem. The rule on the page already says what happens: the old page stays.
 
@@ -1613,7 +1638,7 @@ C, T = 20_420, 20_520                       # people who tapped "Checkout"
 show("PRIMARY  order in 24 h", 12_252, C, 12_661, T)
 show("GUARD    cancelled an order", 613, C, 636, T)
 show("GUARD    saw a crash or ANR", 92, C, 101, T)
-show("  the same, worst case", 92, C, 101 + 9, T)      # silent people, see below
+show("  the same, gaps as harm", 92, C, 101 + 9, T)    # accounts without a record, see below
 
 # revenue per person: a mean, so we need the standard deviation
 mc, mt, sd = 312.0, 318.0, 345.0
@@ -1641,7 +1666,7 @@ show("intention to treat", 12_252, 115_000, 12_661, 115_000)
 PRIMARY  order in 24 h: 60.00% -> 61.70%, change +1.70 pp, 95% CI +0.76 to +2.65, z 3.53, p 0.0004
 GUARD    cancelled an order: 3.00% -> 3.10%, change +0.10 pp, 95% CI -0.24 to +0.43, z 0.57, p 0.5664
 GUARD    saw a crash or ANR: 0.45% -> 0.49%, change +0.04 pp, 95% CI -0.09 to +0.17, z 0.62, p 0.5383
-  the same, worst case: 0.45% -> 0.54%, change +0.09 pp, 95% CI -0.05 to +0.22, z 1.23, p 0.2169
+  the same, gaps as harm: 0.45% -> 0.54%, change +0.09 pp, 95% CI -0.05 to +0.22, z 1.23, p 0.2169
 WATCHED  revenue per person: 312 -> 318, change +6.0 rupees, 95% CI -0.7 to +12.7
 relative lift 2.8%, 95% CI 1.2% to 4.4%
 
@@ -1658,12 +1683,14 @@ intention to treat: 10.65% -> 11.01%, change +0.36 pp, 95% CI +0.10 to +0.61, z 
 |---|---:|---:|---|---|---|
 | Ordered within 24 h | 12,252 (60.0%) | 12,661 (61.7%) | +0.76 to +2.65 pp | above 0 | **Yes** |
 | Cancelled within 48 h | 613 (3.00%) | 636 (3.10%) | −0.24 to +0.43 pp | below +0.7 | **Yes** |
-| Crash or freeze within 24 h | 92 (0.45%) | 101 (0.49%) | −0.09 to +0.17 pp | below +0.3 | **Yes**, but see below |
+| Crash or freeze within 24 h | 92 (0.45%) | 101 (0.49%) | −0.09 to +0.17 pp | below +0.3 | **Yes**, see below |
 | p90 from tap to usable | 1,093 ms | 1,126 ms | +6 to +58 ms | below +100 | **Yes** |
 
-**What about people we never heard from again?** A crash is reported at the next start of the app. In control 1,021 people did not start it again within the waiting time, and in treatment 1,026, about 5% in both. Equal shares are a good sign and no proof, because more of the silent ones could have crashed in one arm. If 25 more people in treatment had crashed without our knowing, the upper end would be above 0.3, and the guardrail would not hold.
+**What about crashes that nobody reported?** The phone sends a crash at its next start. In control 1,021 people did not start the app again, and in treatment 1,026. Equal shares prove nothing, because more of these people could have crashed in one arm. If only 25 more people in treatment had crashed without our knowing, the upper end would be above 0.3. And a finished order is no proof of health either: the app can freeze on the confirmation screen, or crash an hour later without a network.
 
-So the team looked at the server's list of requests. Most silent people had finished an order or had left calmly. In 9 cases in treatment and 8 in control, the requests broke off in the middle of the checkout, as after a crash. Now the worst case: count all 9 in treatment as crashes, and none of the 8 in control. That is the line "the same, worst case": +0.09 points, from −0.05 to +0.22. Still below 0.3. This rests on one assumption, that a crash leaves such a trace on the server, and the report says so. If the worst case had been above the limit, the old page would have stayed, because "probably fine" is not on the page.
+So the guardrail needs a record that does not depend on the next start. For this example, assume that Kirana Cart has one: an independent, validated record of crashes and freezes that covers the whole 24 hours, also offline and after the checkout, for every account except 9 in treatment and 8 in control. Among the accounts that it covers, it found nobody beyond the 101 and the 92. Now count the gaps as badly as possible: all 9 in treatment as harmed, none of the 8 in control. That is the line "gaps as harm": +0.09 points, from −0.05 to +0.22, still below 0.3.
+
+**Without such coverage, the answer would be: keep the old page.** Not because it is known to be harmful, but because it was not shown to be safe.
 
 Both conditions are met: the rule says **ship**. (How the interval for the p90 is calculated is shown under [speed experiments](#speed-experiments).)
 
@@ -1693,13 +1720,13 @@ It does *not* show whether the page keeps working when people know it. Everyone 
 DECISION     Ship the one-page checkout.                      14 Aug 2026, Neha and Imran
 RULE         1. Orders within 24 h: 60.0 % → 61.7 %, +1.7 pp, interval +0.8 to +2.6: above 0.
              2. Cancelled: up to +0.43 (limit 0.7). Crash or freeze: up to +0.17,
-                worst case +0.22 (limit 0.3). p90: up to +58 ms (limit 100). All hold.
+                with gaps as harm +0.22 (limit 0.3). p90: up to +58 ms (limit 100). All hold.
 DATA         40,940 people, 6 Jul to 9 Aug, arm sizes sound (p = 0.62). Ramp left out.
 ALSO SEEN    The page is about 32 ms slower at p90: task CART-812. Revenue per person ₹312 → ₹318,
              interval −0.7 to +12.7: a small loss remains possible; a gain is not established.
 WE DO NOT    know whether it stays this good in later visits or in the main festival season, or
 KNOW         for people who refused analytics. We cannot say that the gain is at least 1.5.
-             The worst case for crashes assumes that a crash shows in the server's requests.
+             The crash guardrail rests on the independent 24-hour record; it has 17 gaps.
 HISTORY      First attempt (8 Jun) thrown away: exposure recorded too late in one arm.
 NEXT         Released to everybody on 17 Aug, then watched for two weeks. These are festival
              weeks: compare them with last year, not with July. Old code deleted by 15 Oct.
@@ -1755,13 +1782,13 @@ And one ending without a drawing: **the check of the data fails.** Then there is
 
 The experiment is not over when the decision is made. While both checkouts exist, each change must be made twice and tested twice.
 
-1. **Release.** On the server, `released = "one_page"`. A phone with version 5.9 or newer shows the one page to everybody, also to people who never took part, as soon as a session begins with this config. The first session after 17 August often still begins with the saved, older one, and may even record an exposure. That does no harm, because the period of the analysis is over. The kill switch still works, since the old checkout is still in the app.
+1. **Release.** On the server, replace the live run by `Finished("one_page_checkout", "opc-2026-07-06", "one_page")`. A phone with version 5.9 or newer shows the one page to everybody, also to people who never took part, as soon as a session begins with this config. The first session after 17 August often still begins with the saved, older one, and may even record an exposure. That does no harm, because the period of the analysis is over. The kill switch still works, since the old checkout is still in the app.
 2. **Watch for two weeks**, counted from the day on which most active phones have the new config, as after any full release ([25](25-best-practices-and-design-process.md#team-conventions)).
 3. **Delete.** In the next version, delete `ThreeStepCheckout`, its tests, its strings, the `when` and the entry in `Experiments`. A nightly test that fails when `expiresOn` has passed makes sure that somebody does it. *This* kill switch goes too, since there is nothing left to switch back to. The permanent one, "ordering is paused, please try again later", stays.
-4. **Leave the server config** until hardly anyone uses versions that read it. If you remove it too early, those versions fall back to *their* default, the old checkout.
+4. **Leave the `Finished` record** on the server as long as any supported version contains the experiment. Without it, a new installation of such a version shows *its* default, the old checkout, and a phone that still has the live run refuses every later config.
 5. **Keep the report** where the next team finds it. In a year somebody will suggest three screens.
 
-If the new page *loses*, set `released = "three_step"` on the same day, so that nobody stays on it, and delete the other package in the next version. This is harder, because somebody was proud of it. A test that prevented a bad release did its job.
+If the new page *loses*, end the run with `arm = "three_step"` on the same day. A phone shows the losing page until it hears of this at a new session, so use the kill switch as well. Delete the other package in the next version. This is harder, because somebody was proud of it. A test that prevented a bad release did its job.
 
 > **A first reading can stop here.** You can state a hypothesis, choose the numbers, size the whole rule, assign people, build both arms, check the data, and read a result without fooling yourself. The [checklist](#-before-you-launch-checklist) puts it on one page. Try exercises 1 to 5. Before your first real launch, read [consent](#consent-children-and-the-law) and [events that arrive late](#events-arrive-late-twice-or-never) in section 9. The rest is for your second visit.
 
@@ -1800,7 +1827,7 @@ A phone stores events and sends them when it suits the battery and the network. 
 - **A lost exposure** removes a person. If this hits both arms alike, by pure chance, the test gets weaker, and not wrong.
 - **A lost order** turns a buyer into a non-buyer. Even if both arms lose 10% of their orders, the measured lift shrinks with them, from 1.7 points to 1.5. So take orders from the server.
 - **Losses that differ between the arms** make the result wrong. An arm that crashes, or uses more memory and gets killed, loses its worst events. The size check finds many of these cases, and a second source finds more.
-- **People who never come back.** A crash is reported at the next start, so theirs is missing. Compare their share in both arms, look for traces in a second source, and test the worst case, as in section 8.
+- **People who never come back.** A crash is reported at the next start, so theirs is missing. Equal shares in both arms do not help. You need a record that does not depend on the next start, and must count its gaps as harm, as in section 8.
 - **Wait before you read.** Look at how long your events usually take. Kirana Cart waits two days after the last 48 hours have ended.
 - **Remove duplicates** with the event id, and prefer the server's time, as sections 5 and 8 show.
 
@@ -2250,13 +2277,13 @@ Say your own answer aloud first.
    **A.** At the moment when the paths divide, in both arms at the same place, written to disk before anything of the variant loads. If I log at assignment, I count people who could not be affected, and the effect is diluted. If I log after the new screen has loaded, people who gave up are missing in one arm only, and the result is biased. It carries the run, the account, the version and the time of the tap, and an id that makes repeats harmless. The analysis uses the first one per person. My test for the placement: could the change influence whether this event is sent?
 
 5. **`[Senior]` How do you determine the sample size?**
-   **A.** I need today's rate, the gain I plan for, and the two error rates. The arms must be 2.8 standard errors apart: 1.96 for 5% false alarms and 0.84 for 80% power. This gives about 16 × p(1 − p) ÷ d² per arm, with d as an absolute difference. For 60% and 1.5 points that is about 17,000. But this is only the power of the primary metric. Each guardrail has to be ruled out up to its limit and needs its own number, and all must succeed together. So I simulate the whole procedure, daily stops for harm included. In our case the chance to ship went from 77% at 17,000 to 84% at 20,000. A guardrail that would need far more people, such as revenue, I only watch, if the business accepts the uncertainty. Then I look at how many *new* people arrive each week, because later weeks bring more and more of the same ones, and round up to whole weeks. If the answer is a year, I do not run the test.
+   **A.** I need today's rate, the gain I plan for, and the two error rates. The arms must be 2.8 standard errors apart: 1.96 for 5% false alarms and 0.84 for 80% power. This gives about 16 × p(1 − p) ÷ d² per arm, with d as an absolute difference. For 60% and 1.5 points that is about 17,000. But this is only the power of the primary metric. Each guardrail has to be ruled out up to its limit and needs its own number, and all must succeed together. So I simulate the whole procedure. In our case the four final checks passed in 77% of the tests with 17,000 people per arm. With 20,000, and daily stops for harm included, it was 84%, assuming complete data and no emergency stop. A guardrail that would need far more people, such as revenue, I only watch, if the business accepts the uncertainty. Then I look at how many *new* people arrive each week, because later weeks bring more and more of the same ones, and round up to whole weeks. If the answer is a year, I do not run the test.
 
 6. **`[Senior]` The product manager wants to stop on day 9 because p is 0.03.**
    **A.** That p-value is valid for one look on the planned day. With a look each day, a useless change becomes significant at some point in more than a quarter of the cases. I would show our simulation and not argue. If the team wants to stop early, we plan it: a few looks with O'Brien–Fleming limits calculated for the share of people at each look, or a tool with always-valid intervals. For harm we look daily, with a high limit such as z > 3.
 
 7. **`[Senior]` Your arms have 6,210 and 5,790 users. What do you do?**
-   **A.** Chi-square is 14.7, about one in 8,000 for a fair split. So this is a sample ratio mismatch. It is rare enough that I do not read the result until I know the reason. I compare with a second source, such as the server's log of taps, which can prove what the test only suggests, and check whether the assigned counts are even. If they are, people were lost between the draw and the event: exposure at different places, a crash or process death in one arm, a version that lacks an arm. If not, I look at the hash, the salt and old configs. After the repair I start again with a new salt. I do not reweight, because the missing people are not random.
+   **A.** Chi-square is 14.7, about one in 8,000 for a fair split. So this is a sample ratio mismatch. It is rare enough that I do not read the result until I know the reason. I compare with a second source, such as the server's log of taps, which can prove what the test only suggests, and count different accounts at each step: assigned, tapped, recorded. Even assignment alone does not name the cause. I look for losses, such as an exposure logged later in one arm or a version that lacks an arm, for duplicates, and for an effect of the variant on who gets there. In our case the server's log showed that one arm had lost people who gave up. So we repaired the gate and started again with a new salt. Reweighting would not have helped, because those people were not like the others.
 
 8. **`[Senior]` The primary metric won, and one guardrail got worse. Do you ship?**
    **A.** I look at the rule we wrote. A guardrail has a margin, and the question is whether the interval rules out harm beyond it. If it does not, we do not ship. If the interval shows harm, we look for the cause and test a repaired version. If it is only too wide, the test was too small for this guardrail, and I say "not shown to be safe". If it is slower but clearly inside the limit, we ship and report the cost.
@@ -2271,7 +2298,7 @@ Say your own answer aloud first.
     **A.** I calculate what we can see. With 2,500 per arm in one week and a 20% rate, that is 2.8 × √(2 × 0.16 ÷ 2,500), about 3.2 points, or a relative change of 16%. So we test only bold changes, on frequent events near the change, with CUPED where the past predicts the future, and we run few tests for longer. For the rest: usability sessions, repairs without a test, staged rollouts with limits for harm. An underpowered test is worse than none, because the wins it reports are exaggerated.
 
 12. **`[Staff]` Design an experimentation platform for 30 teams and an app with 20 million users.**
-    **A.** I start with what must be impossible to get wrong. Assignment is a deterministic hash with a salt per experiment, the same library on Android, iOS and server, with shared test vectors. Configs are stored on the phone and never block the start. A download is accepted as a whole or not at all, and within a run only the ramp may grow. Experiments are typed in code with an owner and an end date, and an unknown arm switches the whole experiment off. Only people with consent are drawn. Exposure goes through one gate that writes to disk first. Layers exist for tests that touch the same screen; everything else overlaps, and a small global holdout measures the sum. In analysis, the size check blocks the result page. Metrics have one definition and are calculated per person, with a fixed reading day or sequential intervals. A planning page simulates the whole decision rule before the start. Guardrails such as crashes, ANRs and start-up time are attached to each test automatically. Around it: a page with hypothesis and rule before the start, a review for ethics and privacy, and a nightly test that fails on expired flags. I would buy the statistics and the config delivery if I could, and own the metric definitions.
+    **A.** I start with what must be impossible to get wrong. Assignment is a deterministic hash with a salt per experiment, the same library on Android, iOS and server, with shared test vectors. Configs are stored on the phone and never block the start. A download is accepted as a whole or not at all, and within a run only the ramp may grow. Experiments are typed in code with an owner and an end date, and an unknown arm switches the whole experiment off. Only people with consent are drawn. Exposure goes through one gate that writes to disk first, for the person and the permission of the tap. Layers exist for tests that touch the same screen; everything else overlaps, and a small global holdout measures the sum. In analysis, the size check blocks the result page. Metrics have one definition and are calculated per person, with a fixed reading day or sequential intervals. A planning page simulates the whole decision rule before the start. Guardrails such as crashes, ANRs and start-up time are attached to each test automatically. Around it: a page with hypothesis and rule before the start, a review for ethics and privacy, and a nightly test that fails on expired flags. I would buy the statistics and the config delivery if I could, and own the metric definitions.
 
 13. **`[Staff]` The sum of our winning tests is +20%, and the business grew by 5%. Why?**
     **A.** Several reasons can work together. Winners are exaggerated, because lucky ones are over-represented. Some wins are false: if one idea in ten is good, about a fifth of the winners are. Effects overlap, or fade as novelty wears off. Arms took customers or slots from each other. Tests covered only some users or versions. And the market moved. I would measure it with a holdout for half a year, repeat the largest wins, and plan with the lower half of the intervals.
@@ -2294,7 +2321,7 @@ Say your own answer aloud first.
 - [ ] 🔴 The unit fits the feature; a change of account makes a new draw.
 - [ ] 🔴 Own run id as salt; separate draws for ramp and arm; the test vectors pass on app and server.
 - [ ] 🔴 "Not enrolled" is different from "control", and is never counted.
-- [ ] 🔴 The answer is fixed for the session; an open checkout gets its layout and account back after process death; no flicker.
+- [ ] 🔴 The answer is fixed for the session; an open checkout gets its layout, account and consent revision back after process death; no flicker.
 - [ ] 🔴 Exposure at the fork, at the same place in both arms, on disk before anything loads, with run, account, version and time. A full disk and a change of person or consent during the write were tried.
 - [ ] 🔴 A broken download changes nothing: neither the running experiment nor the saved config.
 - [ ] 🔴 Kill switch read live, and tried once. Everyone on call knows how to end the run on the server.
@@ -2305,7 +2332,7 @@ Say your own answer aloud first.
 **Before you read the result**
 - [ ] 🔴 It is the agreed day, and late events have arrived.
 - [ ] 🔴 The arm sizes pass the check at p ≥ 0.001, nobody is in two arms, and a second source agrees.
-- [ ] 🔴 People without a later report are counted, and the guardrails hold in the worst case.
+- [ ] 🔴 An independent, validated record covers the whole window of the crash guardrail, and the guardrail holds with every gap in treatment counted as harm. Without such a record: keep the old version.
 - [ ] 🔴 People from the ramp are treated as the plan says.
 - [ ] 🔴 Read in this order: data, the rule, then curiosity.
 - [ ] 🟠 The decision is written down with interval, limits and what you do not know.
