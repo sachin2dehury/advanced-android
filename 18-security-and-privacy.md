@@ -286,7 +286,7 @@ Each installed app gets its own Linux user number (**UID**), and the kernel refu
 Two terms you will meet for the kernel checks: **DAC** (discretionary access control) is the ordinary ownership check, called discretionary because the owner may loosen it. **MAC** (mandatory access control) is the SELinux check, which the owner cannot loosen.
 
 ### 2 · The problem it solves
-Every pre-Android mobile platform tried to contain untrusted code with a language-level or signature-level mechanism, and every one of them leaked. Early Java phones (J2ME) checked an app's code before running it and relied on signatures; Symbian gave out powers through signed files; desktop Java had a `SecurityManager` that inspected the chain of callers, and it became so complicated that Java 17 deprecated it for removal. They share one flaw: the fence is built *by the same runtime the attacker is running inside*. One mistake in the checker, or one library of native code that goes around it, and the fence is gone. Android needed a boundary that holds even when its own framework has a bug, when an app calls C++ code, and when an app was built years ago.
+Many earlier platforms tried to contain untrusted code with a language-level or signature-level mechanism, and those fences leaked. Early Java phones (J2ME) checked an app's code before running it and relied on signatures; Symbian gave out powers through signed files; desktop Java had a `SecurityManager` that inspected the chain of callers, and it became so complicated that Java 17 deprecated it for removal. They share one flaw: the fence is built *by the same runtime the attacker is running inside*. One mistake in the checker, or one library of native code that goes around it, and the fence is gone. Android needed a boundary that holds even when its own framework has a bug, when an app calls C++ code, and when an app was built years ago.
 
 ### 3 · Example
 The first function prints the numbers from step 1 for your own app. The second part answers the question that comes next: if apps may only talk through the system, how do you know *who* is talking? Calls between processes travel through a kernel mechanism called **Binder** ([chapter 19](19-platform-internals.md#binder) follows one call through it), and Binder attaches the caller's UID to each call. The caller cannot change it.
@@ -341,15 +341,15 @@ Eight layers can say no. You do not have to memorise them; the table is for the 
 | PackageManagerService | `system_server` | Declared permissions, protection levels, grant state, signature comparison |
 | AppOps | `system_server` | A *second*, per-UID, per-operation mode checked at use time |
 | Verified Boot (AVB) | Bootloader + dm-verity | System/vendor partitions are hash-verified before Android starts; rollback protection blocks downgrade to a patched-out image |
-| APK signing | `installd` / PackageManager | v2 block-level integrity (7.0), v3 rotation lineage (9), v3.1 SDK-targeted rotation (13), v4 incremental-install stream (11) |
+| APK signing | PackageManagerService, at install | v2 block-level integrity (7.0), v3 rotation lineage (9), v3.1 SDK-targeted rotation (13), v4 incremental-install stream (11) |
 
-The UID arithmetic matters when you read a bug report: an app UID is `userId * 100000 + appId`, with third-party `appId`s allocated from 10000 upward. `10123` therefore means *appId 123 on user 0*; `1010123` means the same app in work profile user 10 — a different UID, a different data directory, a different set of grants.
+The UID arithmetic matters when you read a bug report: an app UID is `userId * 100000 + appId`, with third-party `appId`s allocated from 10000 upward. `10123` therefore means *appId 10123 on user 0*, which tools such as `ps` print as `u0_a123` (user 0, app 123 counted from 10000); `1010123`, printed as `u10_a123`, means the same app in work profile user 10 — a different UID, a different data directory, a different set of grants.
 
 Walk the canonical denial end to end. App A (UID 10123) calls `File("/data/user/0/com.example.b/files/session.json").readText()`:
 
 1. Kotlin → `FileInputStream` → libc `open()` → `openat` syscall. Nothing Android-specific has happened yet.
 2. The kernel resolves the path. `/data/user/0/com.example.b` is owned by UID 10124 with mode `0700`, meaning that only the owner may enter. The DAC check fails; the syscall returns `EACCES`. **The framework was never consulted.** (Since Android 11 an app usually does not even see other apps' directories, because each process gets its own view of `/data`. Then the error is `ENOENT`, "no such file". The ownership check stands behind it.)
-3. Suppose the directory were world-readable (which `MODE_WORLD_READABLE` used to allow, and which throws `SecurityException` since API 24 🔵). The file is labelled `u:object_r:app_data_file:s0:c124,c0,c512,c768`; App A runs as `u:r:untrusted_app:s0:c123,c0,c512,c768`. The categories do not match, so SELinux denies the read and logs `avc: denied { read } ... scontext=u:r:untrusted_app`.
+3. Suppose the directory were world-readable (which `MODE_WORLD_READABLE` used to allow, and which throws `SecurityException` since API 24 🔵). The file is labelled `u:object_r:app_data_file:s0:c124,c256,c512,c768`; App A runs as `u:r:untrusted_app:s0:c123,c256,c512,c768`. (The first two categories encode the app number, the last two the user.) The categories do not match, so SELinux denies the read and logs `avc: denied { read } ... scontext=u:r:untrusted_app`.
 4. Only when App A instead sends an `Intent` or binds a service does framework policy engage: the Binder driver stamps UID 10123 on the transaction, and the target's `system_server` service calls `checkPermission(perm, pid, uid)` against the PackageManagerService grant table, then `AppOpsManager.noteOp()` for the operation mode.
 
 ```mermaid
@@ -369,7 +369,7 @@ flowchart TB
 - **`sharedUserId` is 🔴 deprecated** (API 29). It makes two packages share one UID and one data directory, which breaks the "one package, one sandbox" invariant that everything else assumes. Worse, it is nearly irreversible: dropping it changes the app's UID, so the old data directory is orphaned. `android:sharedUserMaxSdkVersion` (API 33) exists precisely so that *new installs* can leave the shared UID behind while existing installs keep it.
 - `adb shell run-as <package>` works only for a debuggable build of that package. It is a debugging convenience, not a hole in the model.
 - A rooted device or a kernel exploit sits *below* the boundary. Hardware-backed Keystore and server-side verification raise the cost; they do not restore the guarantee.
-- `/proc` is largely closed since Android 9–10: you can read your own process, not the process list. Code that enumerated `/proc` to detect other apps silently sees only itself.
+- `/proc` is largely closed: since Android 7 you can read your own process, not the list of others, and since Android 10 the network tables in `/proc/net` are gone too. Code that enumerated `/proc` to detect other apps silently sees only itself.
 - Work profiles, secondary users and cloned apps are separate UIDs with separate storage. "It works for me" from a primary-user device proves nothing about a managed profile.
 
 ### 7 · 🧠 Misconceptions
@@ -381,7 +381,7 @@ flowchart TB
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Costs |
 |---|---|
-| Zero marginal runtime cost — a UID check is a pointer comparison in the kernel | Sharing requires IPC ceremony: provider, Binder, or URI grant, each with its own failure modes |
+| Zero marginal runtime cost — a UID check is an integer comparison in the kernel | Sharing requires IPC ceremony: provider, Binder, or URI grant, each with its own failure modes |
 | Survives framework bugs, JNI, reflection and ancient `targetSdk` values | Diagnosing a denial spans four subsystems (DAC, MAC, permissions, AppOps) with four different log formats |
 | Per-UID storage means "delete the app, delete the data" is genuinely true | 1 UID per app caps installable third-party apps at ~10 000 per user (appId range) — 🟡 rarely hit, but real |
 | Signature-based trust needs no server | Play App Signing means the *installed* signature is not your local one; every fingerprint-bound integration must register three keys (debug, upload, Play) |
@@ -396,10 +396,10 @@ flowchart TB
 
 ### 10 · 🔍 How to observe it
 - `adb shell ps -A -o USER,PID,NAME | Select-String your.package` — the UID your process actually runs as. (`Select-String` is PowerShell's `grep`; on macOS or Linux write `| grep your.package`.)
-- `adb shell dumpsys package your.package` — `userId=`, signatures, declared/granted permissions, `dataDir`, backup state, in one dump.
+- `adb shell dumpsys package your.package` — `appId=` (`userId=` on older versions), signatures, declared/granted permissions, `dataDir`, backup state, in one dump.
 - `adb shell ls -lZ /data/user/0/` — the SELinux label and MLS categories per app directory (requires root, for example `adb root` on an emulator image without the Play Store).
 - `adb logcat | Select-String "avc: denied"` — SELinux denials, including ones your app causes indirectly through a system service.
-- `adb shell id` inside `run-as your.package` — confirms the UID/GID/context of a debuggable build.
+- `adb shell run-as your.package id` — confirms the UID/GID/context of a debuggable build.
 
 ### 11 · 📚 References
 - <https://developer.android.com/privacy-and-security/risks>
@@ -484,7 +484,7 @@ Auto Backup defaults to on because the alternative — users losing their data o
 
 ### 5 · 🏗️ How it works internally
 
-**What is already encrypted.** Android has used **file-based encryption (FBE)** since 7.0, required since 10. Each user has two storage areas. *Device Encrypted* (DE) can be read as soon as the phone has started. *Credential Encrypted* (CE) can be read only after the user has entered the PIN once. `filesDir` is CE. So the "encrypt my app's files" story is narrower than it sounds: before first unlock the data is already unreadable, and after first unlock the keys are in memory and an attacker with code execution as your UID sees plaintext regardless. Encrypting inside your app adds protection against **a backup restored elsewhere**, **data pulled out of a debuggable build**, and **your own mistakes**, such as a file that ends up in a support ticket. It does not add much more. Be honest about that in design reviews.
+**What is already encrypted.** Android has used **file-based encryption (FBE)** since 7.0, and it is required on phones that were launched with Android 10 or later. Each user has two storage areas. *Device Encrypted* (DE) can be read as soon as the phone has started. *Credential Encrypted* (CE) can be read only after the user has entered the PIN once. `filesDir` is CE. So the "encrypt my app's files" story is narrower than it sounds: before first unlock the data is already unreadable, and after first unlock the keys are in memory and an attacker with code execution as your UID sees plaintext regardless. Encrypting inside your app adds protection against **a backup restored elsewhere**, **data pulled out of a debuggable build**, and **your own mistakes**, such as a file that ends up in a support ticket. It does not add much more. Be honest about that in design reviews.
 
 **Storage scopes:**
 
@@ -497,7 +497,7 @@ Auto Backup defaults to on because the alternative — users losing their data o
 | `MediaStore` | `ContentResolver` | user-owned | ❌ | Photos/videos the user keeps | App-private blobs |
 | SAF (`ACTION_OPEN_DOCUMENT`) | persisted URI grant | n/a | ❌ | User documents in user-chosen locations | Hidden app state |
 
-**Backup rule files.** API 31+ reads `android:dataExtractionRules`; API 30 and below read `android:fullBackupContent`. If you support both, **you must ship and maintain both**, because each device reads only one of them. (The new file is used when your app targets API 31+ *and* runs on Android 12+.) From Android 16 QPR2 the new format can also hold a `<cross-platform-transfer>` section, for a move to an iPhone; a secret belongs in no transfer at all. `domain` values are `sharedpref`, `file`, `database`, `external`, `root`, `device_file`, `device_root`.
+**Backup rule files.** API 31+ reads `android:dataExtractionRules`; API 30 and below read `android:fullBackupContent`. If you support both, **you must ship and maintain both**, because each device reads only one of them. (The new file is used when your app targets API 31+ *and* runs on Android 12+.) From Android 16 QPR2 the new format can also hold a `<cross-platform-transfer>` section, for a move to an iPhone; a secret belongs in no transfer at all. `domain` values are `sharedpref`, `file`, `database`, `external`, `root`, and the four `device_…` forms (`device_file`, `device_database`, `device_sharedpref`, `device_root`) for files in Device Encrypted storage.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **`allowBackup="false"` is a blunt instrument, and not a complete one.** It turns off cloud backup for everything. For apps targeting API 31+, some manufacturers' phones still copy the app's data in a device-to-device transfer, so it is no substitute for `noBackupFilesDir` or the `<device-transfer>` rules. Prefer targeted excludes; reserve the global off-switch for apps where restore is meaningless (banking, enterprise MDM).
@@ -528,14 +528,13 @@ Auto Backup defaults to on because the alternative — users losing their data o
 | Explicit `<exclude>` for a file you must keep in `filesDir` | Relying on "we don't back up much anyway" |
 | `allowBackup="false"` for banking/enterprise apps where restore is a liability | As a reflex on a consumer app — you are deleting user data on upgrade |
 | `MediaStore` for user-owned photos; SAF for user-chosen documents | External app-specific storage for anything sensitive |
-| Room/DataStore in `filesDir` with excludes for the sensitive tables | Encrypting *everything* "to be safe" — measure the CPU and startup cost first |
+| Room/DataStore with excludes for the sensitive files (a rule names a whole database, never one table, so give secrets a database of their own) | Encrypting *everything* "to be safe" — measure the CPU and startup cost first |
 
 ### 10 · 🔍 How to observe it
-- `adb shell dumpsys package your.package | Select-String -Context 0,3 "backup"` — the effective backup agent and enabled state.
+- `adb shell dumpsys package your.package | Select-String "ALLOW_BACKUP"` — present in the `flags=[ … ]` line when backup is enabled in the installed build.
 - `adb shell bmgr list transports`, `adb shell bmgr backupnow your.package`, then wipe and restore on a test device — the only way to actually verify your exclude rules.
 - **Analyze APK** → `res/xml/` — confirms which rule files shipped, after manifest merging.
 - `adb shell run-as your.package ls -la files no_backup cache` — on a debuggable build, what is actually where.
-- `adb shell dumpsys storaged` for volume-level context.
 
 ### 11 · 📚 References
 - <https://developer.android.com/privacy-and-security/risks>
@@ -684,7 +683,7 @@ Call path for an authenticated decrypt:
 | **2 · Unauthenticated decrypt attempt (`Cipher.init`)** | Calls `cipher.init(DECRYPT_MODE, secretKey, gcmSpec)` before user has authenticated. | `keystore2` loads the encrypted blob and asks KeyMint to open an operation handle, passing cached auth tokens. | KeyMint checks for a `HardwareAuthToken` signed within the last `30s` matching the key's required `SID`. None found! | 💥 Throws **`UserNotAuthenticatedException`** back to the app process. |
 | **3 · Biometric authentication (`BiometricPrompt.authenticate`)** | Shows system `BiometricPrompt` UI. | Fingerprint sensor matches template inside TEE; the biometric HAL's trusted app in the TEE (or `Gatekeeper` for PIN/pattern/password) signs a timestamped `HardwareAuthToken` with the shared HMAC key and delivers it to `keystore2`. | Hardware clock timestamp & `SID` recorded in the signed token. | App receives `onAuthenticationSucceeded()` callback. |
 | **4 · Authorised decrypt (`Cipher.init` + `doFinal`)** | Retries `cipher.init(...)` with the IV, and passes the ciphertext and tag (without the IV) to `cipher.doFinal()`. | `keystore2` attaches the fresh `HardwareAuthToken` to the KeyMint `begin()` / `finish()` calls. | KeyMint verifies the token's HMAC + `< 30s` timestamp, unwraps the key blob in secure RAM, verifies the 128-bit GCM auth tag, and returns plaintext. | ✅ App receives decrypted `ByteArray` in memory; raw AES key never left TEE/StrongBox. |
-| **5 · User enrolls a new fingerprint in OS Settings** | App later calls `cipher.init(...)` with the alias of a per-use, biometrics-only key. | OS biometric subsystem updates the enrolled template set, rotating the biometric Secure User ID (`SID_new ≠ SID_old`). | KeyMint sees the key blob's bound `SID_old` no longer matches the device's active `SID_new` and permanently refuses to unwrap the blob. | 💥 Throws **`KeyPermanentlyInvalidatedException`**. App catches it, calls `keyStore.deleteEntry(alias)`, clears old ciphertext, and asks user to sign in once to mint a fresh key. |
+| **5 · User enrolls a new fingerprint in OS Settings** | App later calls `cipher.init(...)` with the alias of a per-use, biometrics-only key. | OS biometric subsystem updates the enrolled template set and changes the biometric Secure User ID (`SID_new ≠ SID_old`). Android's Keystore code compares the key's `SID_old` with the current one before it starts. | The key is still bound to `SID_old`. New tokens carry `SID_new`, so KeyMint could never accept one for this key again. | 💥 Throws **`KeyPermanentlyInvalidatedException`**. App catches it, calls `keyStore.deleteEntry(alias)`, clears old ciphertext, and asks user to sign in once to mint a fresh key. |
 
 ### 6 · ⚠️ Caveats & gotchas
 - **Keys are invalidated by lock-screen changes.** Removing the screen lock, or (with `setInvalidatedByBiometricEnrollment(true)`) enrolling a new biometric, permanently invalidates keys that depend on them. (A key that also accepts the PIN survives a new fingerprint and dies when the lock screen is removed.) Subsequent use throws `KeyPermanentlyInvalidatedException` — catch it, delete the alias, clear the wrapped data and re-authenticate. Apps that do not handle this ship a permanent crash loop for the subset of users who changed their fingerprint.
@@ -748,7 +747,7 @@ Call path for an authenticated decrypt:
 Encrypting a file correctly by hand has many small traps: a fresh IV each time, the tag, changing the key one day (**key rotation**), replacing a file without leaving it half-written, and threads. `EncryptedSharedPreferences` (2019) hid all of that behind the familiar `SharedPreferences` interface, so moving an app to it took one line. It encrypted the names of the entries in a way that always gives the same result (AES-SIV), so that lookups still work, the values with AES-GCM, and kept a master key in Keystore. It solved a genuine problem and was widely adopted.
 
 ### 3 · Example
-Read `writeTo` first: it encrypts and writes the IV followed by the result, as before. `readFrom` does the reverse, and most of it is about failure. The important distinction is between "these bytes can never be read again", which must end in signing in once, and "Keystore did not answer just now", which must not throw the user's session away.
+Read `writeTo` first: it encrypts and writes the IV followed by the result, as before. `readFrom` does the reverse, and most of it is about failure. The important distinction is between "these bytes can never be read again", which must end in signing in once, and "Keystore did not answer just now", which must not throw the user's session away. The second kind leaves this class as an `IOException`, so the code that reads or updates `sessionStore` must catch that, keep the file and try again later.
 
 ```kotlin
 // 🟢 The replacement path: DataStore + an Android Keystore key, applied in the
@@ -790,15 +789,24 @@ class KeystoreSessionSerializer(
         } catch (e: GeneralSecurityException) {
             // Keystore was busy or failed for now. Report it; do not erase the session.
             throw IOException("could not decrypt the session", e)
+        } catch (e: ProviderException) {
+            // The unchecked form in which Keystore reports many of its own failures.
+            throw IOException("Keystore failed", e)
         }
     }
 
     override suspend fun writeTo(t: SessionState, output: OutputStream) {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-            .apply { init(Cipher.ENCRYPT_MODE, keyProvider()) }
-        output.write(cipher.iv)                       // provider-generated, 12 bytes
-        output.write(cipher.doFinal(Json.encodeToString(t).encodeToByteArray()))
-        output.flush()
+        val blob = try {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+                .apply { init(Cipher.ENCRYPT_MODE, keyProvider()) }
+            val sealed = cipher.doFinal(Json.encodeToString(t).encodeToByteArray())
+            cipher.iv + sealed                        // provider-generated IV, 12 bytes
+        } catch (e: GeneralSecurityException) {
+            throw IOException("could not encrypt the session", e)
+        } catch (e: ProviderException) {
+            throw IOException("Keystore failed", e)
+        }
+        output.write(blob)
     }
 
     private companion object {
@@ -851,7 +859,7 @@ suspend fun migrateSession(context: Context) {
 }
 ```
 
-> **SQLCipher for Room:** SQLCipher for Android ships a `SupportSQLiteOpenHelper.Factory` that you pass to `Room.databaseBuilder(...).openHelperFactory(...)` along with a passphrase (which you should derive from, or wrap with, a Keystore key rather than hardcode). 🟡 *The artifact coordinates and factory class name changed between the older `net.zetetic:android-database-sqlcipher` and the current `net.zetetic:sqlcipher-android` — verify against the SQLCipher release notes rather than copying a snippet from an old blog post.*
+> **SQLCipher for Room:** SQLCipher for Android ships a `SupportSQLiteOpenHelper.Factory` that you pass to `Room.databaseBuilder(...).openHelperFactory(...)` along with a passphrase (which you should derive from, or wrap with, a Keystore key rather than hardcode). Old blog posts use the discontinued artifact `net.zetetic:android-database-sqlcipher` and its `SupportFactory`. The current one is `net.zetetic:sqlcipher-android`, whose class is `SupportOpenHelperFactory`, and it needs `System.loadLibrary("sqlcipher")` before the first use.
 
 ### 4 · Why it was designed this way
 Two structural problems finished it. First, it inherited `SharedPreferences`' **synchronous, main-thread-blocking** API: every read decrypts, and the first read of a file decrypts *everything*, on whatever thread you called it from — with a Keystore round-trip per operation. That is the same design flaw that produced DataStore as the replacement for `SharedPreferences` generally (see [11 · Data & Persistence](11-data-and-persistence.md)); layering crypto on top made it worse, not better. Second, it brought Tink with it, which led to many conflicts with code shrinking (R8/ProGuard) and with other versions of the protobuf library, and it offered no clean way to rotate keys. The AndroidX team's answer was to stop maintaining a crypto-flavoured wrapper over a deprecated API and point apps at the composable pieces instead: Keystore for the key, Tink if you want managed AEAD and rotation, DataStore for async, transactional, corruption-safe persistence.
@@ -892,7 +900,7 @@ Why the `Serializer` is the right seam: DataStore already guarantees a single wr
 |---|---|
 | DataStore + Keystore: async, single-writer, atomic, corruption-handled, no extra dependency | You write the `Serializer` and own IV/tag/format decisions — about 30 lines that must be right |
 | Tink adds managed key rotation and AAD binding | ~hundreds of KB plus shaded protobuf and R8 keep rules |
-| `EncryptedSharedPreferences` still migrates an existing app in one line | Blocking API, no multi-process support, deprecated, and no rotation story |
+| `EncryptedSharedPreferences` needed only one changed line in an existing app | Blocking API, no multi-process support, deprecated, and no rotation story |
 | SQLCipher covers indexes, WAL and free pages — everything column encryption misses | Per-page decrypt cost on every cold read; a real latency and memory change |
 | Keystore invalidation forces you to design the re-auth path | If you skip it, the failure is a startup crash loop, not a graceful degradation |
 
@@ -1012,7 +1020,7 @@ val pinnedClient = OkHttpClient.Builder()
     .build()
 ```
 
-> The pin digests above are illustrative placeholders. Real pins are produced from your own certificate chain — OkHttp will print the correct expected pins in the `SSLPeerUnverifiedException` message when a pin mismatches, which is the intended way to obtain them.
+> The pin digests above are illustrative placeholders. Compute real pins from the public keys you own (the `openssl` command below gets you the certificate). OkHttp also prints the pins of the chain it received in the `SSLPeerUnverifiedException` message when a pin does not match. Copy those only on a network you trust and with no debugging proxy running: OkHttp prints whatever chain it was shown, and on a hostile network you would pin the attacker. The spare pin never appears there, because its key is not in use yet.
 
 ### 4 · Why it was designed this way
 Two decisions. First, **move trust policy out of code**: a declarative file cannot be reached by a conditional, is reviewable in a diff, and is enforced by the platform's TLS stack rather than by whichever HTTP client a given module happens to use. Second, `debug-overrides` is keyed to `android:debuggable`, which build tools set automatically and which **app stores refuse to accept** — so the debug-only trust anchor is structurally unable to reach production. That is a stronger guarantee than any code-level flag, because it does not depend on the developer remembering anything.
@@ -1075,7 +1083,7 @@ The user-CA change in API 24 was the other half: apps targeting Android 7.0+ tru
 - OkHttp `EventListener.secureConnectEnd` — negotiated TLS version, cipher suite and peer chain, without weakening anything.
 - `openssl s_client -connect api.example.com:443 -servername api.example.com` — the server's real chain, and the source of correct SPKI pins.
 - Android Lint checks for insecure `HostnameVerifier`/`TrustManager` implementations; Play **pre-launch report** flags cleartext and trust issues on the uploaded artifact.
-- `adb logcat | Select-String "NetworkSecurityConfig|Conscrypt"` — the platform logs which config it applied per domain.
+- `adb logcat | Select-String "NetworkSecurityConfig|Conscrypt"` — the platform logs which config resource it loaded, or that it used the defaults.
 
 ### 11 · 📚 References
 - <https://developer.android.com/privacy-and-security/security-config>
@@ -1091,7 +1099,7 @@ The doors so far led out of your app: files, backups, the network. The next two 
 A permission's `protectionLevel` says who may grant it. `normal` ones are given at install without asking. `dangerous` ones need the user's yes while the app runs. `signature` ones go only to apps signed with the same key as the app that defined them. `privileged` ones are for apps built into the phone. A few are controlled by a switch in Settings, kept by a system service called **AppOps**.
 
 ### 2 · The problem it solves
-Android 1.0 had exactly one model: declare permissions, show the whole list at install, let the user accept or walk away. That produced two failures at once. Users accepted everything because refusing meant not having the app, so consent carried no information. And developers over-declared, because there was no cost to asking. Meanwhile, genuinely system-only capabilities (dialling, installing packages, reading the device identity of another user) needed a level that no third-party app could ever reach, no matter how convincingly it explained itself.
+Android 1.0 had exactly one model: declare permissions, show the whole list at install, let the user accept or walk away. That produced two failures at once. Users accepted everything because refusing meant not having the app, so consent carried no information. And developers over-declared, because there was no cost to asking. Meanwhile, genuinely system-only capabilities (installing apps silently, calling emergency numbers, acting for another user of the phone) needed a level that no third-party app could ever reach, no matter how convincingly it explained itself.
 
 ### 3 · Example
 A company has two apps, a main app with a ledger of payments and a small companion app that shows it. No other app may read the ledger. The main app defines a permission of its own with level `signature` and puts it on the door. Android gives it to the companion silently, because both are signed with the company's key, and refuses everyone else. The user is never asked.
@@ -1117,7 +1125,9 @@ The door here is a `ContentProvider`, the component that offers data to other ap
 // could still call insert(), update() and delete() unless the provider rejects them.
 
 // Consumer app declares <uses-permission android:name="com.example.suite.permission.READ_LEDGER" />
-// and gets it silently at install *only* if the signing certificates match.
+// and gets it silently at install *only* if the signing certificates match. On Android 11+ it
+// must also name the provider in <queries>, or query() finds nothing and returns null
+// (see "Package visibility filtering").
 
 fun readLedgerFromCompanion(context: Context): Cursor? =
     runCatching {
@@ -1157,7 +1167,7 @@ The trade-off is **granting authority versus friction**. Not every permission de
 Custom permissions live in the same table. If you declare one with `protectionLevel="signature"` and another app declares a permission with the *same name* first, install order decides whose definition wins — the classic "custom permission squatting" problem, mitigated in modern Android by refusing to install a package that redefines a permission owned by a differently-signed package.
 
 ### 6 · ⚠️ Caveats & gotchas
-- **Play App Signing breaks naive `signature` assumptions.** Locally you install two apps signed with your upload key and everything works; from Play both are signed with the *app signing key* — which is fine — but a mixed install (one sideloaded, one from Play) silently fails the signature match. This is the most common "works on my machine" signature bug.
+- **Play App Signing breaks naive `signature` assumptions.** Locally you install two apps signed with your upload key and everything works; from Play both are signed with the *app signing key* — which is fine — but a mixed install (one sideloaded, one from Play) silently fails the signature match. This is the most common "works on my machine" signature bug. If two apps really must be signed with different keys, Android 12 added `signature|knownSigner` together with `android:knownCerts`, a list of further certificate digests that you accept.
 - Declaring a `dangerous` permission you never request is not free: it appears in the Play listing, may trigger a sensitive-permissions declaration form, and inflates your Data safety obligations.
 - A `signature` permission protects *entry*, not *protocol*. A companion app you signed can still be driven by an attacker who found a bug in it. Validate inputs behind the permission gate too.
 - `normal` permissions cannot be revoked, so they are not a "safe" place to put anything the user might object to — they are simply not *asked* about.
@@ -1212,8 +1222,8 @@ The comments carry the numbers of the table further down. Two terms for the firs
 
 ```kotlin
 // ── 5 · PendingIntent ────────────────────────────────────────────────────────
-// 🔴 Implicit base intent + mutable: the holder can retarget this at any of our
-// components, including non-exported ones, and it runs as us.
+// 🔴 Implicit base intent + mutable: the holder fills in what we left open (package, data,
+// flags) and so decides where an Intent goes that is sent in our name.
 val unsafe = PendingIntent.getActivity(
     context, 0, Intent(ACTION_OPEN_ORDER), PendingIntent.FLAG_MUTABLE
 )
@@ -1248,6 +1258,8 @@ fun onCreateGood(intent: Intent) {
 // ── 16 · Zip Slip ────────────────────────────────────────────────────────────
 // An entry named "../../databases/app.db" resolves outside targetDir and lets an
 // attacker overwrite your database, your shared_prefs, or a loaded .so.
+// This stops the escape only. For archives from strangers also limit the number of entries
+// and the unpacked size: a small "zip bomb" can grow to fill the phone.
 fun ZipInputStream.extractInto(targetDir: File) {
     val root = targetDir.canonicalFile
     generateSequence { nextEntry }.forEach { entry ->
@@ -1322,11 +1334,11 @@ interface InvoiceDao {
     @Query("SELECT * FROM invoice WHERE customer LIKE :needle ORDER BY issued_at DESC")
     suspend fun search(needle: String): List<Invoice>
 
-    // 🟠 @RawQuery is the only way to sort by a runtime column, and SQLite cannot
+    // 🟠 @RawQuery is the usual way to sort by a runtime column, and SQLite cannot
     // bind identifiers — so the column name MUST come from an allowlist, never
     // from user input or a restored preference string.
     @RawQuery
-    suspend fun sortedBy(query: SupportSQLiteQuery): List<Invoice>
+    suspend fun sortedBy(query: RoomRawQuery): List<Invoice>    // Room 2.7+
 }
 
 private val SORTABLE = setOf("issued_at", "amount_minor", "customer")
@@ -1334,7 +1346,7 @@ private val SORTABLE = setOf("issued_at", "amount_minor", "customer")
 suspend fun InvoiceDao.sortedSafely(column: String, descending: Boolean): List<Invoice> {
     require(column in SORTABLE) { "unsupported sort column: $column" }
     val direction = if (descending) "DESC" else "ASC"
-    return sortedBy(SimpleSQLiteQuery("SELECT * FROM invoice ORDER BY $column $direction"))
+    return sortedBy(RoomRawQuery("SELECT * FROM invoice ORDER BY $column $direction"))
 }
 ```
 
@@ -1382,7 +1394,7 @@ The permissive defaults were not carelessness; they were 2008-era assumptions ab
 | 1 | Exported Activity | Any app calls `startActivity` on your internal screen with crafted extras, skipping your auth gate | `android:exported="false"`; if exported, re-check session and validate every extra |
 | 2 | Exported Service | Attacker binds or starts it and drives privileged work as your UID | Non-exported, or `signature` permission + `Binder.getCallingUid()` |
 | 3 | Unprotected receiver | Spoofed broadcast triggers "sync now", "log out", "apply config" | Non-exported, or a `signature` permission on the receiver |
-| 4 | Ambiguous dynamic receiver | `registerReceiver` without export flags is exported on some versions | `ContextCompat.registerReceiver(..., RECEIVER_NOT_EXPORTED)`; mandatory API 34+ |
+| 4 | Ambiguous dynamic receiver | `registerReceiver` without export flags lets every app send to it | `ContextCompat.registerReceiver(..., RECEIVER_NOT_EXPORTED)`; mandatory API 34+ |
 | 5 | **Mutable `PendingIntent`** | The holder fills in empty fields (action, data, extras) and sends it, and the system runs it **as your app** | `FLAG_IMMUTABLE`. Target 31+ must state one of the two flags; for target 34+, creating a mutable one without a component or package throws |
 | 6 | **Intent redirection** | Your Activity reads a nested `Intent` from an extra and `startActivity()`s it — attacker points it at your own non-exported components. Android 16 blocks many of these by default; older versions do not | Never forward a received `Intent`. Rebuild an explicit one from validated primitives |
 | 7 | `Intent.parseUri` | An `intent://` URI encodes component, flags and extras | Strip `component`/`selector`/flags, allowlist the scheme, or don't parse at all |
@@ -1399,17 +1411,18 @@ The permissive defaults were not carelessness; they were 2008-era assumptions ab
 | 18 | `Runtime.exec` | Shell metacharacters in an interpolated command | Avoid entirely; if unavoidable, argument arrays and a strict allowlist |
 | 19 | Clipboard leak | OTPs and tokens land on a clipboard readable by the foreground app and synced across devices | Don't copy secrets; if you must, `ClipDescription.EXTRA_IS_SENSITIVE` (API 33+) |
 | 20 | Screen capture | Recents thumbnails, screen recording, screenshots of card/credential screens | `FLAG_SECURE` on the specific window (including dialogs and sheets) |
-| 21 | **Tapjacking** | An overlay covers your "Confirm payment" button; the touch passes through to your view | `android:filterTouchesWhenObscured="true"` on sensitive controls; check `FLAG_WINDOW_IS_OBSCURED` |
+| 21 | **Tapjacking** | An overlay covers your "Confirm payment" button; the touch passes through to your view | `android:filterTouchesWhenObscured="true"` on sensitive controls; check `FLAG_WINDOW_IS_OBSCURED`. From API 31 `window.setHideOverlayWindows(true)` (install-time permission `HIDE_OVERLAY_WINDOWS`) hides other apps' overlays while your sensitive screen is open |
 | 22 | Task hijacking / **StrandHogg** | A malicious activity declares your `taskAffinity` (or abuses `allowTaskReparenting`) and appears inside your task, so its phishing screen looks like yours | `android:taskAffinity=""` on sensitive activities; avoid `singleTask` + default affinity; verify the flow, not the visual |
+| 23 | Dynamic code loading | A DEX, JAR or `.so` file that you downloaded, or that lies where others can write, is replaced before you load it, and the attacker's code runs as your app | Do not load code from outside your APK; Google Play forbids downloading executable code anyway. Android refuses such files unless they are read-only: DEX and JAR for target 34+, native libraries passed to `System.load()` for target 37+ |
 
 Two of these deserve the full walk-through, because they are the ones that recur.
 
-**Mutable `PendingIntent` (confused deputy).** A `PendingIntent` is a token that lets *another* process ask the system to perform an operation **as you**. If it is mutable and the base `Intent` is under-specified (no component, or an action with no explicit target), the holder calls `Intent.fillIn()` to supply the missing action, data, categories and extras, then triggers it. Your app — with your UID, your permissions, your URI grants — performs the attacker's operation. The classic exploitation is a notification `PendingIntent` with an implicit base intent: the attacker fills in `component` pointing at a non-exported Activity of yours and gains access to a screen the platform would otherwise have refused them.
+**Mutable `PendingIntent` (confused deputy).** A `PendingIntent` is a token that lets *another* process ask the system to perform an operation **as you**. If it is mutable and the base `Intent` is under-specified (no component, or an action with no explicit target), the holder calls `Intent.fillIn()` to supply the missing action, data, categories and extras, then triggers it. Your app — with your UID, your permissions, your URI grants — performs the attacker's operation. The classic exploitation is a notification `PendingIntent` with an implicit base intent, read by an app that listens to notifications. The attacker sets the package to his own app, the data to a `content://` address of your non-exported provider, and adds the flags that grant access to it. The system sends the Intent in your name, and his app receives a permission to your file that only you could give. (`fillIn()` replaces the *component* only if the creator allowed that explicitly, which is why an explicit base Intent closes most of this hole.)
 
 **Deep-link hijacking.** `myapp://oauth/callback` is claimed by string match. A malicious app declaring the identical `<intent-filter>` participates in resolution; depending on defaults and the number of handlers, it may receive the authorization code directly or via a chooser the user does not understand. Verified **App Links** solve this cryptographically: `https://example.com/.well-known/assetlinks.json` lists your package name and signing-certificate SHA-256, the platform fetches and verifies it at install, and no other app can claim that domain. If verification fails your links silently fall back to the browser — which is why `adb shell pm get-app-links` belongs in your release checklist.
 
 ### 6 · ⚠️ Caveats & gotchas
-- `android:exported="false"` stops *entry*; it does not validate your protocol. An exported Activity that only your own launcher reaches can still be driven by a bug in your own code.
+- `android:exported="false"` stops *direct entry* and nothing else. A screen that is not exported can still be reached through a mistake in one that is, so it should check its inputs too.
 - `FLAG_IMMUTABLE` freezes the operation but not the *target*. An immutable `PendingIntent` wrapping an implicit intent still resolves at trigger time to whatever app matches then.
 - Notification actions, `AlarmManager`, `MediaSession`, `AppWidget` and Bubbles all create `PendingIntent`s. It is easy to fix the obvious one and miss five.
 - App Links verification fails silently. The most common cause is a fingerprint mismatch after enabling Play App Signing — `assetlinks.json` must list the **Play app-signing** SHA-256, not your upload key's.
@@ -1448,8 +1461,8 @@ Two of these deserve the full walk-through, because they are the ones that recur
 
 ### 10 · 🔍 How to observe it
 - `apkanalyzer manifest print app-release.apk` — every exported component, permission and intent filter in the *merged, shipped* manifest.
-- `adb shell dumpsys package your.package | Select-String -Context 2,2 "exported=true"` — the same list as the system sees it.
-- `adb shell am start -n your.package/.SomeActivity --es order_id "../../etc/passwd"` and `adb shell am broadcast -a your.action` — fuzz your own exported surface from the shell.
+- `adb shell dumpsys package your.package` — the *Resolver Table* sections at the top list every component that answers an Intent filter, as the installed system sees it.
+- `adb shell am start -n your.package/.SomeActivity --es order_id "../../etc/passwd"` and `adb shell am broadcast -n your.package/.YourReceiver -a your.action` — try your own exported components with bad input from the shell. (The receiver has to be named: since Android 8 a receiver in the manifest gets hardly any broadcasts that do not name it.)
 - `adb shell pm get-app-links your.package` and `adb shell pm verify-app-links --re-verify your.package` — App Links verification state, the fastest way to diagnose "my deep link opens the browser".
 - Android Lint: `UnsafeIntentLaunch`, `MutableImplicitPendingIntent`, `UnsafeProtectedBroadcastReceiver`, `JavascriptInterface`, `SetJavaScriptEnabled`, `WorldReadableFiles`.
 - `jadx -d review app-release.apk` then read your own `AndroidManifest.xml` and WebView setup as an attacker would.
@@ -1643,7 +1656,7 @@ Follow one user through it on Android 11 or later:
 
 ### 7 · 🧠 Misconceptions
 - *"`shouldShowRequestPermissionRationale()` tells me whether the user chose 'don't ask again'."* It does not. `false` covers "never asked", "refused twice" and "blocked by policy".
-- *"A granted permission stays granted while my process lives."* It does not — Settings revocation kills your process on many devices precisely *because* the framework cannot safely leave the old grant cached, but one-time and downgraded grants can change without a restart.
+- *"A permission I have seen granted stays granted."* Android stops your process when a permission is taken away, so a plain variable cannot go stale. A *restored* one can: the user returns, the Activity is rebuilt from saved state, and a `granted = true` you put there is no longer true. The device-wide camera and microphone switches change nothing in the grant at all. Ask the system again each time.
 - *"`onRequestPermissionsResult` is the standard API."* 🔵 It is the pre-AndroidX-Activity-1.2 mechanism. Activity Result contracts replaced it because request codes are not lifecycle- or process-death-safe.
 - *"Requesting several permissions at once is more efficient."* It reads as a permission wall, and it forfeits the strongest signal you have: asking at the moment the user tapped the feature that needs it.
 
@@ -1764,7 +1777,7 @@ Two different mechanisms for two different risks. **Time-bounded grants** (one-t
 | Install other APKs | `REQUEST_INSTALL_PACKAGES` | `PackageManager.canRequestPackageInstalls()` | `ACTION_MANAGE_UNKNOWN_APP_SOURCES` | Play in-app updates |
 | Notification listening | `BIND_NOTIFICATION_LISTENER_SERVICE` | enabled-listeners setting string | `ACTION_NOTIFICATION_LISTENER_SETTINGS` | Rarely justified; heavy Play scrutiny |
 
-All of these are AppOps-backed, which is why the check is a *capability query* rather than `checkSelfPermission()`: the permission is held, the operation mode is what changes.
+Most of these are backed by AppOps (notification listening has its own list in Settings), which is why the check is a *capability query* rather than `checkSelfPermission()`: the permission is held, the operation mode is what changes.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **One-time grants kill your process on expiry.** A crash reporter will show this as a background death with no stack trace. Check `dumpsys package` grant flags before hunting a memory bug.
@@ -1896,7 +1909,7 @@ The trade-off is **declared need versus silent enumeration**. Android could have
 | It handles an intent you declared in `<queries><intent>` | anything matching `ACTION_VIEW` + `https` |
 | It exposes a provider authority you declared in `<queries><provider>` | `com.android.contacts` |
 | You hold `QUERY_ALL_PACKAGES` | everything (policy-gated) |
-| It is automatically visible | the installer of your app, apps that started your components, sync adapters, accessibility/IME/wallpaper/print services, and apps you have an open Binder connection to |
+| It is automatically visible | certain system packages, the installer of your app, an app that started your Activity with `startActivityForResult()`, one that started or bound to your service, one that read your content provider, and one whose provider gave you a URI grant |
 
 Because the *automatic* rules cover most inter-app flows that already happened, the failures are concentrated in one place: **speculative capability checks before a user action**. The classic pattern that broke:
 
@@ -1919,7 +1932,7 @@ The failure is silent and inverted — you do not get a `SecurityException`, you
 ### 7 · 🧠 Misconceptions
 - *"`<queries>` is a permission."* It is a declaration of *what you need to see*. It grants no capability and shows no user-facing prompt.
 - *"Only `getInstalledPackages()` is affected."* Every resolution and lookup API is filtered, including implicit intent resolution results.
-- *"If the target app started me, I still need to declare it."* You do not — being started by an app makes it automatically visible to you for that interaction.
+- *"If the target app started me, I still need to declare it."* It depends on how. An app that called `startActivityForResult()`, started or bound to your service, or read your provider becomes visible to you. An app that only called `startActivity()` does not.
 - *"`QUERY_ALL_PACKAGES` is a technical switch."* It is a commitment under Play policy: you declare why the app needs it, and Google decides.
 
 ### 8 · ✅❌ Pros & cons
@@ -2073,7 +2086,7 @@ Each split solves a different failure. **Coarse/fine** existed from the start bu
 
 **The two-step background flow.** On API 30+, including `ACCESS_BACKGROUND_LOCATION` in the *same* request array as the foreground permissions causes the whole request to be denied. The required sequence is: request foreground → confirm granted → explain to the user, in your own UI, exactly what happens in the background → request `ACCESS_BACKGROUND_LOCATION` alone, which opens the system Settings page where the user picks "Allow all the time". Play additionally requires a background-location declaration and a review with a video demonstrating the feature; the review rejects any use that could be satisfied by foreground or one-shot access.
 
-**Geofencing** registers regions with Play services, which evaluates them against fixes it is already computing. The limit is **100 geofences per app, per device user**. Delivery is opportunistic: Doze, battery saver, radio loss, reboot (registrations do not survive it — re-register on `BOOT_COMPLETED`) and OEM background restrictions all delay or drop transitions. Treat a geofence event as a *hint that arrives eventually*, not a timer.
+**Geofencing** registers regions with Play services, which evaluates them against fixes it is already computing. It needs `ACCESS_FINE_LOCATION` and, since Android 10, `ACCESS_BACKGROUND_LOCATION` as well, with everything the previous paragraph says about asking for that. The limit is **100 geofences per app, per device user**. Delivery is opportunistic: Doze, battery saver, radio loss, reboot (registrations do not survive it — re-register on `BOOT_COMPLETED`) and OEM background restrictions all delay or drop transitions. Treat a geofence event as a *hint that arrives eventually*, not a timer.
 
 ### 6 · ⚠️ Caveats & gotchas
 - **`lastLocation` can be `null` or hours old.** It is a cache, not a request; on a freshly booted device it is empty. Never render a map from it without a freshness check.
@@ -2113,7 +2126,7 @@ Each split solves a different failure. **Coarse/fine** existed from the start bu
 ### 10 · 🔍 How to observe it
 - `adb emu geo fix <lon> <lat>` (emulator console) or Android Studio's **Extended controls → Location**, including route playback for geofence testing.
 - `adb shell dumpsys location` — active requests, providers, and which packages are subscribed at which priority.
-- `adb shell cmd appops get your.package COARSE_LOCATION FINE_LOCATION` — the AppOps modes, including the API 31+ downgrade.
+- `adb shell cmd appops get your.package FINE_LOCATION` (then the same with `COARSE_LOCATION`; the command takes one operation at a time) — the AppOps modes.
 - Battery Historian or Perfetto for GNSS/radio wakeups and wakelocks attributable to your package; see [14 · Performance & Memory](14-performance-and-memory.md).
 - The device's Privacy Dashboard → Location shows the user exactly what your app accessed and when.
 
@@ -2208,9 +2221,10 @@ class ReceiptCaptureActivity : ComponentActivity() {
 ```
 
 ```kotlin
-// For screens that genuinely must not be captured. FLAG_SECURE is per-window:
-// dialogs, PopupWindows and a Compose ModalBottomSheet in its own window are NOT
-// covered by the Activity's flag and must set it themselves.
+// For screens that genuinely must not be captured. FLAG_SECURE is per-window: a dialog or
+// PopupWindow of the View system is NOT covered by the Activity's flag and must set it itself.
+// Compose's Dialog, Popup and ModalBottomSheet copy it from the window behind them by default
+// (SecureFlagPolicy.Inherit), so check only that nobody passed SecureOff.
 class CardDetailsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
@@ -2244,9 +2258,10 @@ The delegated-capture path is worth walking because the `FileProvider` half is w
 
 ### 6 · ⚠️ Caveats & gotchas
 - **A black preview is not always your bug.** With the global camera toggle off, the platform can hand you blank frames rather than an error. Surface a "camera is turned off for all apps" hint instead of a spinner.
+- **`TakePicture` can fail because of a permission you did not ask for.** If the merged manifest declares `CAMERA`, perhaps only because a library added it, and the user has not granted it, launching the camera app throws `SecurityException`. Check the merged manifest. Then either remove the line with `tools:node="remove"` or request the permission first.
 - `ACTION_IMAGE_CAPTURE` without `EXTRA_OUTPUT` returns a low-resolution thumbnail in the result extras on many devices and nothing on others. Always pass an output URI — which is exactly what the `TakePicture` contract enforces.
 - A `<root-path>` entry in `file_paths.xml` lets the provider lend any file of your sandbox. A grant still covers only the URI you handed out, but nothing protects you if your code picks the wrong file. Use the narrowest element (`cache-path`, `files-path`) and a dedicated subdirectory.
-- `FLAG_SECURE` blocks screenshots, recents thumbnails and screen recording. It does not block a second phone pointed at the screen, a rooted device, or accessibility services reading the view tree.
+- `FLAG_SECURE` blocks screenshots, recents thumbnails and screen recording. It does not block a second phone pointed at the screen, a rooted device, or accessibility services reading the view tree. For apps targeting API 37 it is also the only way to keep a screen out of the system's content capture, because `setContentCaptureEnabled(false)` no longer has an effect.
 - On API 34+, `FOREGROUND_SERVICE_CAMERA` / `FOREGROUND_SERVICE_MICROPHONE` and the matching `foregroundServiceType` are mandatory for background capture, and the type is enforced.
 - CameraX configuration, use cases and lifecycle binding are out of scope here — see [21 · Library Ecosystem](21-library-ecosystem.md). This section is about *whether you should hold the permission at all*.
 
@@ -2274,7 +2289,7 @@ The delegated-capture path is worth walking because the `FileProvider` half is w
 | A foreground service with the correct `foregroundServiceType` for ongoing capture | Background capture without a service 🔴 — it will not run on modern Android |
 
 ### 10 · 🔍 How to observe it
-- `adb shell cmd appops get your.package CAMERA RECORD_AUDIO` — including the `duration` and `time` of the last access.
+- `adb shell cmd appops get your.package CAMERA` (and once more with `RECORD_AUDIO`) — including the `duration` and `time` of the last access.
 - `adb shell dumpsys media.camera | Select-String your.package` — active camera clients and who evicted whom.
 - Device Settings → Privacy → **Privacy Dashboard** → Camera/Microphone — the user's view of your access history.
 - Quick Settings camera/mic toggles — flip them off and run your capture path; that state must be tested, not assumed.
@@ -2339,8 +2354,9 @@ class ApiClient(
 }
 
 // 🟠 Third-party keys you genuinely cannot avoid shipping. Keep them out of Git,
-// accept that they ship, and make them worthless by restricting them upstream:
-// vendor console → restrict to package name + release signing SHA-256 + quota + alert.
+// accept that they ship, and make them worth little by restricting them upstream:
+// vendor console → package name + signing-certificate fingerprint (Google Cloud asks for the
+// SHA-1 one) + only the APIs you use + quota + alert.
 private val mapsApiKey: String get() = BuildConfig.MAPS_API_KEY
 ```
 
@@ -2350,12 +2366,14 @@ private val mapsApiKey: String get() = BuildConfig.MAPS_API_KEY
 apkanalyzer dex packages app/build/outputs/apk/release/app-release.apk |
     Select-String "BuildConfig"
 
-# Every string literal in the shipped dex, including your "hidden" one:
+# Search for the value itself. R8 usually copies the constant to where it is used and removes
+# the BuildConfig class, so searching for the class or the field name can miss it.
 jadx -d review app/build/outputs/apk/release/app-release.apk
-Select-String -Path review\sources\**\BuildConfig.java -Pattern "SECRET|KEY|TOKEN"
+Get-ChildItem review\sources -Recurse -Filter *.java | Select-String -SimpleMatch "the-value-you-hid"
 
 # And the native "hiding place":
-unzip -o app-release.apk "lib/*" -d unpacked
+# (On Windows, `strings` comes with Git's or MSYS2's tools, or from Microsoft Sysinternals.)
+unzip -o app/build/outputs/apk/release/app-release.apk "lib/*" -d unpacked
 strings unpacked/lib/arm64-v8a/libnative.so | Select-String -Pattern "[A-Za-z0-9+/]{32,}"
 ```
 
@@ -2383,7 +2401,7 @@ Note the R8 row specifically, because it is the one teams get wrong: R8 is an *o
 2. **Per-user, short-lived tokens.** An access token that lives 15 minutes and is bound to a session is worth stealing for 15 minutes.
 3. **PKCE** for OAuth: the client generates a random verifier per authorization request, so there is no static client secret to steal ([23 · Authentication & Identity](23-authentication-and-identity.md)).
 4. **Attestation** for device-bound identity: a Keystore key the client cannot export, plus Play Integrity for app/device state, both verified by your server.
-5. **Server-side key restriction** for third-party keys you genuinely must ship (Maps, Places, some analytics). Restrict the key in the vendor's console to your package name + signing SHA-256, and set quotas and alerts. The key remains extractable; restricting it makes the extraction worthless.
+5. **Server-side key restriction** for third-party keys you genuinely must ship (Maps, Places, some analytics). Restrict the key in the vendor's console to your package name and signing certificate and to the APIs you use, and set quotas and alerts. Google Cloud asks for the certificate's **SHA-1** fingerprint, not the SHA-256. Restriction lowers the value of a stolen key and does not reduce it to nothing: package name and fingerprint are public, and for some web APIs they are only text in a request header that a script can copy. Anything expensive goes through your server.
 
 ### 6 · ⚠️ Caveats & gotchas
 - `local.properties` keeps a secret out of **Git**, not out of the **APK**. Those are different problems and only one of them is solved.
@@ -2406,7 +2424,7 @@ Note the R8 row specifically, because it is the one teams get wrong: R8 is an *o
 | The secret never leaves infrastructure you control, and rotates without an app release | A backend endpoint (and its latency, availability and cost) for what used to be a local function |
 | Short-lived tokens shrink the value of a theft to minutes | Refresh, revocation, clock-skew and offline behaviour all become your problem — see [23 · Authentication & Identity](23-authentication-and-identity.md) |
 | PKCE removes the client secret from OAuth entirely | Every IdP integration must be checked for actual PKCE support |
-| Upstream key restriction makes an extracted third-party key useless | Depends on the vendor offering package + fingerprint restriction |
+| Upstream key restriction makes an extracted third-party key much less useful | Depends on the vendor offering it, and package name and fingerprint can be imitated in some web APIs |
 | Offline features must be designed deliberately rather than by accident | Some genuinely offline flows become harder |
 
 ### 9 · 🎯 When to use / avoid
@@ -2462,10 +2480,20 @@ class IntegrityGate(context: Context, private val cloudProjectNumber: Long) {
 
     suspend fun tokenFor(requestHash: String): String {
         if (provider == null) warmUp()
-        return checkNotNull(provider).request(
+        return try {
+            request(requestHash)
+        } catch (e: StandardIntegrityException) {
+            // A provider that has been kept too long expires. Prepare a new one, once.
+            if (e.errorCode != StandardIntegrityErrorCode.INTEGRITY_TOKEN_PROVIDER_INVALID) throw e
+            warmUp()
+            request(requestHash)
+        }
+    }
+
+    private suspend fun request(requestHash: String): String =
+        checkNotNull(provider).request(
             StandardIntegrityTokenRequest.builder().setRequestHash(requestHash).build()
         ).await().token()
-    }
 }
 
 // 🔴 What NOT to do with it. Any decision made here is a decision made inside the
@@ -2618,11 +2646,11 @@ The first block shows two identifiers that are allowed, and an analytics library
 suspend fun appSetId(context: Context): String =
     AppSet.getClient(context).appSetIdInfo.await().id
 
-// ANDROID_ID: scoped to (signing key, user, device) since API 26. Fine as a local
-// install-scoped key; NOT a device identifier, and it changes if the signing key
-// changes — which is exactly what happens when you migrate to Play App Signing.
+// ANDROID_ID: scoped to (signing key, user, device) since API 26. It stays the same when the
+// user uninstalls and reinstalls your app, so it is NOT an installation ID and the user
+// cannot reset it. It may change when the signing key does.
 @SuppressLint("HardwareIds")
-fun scopedInstallId(context: Context): String =
+fun scopedDeviceId(context: Context): String =
     Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
 
 // Consent gating: SDKs must not initialise before consent exists. Doing this in
@@ -2645,7 +2673,7 @@ private val REDACTIONS: List<Pair<Regex, String>> = listOf(
     Regex("""(?i)(bearer\s+)[A-Za-z0-9._~+/-]{8,}={0,2}""") to "$1<token>",
     Regex("""[\w.+-]+@[\w-]+\.[\w.]{2,}""") to "<email>",
     Regex("""\b-?\d{1,3}\.\d{4,},\s*-?\d{1,3}\.\d{4,}\b""") to "<latlng>",
-    Regex("""\b\d{13,19}\b""") to "<pan>"
+    Regex("""\b\d{13,19}\b""") to "<pan>"      // card numbers; also hides 13-digit timestamps
 )
 
 fun redact(message: String): String =
@@ -2666,7 +2694,7 @@ The platform's answer was **scoping plus resettability** rather than outright re
 | Identifier | Scope | Resets when | Right for | Wrong for |
 |---|---|---|---|---|
 | IMEI / serial / MAC | Device, permanent | never | Carrier/device-owner apps only (needs `READ_PRIVILEGED_PHONE_STATE` or device-owner since API 29) | Anything a normal app does 🔴 |
-| `Settings.Secure.ANDROID_ID` | **(signing key, user, device)** since API 26 | factory reset; signing-key change | Local analytics, per-developer fraud hints | Cross-developer identity, "the device ID" |
+| `Settings.Secure.ANDROID_ID` | **(signing key, user, device)** since API 26 | factory reset; signing-key change | Per-developer fraud hints; survives reinstalling | Cross-developer identity, an installation ID, anything the user should be able to reset |
 | Advertising ID | Device-wide (Play services) | user reset; zeros when opted out | Ads, attribution — with consent | Auth, security, fraud identity 🔴 |
 | App Set ID | All apps from one developer account | all of that developer's apps uninstalled, or ~13 months of non-use | Cross-app analytics and anti-fraud inside your own portfolio | A user identifier |
 | Firebase installation ID (FID) | One app install | reinstall, clear data | Messaging targeting, config, per-install state | Long-term user identity |
@@ -2686,14 +2714,16 @@ The platform's answer was **scoping plus resettability** rather than outright re
 | Retention | A TTL per data class, enforced server-side, not "we keep it forever" |
 | Transparency | Play **Data safety** declarations that match observed SDK behaviour |
 
+**India's own law** is the Digital Personal Data Protection Act, 2023. Its Rules were published in November 2025 and take effect in stages; most duties of companies, among them a clear consent notice, security safeguards, reports of breaches and deletion, apply from **May 2027**, 18 months after publication. An app for users in India needs the same consent record, deletion path and data list as one for Europe. Details and dates are for your legal adviser.
+
 **Play Data safety** is declared per data type: collected, shared, processed ephemerally, required or optional, encrypted in transit, deletable on request. The declaration must cover **third-party SDK behaviour**, not just your own code — an analytics SDK that sends coarse location makes location a collected type for you. The Play SDK Index is the practical starting point for auditing what your dependencies do.
 
 **Privacy Sandbox on Android** 🔵 (Topics, Protected Audience, Attribution Reporting, SDK Runtime) was Google's plan to replace cross-app advertising identifiers with signals computed on the phone. In October 2025 Google announced that it was retiring these technologies because few had adopted them, and the project's site now lists the Android APIs as deprecated and scheduled for removal. Remove any roadmap item that depends on them. Data that users give you directly, with consent, remains the durable option.
 
-**Contacts, the home network and text messages.** Three more areas are being narrowed for apps that target API 37. The system **contact picker** hands over only the contacts the user chose, and Google Play has announced that from 27 January 2027 `READ_CONTACTS` needs a declaration showing why the picker is not enough. Reaching devices on the local network needs the runtime permission `ACCESS_LOCAL_NETWORK` on Android 17, unless a system device picker does the job; a Play declaration for it is announced for 25 August 2027. Text messages containing one-time codes are withheld for three hours from most apps that read SMS, so use the SMS Retriever or User Consent API instead of `READ_SMS`.
+**Contacts, the home network and text messages.** Three more areas are being narrowed for apps that target API 37. The system **contact picker** hands over only the contacts the user chose, and Google Play has announced that from 27 January 2027 `READ_CONTACTS` needs a declaration showing why the picker is not enough. Reaching devices on the local network needs the runtime permission `ACCESS_LOCAL_NETWORK` on Android 17, unless a system device picker does the job; a Play declaration for it is announced for 25 August 2027. Text messages containing one-time codes are withheld for three hours from most apps that read SMS (on Android 17 this covers codes in the WebOTP and SMS Retriever formats for every app, and ordinary code messages for apps targeting API 37), so use the SMS Retriever or User Consent API instead of `READ_SMS`.
 
 ### 6 · ⚠️ Caveats & gotchas
-- **`ANDROID_ID` changes when the signing key changes.** Migrating to Play App Signing, or rotating with a v3 lineage, gives every user a new value — which silently resets any state you keyed on it.
+- **`ANDROID_ID` depends on the signing key.** A build signed with another key, such as your debug build or the copy in a store that signs with its own key, sees another value on the same phone, and the documentation warns that the value may change when a signing key changes. Do not make it the only key to data you cannot rebuild.
 - The `AD_ID` permission can arrive through manifest merging from an ads or attribution SDK. Your Data safety form is then wrong through no code change of your own.
 - Advertising ID returns a zeroed value when the user opts out. Code that treats "all zeros" as a valid ID creates one giant merged user.
 - Data safety declarations are audited against observed behaviour. A mismatch is an app-removal risk, not a warning.
@@ -2724,7 +2754,7 @@ The platform's answer was **scoping plus resettability** rather than outright re
 | Your own account ID for anything genuinely about the user | Device identifiers as a user proxy |
 | App Set ID for portfolio analytics and anti-fraud | Advertising ID for fraud or auth 🔴 — a policy violation |
 | Advertising ID only for ads/attribution, with consent and the `AD_ID` declaration | Reading it unconditionally at startup |
-| `ANDROID_ID` as a local, install-scoped key | Treating it as a device identifier or a stable primary key |
+| `ANDROID_ID` as a hint in your own fraud checks | Treating it as an installation ID or a stable primary key |
 | Firebase installation ID for messaging and remote config | FID as a user identifier — it resets on reinstall |
 | Coarse/bucketed/aggregated telemetry | Precise location or raw PII in analytics 🔴 |
 
@@ -2779,7 +2809,8 @@ Get-Content unpacked\res\xml\network_security_config.xml
 # 5. Dex composition: unexpected packages are unexpected dependencies.
 apkanalyzer dex packages $apk | Select-Object -First 40
 
-# 6. Known CVEs in the dependency graph.
+# 6. The full list of libraries. It finds nothing by itself: feed it to a scanner that compares
+#    versions with published CVEs (publicly numbered security faults); see the table below.
 ./gradlew :app:dependencies --configuration releaseRuntimeClasspath > deps.txt
 ```
 
@@ -3001,7 +3032,7 @@ The rest of the chapter is for looking things up. Security discussions go wrong 
 | **Authenticity** | The data came from the claimed origin (signature, AEAD with a shared key) | Integrity — integrity alone says "unchanged", not "from whom" |
 | **Obfuscation** | Renaming and restructuring to raise *reading* cost. Reversible by definition — the CPU must be able to run it | Encryption — obfuscation has no key and no security proof |
 | **Encryption** | A keyed, invertible transform whose security rests on the key, not the algorithm | Encoding (Base64) and hashing (SHA-256), which are neither keyed nor secret |
-| **Hashing** | One-way, keyless digest. Fine for integrity, useless as anonymisation of low-entropy inputs | Encryption — a hash cannot be reversed *by you either* |
+| **Hashing** | One-way, keyless digest. Shows accidental damage, or tampering if the hash itself came by a trusted path; useless as anonymisation of low-entropy inputs | Encryption — a hash cannot be reversed *by you either* |
 | **Permission** | A manifest-declared capability, enforced by the framework and (for many) the kernel | AppOps — a per-app, per-operation runtime toggle that can revoke behaviour the permission still nominally grants |
 | **App sandbox** | Kernel-enforced isolation: a distinct Linux UID per app, plus an SELinux domain | "The app can't access that" as a framework convention — the sandbox is a kernel guarantee |
 | **DAC** | Discretionary Access Control — UID/GID file ownership; the owner may relax it | MAC — which the owner *cannot* relax |
@@ -3009,16 +3040,16 @@ The rest of the chapter is for looking things up. Security discussions go wrong 
 | **Exported component** | Reachable by other apps' Intents; every input is attacker-controlled | "Public" in the Kotlin sense — visibility modifiers are irrelevant to IPC |
 | **URI permission grant** | A temporary, revocable, per-URI read/write capability handed to a specific package via `FLAG_GRANT_*_URI_PERMISSION` | A permission — grants are transient and scoped to one URI |
 | **Attestation** | A statement about a key or a device, signed by hardware or by Google, verifiable by a remote party | Detection — a local check the client could simply remove |
-| **Nonce** | A server-issued, single-use value binding a response to one request | A random number the client generated — which proves nothing |
+| **Nonce** | A value used once, which ties a response to one request. It is issued and remembered by the side that does the checking, here your server | A random number chosen by the party being checked, which proves nothing |
 | **Certificate pinning** | Restricting accepted server certificates to a specific key set, overriding normal CA trust | TLS — TLS already authenticates the server; pinning narrows *which* authentication is acceptable |
 | **Encryption at rest** | Data unreadable without a key when the storage medium is examined offline | Protection from a rooted device or from the running app's own process, which it does not provide |
 | **Secret** | A value whose disclosure breaks security, and which therefore cannot ship in a client | An API key with no privileges, which is an identifier, not a secret |
 
 **End-to-end call paths worth remembering:**
 
-- **A dangerous-permission read.** App calls a framework API → the system service checks the permission via `PackageManager`/`AppOpsManager` → the check happens in the **system server**, not in your process → for storage/location/camera the kernel or the HAL also enforces at the UID/SELinux layer. Two independent boundaries, which is why revoking a permission at runtime works even for an app that is already running.
+- **A dangerous-permission read.** App calls a framework API → the system service checks the permission via `PackageManager`/`AppOpsManager` → the check happens in the **system server**, not in your process → for storage/location/camera the kernel or the HAL also enforces at the UID/SELinux layer. The decision is made again at every call, so an app cannot keep using a grant it once had; when the user takes a permission away, Android also stops the app's process.
 - **A cross-app file share.** App A calls `FileProvider.getUriForFile` → puts the `content://` URI in an Intent with `FLAG_GRANT_READ_URI_PERMISSION` → ActivityManager records a transient grant for the resolved package → App B opens the URI → `ContentResolver` checks the grant, not the filesystem → App A's `filesDir` is never exposed and the grant dies with the task.
-- **An HTTPS request.** OkHttp builds the socket → the platform `TrustManager` applies the effective **Network Security Config** for the domain (trust anchors, cleartext policy, pin set, debug overrides) → certificate chain validated → optional pin comparison against the SPKI hashes → only then does your interceptor chain see a response. Everything about trust is decided before your code runs.
+- **An HTTPS request.** OkHttp builds the socket → the platform `TrustManager` applies the effective **Network Security Config** for the domain (trust anchors, cleartext policy, pin set, debug overrides) → certificate chain validated → optional pin comparison against the SPKI hashes → only then is your request, with its token, sent. Trust is decided before any of your data leaves the phone.
 - **A Keystore signing operation.** App asks for a `Signature`/`Cipher` handle → keystore2 (formerly `keystore`) mediates → **KeyMint** in the TEE (or StrongBox on a discrete secure element) performs the operation on key material that has never been in your process → auth-bound keys additionally require a fresh biometric/LSKF result to be presented before use.
 
 ---
@@ -3052,7 +3083,7 @@ Tagged ✅ where the mapping is canonical, 🟡 where it is an approximation. Fu
 > The API only answers one question: "would the system show a dialog with value if you asked now?" Before the first request the answer is no (just ask), and after a permanent denial the answer is also no (asking is a no-op). The platform does not expose "permanently denied". So your app must keep a fact of its own: that the rationale flag was `true` once. If it was and is now `false`, the user has most likely refused for good. Recording only "we asked" is not enough, because closing the dialog with Back also leaves the flag `false`.
 
 **3. Diagnose: after raising `targetSdk` to 30, `resolveActivity()` started returning `null` for an app we know is installed, but only on some devices.**
-> Package visibility filtering. From API 30, apps you have not declared in `<queries>` (and that do not match one of the automatic-visibility rules) are invisible to `queryIntentActivities`/`resolveActivity`/`getPackageInfo`. It differs between devices because some apps are visible automatically, for example one that has already started or bound to a component of yours, and because Android 10 and older do not filter at all. Fix: declare a `<queries>` entry for the specific intent or package, and stop using `resolveActivity` as a guard — call `startActivity` in a `try`/`catch (ActivityNotFoundException)`, which works regardless of visibility.
+> Package visibility filtering. From API 30, apps you have not declared in `<queries>` (and that do not match one of the automatic-visibility rules) are invisible to `queryIntentActivities`/`resolveActivity`/`getPackageInfo`. It differs between devices because some apps are visible automatically, for example one that has already bound to a service of yours, and because Android 10 and older do not filter at all. Fix: declare a `<queries>` entry for the specific intent or package, and stop using `resolveActivity` as a guard — call `startActivity` in a `try`/`catch (ActivityNotFoundException)`, which works regardless of visibility.
 
 **4. Diagnose: our map feature degraded to city-block accuracy for a subset of users after we raised `targetSdk` to 31+, with no permission denial in the logs.**
 > On API 31+ the runtime dialog offers **Approximate** even when you requested `ACCESS_FINE_LOCATION`, and the user can pick it. The grant then contains `ACCESS_COARSE_LOCATION` only — `checkSelfPermission(ACCESS_FINE_LOCATION)` returns denied while coarse is granted, so a coarse-only check sees a success. You must request the coarse/fine pair, inspect the returned map, and design a working coarse mode. Requesting fine alone when targeting API 31+ is an error that Lint reports and that some releases ignore outright.
@@ -3061,7 +3092,7 @@ Tagged ✅ where the mapping is canonical, 🟡 where it is an approximation. Fu
 > Pinning defends against a mis-issued or attacker-controlled CA and against enterprise MITM proxies. The hazard is that a pin is a hard failure with no recovery path in the field: if the server's key rotates and the shipped app has no matching backup pin, every installed version breaks until users update — and you cannot ship a fix to an app that can no longer reach your API. It is worth it for finance/health/identity apps, with at least one backup pin, an expiration date on the pin set, a documented rotation runbook, and server-side monitoring of pinning failures. For most apps, a strict Network Security Config (no cleartext, no user CAs) gets the majority of the benefit with none of the outage risk.
 
 **6. Why did `FLAG_IMMUTABLE` become mandatory on API 31+, and what was the actual attack?**
-> A mutable `PendingIntent` runs with *your* app's identity but lets the receiving app fill in blank fields of the wrapped Intent via `Intent.fillIn()`. A malicious receiver could point it at one of your non-exported components, or at a `content://` URI, and your app would then perform that action on its behalf — the confused-deputy pattern. Immutability removes the fill-in capability entirely. When the recipient really must supply data, as with a typed reply in a notification, you need `FLAG_MUTABLE`; then name the component explicitly and check every extra that comes back.
+> A mutable `PendingIntent` runs with *your* app's identity but lets the receiving app fill in blank fields of the wrapped Intent via `Intent.fillIn()`. A malicious receiver could address an implicit one to his own app and attach a `content://` URI of yours with grant flags, and the system would hand over your file in your name — the confused-deputy pattern. Immutability removes the fill-in capability entirely. When the recipient really must supply data, as with a typed reply in a notification, you need `FLAG_MUTABLE`; then name the component explicitly and check every extra that comes back.
 
 **7. Diagnose: our signature-level permission works in debug but silently fails for Play-installed users.**
 > Play App Signing. Your locally-built APK is signed with the upload key; the artifact users install is re-signed by Google with the app-signing key. Any comparison against a hardcoded fingerprint, and any signature-permission relationship with a sibling app signed by a different key, breaks in production only. Read the app-signing certificate SHA-256 from Play Console → App integrity and use *that* everywhere — including the digest your Play Integrity server-side check compares.
@@ -3070,13 +3101,13 @@ Tagged ✅ where the mapping is canonical, 🟡 where it is an approximation. Fu
 > A key that needs a biometric for every use is destroyed when a new finger or face is enrolled, unless `setInvalidatedByBiometricEnrollment(false)` was set. Any key created with `setUserAuthenticationRequired(true)` is destroyed when the lock screen is removed. Using them then throws `KeyPermanentlyInvalidatedException`. The bug is treating that as a fatal error. The correct handling is to catch it, delete the key alias, clear the ciphertext it protected, and route the user through a normal re-authentication — one prompt, not a loop.
 
 **9. Why does local encryption of an auth token not solve the "stolen token" problem?**
-> Because the app can always ask for the decrypted token, and on a compromised device the attacker is inside the app. He never sees the key, and he does not need it. Encryption at rest protects against offline examination of storage — a pulled backup, a lost device, an over-broad `ContentProvider` — not against an attacker with code execution as your UID. The real mitigations are on the server: short token lifetimes, refresh-token rotation with reuse detection, device binding via a Keystore key with `setUserAuthenticationRequired`, and server-side revocation. Encrypt anyway (it costs little), but do not price the risk as if it were solved.
+> Because the app can always ask for the decrypted token, and on a compromised device the attacker is inside the app. He never sees the key, and he does not need it. Encryption at rest protects against offline examination of storage — a pulled backup, a lost device, an over-broad `ContentProvider` — not against an attacker with code execution as your UID. The real mitigations are on the server: short token lifetimes, refresh-token rotation with reuse detection, device binding via a Keystore key, and server-side revocation. Encrypt anyway (it costs little), but do not price the risk as if it were solved.
 
 **10. How do you write a deep-link entry point that is safe to expose?**
 > Treat every extra and every path segment as attacker input. Verify the link at the platform level with App Links (`autoVerify="true"` plus a hosted `assetlinks.json`) so a custom scheme cannot be squatted; then, inside the Activity, validate the target against an allowlist rather than reflecting it. Never take a `Uri`/`Intent` from an extra and `startActivity` it — that is intent redirection, and Lint's `UnsafeIntentLaunch` flags it. Never let a deep link perform a state-changing action without an authenticated, deliberate user step.
 
 **11. Why is a client-side root check ineffective, and what replaces it?**
-> The check is a branch inside the binary the attacker is modifying; patching it out is a beginner-level smali edit, and public bypass frameworks automate it. What replaces it is a statement produced outside the client and verified outside the client: **Play Integrity**, with a server-issued nonce, verified server-side against your package name and Play app-signing certificate digest, and used as one input to a risk decision. Client-side detection remains useful only as telemetry.
+> The check is a branch inside the binary the attacker is modifying; patching it out is a beginner-level smali edit, and public bypass frameworks automate it. What replaces it is a statement produced outside the client and verified outside the client: **Play Integrity**, bound to the action by a request hash or a server-issued nonce, verified server-side against your package name and Play app-signing certificate digest, and used as one input to a risk decision. Client-side detection remains useful only as telemetry.
 
 **12. Diagnose: a security report says our app writes files outside its target directory when importing a user-supplied archive.**
 > Zip Slip. `ZipEntry.getName()` is attacker-controlled and may contain `../` sequences, so naive `File(destDir, entry.name)` resolves outside `destDir`. The fix is to canonicalise (`File.canonicalFile`/`canonicalPath`) the resolved target and reject anything whose path does not start with the canonicalised destination *plus* the separator — plus enforcing an entry-count and uncompressed-size budget to avoid zip bombs.
@@ -3117,7 +3148,7 @@ Tagged ✅ where the mapping is canonical, 🟡 where it is an approximation. Fu
 19. 🟠 Prefer the photo picker and `ACTION_IMAGE_CAPTURE` over holding camera/storage permissions when you do not need a live preview.
 20. 🟠 Set `FLAG_SECURE` on windows showing credentials, payment details or health data, and mark sensitive clipboard content with `EXTRA_IS_SENSITIVE` (API 33+).
 21. 🟠 Set `filterTouchesWhenObscured` on destructive and consent-granting controls.
-22. 🟠 Store credentials in `Context.noBackupFilesDir` or Keystore-wrapped, never in plain `SharedPreferences`.
+22. 🟠 Store credentials encrypted with a Keystore key *and* outside backup (`Context.noBackupFilesDir` or an exclude rule), never in plain `SharedPreferences`.
 23. 🟠 Use `setIsStrongBoxBacked(true)` with a `StrongBoxUnavailableException` fallback rather than assuming availability.
 24. 🟠 Pin certificates only with a backup pin, an expiration date, a rotation runbook, and server-side failure monitoring.
 25. 🟠 Verify App Links with `autoVerify="true"` and a hosted `assetlinks.json`; never rely on an unverified custom scheme for anything sensitive.
