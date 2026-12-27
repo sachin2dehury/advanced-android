@@ -443,10 +443,14 @@ A tool that changes the timing it measures is useless for finding a frame that i
 **Recording.** Android Studio's *Capture System Activities* is enough at first. From a terminal you choose the sources yourself. The Perfetto tracing service manages buffers, `traced_probes` collects kernel ftrace events, and app trace APIs feed named events through Android's tracing bridge. A trace config selects data sources, buffer sizes, and duration:
 
 ```bash
-adb shell perfetto -o /data/misc/perfetto-traces/feed.pftrace -t 20s \
+# -a: record the named sections of this app. -b: size of the ring buffer.
+adb shell perfetto -o /data/misc/perfetto-traces/feed.pftrace -t 20s -b 64mb \
+  -a com.example.delivery \
   sched freq idle am wm gfx view binder_driver hal dalvik input res memory
 adb pull /data/misc/perfetto-traces/feed.pftrace
 ```
+
+If your own slices are missing from the result, the `-a` line is the first thing to check. If the beginning is missing, the buffer was too small.
 
 **Key tracks to read, in the order you should read them:**
 
@@ -460,7 +464,7 @@ adb pull /data/misc/perfetto-traces/feed.pftrace
 | **`dalvik`/ART slices** | GC pauses, class loading, JIT compilation |
 | Your **custom slices** | the app-level meaning of everything above |
 
-**Custom instrumentation.** `androidx.tracing` is callable down to its API 14 minimum and safely no-ops before platform tracing support (API 18). Synchronous sections must not span a coroutine suspension, because begin/end must execute on the same thread:
+**Custom instrumentation.** A section costs almost nothing while no trace is being recorded, so you can leave them in the release build. Synchronous sections must not span a coroutine suspension, because begin/end must execute on the same thread:
 
 ```kotlin
 // Safe for non-suspending work.
@@ -542,7 +546,7 @@ Slice labels are capped at 127 characters and *must* be constant enough to aggre
 
 ## Jank & the frame pipeline
 
-🟢 **Do this:** budget every frame against the display's refresh period, not against 16.6 ms.
+🟢 **Do this:** budget every frame against the display's refresh period, not against a fixed 16.7 ms.
 
 ### 1 · In one line
 A frame passes through several stages on two of your app's threads, the graphics chip and a system process. Jank means that it was not ready when the display needed it, and the useful question is which stage was late.
@@ -656,7 +660,7 @@ A frozen frame is not automatically an ANR: 700 ms is below the usual 5 s input-
 - `Choreographer` logs `Skipped 47 frames! The application may be doing too much work on its main thread.` — a symptom, never a diagnosis.
 
 ### 6 · ⚠️ Caveats & gotchas
-- **Never hard-code 16.6 ms.** On a 120 Hz panel your budget is 8.3 ms, and modern devices switch refresh rate dynamically mid-session.
+- **Never hard-code 16.7 ms.** On a 120 Hz panel your budget is 8.3 ms, and modern devices switch refresh rate dynamically mid-session.
 - `frameData` handed to a `JankStats` listener is reused. Retaining it corrupts later frames.
 - JankStats' default heuristic is more tolerant than "one missed vsync" (by default, roughly twice the refresh-period duration). Use Frame Timeline when exact deadline misses matter.
 - The listener runs on the main thread on some API levels. Copy only the fields you need and enqueue them to a non-blocking sink; do no I/O or expensive formatting there.
@@ -667,7 +671,7 @@ A frozen frame is not automatically an ANR: 700 ms is below the usual 5 s input-
 ### 7 · 🧠 Misconceptions
 - *"Jank means the main thread is blocked."* It can equally be the RenderThread (texture upload, shader compile), the GPU (overdraw), or SurfaceFlinger (buffer stuffing).
 - *"A frozen frame is an ANR."* No. A frozen frame crosses the rendering threshold; an ANR is raised only when a specific responsiveness deadline is missed.
-- *"60 fps is always the target."* Frame deadlines follow the display mode and the rate requested for the content. Read the actual expected timeline rather than hard-coding 16.6 ms.
+- *"60 fps is always the target."* Frame deadlines follow the display mode and the rate requested for the content. Read the actual expected timeline rather than hard-coding 16.7 ms.
 - *"Compose is janky because recomposition is slow."* Usually the cost is unstable parameters forcing recomposition of subtrees, or work done during composition that belongs in a side effect — see chapters 04 and 05.
 
 ### 8 · ✅❌ Pros & cons
@@ -741,7 +745,7 @@ Activity: com.example.delivery/.LauncherActivity
 TotalTime: 2381
 WaitTime: 2406
 ```
-`TotalTime` runs from the launch request to the first frame of the Activity, in milliseconds. It is the number to watch. `WaitTime` adds the system's own bookkeeping. `ThisTime` appears when several activities launch in a chain and covers only the last one.
+`TotalTime` runs from the launch request to the first frame of the Activity, in milliseconds. It is the number to watch. `WaitTime` adds the system's own bookkeeping. On Android 9 and lower you also see `ThisTime`, which covers only the last Activity when several launch in a chain.
 
 **Step 2 — look.** Record a trace of the start. On the app's main thread, the first long bar is called `bindApplication`. Under it are the pieces it is made of, and three of them are long. None is your code:
 
@@ -968,6 +972,7 @@ class FeedParsingBenchmark {
 // it, the app needs Modifier.testTag("feed_list") on the LazyColumn and, once near the
 // root, Modifier.semantics { testTagsAsResourceId = true }. For a View, use
 // By.res(packageName, "feed_list") with its android:id instead.
+@OptIn(ExperimentalMetricApi::class)   // for TraceSectionMetric
 @RunWith(AndroidJUnit4::class)
 class FeedScrollBenchmark {
     @get:Rule val rule = MacrobenchmarkRule()
@@ -1268,7 +1273,7 @@ adb shell dumpsys meminfo com.example.delivery
       TOTAL     341612   313260    13004     1772  372208
 ```
 
-(Some rows are left out, so the lines shown do not add up to the total.) All numbers are in KB. Read down the first column and stop at the largest: `Graphics`, 214,880 KB, about 210 MB of a total of 334 MB. That is pictures, textures and window buffers. `Dalvik Heap`, the Kotlin objects, is 31 MB. The name is older than ART and has stayed.
+(Some rows are left out, so the lines shown do not add up to the total.) All numbers are in KB. Read down the first column and stop at the largest: `Graphics`, 214,880 KB, about 210 MB of a total of 334 MB. That is textures, window buffers and pictures decoded as `Config.HARDWARE`, which is what Coil and Glide usually do. (The pixels of an ordinary software bitmap are counted under `Native Heap` since Android 8, so look there too when you hunt for pictures.) `Dalvik Heap`, the Kotlin objects, is 31 MB. The name is older than ART and has stayed.
 
 Now you know not to spend the day on data classes. The next question is why so many pictures are in memory, and at what size.
 
@@ -1731,7 +1736,7 @@ HEAP ANALYSIS RESULT
 ├─ com.example.feed.FeedFragment$onViewCreated$1 instance
 │    ↓ FeedFragment$onViewCreated$1#this$0   ← the lambda captured its Fragment
 ├─ com.example.feed.FeedFragment instance
-│    ↓ FeedFragment#_binding                 ← binding was not cleared
+│    ↓ FeedFragment#binding                  ← binding was not cleared
 ├─ com.example.feed.FragmentFeedBinding instance
 │    ↓ FragmentFeedBinding#rootView
 ├─ androidx.recyclerview.widget.RecyclerView instance
@@ -1747,7 +1752,7 @@ Step by step:
 1. **GC root: main-thread runtime state.** The main thread's message queue is alive as long as the app is. (A real trace shows the exact root.)
 2. **A `Message` is still queued** with a `callback`. Something called `postDelayed` and the delay has not expired.
 3. **The lambda captured `this$0`** — the `FeedFragment`. Kotlin lambdas capture the enclosing instance just like anonymous inner classes.
-4. **The Fragment still holds `_binding`.** The binding reaches the old root view, whose `mContext` is the destroyed Activity.
+4. **The Fragment still holds `binding`.** The binding reaches the old root view, whose `mContext` is the destroyed Activity.
 5. **`FeedActivity` is `Leaking: YES`** — `mDestroyed` is true, yet it is strongly reachable.
 6. **2.4 MB retained:** what would be freed if this Activity could go.
 
@@ -1761,15 +1766,15 @@ Setting it up, watching objects of your own, and making a leak fail the automati
 // build.gradle.kts — debug only. Shipping LeakCanary would include heap-dump,
 // analysis, and diagnostic UI code that does not belong in production.
 dependencies {
-    debugImplementation("com.squareup.leakcanary:leakcanary-android:<version>")
+    debugImplementation("com.squareup.leakcanary:leakcanary-android:2.14")
     androidTestImplementation("com.squareup.leakcanary:leakcanary-android-instrumentation:2.14")
 }
 ```
 
 ```kotlin
 // Watch objects LeakCanary does not know about: presenters, custom scopes,
-// detached views, or anything with a manual lifecycle. In LeakCanary 2.14+,
-// expectWeaklyReachable() replaces the deprecated watch() name.
+// detached views, or anything with a manual lifecycle. expectWeaklyReachable()
+// replaces the older name watch(), which is deprecated.
 class CheckoutPresenter(private val view: CheckoutView) {
     fun detach() {
         AppWatcher.objectWatcher.expectWeaklyReachable(
@@ -1803,7 +1808,7 @@ Each step costs more than the one before, so each is taken only if the cheaper o
 
 ### 5 · 🏗️ How it works internally
 
-- **Stage 1 — detecting retained objects.** `AppWatcher` installs lifecycle callbacks and hands objects to `ObjectWatcher` when they should become collectable: destroyed `Activity` instances, destroyed `Fragment` instances, destroyed fragment `View` instances, and cleared `ViewModel` instances. `ObjectWatcher` stores a **`KeyedWeakReference`** (a `WeakReference` with a UUID key and a description) registered against a shared `ReferenceQueue`.
+- **Stage 1 — detecting retained objects.** `AppWatcher` installs lifecycle callbacks and hands objects to `ObjectWatcher` when they should become collectable: destroyed `Activity` instances, destroyed `Fragment` instances, destroyed fragment `View` instances, cleared `ViewModel` instances, destroyed `Service` instances, and the root views of toasts and tooltips after they are removed from their window. (Dismissed dialogs are watched only if you switch that on.) `ObjectWatcher` stores a **`KeyedWeakReference`** (a `WeakReference` with a UUID key and a description) registered against a shared `ReferenceQueue`.
 - **Retention check & GC confirmation.** After the default **5-second** watch delay, `ObjectWatcher` checks the queue and marks a referent that has not cleared as **retained**. Before applying the dump threshold, `HeapDumpTrigger` requests a GC and reads the retained count again, dropping objects that cleared on that retry. Retention is evidence that an object may be leaking, not proof by itself.
 - **Stage 2 — dumping the heap.** LeakCanary waits for the retained count to cross a threshold — **5 objects while the app is visible, 1 while it is not** — then calls `Debug.dumpHprofData(path)`. This freezes the app briefly; that is why the threshold exists. Backgrounding the app drops the threshold to 1 and triggers a dump within seconds.
 - **Stage 3 — analysing.** **Shark** parses the `.hprof`, locates watched referents, and computes a prioritised shortest strong-reference path from a GC root to each retained object. Known library and framework leaks are matched against reference patterns and reported separately from application leaks.
@@ -1835,14 +1840,14 @@ Each step costs more than the one before, so each is taken only if the cheaper o
 ### 7 · 🧠 Misconceptions
 - *"`ObjectWatcher` is the GoF Observer pattern."* It is not. Nothing notifies it of a state change; it holds a weak reference and polls a `ReferenceQueue` for reachability. That is a reachability probe, not an event subscription.
 - *"The `~~~` line is where I fix the bug."* It is where LeakCanary's heuristic sees the boundary between alive and dead. The *cause* is usually further up the chain.
-- *"No LeakCanary notification means no leaks."* It watches four object types by default. Custom-lifecycle Java/Kotlin owners need explicit watching, while native-resource leaks need native/FD tooling.
+- *"No LeakCanary notification means no leaks."* It watches six kinds of object by default (stage 1 above). Custom-lifecycle Java/Kotlin owners need explicit watching, while native-resource leaks need native/FD tooling.
 - *"Surviving the GC check proves a leak."* It proves **retention** at that moment. Lifecycle evidence and the heap path determine whether that retention is actually erroneous.
 - *"The retained size is the leak's cost."* Retained size is what is freed if this one object goes; overlapping leaks share retained subgraphs.
 
 ### 8 · ✅❌ Pros & cons
 | ✅ Pros | ❌ Cons |
 |---|---|
-| Zero-configuration detection of the four most common leak types | Debug-only, so it never sees production-only paths |
+| Zero-configuration detection of the most common leak types | Debug-only, so it never sees production-only paths |
 | Prioritised shortest-path leak trace makes ownership actionable | Heap dump pauses the app noticeably |
 | Signature grouping collapses many retentions into one bug | Java heap only — no native, graphics or FD leaks |
 | Instrumentation module makes leaks a CI failure | Adds test flakiness if the app has known library leaks |
@@ -2718,7 +2723,7 @@ A reference list, to come back to.
 | **Memory leak** | an object still strongly reachable from a GC root after its intended lifetime ended | dead thing still held | defined by *reachability*, not by memory growth |
 | **Retention** | memory deliberately held by a live owner, e.g. a cache | on purpose | an unbounded cache is a bug that is not a leak |
 | **Memory churn** | high-rate allocation of short-lived objects | garbage treadmill | raises GC frequency without raising retained heap |
-| **Jank** | a frame that misses its presentation deadline | visible stutter | budget is the vsync period: 16.6 / 11.1 / 8.3 ms |
+| **Jank** | a frame that misses its presentation deadline | visible stutter | budget is the vsync period: 16.7 / 11.1 / 8.3 ms |
 | **Frozen frame** | a frame taking **> 700 ms** | screen looks stuck | not synonymous with ANR; a longer stall can also cross an ANR deadline |
 | **ANR** | the system's timeout on unhandled input dispatch (normally 5 s) or on a component-specific deadline | app declared unresponsive | a frame can be severely frozen without crossing an ANR deadline |
 | **AOT** | compiling bytecode to native code before that code executes, often guided by a profile | precompiled | compilation can occur during install or later dexopt, depending on platform/version |
@@ -2828,7 +2833,7 @@ OW -- retained? --> Shark[Shark heap analysis]
 - 🔴 Ship a Baseline Profile, and **verify** it applied with `ProfileVerifier` or `dumpsys package dexopt`. Packaging it is not the same as ART using it.
 - 🟠 Add a Startup Profile once the Baseline Profile is in place; the DEX-layout win is free at runtime.
 - 🔴 Benchmark Baseline Profiles with `CompilationMode.Partial(BaselineProfileMode.Require)`, so a missing profile fails the test instead of being silently measured away.
-- 🔴 Budget frames against the **panel's** refresh period (16.6 / 11.1 / 8.3 ms), never a hard-coded 16 ms.
+- 🔴 Budget frames against the **panel's** refresh period (16.7 / 11.1 / 8.3 ms), never a hard-coded 16 ms.
 - 🔴 Remove avoidable churn from `onDraw`, `onBindViewHolder`, and per-frame callbacks; hoist reusable `Paint`, `Rect`, formatter, and matrix state where ownership and thread safety permit.
 - 🟠 Instrument user-visible boundaries with constant `androidx.tracing` labels so `TraceSectionMetric` can aggregate them in CI.
 - 🟠 Use sampled profiling or system traces; treat instrumented method-trace *timings* as unusable, and read only its call counts.
