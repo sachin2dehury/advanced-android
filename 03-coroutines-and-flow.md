@@ -281,7 +281,7 @@ Three practical facts follow:
 <details>
 <summary><b>Under the hood:</b> what the real compiled code adds</summary>
 
-**Reuse of the frame.** One frame object serves every pause in one call; only `label`, `result` and the saved locals change. The hand-written version recognises its own frame by type. Real code must also handle a *recursive* `loadProfile`, whose caller's frame has the same type but belongs to a different call. The generated `invokeSuspend` therefore sets the top bit of `label` (often called the resume flag) before re-entering. A frame with that bit set is being resumed; without it, a new frame is needed. In decompiled code you will see saved locals named `L$0`, `L$1` for objects and `I$0` for ints.
+**Reuse of the frame.** One frame object serves every pause in one call; only `label`, `result` and the saved locals change. The hand-written version recognises its own frame by type. Real code must also handle a *recursive* `loadProfile`, whose caller's frame has the same type but belongs to a different call. The generated `invokeSuspend` therefore sets the top bit of `label` (often called the resume flag) before re-entering. A frame with that bit set is being resumed; without it, a new frame is needed. In decompiled code you will see saved locals named `L$0`, `L$1` for objects and `I$0` for ints. The marker appears there as a call to `getCOROUTINE_SUSPENDED()`, and the function itself as `Object loadProfile(String, Continuation)`: the JVM return type is `Object` because the result may be either a `Profile` or the marker.
 
 **The class hierarchy.**
 
@@ -503,7 +503,7 @@ That field moves through states such as:
 
 | Internal state | Meaning |
 |---|---|
-| `Empty` | no handlers yet; active or new depending on flag |
+| `Empty` | no handlers yet. There are two shared instances, `EMPTY_NEW` (lazy, not started) and `EMPTY_ACTIVE` (running), so a job without handlers needs no extra object |
 | `InactiveNodeList` | lazy/new job with a handler list allocated |
 | `NodeList` | active job with completion/cancellation handlers |
 | `Finishing` | completing/cancelling while children or handlers still run |
@@ -679,7 +679,7 @@ End-to-end `launch` trace:
 1. Builder combines parent scope context with arguments.
 2. A child `Job` is attached to the parent unless a new job detached it.
 3. A `StandaloneCoroutine` is created; it is both the job and final continuation.
-4. `CoroutineStart` decides whether the body is scheduled now, lazily, atomically, or undispatched.
+4. `CoroutineStart` decides whether the body is scheduled now, lazily, atomically, or undispatched. The default calls `startCoroutineCancellable`, which is why a coroutine cancelled while still waiting in the queue never runs its body.
 5. If the body throws and no parent handles it, `handleJobException` routes to `CoroutineExceptionHandler`.
 6. If no handler exists, `handleCoroutineExceptionImpl` uses platform hooks such as `ServiceLoader` handlers and finally the thread's uncaught exception handler.
 
@@ -2058,6 +2058,18 @@ fun clearing_the_field_cancels_a_running_search() = runTest {
 
 `test { }` and `awaitItem()` come from **Turbine**, a small library that collects a flow and lets you take values one by one. The final `awaitItem()` waits, so the fake clock moves on by itself through the last millisecond and the 200 ms search.
 
+When a class switches threads itself, give it its dispatchers too. Projects with many such classes often pass one small object instead of three parameters:
+
+```kotlin
+interface AppDispatchers {
+    val main: CoroutineDispatcher
+    val io: CoroutineDispatcher
+    val default: CoroutineDispatcher
+}
+```
+
+A test supplies a version in which all three are `StandardTestDispatcher(testScheduler)`. Sharing the test's scheduler matters: a dispatcher with its own scheduler has its own clock, and `advanceTimeBy` would not move it.
+
 For a `ViewModel`, `viewModelScope` uses `Dispatchers.Main`, which does not exist on a desktop JVM. Replace it around each test:
 
 ```kotlin
@@ -2459,7 +2471,7 @@ You will write this line more than any other in the chapter. Here is what happen
 viewModelScope.launch { repo.load() }
 ```
 
-1. **`viewModelScope`** holds a context of `SupervisorJob() + Dispatchers.Main.immediate`. It is created on first use and cancelled when the ViewModel is cleared.
+1. **`viewModelScope`** holds a context of `SupervisorJob() + Dispatchers.Main.immediate`. It is created on first use. Internally it is a `CloseableCoroutineScope`, a scope that is also `AutoCloseable`: the ViewModel keeps a list of closeable resources and closes them just *before* it calls `onCleared()`. So a `viewModelScope.launch` inside `onCleared()` never runs. Last work that must finish belongs in an app scope or WorkManager.
 2. **`launch`** combines that context with its own arguments, creates a `StandaloneCoroutine`, and attaches its job as a child of the scope's job.
 3. **The body starts.** The compiler has turned `{ repo.load() }` into a state machine with one pause. Its continuation is wrapped in a `DispatchedContinuation`. If you are already on the main thread, `Main.immediate` runs the body straight away, before `launch` returns; otherwise it is queued.
 4. **`repo.load()` reaches `withContext(Dispatchers.IO)`** and returns `COROUTINE_SUSPENDED`. The body passes that marker up, and the main thread is free. A worker thread runs the blocking part.

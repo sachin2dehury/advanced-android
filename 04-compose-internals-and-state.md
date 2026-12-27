@@ -253,10 +253,10 @@ a bundle-writing callback in a different file.
 | API | Lifetime | Mechanism |
 |---|---|---|
 | `remember { }` | Until the call site leaves the Composition | One `SlotTable` slot |
-| `remember(key) { }` | Until the key changes, or the call site leaves | Slot plus stored key; a different key runs the block again |
+| `remember(key) { }` | Until the key changes, or the call site leaves | Slot plus stored key; a different key forgets the old value (`onForgotten` runs if it is a `RememberObserver`, see [Side effects](#side-effects)) and runs the block again |
 | `retain { }` (Compose 1.10+) | Survives configuration change, not process death | Same object handed to the new screen; nothing is serialised |
 | `mutableStateOf(v)` | A value holder — not itself remembered | `SnapshotMutableState` with a `StateRecord` chain and a mutation policy |
-| `mutableStateListOf()` / `mutableStateMapOf()` | A holder, like `mutableStateOf` | Each `add`, `remove` or `set` is noticed |
+| `mutableStateListOf()` / `mutableStateMapOf()` | A holder, like `mutableStateOf` | A `SnapshotStateList` or `SnapshotStateMap`; each `add`, `remove` or `set` is noticed. Both types are stable |
 | `rememberSaveable { }` | Survives configuration change **and process death** | Written into the Activity's saved `Bundle` and read back |
 | `rememberSerializable { }` | Same as `rememberSaveable` | For types marked `@Serializable`; no `Saver` to write |
 | `produceState(initial, keys) { }` | Composition lifetime | `remember` + `LaunchedEffect` fused: returns a `State<T>` fed by a coroutine |
@@ -279,7 +279,7 @@ Three correct forms:
 
 **`rememberSaveable` and `Bundle` limits.** The registry's contents are written into the same
 `Bundle` as `onSaveInstanceState`. When your app goes to the background, Android sends that bundle
-to a system process through a buffer of about **1 MB, shared by every call your app has in
+to a system process (`system_server`) through a buffer of about **1 MB, shared by every call your app has in
 progress**. If the bundle is too big, the app crashes with `TransactionTooLargeException`, often
 with a stack trace that does not mention the screen responsible. Save ids, scroll positions and draft text; never bitmaps, parsed responses or
 lists of domain objects. Non-primitive types need a `Saver`:
@@ -620,8 +620,10 @@ Two arrays back the table (names follow `SlotTable.kt` in AndroidX):
 |---|---|
 | Groups (`IntArray`) | For each group: its key, flags, how many slots and child groups it has, and its parent. Only integers. |
 | Slots (`Array<Any?>`) | The remembered values, state objects and node references, group after group. |
-| Gap | A run of free cells at the write position. Writing there uses the gap. Inserting elsewhere first moves the gap with one `arraycopy`. |
+| Gap | A run of free cells at the write position. Writing there uses the gap. Inserting elsewhere first moves the gap with one `arraycopy`. Each array has its own, described by a start and a length (`groupGapStart`/`groupGapLen` and `slotsGapStart`/`slotsGapLen` in the source). |
 | Anchors | Handles that keep pointing at a group when the gap moves. Restart scopes and movable content depend on them. |
+
+Two classes work on the table. A **`SlotReader`** walks it during composition; its `currentGroup` is the "finger on the page" from the start of this section. A **`SlotWriter`** changes it and owns the gap. There may be several readers or one writer, never both, and the table throws an error if you try. So Compose does not edit the table while reading it: it notes the changes it needs, builds new content in a separate small table, and applies everything with a writer once composition has succeeded. That is also why an abandoned composition leaves the real table untouched.
 
 Here is the keyed insert of `N` in the slots array (`_` is gap). C is open, so its slot holds `true`:
 
@@ -693,7 +695,7 @@ With correct keys this never logs. Without them, every row below an insert logs 
 ### 11 · 📚 References
 - [Lists and grids — `items(key = )` and lazy item identity](https://developer.android.com/develop/ui/compose/lists)
 - [Compose performance best practices — why lazy layout keys change recomposition behaviour](https://developer.android.com/develop/ui/compose/performance/bestpractices)
-- AOSP `androidx-main`: `compose/runtime/runtime/src/commonMain/kotlin/androidx/compose/runtime/SlotTable.kt` is the authoritative gap-buffer implementation (cs.android.com).
+- AOSP `androidx-main`: `SlotTable.kt` (now in the package `androidx.compose.runtime.composer.gapbuffer`) is the authoritative gap-buffer implementation (cs.android.com).
 
 ---
 
@@ -1206,7 +1208,7 @@ its inputs under its own observer. That indirection is what allows the equality 
 once, centrally, instead of in every consumer.
 
 ### 5 · 🏗️ How it works internally
-`derivedStateOf { }` creates an object with two faces. To its readers it is a `State`; to its inputs
+`derivedStateOf { }` creates an object with two faces (`DerivedSnapshotState` in the source). To its readers it is a `State`; to its inputs
 it is a reader. Tracing the scroll-button example from start to end:
 
 | Step | What happens | Tracked? |
@@ -1715,7 +1717,8 @@ fun CheckoutSummary(cart: Cart) {
 Compose keeps the tree-scoped part of the theme idea and drops the inflation-time part. A
 `CompositionLocalProvider` establishes a value for its `content` lambda, and `.current` resolves
 to the nearest enclosing provider **at composition time**, so nested providers give per-subtree
-overrides for free. There are two ways to declare one, `compositionLocalOf` and
+overrides for free. (If you know Views: this replaces the `Context` theme, where changing the theme for one part of a
+screen meant wrapping its context in a `ContextThemeWrapper` before inflating it.) There are two ways to declare one, `compositionLocalOf` and
 `staticCompositionLocalOf`. The first keeps track of who reads the value; the second saves that
 bookkeeping for values that never change.
 
@@ -2229,7 +2232,7 @@ readObserver = { … }, writeObserver = { … })` and log both sides.
 You can put a View inside Compose with `AndroidView` and Compose inside a View with `ComposeView`. The hard part is making their lifetimes match.
 
 ### 2 · The problem it solves
-Your app has 80 screens built with the older View system: XML files and classes such as `TextView`. You cannot rewrite them in one release. And some components exist mainly as Views, for example web pages (`WebView`), many ad SDKs, and your company's own chart that took a year to tune.
+Your app has 80 screens built with the older View system: XML files and classes such as `TextView`. You cannot rewrite them in one release. And some components exist mainly as Views, for example web pages (`WebView`), many ad SDKs (`AdView`), video players such as Media3's `PlayerView`, anything that draws into a `SurfaceView`, and your company's own chart that took a year to tune.
 
 So the two must live side by side for years. A `View` in Compose looks like this:
 
@@ -2276,7 +2279,7 @@ It creates a Composition that must be disposed by *something*, and that somethin
 | `DisposeOnLifecycleDestroyed(lifecycle)` | The `Lifecycle` you pass is destroyed | A `ComposeView` in a Fragment, when you have the lifecycle in hand |
 | `DisposeOnViewTreeLifecycleDestroyed` | The `Lifecycle` from `ViewTreeLifecycleOwner` of the window the View attaches to is destroyed | A `ComposeView` in a Fragment's view, or anywhere the lifecycle is not known at construction time |
 
-**Which strategy in a Fragment, and why.** A Fragment has two lifetimes: the object itself, and its *view*, which is destroyed and rebuilt when the user navigates away and back. The default strategy ends the Composition when the view leaves the *window*. In a Fragment those are not the same moment. A view can be detached and attached again while it is still valid, as some pagers do, or be detached before an exit animation or state saving has finished. The Composition then ends too early, and what you kept in `remember` is lost. `DisposeOnViewTreeLifecycleDestroyed` ends it exactly when the Fragment's view is destroyed.
+**Which strategy in a Fragment, and why.** A Fragment has two lifetimes: the object itself, and its *view*, which is destroyed and rebuilt when the user navigates away and back. The default strategy ends the Composition when the view leaves the *window*. In a Fragment those are not the same moment. A view can be detached and attached again while it is still valid, as some pagers do, or be detached before an exit animation or state saving has finished. The Composition then ends too early, and what you kept in `remember` is lost. `DisposeOnViewTreeLifecycleDestroyed` ends it exactly when the Fragment's view is destroyed, which is the lifetime of `viewLifecycleOwner`.
 
 You will read that the default "leaks" in Fragments. The documentation says otherwise: disposing on detach is described as always safe for cleaning up. The risk is *lost state*, not a leak. If LeakCanary reports a retained `ComposeView`, look first for a Fragment field that still holds the view or its binding after `onDestroyView()`.
 
@@ -2415,6 +2418,19 @@ A `TextView` stores its own text. Your ViewModel stores the real text. Every cha
 **Custom views.** Doing one properly meant `onMeasure`, `onLayout`, `onDraw`, saved state, XML attributes, right-to-left support and accessibility, each with its own rules.
 
 **Repeated measuring.** Nested `LinearLayout`s with weights measured their children twice per level, so the work doubled with each level. `ConstraintLayout` was created largely to make deep nesting unnecessary.
+
+<details>
+<summary><b>Under the hood:</b> the same problems with their class names, for work on View code</summary>
+
+- **Two copies of the data.** Every `onBindViewHolder` had to set *every* field, because a recycled row still showed whatever the previous item left behind. The copies also drifted apart after a restore, when the view brought back its own saved text.
+- **Finding widgets.** `findViewById` in a layout variant without that id returned `null`, and the crash was a `NullPointerException` at run time instead of a compile error.
+- **Inflation.** The inflater reads compiled XML, creates each class by reflection unless a `LayoutInflater.Factory2` steps in (AppCompat installs one), and reads its attributes through a `TypedArray`.
+- **Lists.** `getItemViewType` chose the row type, `ListAdapter` with a `DiffUtil.ItemCallback` worked out what had changed, and the bind function was still yours to get right.
+- **Custom views.** `onMeasure` receives `MeasureSpec` values, a mode and a size packed into one `Int`. State needs a `BaseSavedState` subclass. XML attributes go through `obtainStyledAttributes()` and a `recycle()` call. Right-to-left changes arrive in `onRtlPropertiesChanged`, and a view that draws several controls needs an `ExploreByTouchHelper` before a screen reader can see them.
+
+[Chapter 08](08-view-system-and-recyclerview.md) teaches these properly.
+
+</details>
 
 ### 3 · Why it was designed this way
 The forcing constraint is the **frame budget** (16.6 ms at 60 Hz, 8.3 ms at 120 Hz). A naive

@@ -242,7 +242,7 @@ LazyColumn {
 
 Two parameters matter more than the rest. **`key`** says which post a row is about, so that its remembered state moves with it (chapter 04). **`contentType`** says what *kind* of row it is. When a row scrolls away, its structure can be refilled for the next row of the same kind instead of being built again.
 
-(`RecyclerView`, the View-system equivalent, reuses rows too, but needs an adapter and code to rebind each one. [Chapter 08](08-view-system-and-recyclerview.md) covers it.)
+(`RecyclerView`, the View-system equivalent, reuses rows too, but needs an adapter and code to rebind each one. [Chapter 08](08-view-system-and-recyclerview.md) covers it, including the `DiffUtil`, `ItemDecoration` and `notifyItemRangeChanged` that lazy lists make unnecessary.)
 
 ### 3 · Example
 
@@ -355,7 +355,10 @@ Two constraints shaped the design:
 6. **Prefetch.** Upcoming rows are composed and measured **in spare time before they are needed**. How
    far ahead is set by a *cache window*, by default a part of the visible area. If your rows are taller
    than half the screen, pass a larger one: `LazyColumn(cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1f))`
-   (this parameter is stable since Compose 1.13; before that it belonged to the list state). Nested lazy layouts
+   (this parameter is stable since Compose 1.13; before that it belonged to the list state). Underneath, a
+   `LazyLayoutPrefetchState` queues the work; you meet it only when you build your own lazy layout on
+   `LazyLayout`. In the source you will also see `beyondBoundsItemCount`, a number of extra items to lay out
+   on each side of the visible ones. It is internal to `LazyColumn`, so use the cache window to tune this. Nested lazy layouts
    (a `LazyRow` inside a `LazyColumn` item) also participate, so a horizontal carousel does not
    compose from scratch the moment it becomes visible.
 7. **Draw** records commands for the visible items only.
@@ -537,6 +540,8 @@ screen) and previews (five themes rendered side by side in one process).
 The cost is that theme values are **implicit dependencies**: a composable reading
 `MaterialTheme.colorScheme` has a dependency that does not appear in its signature. Compose accepts
 that for theming specifically, and pushes back everywhere else.
+
+If you know Views: there, a colour was looked up by attribute (`?attr/colorPrimary`) in the theme of whatever `Context` the view had. The wrong context gave the wrong colours without an error, and a different theme for one part of the screen needed a `ContextThemeWrapper`. Here the lookup is ordinary typed Kotlin, and one part of the screen gets its own theme by being wrapped in another `MaterialTheme`.
 
 Material 3 exists as a separate artifact (`androidx.compose.material3`) from Material 2
 (`androidx.compose.material`) rather than a version bump because the token systems are genuinely
@@ -793,7 +798,9 @@ provides layout and rendering; `Text` adds theme-derived colour and typography.
   `androidx.compose.ui.text.googlefonts`, requiring a certificate declaration in resources. Async
   resolution means the first frame may render a fallback — budget for it rather than blocking.
 - **`autoSize`** shrinks text to fit its constraints instead of ellipsising — useful for headline
-  slots with unpredictable localised lengths.
+  slots with unpredictable localised lengths. For example,
+  `Text(title, maxLines = 1, autoSize = TextAutoSize.StepBased(minFontSize = 14.sp, maxFontSize = 28.sp))`
+  tries sizes in steps and uses the largest that fits.
 
 
 **Emoji.** `androidx.emoji2` is auto-initialised via `androidx.startup` and back-ports emoji glyphs on
@@ -988,6 +995,8 @@ fun VolumeDial(value: Float, onValueChange: (Float) -> Unit) {
 ```
 
 ### 4 · Why it was designed this way
+
+In the View system the description came from the views themselves: one node per `View`, with `importantForAccessibility` to leave some out. A chart drawn by a single view was one silent rectangle. Compose has no object per element on the platform side, so the description had to be a tree of its own. The counterpart of `importantForAccessibility="no"` is `null` as the `contentDescription` for a decorative image, or `Modifier.semantics { hideFromAccessibility() }` for something that is on screen but should be passed over.
 
 Separating meaning from rendering has three consequences the API is built around:
 
@@ -1503,7 +1512,39 @@ fun AdaptiveMailScreen(threads: List<Thread>) {
 }
 ```
 
-The app's main destinations need the same treatment. `NavigationSuiteScaffold` shows a bottom bar in a narrow window and a side rail in a wider one, from a single list of items.
+The app's main destinations need the same treatment. `NavigationSuiteScaffold` shows a bottom bar in a narrow window and a side rail in a wider one, from a single list of items:
+
+```kotlin
+@Composable
+fun MailApp() {
+    var destination by rememberSaveable { mutableStateOf(MailDestination.entries.first()) }
+
+    NavigationSuiteScaffold(
+        navigationSuiteItems = {
+            MailDestination.entries.forEach { item ->       // an enum with a label and an icon
+                item(
+                    selected = item == destination,
+                    onClick = { destination = item },
+                    icon = { Icon(item.icon, contentDescription = null) },
+                    label = { Text(item.label) },
+                )
+            }
+        }
+    ) {
+        MailContent(destination)
+    }
+}
+```
+
+**Changing how many panes fit.** The scaffolds decide with a *directive*: how many panes may stand side by side, how much space goes between them, how wide a pane would like to be, and which areas to avoid, such as a hinge. `calculatePaneScaffoldDirective` works it out from the window, and you can adjust the answer before passing it on:
+
+```kotlin
+val directive = calculatePaneScaffoldDirective(currentWindowAdaptiveInfoV2())
+    .copy(defaultPanePreferredWidth = 320.dp)        // a narrower list
+val navigator = rememberListDetailPaneScaffoldNavigator<String>(scaffoldDirective = directive)
+```
+
+If your content is readable in two narrow panes, `calculatePaneScaffoldDirectiveWithTwoPanesOnMediumWidth` allows two from 600 dp.
 
 Posture-aware layout — tabletop mode splits above/below the hinge:
 
@@ -1782,6 +1823,8 @@ With a header of 200 px, drag up by 50 px: the header uses all 50 and the list d
 
 ### 4 · Why it was designed this way
 
+If you know Views: there, a parent claimed a gesture by returning `true` from `onInterceptTouchEvent`, and a child could object with `requestDisallowInterceptTouchEvent`. A horizontal `ViewPager` inside a vertical list inside a collapsing header became a negotiation spread over three classes. Compose replaces those flags with code that waits for events in order.
+
 Two constraints:
 
 - **Composability of gestures.** A detector that is a suspending function can be composed with
@@ -2008,6 +2051,8 @@ fun ExpandableCard(state: CardState) {
 ```
 
 ### 4 · Why it was designed this way
+
+In the View system an `ObjectAnimator` or `ViewPropertyAnimator` was an object beside your data. Stop it halfway and the view stood at a position your data knew nothing about, and a new animation started without the old one's speed. In Compose the moving value is itself state, so what is on screen and what your code reads are the same number.
 
 The frame clock is the key design choice. `withFrameNanos { }` suspends the calling coroutine until
 the next frame callback; on Android the implementation is backed by `Choreographer`. Because every
@@ -2445,6 +2490,8 @@ fun DraggableCard(content: @Composable () -> Unit) {
 
 ### 4 · Why it was designed this way
 
+The View system made the same distinction with different method names: `setTranslationY()` changed a property of a finished drawing, while `setLayoutParams()` caused a new layout. In Compose the names are alike and the braces make the difference.
+
 Compose could have made every modifier lazy. It did not, because lambda-based modifiers are strictly
 harder to reason about: the value is read at an unspecified later time, so anything captured must
 still be valid then. The design instead offers **paired overloads** — `Modifier.offset(x, y)` (value,
@@ -2453,6 +2500,13 @@ phase an explicit, opt-in decision at the call site.
 
 Behind this, Compose keeps a separate list of readers for each phase. A state read while a placement
 lambda is running is recorded in the placement list, and a change then reruns placement only.
+
+<details>
+<summary><b>Under the hood:</b> the names you will see in a stack trace</summary>
+
+The lists are kept by a `SnapshotStateObserver`, wrapped in `OwnerSnapshotObserver`. Each kind of read has its own callback saying what to redo: `onCommitAffectingMeasure` (measure this node), `onCommitAffectingLayout` (place its children), `onCommitAffectingLayoutModifier` (redo a layout modifier such as `offset { }`), `onCommitAffectingLayer` (record the drawing again) and `onCommitAffectingLayerParams` (update the `graphicsLayer` properties only). Reads in a composable's body are tracked separately, by the `Recomposer` and its restart scopes.
+
+</details>
 
 ### 5 · 🏗️ How it works internally
 
@@ -3463,7 +3517,7 @@ annotation annotated with several `@Preview`s — built-ins include `@PreviewLig
 **Interop.** `AndroidView(factory = { … }, update = { … })` hosts a View inside Compose (`MapView`,
 `PlayerView`, `AdView`); `ComposeView` hosts Compose inside a View hierarchy. The `update` lambda runs
 on every recomposition where its read state changed, so it must be idempotent. A `ComposeView` inside
-a `RecyclerView` works with the default disposal strategy, which knows about recycling. In a Fragment's
+a `RecyclerView` works with the default `ViewCompositionStrategy` (the rule for when a Composition ends), which knows about recycling. In a Fragment's
 view, set `DisposeOnViewTreeLifecycleDestroyed` ([chapter 04](04-compose-internals-and-state.md#view-interop) explains why).
 
 **Screenshot testing.** Renders composables to bitmaps and diffs against golden images — see
