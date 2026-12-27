@@ -327,7 +327,7 @@ Coroutines are the light layer that the runtime lacks. Thousands of them can wai
 | You are writing a `HandlerThread`-style component | …durable work → `WorkManager` (`Thread` dies with the process) |
 
 ### 10 · 🔍 How to observe it
-- `adb shell ps -T -p <pid>` lists every thread with its name and nice value; `adb shell cat /proc/<pid>/task/<tid>/stat` shows the raw priority.
+- `adb shell ps -T -o TID,NI,PCY,CMD -p <pid>` lists every thread with its nice value (`NI`), scheduling group (`PCY`) and name; plain `ps -T` leaves the first two out. `adb shell cat /proc/<pid>/task/<tid>/stat` shows the raw priority.
 - Perfetto's per-thread tracks show *runnable* (waiting for CPU) versus *running* time — that gap is what priority actually changes.
 - `StrictMode.ThreadPolicy` with `detectDiskReads()`/`detectNetwork()` catches main-thread I/O before it becomes an ANR.
 - Play Vitals attributes ANRs to the main thread's stack even when the real culprit is a background lock holder.
@@ -464,7 +464,7 @@ Each rule that connects two threads is called a **happens-before edge**. These a
 
 **Double-checked locking** creates an object on first use and checks for null twice, once without the lock and once with it, so that later calls skip the lock. It is correct **only** if the field is `volatile`; without it another thread can observe a non-null reference to an object whose constructor writes have not been published. Kotlin's `by lazy` defaults to `LazyThreadSafetyMode.SYNCHRONIZED` and is the idiomatic replacement.
 
-**`StrictMode`** is not part of the JMM but is the enforcement tool in the same category: `ThreadPolicy` catches main-thread disk/network, `VmPolicy` catches leaked closables, `Cursor`s, and (with `detectUnsafeIntentLaunch`, `detectLeakedRegistrationObjects`) several lifecycle races.
+**`StrictMode`** is not part of the JMM but is the enforcement tool in the same category: `ThreadPolicy` catches main-thread disk/network, `VmPolicy` catches leaked closables, `Cursor`s, receivers and service connections that were never released (`detectLeakedRegistrationObjects`), and an intent from outside that your app launches unchecked (`detectUnsafeIntentLaunch`).
 
 ### 6 · ⚠️ Caveats & gotchas
 - **A passing test proves little.** Running the opening counter again and again *inside one process* printed a wrong number the first time on our laptop and then 200000 seven times, most likely because the runtime had by then compiled the loop into one large addition. The bug is still there, and a different phone or load brings it back.
@@ -490,7 +490,7 @@ Each rule that connects two threads is called a **happens-before edge**. These a
 ### 8 · ✅❌ Pros & cons
 | Mechanism | ✅ | ❌ | Cost |
 |---|---|---|---|
-| `@Volatile` | Visibility + ordering, no lock, no allocation | No atomicity, no multi-field consistency | Acquire/release ordering on accesses |
+| `@Volatile` | Visibility + ordering, no lock, no allocation | No atomicity, no multi-field consistency | Loads and stores the processor may not reorder: cheap, but not free |
 | `synchronized` | One thread at a time in a region, plus visibility | Blocks; risks priority inversion against main | One CAS when free; when taken, the kernel puts the thread to sleep (a **futex** wait) |
 | `AtomicX` / CAS | Atomic read-modify-write without blocking | One variable only; many retries when many threads compete | CAS retry loop |
 | Immutability + safe publication | No synchronisation needed at all | Allocation per update | GC pressure |
@@ -774,7 +774,7 @@ Looper
 ### 10 · 🔍 How to observe it
 - `adb shell dumpsys activity <pkg>` and ANR traces show the main thread parked in `nativePollOnce` when it is genuinely idle — that is the "healthy" stack.
 - `Looper.getMainLooper().setMessageLogging { Log.d("loop", it) }` prints every dispatch with the target Handler and callback class.
-- Perfetto's `Looper` / `android_looper` slices attribute each dispatch to a message.
+- Do not look for one slice per message in Perfetto: the Looper writes them only when a hidden trace tag is set, which ordinary apps cannot do. You see `Choreographer#doFrame`, lock contention and the sections you name yourself with `Trace.beginSection()`. For the rest, record a callstack sample or use the printer above.
 
 ### 11 · 📚 References
 - `Looper`: <https://developer.android.com/reference/android/os/Looper>
@@ -954,7 +954,7 @@ public void dispatchMessage(@NonNull Message msg) {
 - **All time arithmetic uses `SystemClock.uptimeMillis()`**, which stops during deep sleep. This is a *feature* for UI timing and a *bug* for anything user-facing that must track wall-clock time.
 - **Removal.** `removeCallbacks(r)`, `removeMessages(what)`, and `removeCallbacksAndMessages(token)` all search the queue for matches, take them out and recycle them (in the classic queue, by walking the list under its lock). **`removeCallbacksAndMessages(null)` removes everything posted by this Handler** — the correct teardown call. Removal is by *identity* for Runnables: a fresh lambda instance will not match a previously posted one.
 - **The `token`.** Every `Message` carries an `obj` that `postDelayed(r, token, delay)` uses as a grouping tag, so a component can cancel just its own subset without knowing the individual Runnables.
-- **`HandlerThread`** = `Thread` + `Looper.prepare()` + `Looper.loop()` + a `getLooper()` that `wait()`s until the loop is ready, plus `quit()`/`quitSafely()`. Construct it with a `Process.THREAD_PRIORITY_*` value; the default is foreground priority.
+- **`HandlerThread`** = `Thread` + `Looper.prepare()` + `Looper.loop()` + a `getLooper()` that `wait()`s until the loop is ready, plus `quit()`/`quitSafely()`. Construct it with a `Process.THREAD_PRIORITY_*` value; without one it gets `THREAD_PRIORITY_DEFAULT` (nice 0) and competes with the main thread.
 - **`MessageQueue.IdleHandler`** is registered per-queue, not per-Handler: `Looper.myQueue().addIdleHandler { … }`. Returning `false` unregisters it after one run.
 - **Coroutine relationship.** `Dispatchers.Main` on Android is a `HandlerContext` wrapping `Handler(Looper.getMainLooper(), async = true)` — so the resumed parts of your coroutines travel as *async messages*, which a frame's sync barrier does not hold back (both terms are explained in the next section). `Dispatchers.Main.immediate` skips the `post` entirely when already on the main thread, executing inline; that is why `immediate` avoids a frame of latency but breaks the "always re-entrant later" assumption some code holds.
 
@@ -998,7 +998,7 @@ public void dispatchMessage(@NonNull Message msg) {
 - **LeakCanary** names the exact chain; the discriminator is whether the last hop is `Message.target` (Handler subclass) or `Message.callback` (capturing lambda).
 - `Looper.getMainLooper().setMessageLogging { Log.d("dispatch", it) }` prints the target Handler class and callback for every message — the fastest way to find who is spamming the main queue.
 - To list what is *waiting*, use `Looper.getMainLooper().dump(LogPrinter(Log.DEBUG, "loop"), "")` in debug code. It prints the pending messages with their targets and times. There is no API that returns them as objects.
-- Perfetto `android_looper` slices show dispatch duration per message, so a 120 ms `handleMessage` is visible as a single wide slice on the main track.
+- To see one slow `handleMessage` in Perfetto, put `Trace.beginSection("…")` and `Trace.endSection()` around its body. Ordinary app dispatches have no slice of their own, so without it you see only that the main thread was running.
 
 ### 11 · 📚 References
 - `Handler` (incl. the deprecation rationale for the no-arg constructor): <https://developer.android.com/reference/android/os/Handler>
@@ -1154,7 +1154,7 @@ Looper.myQueue().addIdleHandler {
 | A single coalescing message (`removeMessages(WHAT); sendEmptyMessageDelayed(WHAT, 16)`) for rapid updates | One `postDelayed` per list item → about *n²* steps in the classic queue |
 
 ### 10 · 🔍 How to observe it
-- Perfetto with the `view` and `sched` categories shows the barrier window as the gap where only async frame messages dispatch.
+- Perfetto with the `view` and `sched` categories shows the frame (`Choreographer#doFrame`) and whether the main thread was running or asleep. It does not draw the barrier. If a posted job waits while the thread sleeps before a frame, suspect one.
 - `Looper.getMainLooper().setMessageLogging { … }` prints `>>>>> Dispatching to Handler(...) {callback} what=…`, giving you the target class of every queued item.
 - ANR traces show `nativePollOnce` at the top of a *healthy* idle main thread; anything else at the top is your culprit.
 
@@ -1274,7 +1274,7 @@ companion:
 ### 10 · 🔍 How to observe it
 - Android Studio Memory Profiler → record a Java/Kotlin allocation trace while scrolling; a healthy app shows very few `android.os.Message` allocations relative to dispatch count.
 - LeakCanary reports the retention path `MessageQueue → Message → obj` distinctly from `Message → target → Handler`, which tells you which of the two leak classes you have.
-- There is no public full-queue dump API; a heap dump can reveal retained `Message` instances and their `target`/`obj` chains when diagnosing a leak.
+- `Looper.dump()` (see `Handler`) prints the waiting messages as text. For the objects themselves, a heap dump can reveal retained `Message` instances and their `target`/`obj` chains when diagnosing a leak.
 
 ### 11 · 📚 References
 - `Message`: <https://developer.android.com/reference/android/os/Message>
@@ -1412,13 +1412,13 @@ sequenceDiagram
 - **`scheduleTraversals()`** does three things in sequence: `mHandler.getLooper().getQueue().postSyncBarrier()` (saving the token), `mChoreographer.postCallback(CALLBACK_TRAVERSAL, mTraversalRunnable, null)`, and sets a flag. `doTraversal()` removes the barrier **before** running measure/layout/draw.
 - `postFrameCallback(FrameCallback)` is the public entry point; the callback receives `frameTimeNanos` and fires once. `postFrameCallbackDelayed` records a future due time, but the callback still runs on an eligible frame rather than on an arbitrary timer tick.
 - **`CALLBACK_COMMIT`** exists to fix up frame time when a frame overran: if the traversal missed its deadline, the commit phase adjusts the recorded frame time so the *next* animation step does not compound the error.
-- Budgets: 60 Hz ≈ **16.6 ms**, 90 Hz ≈ **11.1 ms**, 120 Hz ≈ **8.3 ms** for *everything* — input, animation, layout, draw, and RenderThread sync.
+- Budgets: 60 Hz ≈ **16.7 ms**, 90 Hz ≈ **11.1 ms**, 120 Hz ≈ **8.3 ms** for *everything* — input, animation, layout, draw, and RenderThread sync.
 - **Relation to coroutines.** `Dispatchers.Main` posts async messages, so a `launch(Dispatchers.Main)` resumption is barrier-immune but is **not** frame-aligned. To align with frames use `withFrameNanos { }` (Compose) or `Choreographer.postFrameCallback`. `Dispatchers.Main.immediate` runs inline when already on main and can avoid another queue hop; whether that changes the current frame still depends on the UI framework's current phase.
 
 ### 6 · ⚠️ Caveats & gotchas
 - A `FrameCallback` is **one-shot**. Forgetting to re-post stops your animation; re-posting from inside `doFrame` and then also from elsewhere doubles your callback rate.
 - Work done in `doFrame` runs *inside* the frame budget. A 6 ms callback on a 120 Hz display has already consumed 72% of the budget before layout starts.
-- The refresh rate is not constant: adaptive-refresh displays switch between 60/90/120 Hz, and `frameTimeNanos` deltas change accordingly. Never hard-code 16.6 ms.
+- The refresh rate is not constant: adaptive-refresh displays switch between 60/90/120 Hz, and `frameTimeNanos` deltas change accordingly. Never hard-code 16.7 ms.
 - `Choreographer.getInstance()` on a thread without a Looper throws. On a `HandlerThread` it creates a separate instance whose callbacks run on that worker; it can receive vsync, but it does not drive the main `ViewRootImpl`.
 - Long `CALLBACK_INPUT` handlers push the whole frame late; the resulting jank is attributed to traversal in naive profiling because that is where the time visibly runs out.
 - Posting from a background thread does not make frame work parallel — everything here is main-thread serialized.
@@ -1500,8 +1500,15 @@ class SyncWorker @AssistedInject constructor(
             workDataOf(KEY_ERROR to "giving up after $runAttemptCount attempts")
         )
 
-        // Long-running WorkManager work uses SystemForegroundService.
-        setForeground(getForegroundInfo())
+        // Long-running WorkManager work uses SystemForegroundService. From Android 12 the
+        // promotion is refused (ForegroundServiceStartNotAllowedException, which is an
+        // IllegalStateException) when the job starts while the app is in the background.
+        // Then go on as an ordinary job, which has about 10 minutes.
+        try {
+            setForeground(getForegroundInfo())
+        } catch (notAllowed: IllegalStateException) {
+            Log.w("sync", "running without a foreground service", notAllowed)
+        }
         return try {
             // Idempotent by construction: the server dedupes on batchId.
             repository.pushPending(batchId)
@@ -1721,7 +1728,7 @@ If the server had saved the data in step 4 and only the answer was lost, step 5 
 | "It replaces `AlarmManager`." | Only for *deferrable* work. Anything user-facing and time-critical needs an exact alarm — WorkManager offers no timing guarantee. |
 | "Periodic work runs exactly every 15 minutes." | 15 minutes is the minimum interval, not a promise. Expect drift and batching. |
 | "It guarantees execution." | It guarantees the *request survives*: process death, app upgrade, and reboot. Execution still requires the device to allow it. |
-| "A `CoroutineWorker` gets a free foreground service." | `setForeground()` requires a notification, the `SystemForegroundService` manifest type on API 34+, and the relevant permissions. It is subject to the same FGS restrictions and type quotas. |
+| "A `CoroutineWorker` gets a free foreground service." | `setForeground()` requires a notification, the `SystemForegroundService` manifest type on API 34+, and the relevant permissions. It is subject to the same FGS restrictions and type quotas, so on Android 12+ it throws when the worker starts in the background. Catch that, or the job fails for good. |
 | "The database is an implementation detail I can ignore." | It is on your enqueue path (a SQLite transaction) and it is what `dumpsys jobscheduler` ultimately reflects. |
 
 ### 8 · ✅❌ Pros & cons
@@ -1805,7 +1812,9 @@ class SyncPolicy(private val context: Context) {
             "background-sync",
             // UPDATE, not KEEP: the interval genuinely changes as the bucket changes.
             ExistingPeriodicWorkPolicy.UPDATE,
-            PeriodicWorkRequestBuilder<SyncWorker>(interval.toMinutes(), TimeUnit.MINUTES)
+            // RefreshWorker fetches news and needs no input. (SyncWorker above would
+            // fail here, because nobody gives it a batch id.)
+            PeriodicWorkRequestBuilder<RefreshWorker>(interval.toMinutes(), TimeUnit.MINUTES)
                 .setConstraints(
                     Constraints.Builder()
                         .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -1836,6 +1845,7 @@ fun scheduleHeartbeat(context: Context) {
 ```
 ```bash
 # Verify behaviour instead of guessing.
+adb shell dumpsys battery unplug                 # pretend the USB charger is not there
 adb shell dumpsys deviceidle force-idle          # enter Doze now
 adb shell dumpsys deviceidle step                # advance the Doze state machine
 adb shell dumpsys deviceidle unforce             # back to normal
@@ -1844,13 +1854,15 @@ adb shell am set-standby-bucket <package> rare   # active|working_set|frequent|r
 adb shell am get-standby-bucket <package>
 
 adb shell dumpsys jobscheduler | grep -A 20 <package>   # quota + constraint state
+
+adb shell dumpsys battery reset                  # when done: report the real battery again
 ```
 
 ### 4 · Why it was designed this way
 The platform deliberately chose **deferral over denial**. Doze does not cancel your work; it batches it into periodic *maintenance windows* so many apps are serviced in one radio wake-up, which is dramatically cheaper than N independent wakeups. Buckets then add a usage-based gradient rather than a binary allow/deny, so a daily-used app is barely affected while an app opened once a year is effectively dormant. The exact schedule is kept vague on purpose. If it were known, apps would be written to beat it, so Android publishes approximate limits and may change them.
 
 ### 5 · 🏗️ How it works internally
-**Doze.** Screen off + unplugged + stationary for a while → the device enters deep idle. Network access is suspended, **wake locks** (requests to keep the processor running) are ignored, `AlarmManager` alarms are deferred (except `setAlarmClock` and rate-limited while-idle alarms), and jobs/syncs are deferred. Periodically the device wakes into a **maintenance window** where deferred work runs; the windows become less frequent the longer the device stays idle. Moving the device exits deep idle. API 24 added **Light Doze**, which applies after the screen has been off while unplugged without requiring the device to be stationary.
+**Doze.** Screen off + unplugged + stationary for a while → the device enters deep idle. Network access is suspended, **wake locks** (requests to keep the processor running) are ignored (both except for an app that is running a foreground service), `AlarmManager` alarms are deferred (except `setAlarmClock` and rate-limited while-idle alarms), and jobs/syncs are deferred. Periodically the device wakes into a **maintenance window** where deferred work runs; the windows become less frequent the longer the device stays idle. Moving the device exits deep idle. API 24 added **Light Doze**, which applies after the screen has been off while unplugged without requiring the device to be stationary.
 
 **App Standby Buckets** (`UsageStatsManager`): **Active**, **Working set**, **Frequent**, **Rare**, **Restricted**, plus **Never** (installed but never launched — device-managed, effectively no background execution). Published approximate limits:
 
@@ -1863,7 +1875,7 @@ The platform deliberately chose **deferral over denial**. Doze does not cancel y
 | **Restricted** | once per day, ≤10 min | ~5 min per rolling 24 h | 1 per day | **Disabled** |
 | **Never** | No published minute quota; severe restrictions until first launch | No published quota | Severely restricted | Severely restricted |
 
-> 🟡 These are documented as *approximate guidelines*, not guarantees; device state (charging, screen on) can supersede them, and Google states the values may change between releases. Since Android 16 the quota is charged even for jobs started while the app was top or running a foreground service.
+> 🟡 These are documented as *approximate guidelines*, not guarantees; device state (charging, screen on) can supersede them, and Google states the values may change between releases. Since Android 16 the quota is charged even for jobs started while the app was top or running a foreground service, and *active* has a limit; before that it had none.
 
 **Background-start restrictions by API level:**
 
@@ -1893,7 +1905,7 @@ While the phone is *charging*, jobs have no time limit except in the *restricted
 | Myth | Reality |
 |---|---|
 | "Doze only affects whichever app was backgrounded." | Doze is a *device* state applied broadly while the device is idle, subject to narrow system/user allowlist exemptions. |
-| "A foreground service exempts me from everything." | It raises process importance and makes work visible; it does **not** generally bypass Doze network suspension, API 36 job quota, or API 35 type timeouts. |
+| "A foreground service exempts me from everything." | It raises process importance and makes work visible; the service itself keeps its network and wake locks in Doze. But your app's jobs and ordinary alarms still wait, the API 36 job quota still counts, and some types time out from API 35. |
 | "The freezer arrived in Android 14 / API 34." | The cached-app freezer originated in **Android 11 / API 30**; Android 14 tightened it. |
 | "Buckets are assigned by how much CPU I use." | They are assigned by how recently and frequently *the user* engages with the app — usage, not resource consumption. |
 | "Battery-optimisation exemption makes my app reliable." | It relaxes Doze and standby, not OEM killers, not the freezer for cached processes, and not FGS quotas. |
@@ -1973,8 +1985,8 @@ class ExportCoordinator(private val context: Context) {
         try {
             startService(libraryId)
         } catch (e: ForegroundServiceStartNotAllowedException) {
-            // API 31+: we were backgrounded, or the dataSync quota is exhausted (API 35+).
-            // Degrade honestly instead of crashing.
+            // API 31+: we were in the background. Degrade honestly instead of crashing.
+            // (A used-up dataSync quota shows itself later, in the service.)
             enqueueDurableExport(libraryId)
         }
     }
@@ -2003,18 +2015,28 @@ class ExportService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // Service callbacks and completion removals touch this map on main.
     private val activeExports = mutableMapOf<Int, String>()
+    private var latestStartId = 0
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // MUST happen within 5 s of startForegroundService(), on every start path,
-        // including the path where intent == null after a process restart.
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildProgressNotification(0),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,   // must match the manifest
-        )
+        latestStartId = startId
         val id = intent?.getStringExtra(ExportCoordinator.EXTRA_ID)
-        if (id == null) { stopSelf(startId); return START_NOT_STICKY }
+        // MUST happen within 5 s of startForegroundService(), on every start path,
+        // including one where the intent or its extra is missing.
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildProgressNotification(0),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,   // must match the manifest
+            )
+        } catch (e: IllegalStateException) {
+            // API 35+: the 6-hour dataSync quota is used up. The system learns the type
+            // only here, so ForegroundServiceStartNotAllowedException is thrown here.
+            id?.let { enqueueDurableExport(it) }
+            stopIfIdle()
+            return START_NOT_STICKY
+        }
+        if (id == null) { stopIfIdle(); return START_NOT_STICKY }
         activeExports[startId] = id
 
         scope.launch {
@@ -2028,15 +2050,20 @@ class ExportService : Service() {
             } finally {
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
                     activeExports.remove(startId)
-                    if (activeExports.isEmpty()) stopSelf()
+                    stopIfIdle()
                 }
             }
         }
         return START_NOT_STICKY   // we re-enqueue explicitly; no silent restarts
     }
 
-    // API 35+: called a few seconds before the system force-stops us at the
-    // 6-hour dataSync limit. Not calling stopSelf() here is a crash.
+    // With the id of the newest start, a request that is still on its way is not lost.
+    private fun stopIfIdle() {
+        if (activeExports.isEmpty()) stopSelf(latestStartId)
+    }
+
+    // API 35+: called when the 6-hour dataSync limit is reached. We then have a few
+    // seconds to call stopSelf(). Not calling it is a crash.
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w("export", "FGS timeout for type=$fgsType; handing off to WorkManager")
         activeExports.values.toSet().forEach { id ->
@@ -2083,9 +2110,9 @@ The short deadline for `startForeground()` exists because a service that was sta
 | Situation | Exception | Why |
 |---|---|---|
 | You called `startForegroundService()` but the service did not call `Service.startForeground()` in time (documented as **5 s** for years, now as "a few seconds"; plan for 5) | `RemoteServiceException$ForegroundServiceDidNotStartInTimeException` — a **crash**, not an ANR | The system promoted your process on the promise you would show a notification; you did not |
-| The *start itself* is not allowed — app in background (API 31+), or the type's quota is exhausted (API 35+) | `ForegroundServiceStartNotAllowedException` | The start never happened; nothing was promoted |
+| The *start itself* is not allowed — app in background (API 31+), or the type's quota is exhausted (API 35+) | `ForegroundServiceStartNotAllowedException` | Nothing was promoted. The background case throws at `startForegroundService()`; the quota case throws inside the service at `startForeground()`, because only there does the system learn the type |
 
-`RemoteServiceException` subclasses are delivered by the system rather than thrown by your own call, so a `try/catch` around `startForeground()` does not help. `ForegroundServiceStartNotAllowedException` **is** catchable at the attempted start/promotion and is the one you should handle by degrading to a permitted mechanism.
+`RemoteServiceException` subclasses are delivered by the system rather than thrown by your own call, so a `try/catch` around `startForeground()` does not catch them. `ForegroundServiceStartNotAllowedException` **is** catchable at the attempted start/promotion and is the one you should handle by degrading to a permitted mechanism.
 
 **Version timeline that actually changes your code:**
 
@@ -2104,9 +2131,9 @@ The short deadline for `startForeground()` exists because a service that was sta
 ### 6 · ⚠️ Caveats & gotchas
 - **The 5-second deadline covers every start path**, including the one where `onStartCommand` receives a `null` intent after a `START_STICKY` restart. Promote first, validate second.
 - **`START_STICKY` restarts your service with a `null` intent** and no original extras. If the work is durable, that is WorkManager's job, not `START_STICKY`'s.
-- `stopSelf()` without the `startId` can discard a start you have not handled yet. Use `stopSelf(startId)`.
+- `stopSelf()` without a `startId` can discard a start you have not handled yet. `stopSelf(startId)` stops only if that start is still the newest. With several jobs running at once, count them and call it when the last one ends, as the example does.
 - On API 35+, **`dataSync` quota is consumed by wall-clock runtime while backgrounded**, not by CPU. An idle-but-running service still burns the budget.
-- The notification for an FGS cannot be dismissed by the user on older releases, but **can** be on Android 14+ for most types — do not rely on it as a permanent UI anchor.
+- From Android 13 the user can swipe away the notification of a foreground service, and the service goes on. On older releases it stays. Do not rely on it as a permanent place for controls.
 - Binding to a service does not grant foreground status; a bound-only service still dies under memory pressure.
 - Foreground services and `POST_NOTIFICATIONS`: on API 33+, if the user denied notifications the service still runs and remains visible in Task Manager, but its notification is absent from the notification drawer.
 
@@ -2126,7 +2153,7 @@ The short deadline for `startForeground()` exists because a service that was sta
 | Aspect | Foreground service | Cost |
 |---|---|---|
 | Process priority | ✅ `PROCESS_STATE_FOREGROUND_SERVICE`; less likely to be killed | Keeps the app process resident and consuming memory |
-| Network in Doze | No blanket exemption; Doze still suspends ordinary network access | User-visible work may need a purpose-specific API or allowlisted case |
+| Network in Doze | ✅ Kept while the service is in the foreground | Your app's jobs and ordinary alarms are still held back, so do not wait for one inside the service |
 | Start conditions | — | ❌ Generally blocked from background starts on API 31+, except documented exemptions |
 | Duration | ✅ Playback/location do not inherit the API 35 six-hour cap | ❌ 6 h/24 h for `dataSync`/`mediaProcessing`; other type-specific limits still apply |
 | User trust | ✅ Explicit, dismissible notification | ❌ A visible notification for invisible work reads as spyware |
@@ -2270,7 +2297,8 @@ fun setUserAlarm(context: Context, atMillis: Long, showIntent: PendingIntent, fi
 <!-- Generic exact-alarm model: special access, user-revocable on API 31+. -->
 <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 <!-- Qualifying alarm/timer/calendar apps may use USE_EXACT_ALARM instead,
-     subject to Google Play policy. Do not declare both as a blanket fallback. -->
+     subject to Google Play policy. USE_EXACT_ALARM does not exist on API 31-32, so such
+     an app adds SCHEDULE_EXACT_ALARM with android:maxSdkVersion="32" for those two. -->
 <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
 <receiver android:name=".BootReceiver" android:exported="true">
@@ -2316,7 +2344,7 @@ Use `RTC_WAKEUP` for "07:00 tomorrow" and `ELAPSED_REALTIME_WAKEUP` for "90 minu
 | `setExact(type, trigger, tag, OnAlarmListener, handler)` | ✅ | none | **Listener alarm** — an in-process callback, no `PendingIntent`. API 37 adds the same form for `setExactAndAllowWhileIdle` |
 
 **Permissions, precisely:**
-- **`SCHEDULE_EXACT_ALARM`** (API 31+) is *special access*: no runtime dialog, the user toggles it in Settings, and it can be revoked at any time. On fresh Android 14+ installs for apps targeting API 33+ it is **denied by default**. Call `alarmManager.canScheduleExactAlarms()` before **every** exact schedule, send users to `Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM` if you genuinely need it, and listen for `AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED` to reschedule when it is granted. Scheduling without it throws `SecurityException`.
+- **`SCHEDULE_EXACT_ALARM`** (API 31+) is *special access*: no runtime dialog, the user toggles it in Settings, and it can be revoked at any time. On fresh Android 14+ installs for apps targeting API 33+ it is **denied by default**. Call `alarmManager.canScheduleExactAlarms()` before **every** exact schedule, send users to `Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM` if you genuinely need it, and listen for `AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED` to reschedule when it is granted. Scheduling without it throws `SecurityException`. When it is taken away, Android stops your app and cancels its exact alarms, and no broadcast tells you. So also check and reschedule when the app starts.
 - **`USE_EXACT_ALARM`** (API 33+) is a *normal* permission: granted at install and not user-revocable, but Play restricts it to qualifying alarm/timer/calendar apps. Other apps that can justify exact alarms must declare `SCHEDULE_EXACT_ALARM` on API 31+ and handle its special-access flow. Choose one model; do not present `USE_EXACT_ALARM` as a generic API-33 replacement.
 
 **Durability.** Alarms live in the system's alarm service, keyed by `PendingIntent` equality (`Intent.filterEquals`: action, data, type, package/component, categories — **extras are not compared**). They are **cleared on reboot**, so anything that must survive one needs a `RECEIVE_BOOT_COMPLETED` receiver that rebuilds them from storage. **Listener alarms (`OnAlarmListener`) die with the process** — they need no permission precisely because they offer no durability.
@@ -2344,7 +2372,7 @@ Use `RTC_WAKEUP` for "07:00 tomorrow" and `ELAPSED_REALTIME_WAKEUP` for "90 minu
 | Aspect | ✅ | ❌ |
 |---|---|---|
 | Timing | The only API that wakes a suspended device at an instant | Exactness needs a permission that Play polices |
-| Delivery | Works even when the app process is dead (`PendingIntent`) | The woken receiver gets ~10 s and no wakelock of its own |
+| Delivery | Works even when the app process is dead (`PendingIntent`) | The woken receiver gets ~10 s, and the phone may sleep again as soon as it finishes |
 | Battery | `setAlarmClock` is exempt *and* honest — the user can see it | Exact wakeups defeat batching; misuse is a measurable drain |
 | Durability | Persists while the device stays up | ❌ Cleared on reboot; listener alarms cleared on process death |
 | Clock semantics | Two clock bases for two genuinely different needs | Choosing `RTC` for a duration is a subtle, hard-to-reproduce bug |
@@ -2485,7 +2513,7 @@ Two structural choices explain most of its behaviour:
 
 ### 5 · 🏗️ How it works internally
 - **`JobInfo.Builder(jobId, ComponentName)`** describes the work. Constraints include `setRequiredNetworkType`/`setRequiredNetwork`, `setRequiresCharging`, `setRequiresDeviceIdle`, `setRequiresBatteryNotLow`, `setRequiresStorageNotLow`, `setPeriodic(interval[, flex])`, `setMinimumLatency`, `setOverrideDeadline`, `setPersisted(true)` (needs `RECEIVE_BOOT_COMPLETED`), `setBackoffCriteria`, `addTriggerContentUri`, `setExpedited(true)`, and `setUserInitiated(true)`.
-- **`jobId` is app-scoped, and scheduling with an existing id replaces the previous job.** That is the deduplication mechanism; there are no unique names.
+- **`jobId` is app-scoped, and scheduling with an existing id replaces the previous job.** That is the deduplication mechanism; there are no unique names. From API 34, `scheduler.forNamespace("my-library")` gives a library ids of its own.
 - **`JobService.onStartJob(params)` and `onStopJob(params)` run on the main thread.** `onStartJob` returning `true` means "work continues on a thread I own; keep the wakelock until I call `jobFinished(params, wantsReschedule)`". Returning `false` means "already done". Forgetting `jobFinished()` holds a system wakelock until the job times out — a classic battery bug.
 - **`onStopJob(params)`** is the system taking the job away (constraint lost, quota exhausted, doze). Returning `true` asks for a reschedule under the backoff policy. On API 31+, `params.getStopReason()` reports *why* (`STOP_REASON_TIMEOUT`, `STOP_REASON_CONSTRAINT_CONNECTIVITY`, `STOP_REASON_QUOTA`, `STOP_REASON_DEVICE_STATE`, …) — the single most useful diagnostic in this API.
 - **Job cap: 100 scheduled jobs per app before API 31, raised to 150 from API 31+** (expedited jobs count toward the limit). Exceeding the distinct-job cap can throw `IllegalStateException`; do not model each queue item as its own platform job.
@@ -2497,7 +2525,7 @@ Two structural choices explain most of its behaviour:
 - **The `BIND_JOB_SERVICE` permission on the `<service>` is mandatory.** Without it the system refuses to bind and your job never runs, with only a logcat line to tell you.
 - `setPersisted(true)` requires `RECEIVE_BOOT_COMPLETED` and survives reboot. A force-stop cancels scheduled execution until the user launches the app again; persistence is not permission to escape force-stop.
 - `setOverrideDeadline(0)` makes the job immediately overdue, so its declared constraints no longer need to be satisfied; Doze, quota, and other system policy can still defer it. It is a common accidental battery drain.
-- `jobId` collisions between your app and a bundled SDK silently cancel each other. Reserve id ranges if you ship a library.
+- `jobId` collisions between your app and a bundled SDK silently cancel each other. If you ship a library, use a namespace (API 34+) and reserve an id range for older versions.
 - The 10-second `setNotification()` deadline for user-initiated jobs is measured from job start, not from your first coroutine resumption.
 - **Keep the `JobParameters` and always call `jobFinished()`.** From Android 16, a job whose parameters were garbage collected without that call is stopped with `STOP_REASON_TIMEOUT_ABANDONED`, and an app that does this often has its jobs run less.
 - `onStopJob` is not guaranteed if the process is killed outright; if you must know work was interrupted, persist that fact yourself.
@@ -2726,7 +2754,7 @@ class AppMessagingService : FirebaseMessagingService() {
             "sync" -> WorkManager.getInstance(this).enqueueUniqueWork(
                 "fcm-sync",
                 ExistingWorkPolicy.KEEP,          // coalesce a burst into one sync
-                OneTimeWorkRequestBuilder<SyncWorker>()
+                OneTimeWorkRequestBuilder<RefreshWorker>()   // fetches whatever is new
                     .setInputData(workDataOf("messageId" to message.messageId))
                     .setConstraints(
                         Constraints.Builder()
@@ -2797,6 +2825,7 @@ For genuinely urgent payloads, use **expedited work** (`setExpedited(OutOfQuotaP
 ### 6 · ⚠️ Caveats & gotchas
 - **A `notification` payload does not run your code** when the app is backgrounded — so any "sync on push" logic attached to it never executes. Use `data`-only messages for logic.
 - **Delivery is best-effort.** FCM is not a transport with guarantees; design for missed and duplicated messages, and dedupe on `RemoteMessage.getMessageId()`.
+- **`KEEP` can lose the last push.** If a message arrives while the worker is running, after it has asked the server, `KEEP` ignores the new request and the news waits for the next push. Let the worker check once more before it finishes, or use `APPEND_OR_REPLACE`, which runs again afterwards.
 - **`normal` priority + Doze = arbitrary delay.** If the payload is user-visible and time-critical, it must be `high`.
 - **The address can change without anybody noticing.** Upload it whenever `onRegistered` reports it, even if it is the same as before, and again when a user signs in. If one upload failed and you never repeat it, that phone gets no messages any more.
 - **Devices without Play services** (some regions, some OEMs, AOSP builds) never receive FCM at all — a periodic WorkManager sync is the fallback, not an optimisation.
@@ -3055,7 +3084,7 @@ flowchart LR
 - [ ] 🔴 **Hard rule:** Use `enqueueUniqueWork`/`enqueueUniquePeriodicWork` with a stable name for anything that must not run twice concurrently, and choose the policy deliberately (`KEEP` to coalesce, `REPLACE`/`UPDATE` when inputs changed, `APPEND_OR_REPLACE` for ordered pipelines).
 - [ ] 🔴 **Hard rule:** If you supply a custom `WorkerFactory` (Hilt or otherwise), remove `androidx.work.WorkManagerInitializer` from `androidx.startup.InitializationProvider` **and** implement `Configuration.Provider`. Keeping the initializer makes the default factory win; removing it without a provider leaves WorkManager unconfigured.
 - [ ] 🔴 **Hard rule:** Call `startForeground()` before blocking or expensive work on every `onStartCommand()` path, including a `null` restart intent. The budget of a few seconds is real time from `startForegroundService()`, and missing it is a system-delivered crash you cannot catch at the promotion call.
-- [ ] 🔴 **Hard rule:** Catch `ForegroundServiceStartNotAllowedException` at every `startForegroundService()` call site (API 31+) and degrade to WorkManager rather than crashing.
+- [ ] 🔴 **Hard rule:** Catch `ForegroundServiceStartNotAllowedException` at every `startForegroundService()` call site (API 31+), and at `startForeground()` for types with a time limit (API 35+), and degrade to WorkManager rather than crashing.
 - [ ] 🔴 **Hard rule:** On API 35+, implement `Service.onTimeout(startId, fgsType)` for `dataSync` and `mediaProcessing` services and `stopSelf()` inside it. Not stopping is a crash at the 6 h / 24 h limit.
 - [ ] 🔴 **Hard rule:** Before any PendingIntent-based exact API on API 31+ (`setExact*` or `setAlarmClock`), confirm `canScheduleExactAlarms()`. Handle the grant broadcast `ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED`; access is revocable and is denied by default for fresh Android 14 installs targeting API 33+.
 - [ ] 🔴 **Hard rule:** Reschedule alarms from a `BOOT_COMPLETED` receiver — the alarm table does not survive reboot. Persist the schedule somewhere you can replay it from.
