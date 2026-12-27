@@ -409,10 +409,9 @@ The opposite mistake is worse. If a task declares its output and *forgets an inp
 The same task, described:
 
 ```kotlin
-val appVersion = providers.gradleProperty("appVersion").orElse("dev")
-val stampFile = layout.buildDirectory.file("stamp.txt")
-
 tasks.register("stamp") {
+    val appVersion = providers.gradleProperty("appVersion").orElse("dev")
+    val stampFile = layout.buildDirectory.file("stamp.txt")
     inputs.property("version", appVersion)
     outputs.file(stampFile)
     doLast { stampFile.get().asFile.writeText("version=${appVersion.get()}") }
@@ -420,6 +419,8 @@ tasks.register("stamp") {
 ```
 
 Run it twice and the second time it is `UP-TO-DATE`. Run it with `-PappVersion=2.0` and it runs again, because an input changed. `appVersion` is a **provider**: not a value, but a promise to supply one when asked. That matters because during configuration many values are not known yet.
+
+Keep the two `val` lines inside the task's block. At the top of the build file they would belong to the script itself, and `doLast` would drag the whole script along with it. The task would still work, but the configuration cache described below stops the build with `cannot serialize Gradle script object references`.
 
 For a task that others will reuse, write a class. The annotations say what each property is. This one generates Kotlin code from files that list feature flags (switches for unfinished features).
 
@@ -1188,11 +1189,11 @@ Each store belongs to the program that knows when its contents go bad. Gradle ca
 | **Artifact transform** | `~/.gradle/caches/<gradle-version>/transforms` (older Gradle: `transforms-*`) | Results of `TransformAction`s (AAR→jar, jar→classes, dexing per artifact) | Transform implementation/parameters change; input artifact change | Build scan *Transforms* section | delete the directory |
 | **`build/` intermediates** | `<module>/build/intermediates`, `build/outputs` | Merged manifests/resources, compiled resources, DEX, mapping files | Corresponding task invalidation | Android Studio **APK Analyzer**, Build Analyzer | `./gradlew :module:clean` |
 
-**The critical relationship: `implementation` and the Kotlin incremental cache.** Kotlin's compile avoidance compares an **ABI snapshot** of each compile-classpath entry. When you change a `private`/`internal` implementation detail in `:core:network`, its ABI snapshot is unchanged, so downstream compile tasks can remain avoided. When a public signature changes, affected downstream snapshots are invalidated; incremental compilation may still recompile only source files that depend on the changed symbols. `api` widens the set of modules that carry a dependency on their compile classpath — which is precisely why it is a build-speed lever and not a stylistic preference.
+**The critical relationship: `implementation` and the Kotlin incremental cache.** Kotlin's compile avoidance compares an **ABI snapshot** of each compile-classpath entry. When you change a `private` member or the body of an ordinary function in `:core:network`, its ABI snapshot is unchanged, so downstream compile tasks can remain avoided. (Do not count on `internal` for this: such members are public in the bytecode. The body of a public `inline` function also counts, because callers copy it.) When a public signature changes, affected downstream snapshots are invalidated; incremental compilation may still recompile only source files that depend on the changed symbols. `api` widens the set of modules that carry a dependency on their compile classpath — which is precisely why it is a build-speed lever and not a stylistic preference.
 
 **`--refresh-dependencies` is not a clean.** It tells Gradle to re-check metadata and changing modules against the repositories, ignoring TTLs. It does not delete task outputs, `build/`, the build cache or the configuration cache. Reach for it when a repository served bad metadata or a SNAPSHOT was republished — not as a generic reset.
 
-**If you are asked in an interview:** an Android build has at least seven independent caches with different owners, lifetimes and invalidation rules, and "just delete it" is almost always the wrong one.
+**If you are asked in an interview:** an Android build has about nine independent caches with different owners, lifetimes and invalidation rules, and "just delete it" is almost always the wrong one.
 
 ### 6 · ⚠️ Caveats & gotchas
 - `./gradlew clean` removes declared build outputs but does not erase the root `.gradle` execution-history store, the build cache, dependency cache, or configuration cache. Tasks still execute because their outputs are absent.
@@ -1745,6 +1746,8 @@ android {
         create("staging") {
             initWith(getByName("release"))          // copy the release build type's current settings
             isDebuggable = true
+            // Signed with the debug key, so it can be installed. Never publish this build.
+            signingConfig = signingConfigs.getByName("debug")
             // The library modules have no `staging` build type: say which of theirs to use.
             matchingFallbacks += listOf("release")
         }
@@ -1831,7 +1834,7 @@ Java/Kotlin sources **must not collide**: the same fully-qualified class in `src
 | "Flavours are for A/B testing" | They produce different **artefacts**. Runtime configuration or a feature-flag service is the right tool for experiments |
 | "`src/debug` overrides `src/main` classes" | Only resources and manifests merge by priority; duplicate classes are an error |
 | "`BuildConfig` works out of the box" | Since AGP 8.0 generation defaults off; declaring custom fields requires `buildFeatures { buildConfig = true }` |
-| "Adding a flavour is cheap" | It multiplies every task, test run and lint pass, and doubles CI time per dimension member |
+| "Adding a flavour is cheap" | It multiplies tasks, test runs and lint passes: a second flavour doubles them, a third triples them |
 | "`matchingFallbacks` is a workaround" | It is the supported way to tell attribute-based resolution what a custom build type maps to in dependencies |
 | "`BuildConfig.DEBUG` is a safe place for secrets" | The constant is in the DEX; `strings`/APK Analyzer reveals it in seconds |
 
@@ -2470,6 +2473,8 @@ keytool -genkeypair -keystore upload.jks -alias upload \
 
 `keytool` comes with Java. It asks for a password and your name. Google requires RSA with at least 2048 bits.
 
+Store a copy of the file and its passwords somewhere safe, such as a password manager. Losing the upload key can be repaired, but you cannot release anything until Google has accepted a new one.
+
 The build then needs the file and the passwords, which must never be in Git. This reads them from environment variables, which a build server can set, or else from a local file that Git ignores. If neither exists, the release is built unsigned, so a colleague without the key can still work.
 
 ```kotlin
@@ -2507,6 +2512,15 @@ android {
 }
 ```
 
+On your own computer, the ignored file `keystore.properties` stands next to `settings.gradle.kts` and has four lines. A relative path starts from that folder, and in a properties file you write `/` even on Windows, because `\` has a special meaning there:
+
+```properties
+storeFile=../keys/upload.jks
+storePassword=...
+keyAlias=upload
+keyPassword=...
+```
+
 The options `enableV1Signing` to `enableV4Signing` choose the signature formats of an APK that you distribute yourself. AGP picks suitable ones from your `minSdk`, and for a bundle uploaded to Play they do not matter, because Google signs the APKs.
 
 ```bash
@@ -2517,7 +2531,7 @@ apksigner verify --print-certs --verbose app-release.apk
 #   Verified using v1 scheme (JAR signing): false
 #   Verified using v2 scheme (APK Signature Scheme v2): true
 #   Verified using v3 scheme (APK Signature Scheme v3): true
-#   Signer #1 certificate SHA-256 digest: 8f:3a:...
+#   Signer #1 certificate SHA-256 digest: 8f3a...   (no colons; keytool prints 8F:3A:...)
 ```
 
 ```text
@@ -3201,7 +3215,7 @@ Lint reads the *source*, not the compiled code, because comments, annotations an
 ### 10 · 🔍 How to observe it
 - `./gradlew :app:lintRelease` → `app/build/reports/lint-results-release.html` (and `.sarif` / `.xml`).
 - `./gradlew :app:updateLintBaseline` to regenerate; diff the file to see what you added.
-- `./gradlew :app:lintDebug --info` prints per-detector timing — how you find the slow custom rule.
+- To find a slow custom rule, compare the duration of `lintAnalyzeDebug` in a build scan with the rule on and with it in `disable`.
 - `./gradlew detektDebug` (or another generated variant task) → `build/reports/detekt/`; the plain `detekt` task does not use type resolution.
 - `./gradlew spotlessCheck` / `spotlessApply`; `./gradlew buildHealth` for the dependency-analysis report.
 - `./gradlew dependencyGuard` and its baseline diff in the PR.
@@ -3245,6 +3259,9 @@ on:
   pull_request:
   push:
     branches: [main]
+
+permissions:
+  contents: read              # the job's token may read the code and nothing else
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -3639,6 +3656,8 @@ rootProject.name = "build-logic"
 include(":convention")
 ```
 
+The plugin applies AGP by its name, so AGP must be available to the project. The usual way is one line in the `plugins` block of the root build file, `alias(libs.plugins.android.library) apply false`, which makes it known without using it there.
+
 After registering the class under the name `example.android.library` (the next example shows where), each module's build file begins with `plugins { id("example.android.library") }` and says only what is special about it. `settings.gradle.kts` makes the folder known with `pluginManagement { includeBuild("build-logic") }`.
 
 The next example is complete and larger. It adds a task that turns the changelog into a text file inside the release app. The plugin and its test were compiled and run with AGP 9.5.3.
@@ -3770,6 +3789,7 @@ abstract class GenerateReleaseNotesTask : DefaultTask() {
 ```kotlin
 // app/build.gradle.kts — the consumer side is now three lines of intent.
 plugins {
+    alias(libs.plugins.android.application)
     id("example.android.release-notes")
 }
 
@@ -3947,7 +3967,7 @@ Its `gradle.properties` switches everything on: `org.gradle.parallel=true`, `org
 <details>
 <summary>Answer</summary>
 
-Probably. A build with no changes should have nothing to do, so three tasks do not describe themselves correctly, or one does and the two behind it follow. Run it again with `--info` and look for the first of the three. Gradle prints the reason, for example `Task has not declared any outputs despite executing actions` or `Value of input property 'buildTime' has changed`. The first needs a declared output. The second usually means that a time or a build number is an input; give debug builds a fixed value. The other two tasks will probably become up to date without further work.
+Probably. A build with no changes should have nothing to do, so either three tasks do not describe themselves correctly, or one does not and the two behind it follow. Run it again with `--info` and look for the first of the three. Gradle prints the reason, for example `Task has not declared any outputs despite executing actions` or `Value of input property 'buildTime' has changed`. The first needs a declared output. The second usually means that a time or a build number is an input; give debug builds a fixed value. The other two tasks will probably become up to date without further work.
 
 </details>
 
@@ -4017,7 +4037,7 @@ This is for looking words up after you have met them. People often use them loos
 | **Configuration-cache reuse** | Gradle skipped the whole configuration phase and deserialised a previously stored task graph | Orthogonal to task-output reuse: you can get one without the other |
 | **Relocatable output** | Task output bytes and cache key are independent of the checkout directory | The single precondition for a remote cache to help CI agents |
 | **ABI change** | A change to a module's *public* compiled surface: signatures, supertypes, public constants, annotations | Invalidates affected downstream compilation snapshots; compilers may still avoid recompiling unaffected source files |
-| **Non-ABI change** | A change confined to method bodies / `private` / `internal` members not exposed through public inline code | Kotlin's compile avoidance lets downstream modules skip recompiling |
+| **Non-ABI change** | A change confined to ordinary function bodies or `private` members, and not to the body of a public `inline` function | Kotlin's compile avoidance lets downstream modules skip recompiling |
 | **`api` vs `implementation`** | Both are on the declaring module's compile/runtime classpaths; `api` additionally exposes the dependency on consumers' compile classpaths | Every unnecessary `api` widens the potential ABI-invalidation blast radius |
 | **Shrinking / optimising / obfuscating / dexing** | Removing unreachable members / rewriting reachable ones / renaming survivors / emitting DEX | Four distinct R8 phases; a keep rule can block some and not others |
 | **APK vs AAB vs split APK** | Installable package / publishing format uploaded to Play / one of the per-device packages generated *from* an AAB | You never install an AAB; you install a set of splits derived from it |
