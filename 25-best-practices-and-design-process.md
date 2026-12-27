@@ -339,7 +339,7 @@ Entry renders a `LazyColumn` from cache immediately; a thin indeterminate progre
 
 ##### Proposed design — architecture
 
-`:feature:inbox:impl` depends on `:feature:inbox:api` (typed navigation key only) and `:core:notifications`. `InboxViewModel` exposes `StateFlow<InboxUiState>`, a sealed interface with `Loading`, `Success(items, syncing)`, and `Error`. `NotificationRepository` in `:core:notifications` owns `NotificationDao` (Room, source of truth) and `NotificationRemoteDataSource` (Retrofit). `NotificationSyncWorker` is enqueued with `enqueueUniqueWork("notification-sync", ExistingWorkPolicy.APPEND_OR_REPLACE, …)` and needs `NetworkType.CONNECTED`. Four details matter:
+`:feature:inbox:impl` depends on `:feature:inbox:api` (typed navigation key only) and `:core:notifications`. `InboxViewModel` exposes `StateFlow<InboxUiState>`, a sealed interface with `Loading`, `Success(items, syncing)`, and `Error`. `NotificationRepository` in `:core:notifications` owns `NotificationDao` (Room, source of truth) and `NotificationRemoteDataSource` (Retrofit). `NotificationSyncWorker` is enqueued with `enqueueUniqueWork("notification-sync-$accountId", ExistingWorkPolicy.APPEND_OR_REPLACE, …)` and needs `NetworkType.CONNECTED`. Four details matter:
 
 - **Policy.** With `KEEP`, a mark made while the job is already running would not start another one and would wait for the next sync.
 - **Undo.** The server knows only "mark as read" and has no way back. So the job starts with a delay of five seconds and sends only marks that are at least five seconds old. "Undo" within three seconds is then a purely local change.
