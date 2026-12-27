@@ -13,7 +13,7 @@ For looking things up later: [Exercises](#exercises) · [Precise definitions](#p
 
 **On a first reading**, do part 1 and exercises 1 to 3. If your app is pure Kotlin and you came because Google Play complained about 16 KB pages, go straight to [that section](#16-kb-memory-page-architecture--migration); it explains itself. Read the rest when you own native code.
 
-Checked in December 2026 with NDK r30 (the current long-term version), AGP 9.5 and the documentation for Android 17. The native samples were checked by reading them against that documentation. They were not compiled or run for this edition, and the crash reports are examples written to show the format, not recordings.
+Checked in December 2026 with NDK r30 (the current long-term version), AGP 9.5 and the documentation for Android 17. The complete C, C++ and Kotlin samples and the CMake file were compiled with that NDK for `arm64-v8a` and with Kotlin 2.5.0; the Rust and Gradle samples were only read against their documentation. Nothing was run on a device for this edition, and the crash reports are examples written to show the format, not recordings.
 
 ---
 
@@ -573,8 +573,8 @@ Java_com_example_telemetry_NativeTelemetrySession_nativeStopSession(
 | Generate exact JNI type descriptors with `javap -s MyClass.class` (or use `UniFFI`) | Hand-typing `(Ljava/lang/String;I)Z` from memory (forgetting `;` aborts at runtime) |
 
 ### 10 · 🔍 How to observe it
-- **CheckJNI (enabled automatically in `debuggable` apps and emulators):** Force it onto a release/QA process via `adb shell setprop debug.checkjni 1` (or per-app `dalvik.vm.checkjni=true`) to catch stale local refs, bad UTF-8, wrong thread `JNIEnv*`, and pending-exception violations immediately.
-- **Inspect live Global & Weak JNI Refs + Native C++ Heap:** (`adb shell dumpsys meminfo` does *not* list JNI globals) Send `SIGQUIT` via `adb shell kill -3 <pid>` and inspect the ART dump in `/data/anr/` or `logcat` (`JNI: CheckJNI is on; globals=... (plus ... weak)`), or capture a heap dump in **Android Studio Memory Profiler** and filter **JNI Roots** to see every managed object pinned by `NewGlobalRef` / `LocalRef`. For native `malloc`/`new` leaks outside ART's heap, record a **Perfetto `heapprofd`** native memory trace.
+- **CheckJNI (enabled automatically in `debuggable` apps and emulators):** On an ordinary phone, `adb shell setprop debug.checkjni 1` turns it on for every app started afterwards, until the next reboot (on a rooted one, set `dalvik.vm.checkjni` to `true` and restart the runtime), to catch stale local refs, bad UTF-8, wrong thread `JNIEnv*`, and pending-exception violations immediately.
+- **Inspect live Global & Weak JNI Refs + Native C++ Heap:** (`adb shell dumpsys meminfo` does *not* list JNI globals) Send `SIGQUIT` to your debuggable app with `adb shell run-as <package> kill -3 <pid>`, take an `adb bugreport`, and look in its ART dump under `FS/data/anr/` for the line `JNI: CheckJNI is on; globals=... (plus ... weak)`. Or capture a heap dump in **Android Studio Memory Profiler** and filter **JNI Roots** to see every managed object pinned by `NewGlobalRef` / `LocalRef`. For native `malloc`/`new` leaks outside ART's heap, record a **Perfetto `heapprofd`** native memory trace.
 - **Verify R8 keep coverage before shipping:** Inspect `app/build/outputs/mapping/release/seeds.txt` and `usage.txt` (see [16 · Gradle, Build, R8 & App Delivery](16-gradle-build-r8-delivery.md#r8-shrink-optimise-obfuscate-dex)) to confirm every C++-referenced callback survived shrinking.
 
 ### 11 · 📚 References
@@ -745,7 +745,7 @@ class ZeroCopyAudioDsp(val maxFramesPerBurst: Int) : Closeable {
 }
 ```
 
-Now look at the matching C++ implementation (`audiodsp_jni.cpp`) that registers all methods explicitly via `env->RegisterNatives` in `JNI_OnLoad` (mandatory for `@CriticalNative` on `API 26–30` and keeping `.dynsym` clean under `-fvisibility=hidden`), caches the buffer's address once, and vectorizes cleanly under Clang `-O3` on ARM64 NEON:
+Now look at the matching C++ implementation (`audiodsp_jni.cpp`) that registers all methods explicitly via `env->RegisterNatives` in `JNI_OnLoad` (mandatory for `@CriticalNative` on `API 26–30` and keeping `.dynsym` clean under `-fvisibility=hidden`), caches the buffer's address once, and leaves a loop that Clang turns into NEON instructions by itself (at `-O2`, which CMake's `RelWithDebInfo` release build uses):
 
 ```cpp
 #include <jni.h>
@@ -1084,7 +1084,8 @@ use jni::sys::jint;
 use jni::JNIEnv;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-#[no_mangle]
+// Plain #[no_mangle] is an error in edition 2024, the default of new crates. This form needs Rust 1.82+.
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_crypto_RustChecksum_xorDigest<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
@@ -1483,14 +1484,15 @@ Decode any native tombstone header in 10 seconds using this **POSIX Signal & Fau
 | **`SIGSEGV` (`SEGV_ACCERR`)** | Virtual page *is* mapped, but **MMU permissions forbid this access** | 1. Writing to `const` string literal / `.rodata` (`R--`).<br>2. Hitting a **GWP-ASan** or stack-overflow `PROT_NONE` guard page!<br>3. Jumping (`pc`) to non-executable heap/stack memory (corrupted vtable / function pointer). |
 | **`SIGABRT` (`SI_TKILL` / `SI_QUEUE`)** | Process deliberately called **`abort()`** on itself — **ALWAYS read `Abort message:`.** | 1. **CheckJNI** violation (`pending exception`, `stale LocalRef`, `bad UTF-8`).<br>2. **Scudo / FORTIFY / `-fstack-protector`** detected heap or stack buffer smash.<br>3. Uncaught C++ `throw` (`std::terminate`) or `__android_log_assert` / Rust `panic = "abort"`. |
 | **`SIGBUS` (`BUS_ADRALN` / `BUS_ADRERR`)** | Valid virtual mapping, but **bus/physical backing rejected the transfer** | 1. `BUS_ADRALN`: Unaligned `std::atomic` / SIMD instruction on unaligned byte pointer.<br>2. `BUS_ADRERR`: Accessing an `mmap()`ed cache/database file after another thread/process `ftruncate()`d the file shorter. |
-| **`SIGILL` (`ILL_ILLOPC`)** | CPU fetched bytes that are **not a legal instruction** | 1. Corrupted function pointer or vtable jumped into random data.<br>2. `.so` compiled with `-march=armv8.4-a` executed on an older ARMv8.0 Cortex-A53 phone.<br>3. Compiler `__builtin_trap()` / UBSan `-fsanitize-trap=...` triggered. |
+| **`SIGILL` (`ILL_ILLOPC`)** | CPU fetched bytes that are **not a legal instruction** | 1. Corrupted function pointer or vtable jumped into random data.<br>2. `.so` compiled with `-march=armv8.4-a` executed on an older ARMv8.0 Cortex-A53 phone.<br>3. On `x86_64`, a deliberate trap (next row). |
+| **`SIGTRAP` (`TRAP_BRKPT`)** | On `arm64-v8a`, the CPU executed a `brk` instruction that the **compiler placed on purpose** | 1. `__builtin_trap()`.<br>2. A failed UBSan check built with `-fsanitize-trap=...`.<br>3. A hardened `libc++` check. Read the source line: it names the condition that failed. |
 
 When a crash is caused by **delayed heap corruption** (the crash site is the innocent victim, not the culprit), choose the right **Sanitizer**:
 
 | Sanitizer | How It Works Under the Hood | CPU / RAM Overhead | Where to Run It |
 |---|---|---|---|
-| **HWASan** (Hardware-Assisted ASan) | Uses ARM64 **Top-Byte Ignore (TBI)** to store an 8-bit tag in pointer bits `[63:56]` and matches it against 16-byte granule tags on every load/store | ~2× CPU, **~15–35% RAM** | **Local dev & CI QA** on `arm64-v8a` HWASan builds / Android 14+ `wrap.sh` |
-| **ASan** (AddressSanitizer) | Redzones around heap/stack objects + `1:8` shadow memory map (`-fsanitize=address` + `wrap.sh`) | ~2× CPU, **~2–3× RAM** | **Debug / QA** on standard retail `arm64-v8a` & `x86_64` devices |
+| **HWASan** (Hardware-Assisted ASan) | Uses ARM64 **Top-Byte Ignore (TBI)** to store an 8-bit tag in pointer bits `[63:56]` and matches it against 16-byte granule tags on every load/store | ~2× CPU, **~10–35% RAM** | **Local dev & CI QA** on any `arm64-v8a` device with Android 14+ (add `wrap.sh`); before that, only on special HWASan system images |
+| **ASan** (AddressSanitizer) | Redzones around heap/stack objects + `1:8` shadow memory map (`-fsanitize=address` + `wrap.sh`) | ~2× CPU, **~2–3× RAM** | **Unsupported on Android since 2023**; Google says to use HWASan. You will still meet it in older projects and on `x86_64` or older phones, where HWASan does not run |
 | **UBSan** (UndefinedBehaviorSanitizer) | Compile-time checks for signed overflow, null refs, shift out-of-bounds, alignment (`-fsanitize=undefined`) | ~5–20% CPU, near-zero RAM | **CI test suites** (and lightweight `-fsanitize=bounds -fsanitize-trap=bounds` in **production**) |
 | **GWP-ASan** (Guarded-Page Allocator) | Built into Android 11+: puts a small random share of allocations beside pages that may not be touched, and remembers who allocated and freed them | **No significant CPU cost, about 70 KB of RAM per process** | **Production (`release` APK/AAB)** via `android:gwpAsanMode="always"` |
 
@@ -1638,13 +1640,13 @@ fun inspectLatestNativeCrash(context: Context): NativeCrashSummary? {
 |---|---|
 | `crash_dump64` captures reliable backtraces even when the app's stack or heap is completely smashed | Cannot run custom Kotlin cleanup logic at the moment of a `SIGSEGV` |
 | **GWP-ASan** pinpoints production use-after-free & heap overflows with both alloc and free stacks at ~0% CPU cost | Probabilistic sampling means rare bugs need fleet scale (thousands of sessions) to trigger inside the guarded pool |
-| **HWASan** finds heap and stack corruption with high probability at the access itself (tags can collide, about 1 in 256, and accesses inside the same 16 bytes can escape) | Requires `arm64-v8a` hardware/emulator support and ~15–35% extra RAM in debug/QA builds |
+| **HWASan** finds heap and stack corruption with high probability at the access itself (tags can collide, about 1 in 256, and accesses inside the same 16 bytes can escape) | Requires an `arm64-v8a` device and ~10–35% extra RAM in debug/QA builds |
 
 ### 9 · 🎯 When to use / avoid
 | Do this | Instead of |
 |---|---|
 | Set `android:gwpAsanMode="always"` in `AndroidManifest.xml` and parse `ApplicationExitInfo` tombstones | Guessing for weeks why Scudo `free()` randomly aborts in production |
-| Run instrumentation / fuzz tests under **HWASan** or **ASan** (`-fsanitize=hwaddress` / `address`) in CI | Relying on code review alone to spot C++ off-by-one and lifetime bugs 🔴 |
+| Run instrumentation / fuzz tests under **HWASan** (`-fsanitize=hwaddress`) in CI | Relying on code review alone to spot C++ off-by-one and lifetime bugs 🔴 |
 | Enable lightweight UBSan traps (`-fsanitize=bounds -fsanitize-trap=bounds`) on untrusted C++ parsers | Letting an out-of-bounds index silently corrupt adjacent heap state into an exploitable CVE 🔴 |
 | Use `llvm-symbolizer --inlines` matched by `BuildId` | Using legacy `addr2line` without verifying `BuildId` (misses inlined C++ templates/lambdas) |
 
@@ -1658,8 +1660,8 @@ fun inspectLatestNativeCrash(context: Context): NativeCrashSummary? {
 ### 11 · 📚 References
 - [Diagnose Native Crashes — Android Open Source Project (`source.android.com`)](https://source.android.com/docs/core/tests/debug/native-crash) — definitive guide to every tombstone field, signal code, and common crash classes.
 - [GWP-ASan: Zero-Overhead Production Heap Bug Detection (`developer.android.com`)](https://developer.android.com/ndk/guides/gwp-asan) — enabling `gwpAsanMode` and reading allocation/deallocation traces.
-- [Hardware-Assisted AddressSanitizer (HWASan) Guide (`developer.android.com`)](https://developer.android.com/ndk/guides/hwasan) — configuring ARM64 pointer-tagging sanitization in CMake/Gradle.
-- [AddressSanitizer (ASan) & UndefinedBehaviorSanitizer (UBSan) (`developer.android.com`)](https://developer.android.com/ndk/guides/asan) — QA sanitizer setup with `wrap.sh`.
+- [Hardware-Assisted AddressSanitizer (HWASan) Guide (`developer.android.com`)](https://developer.android.com/ndk/guides/hwasan) — configuring ARM64 pointer-tagging sanitization in CMake/Gradle. It needs `ANDROID_STL=c++_shared`, and a detected fault ends the app with `SIGABRT` and a report.
+- [AddressSanitizer (ASan) (`developer.android.com`)](https://developer.android.com/ndk/guides/asan) — the older setup, marked unsupported since 2023.
 - [15 · Crashes, ANRs & Observability](15-crash-anr-and-observability.md) · [18 · Security & Privacy](18-security-and-privacy.md)
 
 ---
@@ -1798,7 +1800,7 @@ The words from the opening and the sections, together, each with its meaning and
 
 **Sanitizers (`HWASan`, `ASan`, `GWP-ASan`)**. Compiler and allocator instrumentation tools that turn silent C/C++ memory corruption (buffer overflows, use-after-free, double-free) into immediate, attributable crash reports.
 
-*In practice:* **HWASan** uses ARM64 Top-Byte-Ignore hardware pointer tags in debug/QA (~15–35% RAM cost); **ASan** uses shadow memory on standard devices (~2–3× RAM); **GWP-ASan** samples allocations onto hardware guard pages **in production** with near-zero overhead.
+*In practice:* **HWASan** uses ARM64 Top-Byte-Ignore hardware pointer tags in debug/QA (~10–35% RAM cost); **ASan**, its predecessor, uses shadow memory (~2–3× RAM) and is no longer supported on Android; **GWP-ASan** samples allocations onto hardware guard pages **in production** with near-zero overhead.
 
 ### The whole path on one page
 
@@ -1924,7 +1926,7 @@ See the companion [Android Design Patterns Guide](https://github.com/sachin2dehu
 - 🟠 **Use `ANDROID_STL=c++_shared`** whenever two or more `.so` libraries in your app use C++, and pin `ndkVersion` to `>=` every Prefab dependency's NDK.
 - 🟠 **Include `arm64-v8a` and `x86_64` in App Bundle builds** so Windows/Linux CI emulators run native tests at hardware speed with zero download size penalty for ARM phone users.
 - 🟢 **Read GWP-ASan reports, and consider `android:gwpAsanMode="always"`** to find use-after-free and heap overflows in production. Android 14+ samples about 1% of launches without it; `"always"` also turns a found fault into a crash.
-- 🟢 **Run QA / CI native test suites under HWASan or ASan + UBSan**, and enable `-fvisibility=hidden` + `-Wl,--gc-sections` on every CMake target.
+- 🟢 **Run QA / CI native test suites under HWASan, and separately with UBSan**, and enable `-fvisibility=hidden` + `-Wl,--gc-sections` on every CMake target.
 - 🟢 **Prefer Rust (`Mozilla UniFFI` / `cargo-ndk`)** for new cross-platform parsers, cryptography, and state engines where C++ manual memory management offers no hardware API advantage.
 
 ---
