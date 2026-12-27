@@ -382,7 +382,7 @@ Three consequences follow directly and explain almost every rule in this chapter
 2. **Kotlin's sugar is compiled into extra real methods.** Default arguments become a `name$default` synthetic with an `int` bitmask; `data class` becomes `componentN` + `copy` + `copy$default`; a `val` becomes `getX()`. Those generated members are as much ABI as anything you typed.
 3. **`const val` is not a member reference at all.** It is copied as a literal into the caller's constant pool (JVMS constant-value inlining). Updating the library cannot update a caller that never recompiles.
 
-Meanwhile Gradle resolves *which* bytes to hand ART. Your publication's `.module` metadata declares variants with attributes (`org.gradle.usage`, `com.android.build.api.attributes.BuildTypeAttr`, `org.jetbrains.kotlin.platform.type`), and the consumer's compile/runtime classpaths request matching attributes. Get the metadata wrong and the consumer either fails resolution or silently links a variant you never tested.
+Meanwhile Gradle resolves *which* bytes to hand ART. Your publication's `.module` metadata declares variants with attributes (`org.gradle.usage`, `org.jetbrains.kotlin.platform.type` and, if you publish several build variants, `com.android.build.api.attributes.BuildTypeAttr`), and the consumer's compile/runtime classpaths request matching attributes. Get the metadata wrong and the consumer either fails resolution or silently links a variant you never tested.
 
 ### 6 · ⚠️ Caveats & gotchas
 
@@ -573,7 +573,7 @@ Each tool has a distinct compilation effect — this is why they are not interch
 | `@RestrictTo` | A `CLASS`-retention AndroidX annotation | Zero enforcement in the compiler; Android Lint reports `RestrictedApi` at consumer call sites |
 | Default argument | Real method + `name$default(…, int mask, Object marker)` | The `$default` synthetic reads the bitmask and substitutes defaults; adding one *replaces* the old descriptor |
 | `@JvmOverloads` | One real method plus one *physical* overload per trailing default, telescoping | Each generated overload is permanent ABI; adding a parameter in the middle reshuffles them |
-| `sealed interface` | A `permits`-style closed hierarchy known to the compiler | Adding a subtype breaks exhaustive `when` in consumer source (source break, not binary) |
+| `sealed interface` | A `permits`-style closed hierarchy known to the compiler | Adding a subtype breaks exhaustive `when` in consumer source. Programs compiled earlier still link, but throw `NoWhenBranchMatchedException` when they meet the new case |
 | `data class` | Constructor + `componentN` + `copy` + `copy$default` + `equals`/`hashCode`/`toString` | The largest ABI-per-keyword ratio in the language |
 
 You met the `$default` method in step 6 of the first example. Here is how it works. For `fun track(event: String, userId: String = "")` the compiler emits:
@@ -724,7 +724,8 @@ public interface ClearableTokenStore : TokenStore { public suspend fun clear() }
 public data class BadgeStyle(val label: String, val color: Color)
 // v1.1 ❌ breaks constructor, copy, copy$default; adds component3
 public data class BadgeStyle(val label: String, val color: Color, val icon: ImageVector?)
-// v1.1 ✅ plain class: adding an optional property only adds a factory overload
+// ✅ a plain class from v1.0 on: adding an optional property only adds a factory overload.
+// (Turning a data class that is already published into this one is itself a break.)
 public class BadgeStyle private constructor(
     public val label: String,
     public val color: Color,
@@ -1561,9 +1562,9 @@ Each entry corresponds to something the consumer's build must *do*, not merely s
 - **`res/` is merged.** Two AARs (or your AAR and the app) declaring `<color name="primary">` collide: the app wins, and among AAR dependencies the library listed first in the consumer's `dependencies` block wins. A `resourcePrefix` is the practical defence, and it is lint-enforced rather than compiler-enforced.
 - **Declaring one `<public>` resource makes every other resource private.** This is a cliff, not a slope: adding your first `public.xml` entry can produce a wall of `PrivateResource` lint errors in consumer projects.
 - **Manifest entries are not suggestions.** A `<uses-permission>` in your AAR appears in the consumer's merged manifest and their Play Console data declarations. If it is optional, document `tools:node="remove"` for consumers who do not want it.
-- **`minCompileSdk` in `aar-metadata.properties` is a hard gate.** Building against a brand-new `compileSdk` silently forces every consumer to upgrade theirs; set `aarMetadata { minCompileSdk = … }` deliberately if you can support older ones.
+- **`minCompileSdk` in `aar-metadata.properties` is a hard gate.** Since AGP 9 its default is your own `compileSdk`, so building against a brand-new one silently forces every consumer to upgrade theirs. Set `aarMetadata { minCompileSdk = … }` deliberately if you can support older ones.
 - **Native `.so` files must support 16 KB memory pages**, because Google Play requires it of apps that target API 35 or higher, and that includes the libraries inside them ([29](29-ndk-jni-native-and-16kb-pages.md) shows how to check). They must also cover the processor types your users ship. (Here ABI means a processor type such as `arm64-v8a`, a different use of the word from the rest of this chapter.) An AAR carrying only `arm64-v8a` will fail at runtime on an x86_64 emulator.
-- **`classes.jar` is not minified.** Your library's dead code lives in the AAR and is removed (or not) by the *consumer's* R8 run. Broad keep rules in your `proguard.txt` directly cost them DEX size.
+- **`classes.jar` is not minified** unless you set `isMinifyEnabled = true` for the library, an advanced step that needs rules for your whole public API. Your library's dead code lives in the AAR and is removed (or not) by the *consumer's* R8 run. Broad keep rules in your `proguard.txt` directly cost them DEX size.
 - **A library `BuildConfig` is usually waste.** It adds a class to every consumer and its `DEBUG` field reflects *your* build type, not theirs — a persistent source of confusion. Turn it off.
 
 ### 7 · 🧠 Misconceptions
@@ -1672,7 +1673,7 @@ dependencies {
 ```kotlin
 // ── Consumer side: a real duplicate-class conflict, diagnosed and fixed. ──────
 //
-// Symptom (AGP dex merger, release build only):
+// Symptom (task checkReleaseDuplicateClasses; the debug build has the same check):
 //   > Duplicate class okhttp3.internal.Util found in modules
 //     okhttp-4.12.0.jar (com.squareup.okhttp3:okhttp:4.12.0) and
 //     payments-shaded-1.2.0-runtime.jar (com.example:payments-shaded:1.2.0)
@@ -1745,9 +1746,9 @@ flowchart TD
     J --> P["lint-results-release.html"]
 ```
 
-The step most people never see is **artifact transforms**. Gradle does not unzip your AAR inside a task; it registers a transform from the `aar` artifact type to `classes.jar`, `android-res`, `android-manifest`, `android-consumer-proguard-rules`, `android-lint` and friends. Transform outputs are cached in `~/.gradle/caches/transforms-*` and shared across projects and builds. That is why the first build after adding a dependency is slow and every subsequent one is not, and why a corrupted transform cache produces baffling "class not found in a dependency that obviously has it" errors that a `--refresh-dependencies` or cache wipe fixes.
+The step most people never see is **artifact transforms**. Gradle does not unzip your AAR inside a task; it registers a transform from the `aar` artifact type to `classes.jar`, `android-res`, `android-manifest`, `android-consumer-proguard-rules`, `android-lint` and friends. Transform outputs are cached in `~/.gradle/caches/<Gradle version>/transforms` and shared across projects and builds. That is why the first build after adding a dependency is slow and every subsequent one is not, and why a corrupted transform cache produces baffling "class not found in a dependency that obviously has it" errors that a `--refresh-dependencies` or cache wipe fixes.
 
-R8 then receives, in one rule set: the app's own rules, `getDefaultProguardFile(...)`, and the `proguard.txt` of *every* AAR on the runtime classpath. R8 has no notion of "this rule came from a library"; a `-keep class com.example.** { *; }` in your AAR is exactly as binding as one the app wrote. Since AGP 9.3 an app can enable optimisation with `optimization { enable = true }` and keeps its own rules in `src/<variant>/keepRules/*.keep`, but library-contributed rules still arrive through `consumerProguardFiles` in the AAR.
+R8 then receives, in one rule set: the app's own rules, `getDefaultProguardFile(...)`, and the `proguard.txt` of *every* AAR and the `META-INF/proguard/` rules of every JAR on the runtime classpath. R8 has no notion of "this rule came from a library"; a `-keep class com.example.** { *; }` in your AAR is exactly as binding as one the app wrote. Since AGP 9.3 an app can enable optimisation with `optimization { enable = true }` and keeps its own rules in `src/<variant>/keepRules/*.keep`, but library-contributed rules still arrive through `consumerProguardFiles` in the AAR.
 
 ### 6 · ⚠️ Caveats & gotchas
 
@@ -1762,7 +1763,7 @@ R8 then receives, in one rule set: the app's own rules, `getDefaultProguardFile(
 ### 7 · 🧠 Misconceptions
 
 - *"Non-transitive R was a Compose-era change."* It is an AGP 8.0 default (available earlier behind the flag) and is about build times in modularised projects, not about Compose. Its main effect is that resource changes stop invalidating unrelated modules.
-- *"R8 in my library shrinks what I ship."* Library modules are not minified into the AAR. `classes.jar` contains everything; shrinking happens once, in the consumer's app build.
+- *"R8 in my library shrinks what I ship."* By default library modules are not minified into the AAR. `classes.jar` contains everything; shrinking happens once, in the consumer's app build.
 - *"`consumerProguardFiles` and `proguardFiles` are the same thing with different names."* `proguardFiles` applies when *this* module's build type is minified (which for a library is essentially never); `consumerProguardFiles` is packaged into the AAR and applied to whoever depends on you.
 - *"`lintChecks` publishes my checks."* `lintChecks` only affects the module that declares it. `lintPublish` is what puts `lint.jar` in the AAR.
 - *"Shading isolates my dependency, so it is the safe choice."* It duplicates code, breaks shared configuration, defeats the consumer's dependency-vulnerability scanning, and — if you do not relocate packages — guarantees a duplicate-class failure.
@@ -1921,8 +1922,8 @@ The distinction Gradle actually uses is *artifact type* plus *variant attributes
 | Format | Gradle component | Key attributes | Consumer requirement |
 |---|---|---|---|
 | JAR (`kotlin("jvm")`) | `components["java"]` | `org.gradle.usage=java-api`/`java-runtime`, `org.gradle.jvm.version` | Any JVM project |
-| AAR (`com.android.library`) | `components["release"]` via `singleVariant`/`multipleVariants` | Adds `com.android.build.api.attributes.BuildTypeAttr`, product-flavour attrs | AGP-based project |
-| Prefab | Payload *inside* an AAR | `com.android.build.api.attributes.AgpVersionAttr`, plus `android.prefab` opt-in | AGP + externalNativeBuild, `buildFeatures { prefab = true }` |
+| AAR (`com.android.library`) | `components["release"]` via `singleVariant`/`multipleVariants` | `org.gradle.libraryelements=aar`; only `multipleVariants` adds `com.android.build.api.attributes.BuildTypeAttr` and product-flavour attributes | AGP-based project |
+| Prefab | Payload *inside* an AAR | The same as the AAR it is in | AGP + externalNativeBuild, `buildFeatures { prefab = true }` |
 | KMP | `components["kotlin"]` + per-target components | `org.jetbrains.kotlin.platform.type` (`androidJvm`, `jvm`, `native`), `native.target` | Gradle 6+ reading `.module` |
 | BOM | `components["javaPlatform"]` | `org.gradle.category=platform` | `platform(...)` / `enforcedPlatform(...)` |
 
@@ -1935,7 +1936,7 @@ For prefab, AGP exports the AAR's `prefab/` directory into the consumer's CMake 
 - **A `kotlin("jvm")` module cannot reference `android.*` types.** If a "pure" module imports `android.net.Uri` or `android.os.Parcelable`, it is not pure — either abstract the type or accept the AAR.
 - **`jvmTarget` is a compatibility contract for JARs.** A JAR compiled to JVM 17 bytecode cannot be consumed by a project on JVM 11; Gradle's `org.gradle.jvm.version` attribute turns this into a resolution failure rather than a mysterious `UnsupportedClassVersionError`.
 - **Prefab requires matching NDK/STL settings.** A `c++_shared` prefab module consumed by a `c++_static` app produces link errors or, worse, two STL copies in one process.
-- **Prefab pins an AGP version range** through `AgpVersionAttr`; consumers on much older AGP cannot resolve the variant at all.
+- **Prefab data has a format version.** A consumer's AGP brings its own copy of the Prefab tool, which must understand yours. Test with the oldest AGP that you say you support.
 - **KMP without the root `.module` is unusable**, and the failure message points at variant matching rather than at the missing file.
 - **Publishing a JAR from an Android module is a trap.** `components["release"]` is an AAR component; there is no supported "just the classes" publication, and hand-rolling one drops the metadata.
 - **A KMP Android target still produces an AAR**, with all the AAR obligations — resources, manifest, consumer rules — for its Android artifact.
@@ -1966,7 +1967,7 @@ For prefab, AGP exports the AAR's `prefab/` directory into the consumer's CMake 
 | A lint rule module | JAR, because lint runs on the build computer | AAR |
 | Views, Compose UI, themes, drawables, tokens | AAR | JAR — resources cannot ship |
 | Anything contributing a permission, provider, or `<queries>` | AAR | JAR — no manifest |
-| Reflection/JNI-heavy code needing keep rules | AAR (rules ride in `proguard.txt`) | JAR — no consumer rules mechanism |
+| Plain Kotlin that needs keep rules for reflection | JAR, with the rules in `src/main/resources/META-INF/proguard/<any name>.pro`; R8 reads them from there | AAR only for the sake of `proguard.txt` |
 | Native library other C++ code compiles against | AAR + prefab | Bare `.so` files, which cannot be linked against |
 | Native library only your Kotlin calls | AAR with `jni/` only | Prefab — unnecessary coupling |
 | Logic shared with iOS/desktop/server | KMP publication | Duplicating the code per platform |
@@ -2288,7 +2289,7 @@ afterEvaluate {
 ```bash
 # Some CI systems damage secrets with several lines. Base64 turns the key into one line.
 # Pipe it straight into the secret store; do not leave it in a file.
-gpg --armor --export-secret-keys sdk@example.com | base64 -w0 | gh secret set SIGNING_KEY_B64
+gpg --armor --export-secret-keys sdk@example.com | base64 | tr -d '\n' | gh secret set SIGNING_KEY_B64
 ```
 
 ```kotlin
@@ -2388,7 +2389,7 @@ Three details matter in practice:
 
 ```bash
 # Does the component even exist? (Catches a missing singleVariant block.)
-./gradlew :library:components
+./gradlew :library:outgoingVariants        # look for the release…Publication variants
 
 # What POM will Central see?
 ./gradlew :library:generatePomFileForReleasePublication
@@ -2521,7 +2522,7 @@ publishing {
 ```
 
 ```kotlin
-// ── Consumer side: a private repository needs credentials, even when public. ─
+// ── Consumer side: GitHub Packages needs credentials, even for a public library. ─
 // settings.gradle.kts
 dependencyResolutionManagement {
     repositories {
@@ -2533,6 +2534,7 @@ dependencyResolutionManagement {
                 username = providers.gradleProperty("gpr.user").orNull
                 password = providers.gradleProperty("gpr.token").orNull
             }
+            content { includeGroup("net.skyscanner.backpack") }   // ask it for nothing else
         }
         maven {                                           // Central snapshots
             url = uri("https://central.sonatype.com/repository/maven-snapshots/")
@@ -2547,8 +2549,8 @@ dependencyResolutionManagement {
 // Consumer:
 //   repositories { maven { url 'https://jitpack.io' } }
 //   implementation 'com.github.User:repo:v1.0.0'
-// You control the build via an optional jitpack.yml; you do NOT control the artifact
-// once someone has resolved it, and coordinates are tied to the git host.
+// You control the build via an optional jitpack.yml. A public artifact is frozen after
+// 7 days, and its coordinates are tied to the git host.
 ```
 
 ### 6 · ⚠️ Caveats & gotchas
@@ -2560,7 +2562,8 @@ dependencyResolutionManagement {
 - **The public PGP key must be on a keyserver** and must have propagated. A validation failure of "signature cannot be verified" usually means the key was uploaded minutes ago, or to a keyserver Central does not query.
 - **Snapshot publishing must first be enabled for the namespace.** Snapshots skip release validation and signing, so use them for testing rather than as evidence that a release deployment will pass.
 - **GitHub Packages requires authentication for consumers even of public repositories.** This makes it a poor choice for a public OSS library — every consumer must configure a PAT.
-- **JitPack builds *your repo* on their infrastructure.** A build that needs a secret, a specific JDK, or an Android SDK licence may fail there and produce a broken artifact under coordinates you cannot delete.
+- **JitPack builds *your repo* on their infrastructure.** A build that needs a secret, a specific JDK, or an Android SDK licence may fail there. A faulty artifact can be deleted or built again only during its first 7 days; after that it is frozen.
+- 🔴 **A private name can be claimed in a public repository.** Gradle asks the repositories in order and takes the first that has the module. If your build looks in Maven Central first and somebody publishes your internal `com.yourcompany:auth` there, you get theirs. This is called **dependency confusion**. Use a group whose namespace you have registered at Central even if you publish nothing there, and tell Gradle that your groups come from your own repository and from nowhere else, with `exclusiveContent` ([chapter 21](21-library-ecosystem.md) has an example).
 - **`mavenLocal()` in a published project's repository list** makes builds non-reproducible and is a supply-chain risk; keep it in test-consumer projects only.
 - **Snapshot repositories must be scoped.** Without `mavenContent { snapshotsOnly() }`, Gradle will query the snapshot repo for every release dependency too, slowing builds and occasionally resolving something surprising.
 
@@ -2578,8 +2581,8 @@ dependencyResolutionManagement {
 |---|---|---|---|---|
 | Maven Central (Portal) | 🟢 | Zero-config for consumers; permanent; verified namespace; signed | Namespace verification + PGP key management; immutable mistakes; paid for commercial artifacts | One-time setup; available 10 to 30 minutes after publishing |
 | Central snapshot repo | 🟢 | No signing needed; instant availability for testing | Mutable; consumers must add the URL and scope it | Trivial |
-| GitHub Packages | 🟠 | Free for org/private use; same GitHub auth; `.module` supported | **Consumers need a token even for public repos**; versions deletable | Every consumer configures credentials |
-| JitPack | 🟠 | No publish pipeline; builds a tag on demand; great for demos | Builds on their infra; you cannot delete a bad artifact; extra repo for consumers | Zero setup, ongoing fragility |
+| GitHub Packages | 🟠 | Private packages within the free quota of your GitHub plan; same GitHub auth; `.module` supported | **Consumers need a token even for public repos**; versions deletable | Every consumer configures credentials |
+| JitPack | 🟠 | No publish pipeline; builds a tag on demand; great for demos | Builds on their infra; a bad artifact is frozen after 7 days; extra repo for consumers | Zero setup, ongoing fragility |
 | Artifactory / Nexus / GAR | 🟢 (internal) | Full control, retention policy, proxying, access control | Infrastructure to run and pay for; useless for public consumers | Ops cost |
 | Publishing nowhere (source only) | 🔺 | No pipeline at all | Consumers must vendor your source; no versioning | Everyone else's problem |
 
@@ -2587,7 +2590,7 @@ dependencyResolutionManagement {
 
 | Situation | Publish to | Instead of |
 |---|---|---|
-| Public OSS Android library | Maven Central via the Portal | JitPack, which cannot be cleaned up and adds a repository for every consumer |
+| Public OSS Android library | Maven Central via the Portal | JitPack, which builds on somebody else's machine and adds a repository for every consumer |
 | SDK for your company's paid service | Central with a Publisher Pro subscription, or a repository of your own | Assuming that a small SDK is exempt |
 | Pre-release testing with external users | Central snapshot repository | Publishing a real version you can never take back |
 | Internal library, consumers inside your org | Artifactory / Nexus / GAR, or GitHub Packages | Central — you would be publishing internals publicly |
@@ -2670,7 +2673,7 @@ flowchart TD
     G3 --> S["Sign: in-memory PGP from secrets"]
     S --> U["Upload deployment → Central Portal"]
     U --> VAL{"Portal validation"}
-    VAL -->|failed| X["Deployment dropped · no version consumed"]
+    VAL -->|failed| X["Deployment FAILED · nothing published, version still free"]
     VAL -->|passed| P["Publish → repo1.maven.org"]
     P --> R["Create GitHub release with notes + AAR"]
 ```
@@ -2684,19 +2687,16 @@ The gates run *before* signing deliberately: an ABI break, a failing test, or a 
 **Step 2 — Generate and distribute the PGP key.**
 
 ```bash
-gpg --batch --gen-key <<'EOF'
-Key-Type: RSA
-Key-Length: 4096
-Name-Real: Example SDK Team
-Name-Email: sdk@example.com
-Expire-Date: 2y
-Passphrase: <choose-one>
-EOF
+# A signing key, valid for two years. gpg asks for the passphrase in its own window,
+# so that it does not end up in the shell history.
+gpg --quick-generate-key "Example SDK Team <sdk@example.com>" rsa4096 sign 2y
 
 gpg --list-secret-keys --keyid-format=long        # note the long KEY_ID
 gpg --keyserver keyserver.ubuntu.com --send-keys <KEY_ID>   # Central must be able to fetch it
 gpg --armor --export-secret-keys <KEY_ID> | gh secret set SIGNING_KEY --env maven-central   # never into a file
 ```
+
+Keep an encrypted copy of the private key and its passphrase somewhere other than this computer. GnuPG also wrote a *revocation certificate* into the folder `openpgp-revocs.d`; keep that too. With it you can declare the key invalid if it is ever stolen, even if you no longer have the key.
 
 Create the **environment** `maven-central` in the repository settings first, and allow only tags that begin with `v` to use it. Add a tag rule that says who may create such tags, and, where your plan offers it, a person who must approve. A secret stored for the whole repository can be read by anybody who may push a branch, because they can change a workflow; one in an environment follows its rules ([chapter 27](27-cicd-github-actions-jenkins-release.md) explains this). Put `SIGNING_KEY`, the complete ASCII-armored output, `SIGNING_PASSWORD` and the two values of the Portal token there. The vanniktech plugin expects the armored key, not an undecoded base64 string. Never commit it.
 
@@ -2899,7 +2899,7 @@ find library/build/local-repo -type f | sort
 
 ### 6 · ⚠️ Caveats & gotchas
 
-- **Tag before you are ready and you have burned the version.** Validation failures drop the deployment without consuming the version, but a *published* bad release cannot be replaced.
+- **Tag before you are ready and you have burned the version.** A failed validation does not use up the version, but a *published* bad release cannot be replaced.
 - **`fetch-depth: 0`** matters if you generate release notes or derive a version from `git describe`; the default shallow clone has neither history nor tags.
 - **Pin the actions to a commit hash.** A tag such as `@v7` can be moved to other code, and that code would run with your signing key in the environment. Backpack's workflows write the hash and put the version in a comment. For the same reason `setup-gradle` compares `gradle-wrapper.jar` with the official versions before anything runs.
 - **Do not cargo-cult `--no-configuration-cache`.** The helper plugin avoids the raw `afterEvaluate` block; keep the flag only if your exact AGP/KGP/plugin combination demonstrates a configuration-cache failure.
@@ -2998,7 +2998,15 @@ curl -sI https://repo1.maven.org/maven2/io/github/exampleorg/device-analytics-an
 
 (The lines for `copy$default` are left out above.) `PaymentRequest` is a `data class` with a `Long` and a `String`, and the author added a second `String`. Two lines have a minus: the constructor and `copy`. Any library that was compiled earlier and creates or copies a request will crash with `NoSuchMethodError`. Code that is compiled again is fine if the new property has a default.
 
-Ask for the old constructor and the old `copy` to be kept. Writing a secondary constructor `constructor(amount: Long, currency: String) : this(amount, currency, null)` brings back the first. The second can be added by hand as an ordinary function with the old parameters. The lasting solution is not to publish data classes.
+Ask for the old constructor and the old `copy` to be kept. Writing a secondary constructor `constructor(amount: Long, currency: String) : this(amount, currency, null)` brings back the first. The second has to come back together with its `copy$default`, because a call such as `copy(currency = "INR")` was compiled to that. So write the old function with its default values, and hide it from new source code, where it would compete with the generated one:
+
+```kotlin
+@Deprecated("Kept for programs compiled earlier", level = DeprecationLevel.HIDDEN)
+public fun copy(amount: Long = this.amount, currency: String = this.currency): PaymentRequest =
+    PaymentRequest(amount, currency, note)
+```
+
+With Kotlin 2.5.0 this compiles and the class contains both old methods again. The lasting solution is not to publish data classes.
 
 </details>
 
@@ -3264,7 +3272,7 @@ Lint walks once over the whole program and lets each check react to the nodes it
 - **UAST** (Universal Abstract Syntax Tree) unifies Java and Kotlin so a single detector handles both. `getApplicableUastTypes()` + `createUastHandler()` is a registration mechanism that lets lint visit each file once and dispatch only to the detectors that asked for that node type — an O(files) pass rather than O(files × detectors).
 - **`Scope`** on the `Implementation` declares which inputs a detector needs (`JAVA_FILE_SCOPE`, `RESOURCE_FILE_SCOPE`, `MANIFEST_SCOPE`, `ALL`). Narrow scopes let lint skip whole analysis phases and support incremental, single-file analysis in the IDE.
 - **Service registration** is the current discovery mechanism: the jar contains `META-INF/services/com.android.tools.lint.client.api.IssueRegistry`, whose line names your registry class. Lint still accepts the older `Lint-Registry-v2` manifest attribute (Backpack uses it), but new checks should follow the service-loader format in the official API guide.
-- **`compileOnly` on `lint-api`** is mandatory because the consumer's lint provides the implementation. Bundling it would put two incompatible copies of the lint API in one classloader.
+- **`compileOnly` on `lint-api`** is mandatory because the consumer's lint provides the implementation. `lintPublish` accepts exactly one JAR. With `implementation` the lint libraries come along as well, and the build stops with "Found more than one jar in the 'lintPublish' configuration".
 - **`lintPublish` vs `lintChecks`** exists because the two use cases are genuinely different: `lintChecks` adds a check to *this* module's own analysis (useful for internal conventions); `lintPublish` packages it for downstream consumers. Most library rules are about *callers*, so `lintPublish` is the one you want — and Backpack does the same with `lintPublish(project(":backpack-lint"))`.
 
 ### 5 · 🏗️ How it works internally
@@ -3293,11 +3301,12 @@ When the consumer runs `./gradlew lintRelease`, AGP collects `lint.jar` from eve
 ### 6 · ⚠️ Caveats & gotchas
 
 - **A wrong service entry means no registry is loaded.** Verify the exact service path and class name inside the jar, then run lint on a real consumer. Current lint can log an invalid `lint.jar`, but diagnostics are not a substitute for an end-to-end test.
-- **`compileOnly` for `lint-api` is mandatory.** Using `implementation` bundles the lint API into `lint.jar` and produces classloader conflicts in the consumer's lint run.
+- **`compileOnly` for `lint-api` is mandatory.** With `implementation`, `lintPublish` finds more than one JAR and the build fails. Do not get round that by packing everything into one: the consumer's lint brings its own copy of the API.
 - **The lint API is not stable across AGP versions.** `CURRENT_API` records what you compiled against; the default `minApi` is that same value. Lower `minApi` only after a compatibility test matrix proves the detector works on every claimed version.
 - **Severity `ERROR` fails consumer builds** wherever `abortOnError` is on. For a first release, ship at `WARNING` and escalate once you have evidence of low false-positive rates.
 - **A noisy check gets globally disabled**, taking your good checks with it. One wrong report costs more trust than ten correct ones earn.
 - **`Scope.ALL` disables incremental analysis** for that detector and slows every consumer's build. Use the narrowest scope that works.
+- **Detector tests need an Android SDK on the computer**, because `android.app.Activity` comes from there. Set `ANDROID_HOME` on the build server, or the tests stop with a message about a missing SDK.
 - **Detector tests need stubs of your own API.** `LintDetectorTest` compiles the synthetic sources it is given; without a stub, `isMemberInClass` will not match and your test passes for the wrong reason. Always assert the *positive* case fails, not just that the clean case is clean.
 
 ### 7 · 🧠 Misconceptions
@@ -3417,6 +3426,7 @@ dependencies {
 
 // Fail the build if the transitive footprint grows without a decision.
 tasks.register("checkDependencyBudget") {
+    notCompatibleWithConfigurationCache("reads the dependency graph while it runs")
     val runtime = configurations.named("releaseRuntimeClasspath")
     doLast {
         val modules = runtime.get().resolvedConfiguration.resolvedArtifacts
@@ -3589,6 +3599,13 @@ kotlin {
         namespace = "com.example.shared"
         compileSdk = 37
         minSdk = 23
+        // There is no defaultConfig here. Rules are packaged only with publish = true.
+        optimization {
+            consumerKeepRules.apply {
+                publish = true
+                file("consumer-rules.pro")
+            }
+        }
     }
     jvm()
     iosArm64()               // iPhones
@@ -3609,13 +3626,6 @@ kotlin {
 
     @OptIn(org.jetbrains.kotlin.gradle.dsl.abi.ExperimentalAbiValidation::class)
     abiValidation() // keepLocallyUnsupportedTargets defaults to true
-}
-
-// The Android-KMP DSL has no defaultConfig. Add consumer rules through its variant API.
-androidComponents.onVariants { variant ->
-    variant.consumerProguardFiles.add(
-        layout.projectDirectory.file("consumer-rules.pro"),
-    )
 }
 
 // The Kotlin plugin creates root + target publications. Vanniktech adds sources/docs,
@@ -3668,7 +3678,7 @@ dependencies { implementation("com.example:shared:1.0.0") }
 // Android app  → shared-android-1.0.0.aar
 // JVM service  → shared-jvm-1.0.0.jar
 // Kotlin/Gradle Native consumer → shared-iosarm64-1.0.0.klib
-// CocoaPods/SPM need a separately packaged framework/XCFramework; a Maven KLib is not one.
+// Swift packages (and private pods) need a separately packaged XCFramework; a Maven KLib is not one.
 ```
 
 ### 4 · Why it was designed this way
@@ -3730,15 +3740,16 @@ ABI validation for KMP works through the Kotlin Gradle plugin's `abiValidation` 
 - **Every root and target publication needs sources, docs and signatures for Central.** Raw KMP `maven-publish` does not add javadoc jars; use a helper such as vanniktech or attach explicit placeholder/Dokka jars.
 - 🧪 **The set of files is changing.** With many targets a release consists of hundreds of files, and Central now limits how many you may publish per month. Kotlin 2.5 can pack all platform artifacts except Android and JVM into one `.kar` archive (`publicationFormat.set(KotlinPublicationFormat.KOTLIN_ARCHIVE)` in `kotlin { publishing { } }`). Publishing this way is experimental, so the tree above is still the default.
 - **Configuration-cache compatibility is version-specific.** Rehearse the exact KGP/AGP/publishing-plugin combination with `--configuration-cache`; disable it only for a demonstrated publish failure.
+- 🔴 **Do not plan a new public pod.** The public CocoaPods registry (*trunk*) has been [read-only since December 2026](https://blog.cocoapods.org/CocoaPods-Specs-Repo/). Existing pods still install, but neither new libraries nor new versions are accepted. For iPhone developers who do not use Gradle, publish the XCFramework as a Swift package; [chapter 22](22-kmp-and-beyond.md) compares the routes. A pod in a specs repository of your own still works.
 - **Attribute mismatches produce long, unhelpful errors.** The message lists every candidate variant and every attribute; read it bottom-up looking for `platform.type` first.
-- **The Android artifact is a real AAR.** Resources, manifest entries and `consumerProguardFiles` all still apply — a common oversight when the module "feels" like shared Kotlin.
+- **The Android artifact is a real AAR.** Resources, manifest entries and consumer keep rules all still apply — a common oversight when the module "feels" like shared Kotlin.
 
 ### 7 · 🧠 Misconceptions
 
 - *"Gradle Module Metadata is optional; the POM is the real thing."* For KMP the root POM is a stub. Every platform decision is in `.module`. Suppressing metadata publication breaks the library entirely.
 - *"`commonMain` code becomes a single runtime artifact everyone uses."* Each target gets its own compiled artifact. The root `shared-<version>.jar` carries common metadata for tooling; it is not an Android/JVM/Native runtime binary.
 - *"KMP replaces the AAR."* The Android target still produces an AAR.
-- *"A published iOS KLib is a CocoaPod or Swift package."* It is not. CocoaPods/SPM distribution requires a framework or XCFramework packaging step and Apple-side verification.
+- *"A published iOS KLib is a CocoaPod or Swift package."* It is not. Either needs a framework or XCFramework packaging step and Apple-side verification, and the public pod registry takes no new versions any more.
 - *"BCV supports KMP the same way it supports JVM."* KLib ABI validation is experimental; KGP's `abiValidation` handles multiplatform more directly, including inference for unsupported hosts.
 
 ### 8 · ✅❌ Pros & cons
@@ -3808,7 +3819,7 @@ A design system promises how things look and behave as well as which functions e
 
 ### 2 · The problem it solves
 
-A design system's most important guarantees are invisible to every tool in the previous sections. Renaming a colour token from `bpkSkyBlue` to `bpkTextPrimary` keeps the ABI intact but changes what every screen looks like. Adjusting a button's vertical padding by 2 dp passes the ABI check and the unit tests, and changes the layout of hundreds of screens across a dozen apps. Dropping a `contentDescription` default breaks TalkBack for every consumer at once, with no compile error anywhere.
+A design system's most important guarantees are invisible to every tool in the previous sections. Renaming a colour resource leaves the `.api` file as it was, because resource names are not in it, and yet every screen that used the old name stops compiling. Adjusting a button's vertical padding by 2 dp passes the ABI check and the unit tests, and changes the layout of hundreds of screens across a dozen apps. Dropping a `contentDescription` default breaks TalkBack for every consumer at once, with no compile error anywhere.
 
 The second problem is *reach*. A utility library has a handful of call sites per consumer; a design system is on every screen. That asymmetry is why its deprecation windows must be longer and its major versions rarer — the migration cost is multiplied by the number of screens, not the number of consumers.
 
@@ -3839,7 +3850,7 @@ public fun DsBadge(
 
     Row(
         modifier = modifier
-            // 6. Touch target and semantics are contracts, not caller responsibilities.
+            // 6. Size and semantics are contracts. (48 dp matters if it can be tapped.)
             .defaultMinSize(minHeight = 48.dp)
             .semantics(mergeDescendants = true) { this.contentDescription = contentDescription }
             .background(background, RoundedCornerShape(DsTheme.radii.sm))
@@ -3868,7 +3879,7 @@ public fun DsButton(
     modifier: Modifier = Modifier,
     type: ButtonType = ButtonType.Primary,
     size: ButtonSize = ButtonSize.Default,
-    state: ButtonState = ButtonState.Enabled,   // replaces enabled + loading
+    state: ButtonState,   // replaces enabled + loading. No default until 3.0, see below.
     icon: DsIcon? = null,
     iconPosition: ButtonIconPosition = ButtonIconPosition.Start,
 ) { /* real implementation */ }
@@ -3900,6 +3911,8 @@ public fun DsButton(
     },
 )
 ```
+
+Why has `state` no default value? With one, a plain `DsButton("Save", onClick)` would fit both functions equally well, and the compiler refuses it: *overload resolution ambiguity*. The new version would then break nearly every call on every screen. Without a default, such a call goes to the old function and shows the deprecation warning. When the old function is hidden or gone, give `state` its default; adding a default to an existing parameter keeps the old method and is binary compatible. (Tried with Kotlin 2.5.0 on ordinary functions with the same shape.)
 
 ```kotlin
 // Token renames get an alias period, because tokens are referenced by NAME.
@@ -3961,7 +3974,7 @@ The View artifact declares Material, ConstraintLayout, CardView and Google Maps 
 - **Commits made by CI do not start CI.** After it has committed new pictures, push another commit, or the checks never run on them.
 - **Write resource names in full in your documentation**, `com.example.ds.R.color.textPrimary`. Whether the short form works depends on a setting in the *user's* build.
 - **`api` dependencies in a View design system are unavoidable and expensive.** Each of their major versions becomes part of your promise, as with Material and Maps in Backpack.
-- **A token rename is a source break for `R`-based consumers** even though it is not an ABI break. Alias for a full major cycle.
+- **Renaming a token that is an Android resource breaks its users**, although the `.api` file does not change. Their source stops compiling, and a library compiled earlier fails with `NoSuchFieldError` when it reads the old name from `R`. Keep an alias for a full major cycle.
 - **Accessibility defaults must be overridable.** A hard-coded `contentDescription` is as wrong as none; expose it as a parameter with a sensible default, as Backpack's standards require.
 - **Compose and View parity drifts.** Backpack's answer is an explicit policy — Compose for new work, Views maintained only — rather than pretending both stay equal.
 
@@ -4080,10 +4093,10 @@ Publishing is where a library's design decisions become permanent, so the patter
    - **Answer:** A POM describes one artifact with one dependency list. It has no vocabulary for "the same library, compiled for a different platform", "API vs runtime classpath", "debug vs release", or "with or without sources". Every one of those is a *variant* with different dependencies and different attributes. The industry's pre-metadata workaround was to encode variants into coordinates (`-jvm`, `-android`) and make humans choose — which fails the moment a build resolves the same library transitively for two different consumers. `.module` moves the decision from the human to the resolution engine, which is why KMP, `api`/`implementation` separation, and AGP's build-type-aware resolution all depend on it.
 
 4. **🔬 A consumer upgraded from 1.4.0 to 1.4.1, a patch, and a third-party SDK in their app crashes with `NoSuchMethodError: com.example.Money.copy$default`. Diagnose it.**
-   - **Answer:** Someone added, removed or reordered a parameter in a public `data class`'s primary constructor. `data class` generates `copy`, `copy$default` and `componentN` functions whose descriptors are derived from the constructor, so a constructor change silently rewrites several ABI entries at once. It compiles, tests pass (they are recompiled), and the app's own code is fine too. Only code that was compiled against 1.4.0 fails, which here is the SDK. The fixes, in order: revert 1.4.1 and publish 1.4.2 restoring the old shape; add the new field as a non-constructor property or a new overload; and stop using `data class` in the public API — publish a regular class with an interface or explicit accessors so the generated surface is yours to control. Then add an ABI check to CI so that the next one fails in the pull request.
+   - **Answer:** Someone added, removed or reordered a parameter in a public `data class`'s primary constructor. `data class` generates `copy`, `copy$default` and `componentN` functions whose descriptors are derived from the constructor, so a constructor change silently rewrites several ABI entries at once. It compiles, tests pass (they are recompiled), and the app's own code is fine too. Only code that was compiled against 1.4.0 fails, which here is the SDK. The fixes, in order: publish 1.4.2, which has the old constructor, `copy` and `copy$default` back *beside* the new ones, so that programs built against 1.4.1 keep working too (exercise 2 shows how); add later fields as a non-constructor property or a new overload; and stop using `data class` in the public API — publish a regular class with an interface or explicit accessors so the generated surface is yours to control. Then add an ABI check to CI so that the next one fails in the pull request.
 
 5. **🔬 After adding your SDK, a consumer's build fails with `Duplicate class org.bouncycastle.jce.provider.BouncyCastleProvider found in modules jetified-bcprov-jdk15on-1.68 and jetified-bcprov-jdk18on-1.78`. Walk through the diagnosis.**
-   - **Answer:** Two different coordinates ship the same fully-qualified classes, so no version-conflict resolution can help — Gradle sees unrelated modules. Run `./gradlew :app:dependencies --configuration releaseRuntimeClasspath` and search for both names to find who pulls each. If both paths lead through *your* library, that is your bug: pick one and align. If yours pulls one and another SDK pulls the other, the consumer resolves it by excluding the older coordinate from whichever dependency is more tolerant, or by adding a constraint. The wrong answer is for you to shade/relocate BouncyCastle into your AAR: it duplicates the code in every consumer's DEX, breaks security-provider registration that resolves by class name, and hides the dependency from their CVE scanners. The right long-term answer is to expose the provider as a `compileOnly` integration point or to depend on the coordinate the ecosystem has standardised on.
+   - **Answer:** Two different coordinates ship the same fully-qualified classes, so no version-conflict resolution can help — Gradle sees unrelated modules. Run `./gradlew :app:dependencies --configuration releaseRuntimeClasspath` and search for both names to find who pulls each. If both paths lead through *your* library, that is your bug: pick one and align. If yours pulls one and another SDK pulls the other, the consumer resolves it by excluding the older coordinate from whichever dependency is more tolerant, or with a dependency substitution that replaces the old name by the new one. A version constraint does not help, because the names differ. The wrong answer is for you to shade/relocate BouncyCastle into your AAR: it duplicates the code in every consumer's DEX, breaks security-provider registration that resolves by class name, and hides the dependency from their CVE scanners. The right long-term answer is to expose the provider as a `compileOnly` integration point or to depend on the coordinate the ecosystem has standardised on.
 
 6. **🔬 Your SDK works in the consumer's debug build and crashes with `ClassNotFoundException` on a reflectively loaded class in release. What did you ship wrong?**
    - **Answer:** You did not ship `consumerProguardFiles`. Debug builds are not minified, so reflection targets survive; release builds run R8, which cannot see reflective references and removes the class as unreachable. The rule is that keep rules for *your* internals are *your* responsibility, packaged as `proguard.txt` inside the AAR so they apply automatically. Verify by unzipping the AAR and checking `proguard.txt` exists and contains the right keeps, then reproduce with a minified consumer fixture in your own CI — the absence of that fixture is the deeper defect. Keep the rules narrow: a broad `-keep class com.example.**` disables optimisation for your whole package in every consumer's app.
