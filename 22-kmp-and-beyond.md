@@ -378,7 +378,7 @@ A compiler has a **frontend**, which reads and checks the source, and a **backen
 | Android / JVM | JVM backend | `.class` → DEX via AGP/R8 | Identical Kotlin semantics to your app module. |
 | iOS / macOS / watchOS / tvOS | **Kotlin/Native → LLVM** | `.framework` / `.xcframework` | Exports Objective-C headers; Swift consumes those headers. |
 | JS | Kotlin/JS | JavaScript module | Web logic sharing. |
-| Wasm | Kotlin/Wasm (Beta) | WebAssembly module, a compact format that browsers run | Used by Compose for the web. |
+| Wasm | Kotlin/Wasm (stable since Kotlin 2.5.0) | WebAssembly module, a compact format that browsers run | Used by Compose for the web, which is itself still Beta. |
 
 Four facts explain most of what you will meet:
 
@@ -422,7 +422,7 @@ flowchart TD
 |---|---|
 | A clean build repeats the work for each target | A module that took a few seconds as a JVM module is now compiled for Android and for each iPhone target, and then linked. Expect several times the old time, and measure your own. For daily work, build only the target you are running. |
 | A target you declare but never build in CI is a target you do not support | A Linux build server can run `compileKotlinIosArm64`, which finds missing `actual`s and misplaced Java. It cannot link the framework. There, `linkDebugFrameworkIosArm64` is **skipped and the build reports success**, so problems of linking and of the Swift interface appear only on a Mac. |
-| `commonTest` has no `Dispatchers.Main` | There is no Looper and no `UIApplication`. Use `kotlinx-coroutines-test` and `Dispatchers.setMain(StandardTestDispatcher())`, or the test hangs. |
+| `commonTest` has no `Dispatchers.Main` | There is no Looper and no `UIApplication`. Use `kotlinx-coroutines-test` and `Dispatchers.setMain(StandardTestDispatcher())`. Without it, code that uses `Dispatchers.Main` fails with an exception on the JVM and may wait for ever in an iPhone test. |
 | A source set without a target does nothing | If you configure `iosMain` but declare no iPhone target, nothing in it is ever compiled. Read the plugin's warnings about unused source sets. |
 | Compiler plugins are not automatically KMP-capable | Anything JVM-annotation-processor–shaped (KAPT-era plugins) may apply to `androidMain` but not `commonMain`. Check each plugin's target matrix before putting it in shared code. |
 
@@ -441,7 +441,7 @@ flowchart TD
 |---|---|---|
 | Correctness | One tested domain layer; a fixed bug is fixed on both platforms in one commit | Requires iOS engineers to consume a Kotlin-produced binary |
 | Build | Incremental Android builds are unchanged | Clean builds take several times as long as a JVM-only module; the build server needs a Mac for the iPhone part |
-| Binary size | Shared logic is compiled, not interpreted; no runtime engine is shipped | The iOS framework adds the Kotlin/Native runtime + GC to the app binary |
+| Binary size | Shared logic is compiled, not interpreted; no virtual machine is shipped | The iOS framework adds the Kotlin/Native runtime + GC to the app binary |
 | API design | Kotlin types (sealed, `Result`, coroutines) express domain rules well | Those same types are awkward across the ObjC export boundary and need a facade |
 | Tooling | Android Studio / IntelliJ understand KMP projects | Xcode debugging of Kotlin frames is degraded; IDE indexing across targets is slower |
 | Team | One place to review business rules | Two toolchains, two release rhythms, one shared module owner needed |
@@ -555,7 +555,11 @@ expect fun randomUuid(): PlatformUuid
 // androidMain
 actual typealias PlatformUuid = java.util.UUID
 actual fun randomUuid(): PlatformUuid = java.util.UUID.randomUUID()
+
+// iosMain needs its own pair in the same way.
 ```
+
+(The UUID only illustrates the mechanism. In real code take `kotlin.uuid.Uuid` from the standard library, stable since Kotlin 2.4, and write no `expect` at all.)
 
 ### 4 · Why it was designed this way
 The design is a deliberate compromise between two Kotlin values:
@@ -597,7 +601,7 @@ Follow `SecureRandomProvider` through a build:
 | A missing `actual` is invisible until that target compiles | An Android-only build stays green while the iPhone version is incomplete. Compile the iPhone target on every pull request; that part does not need a Mac. |
 | `actual typealias` leaks the platform API surface | `actual typealias PlatformUuid = java.util.UUID` means Android callers can reach every `UUID` method, and iOS callers cannot. Common code stays honest only if you never rely on the extras. |
 | Changing an `expect` signature silently breaks binary consumers | Regenerating the framework changes the exported ObjC header. An Xcode project that still uses the old compiled framework with newer Swift code, or the other way round, fails to build or crashes at the first changed call. |
-| Extra `actual` enum constants force `else` branches | Adding `Department.Legal` on JVM makes every common `when (dept)` non-exhaustive. Exhaustiveness you thought you had is gone. |
+| An `expect enum` always needs an `else` branch | Say common code expects `Department` with two constants, and the JVM version adds a third, `Legal`. Common code cannot know, so the compiler asks for `else` in every common `when (dept)`. A constant added later lands in that `else` without a warning. |
 
 ### 7 · 🧠 Misconceptions
 
@@ -915,7 +919,7 @@ The builder still needs a driver, the code that runs the SQL. Bundling SQLite gi
 fun openDatabase(builder: RoomDatabase.Builder<AppDatabase>): AppDatabase =
     builder
         .setDriver(BundledSQLiteDriver())              // androidx.sqlite:sqlite-bundled
-        .setQueryCoroutineContext(Dispatchers.IO)
+        .setQueryCoroutineContext(Dispatchers.IO)      // in common code: import kotlinx.coroutines.IO
         .build()
 ```
 
@@ -989,7 +993,7 @@ What there is, checked in December 2026:
 |---|---|---|
 | Ktor + kotlinx.serialization | One HTTP+JSON stack for every target; reflection-free so Kotlin/Native works | Engine per target; interceptor ecosystem smaller than OkHttp's; you re-implement some OkHttp conveniences |
 | Room KMP | Familiar AndroidX API, migration tooling, compile-time query verification | KSP wiring per target; newer artifact group to migrate to; build time grows with codegen |
-| SQLDelight | Explicit SQL, typesafe generated APIs, long KMP track record | You own every migration; no `@Query` compile-time convenience for Android-only teams |
+| SQLDelight | Explicit SQL, typesafe generated APIs, long KMP track record | You write and own every migration; queries live in `.sq` files, which is new to a team used to Room's annotations |
 | DataStore KMP | `Flow`-based and transactional; one API on all targets | Instance construction is per platform; larger dependency than a settings wrapper |
 | Koin | Works everywhere, minimal setup, KMP-first | No compile-time graph verification — errors are first-launch crashes |
 | kotlin-inject | Compile-time verified graph in common code | Smaller ecosystem; KSP configuration per target |
@@ -1019,7 +1023,7 @@ curl -s https://repo1.maven.org/maven2/io/ktor/ktor-client-core/<version>/ktor-c
 
 # Did a new dependency grow the iOS binary?
 ./gradlew :shared:linkReleaseFrameworkIosArm64
-du -sh shared/build/bin/iosArm64/releaseFramework/shared.framework
+du -sh shared/build/bin/iosArm64/releaseFramework/Shared.framework
 ```
 
 ### 11 · 📚 References
@@ -1099,7 +1103,7 @@ That single decision explains everything else:
 
 - The **iOS entry point** is a `UIViewController` factory that Swift instantiates — the Kotlin UI is a child controller inside a normal iOS app, not a replacement for it.
 - **Resources** use CMP's own mechanism: files under `composeResources/` generate a `Res` object, and you read them with `stringResource(Res.string.…)` / `painterResource(Res.drawable.…)`. `R.string` does not exist in common code.
-- **Navigation** is the least settled area. AndroidX Navigation has multiplatform versions, and [Decompose](https://github.com/arkivanov/Decompose) is an active alternative. (Voyager, often recommended in older posts, had its last release in December 2024.)
+- **Navigation** has changed most. JetBrains publishes multiplatform versions of AndroidX Navigation, and since 2026 of Navigation 3 too (1.2.0 in December 2026). On the iPhone and the web, Navigation 3 cannot find your screen keys by reflection, so [you must register their serializers](https://kotlinlang.org/docs/multiplatform/compose-navigation-3.html). [Decompose](https://github.com/arkivanov/Decompose) is an active alternative. (Voyager, often recommended in older posts, had its last stable release in December 2024.)
 
 | Layer | Share it? | Why |
 |---|---:|---|
@@ -1118,7 +1122,7 @@ That single decision explains everything else:
 | "iOS is stable" describes the renderer and core APIs, not every affordance | Text input/IME edge cases, accessibility tree fidelity, system text sizing, and native gesture conflicts are still where bugs are found. Test on device, not just Simulator. |
 | Skia rendering is not Core Animation | UIKit blur/vibrancy, SwiftUI transitions, and some `UIView` interop patterns are unavailable or must be composed at the hosting-controller level. |
 | Android-only Compose APIs silently do not exist in `commonMain` | Anything taking a `Context`, `LocalConfiguration`, or Android `WindowInsets` specifics must move to `androidMain` or behind an interface. |
-| Resource lookup differs from Android's resource system | No qualifier directories in the Android sense, no `R` class; localisation and RTL still need a per-platform review. |
+| Resource lookup differs from Android's resource system | There is no `R` class, and folder names support only language, theme (`dark`) and density, not Android's qualifiers for screen width, orientation or API level. Check localisation and right-to-left text on each platform. |
 | Compose UI tests on iOS run through the Kotlin/Native test runner | Your existing Android instrumentation test infrastructure does not carry over; budget for a second test pipeline. |
 | Shared `ViewModel` lifetime is not automatic | Android ties scope to `ViewModelStoreOwner`; on iOS you own cancellation explicitly or coroutines outlive the screen. |
 
@@ -1234,7 +1238,7 @@ class QuoteApi internal constructor(
     }
 }
 
-/** The one way in. Swift calls SharedKt.createQuoteApi(baseUrl:). */
+/** The one way in. In a file named Shared.kt, Swift calls it as SharedKt.createQuoteApi(baseUrl:). */
 fun createQuoteApi(baseUrl: String): QuoteApi = TODO("build the repository and the scope")
 ```
 
@@ -1251,7 +1255,7 @@ KMP is deliberately additive rather than a framework. That means adoption strate
 
 | Module | Contents | Exported to Swift? |
 |---|---|---|
-| `:shared:core` | `Result` types, `EpochClock`, dispatcher providers, logging interface | Minimal — types only |
+| `:shared:core` | `Result` types, dispatcher providers, logging interface | Minimal — types only |
 | `:shared:network` | Ktor client, serializers, DTOs, error mapping | ❌ internal |
 | `:shared:database` | Room/SQLDelight, DAOs, migrations | ❌ internal |
 | `:shared:domain` | Use cases, validation, policies | ❌ internal |
@@ -1267,7 +1271,7 @@ Funnelling the export through one `:shared:api` module means an internal refacto
 |---|---:|---|---|
 | Direct Gradle task (`embedAndSignAppleFrameworkForXcode`) | ✅ | An Xcode Run Script phase invokes Gradle and embeds the framework | Best for one repository with both apps; every Mac needs a working Gradle setup |
 | **XCFramework** | ✅ | `XCFramework("Shared")` bundles device + simulator slices into one artifact | CI must build, version, sign, and publish it; consumers can drift onto a stale binary |
-| CocoaPods | ✅/🟠 | The Kotlin CocoaPods plugin publishes a pod | Familiar in older iOS projects; adds pod tooling and a generated workspace. Most new iPhone projects use Swift packages |
+| CocoaPods | 🔵 | The Kotlin CocoaPods plugin publishes a pod | Only for projects that already use it. The public CocoaPods registry (*trunk*) has been [read-only since December 2026](https://blog.cocoapods.org/CocoaPods-Specs-Repo/): existing pods still install, but no new version of any library appears there. Kotlin documents how to [move to Swift packages](https://kotlinlang.org/docs/multiplatform/multiplatform-spm-import.html) |
 | Swift Package Manager | ✅/🟠 | Publish the XCFramework as a binary target in a Swift package | The modern Apple workflow; needs a checksum/versioning pipeline you build yourself |
 
 ### 6 · ⚠️ Caveats & gotchas
@@ -1464,7 +1468,7 @@ adb shell dumpsys gfxinfo <package> framestats
 ✅ Lay out the screen for the **window you have now**, whatever the device is. From `targetSdk` 36, Android ignores your portrait lock on displays whose shorter side is at least 600 dp.
 
 ### 2 · The problem it solves
-Open a phone app on a tablet that was locked to portrait. Until recently you saw a phone-shaped picture between two black bars. After the app raises its `targetSdk` to 36, the bars are gone, the app fills the wide screen, and a button that used to be at the bottom of the list is now 40 centimetres of white space away. Nobody changed the layout; the platform stopped protecting it.
+Open a phone app on a tablet that was locked to portrait. Until recently you saw a phone-shaped picture between two black bars. After the app raises its `targetSdk` to 36, the bars are gone, the app fills the wide screen, and a button that used to be at the bottom of the list now sits alone, a hand's width of white space away from what it belongs to. Nobody changed the layout; the platform stopped protecting it.
 
 For a decade the cheap answer to tablets was `android:screenOrientation="portrait"` plus a stretched phone layout. That produced:
 
@@ -1492,9 +1496,11 @@ private val FoldingFeature.isBook: Boolean
 
 @Composable
 fun rememberPosture(activity: Activity): Posture {
-    val layoutInfo by WindowInfoTracker.getOrCreate(activity)
-        .windowLayoutInfo(activity)
-        .collectAsStateWithLifecycle(initialValue = null)
+    // remember: otherwise every recomposition makes a new Flow and starts collecting again.
+    val layoutInfos = remember(activity) {
+        WindowInfoTracker.getOrCreate(activity).windowLayoutInfo(activity)
+    }
+    val layoutInfo by layoutInfos.collectAsStateWithLifecycle(initialValue = null)
 
     val fold = layoutInfo?.displayFeatures?.filterIsInstance<FoldingFeature>()?.firstOrNull()
     return when {
@@ -1532,10 +1538,13 @@ fun CameraScreen(posture: Posture, windowSizeClass: WindowSizeClass) {
 ```kotlin
 // Reading the size class in Compose. androidx.window 1.4+ adds breakpoint helpers
 // (isWidthAtLeastBreakpoint) and moves away from enum comparison.
-// 🟡 Verify the exact accessor against the WindowManager release notes for your version.
+// V2 is the form since Material 3 Adaptive 1.3. The older currentWindowAdaptiveInfo() is
+// deprecated: by default it knows only three widths, not "large" and "extra-large".
+// JetBrains' multiplatform build of the library (1.3.0) has the same function in common code.
+// On iPhone, desktop and web it reports the window's size, but never a fold.
 @Composable
 fun QuoteListDetail() {
-    val windowSizeClass = currentWindowAdaptiveInfo().windowSizeClass
+    val windowSizeClass = currentWindowAdaptiveInfoV2().windowSizeClass
     // Never: resources.configuration.smallestScreenWidthDp, DisplayMetrics, or screen diagonal.
     // Those describe the DEVICE. The size class describes the WINDOW you actually own.
     AdaptiveContent(windowSizeClass)
@@ -1589,13 +1598,13 @@ The platform then made user preference win over app preference, because a user w
 | API | Tag | What it gives you |
 |---|---:|---|
 | `WindowMetricsCalculator` | ✅ | Current and maximum window bounds — the actual rectangle you are drawing into, including insets policy |
-| `WindowSizeClass` | ✅ | Coarse compact/medium/expanded buckets derived from window width and height in dp |
+| `WindowSizeClass` | ✅ | Coarse buckets derived from the window's size in dp: compact, medium and expanded, and for the width also large and extra-large |
 | `WindowInfoTracker` | ✅ | `Flow<WindowLayoutInfo>` of display features for a given `Activity` |
 | `FoldingFeature` | ✅ | The concrete fold/hinge: `bounds`, `state` (`FLAT` / `HALF_OPENED`), `orientation` (`HORIZONTAL` / `VERTICAL`), `occlusionType`, `isSeparating` |
 | `SplitController` / activity embedding | ✅/🟠 | Two-pane presentation for multi-Activity apps without a Compose rewrite |
-| `currentWindowAdaptiveInfo()` | ✅ | Compose-side accessor bundling size class + posture |
+| `currentWindowAdaptiveInfoV2()` | ✅ | Compose-side accessor bundling size class + posture, also in Compose Multiplatform (there the posture is real only on Android) |
 
-**Derived postures.** There is no `Posture` enum in the platform — you compute it:
+**Derived postures.** There is no `Posture` enum in the platform — you, or the Material 3 Adaptive library, compute it:
 
 - **Table-top** = `state == HALF_OPENED` and `orientation == HORIZONTAL` (hinge across, device sitting on a surface).
 - **Book** = `state == HALF_OPENED` and `orientation == VERTICAL` (hinge down the middle, held like a book).
@@ -1622,7 +1631,7 @@ It has no effect once you target API 37, so treat it as a delay and not a soluti
 | `FoldingFeature.bounds` is window-relative | In split-screen the window origin moves. Overlays positioned from display coordinates land in the wrong place — the classic "works on the emulator, wrong on device" foldable bug. |
 | Size class read from the display is wrong in split-screen | A tablet in split-screen has a compact-width *window*. Reading `DisplayMetrics` reports expanded and you render a three-pane layout into half a screen. |
 | `WindowInfoTracker` needs the context of a window | Pass the Activity, or another context that belongs to a screen (marked `@UiContext`). The application context has no window. |
-| Drag-and-drop of media may need permission handling | Content dragged from another app arrives as a URI whose permission must be requested/held, or reads return null. |
+| Drag-and-drop of media may need permission handling | Content dragged from another app arrives as a URI. Without `requestDragAndDropPermissions`, reading it throws `SecurityException`. |
 
 ### 7 · 🧠 Misconceptions
 
@@ -1638,7 +1647,7 @@ It has no effect once you target API 37, so treat it as a delay and not a soluti
 
 | Dimension | ✅ Pros | ❌ Cost |
 |---|---|---|
-| Size classes | Three coarse buckets, cheap to reason about and to test | Very large displays and three-pane layouts need extra breakpoints beyond the buckets |
+| Size classes | A few coarse buckets, cheap to reason about and to test | A layout with an unusual shape may still need a breakpoint of its own |
 | `WindowInfoTracker` | One reliable posture `Flow`, no device allow-lists | Requires a UI context and lifecycle-aware collection |
 | Activity embedding | Legacy multi-Activity apps adapt without a Compose rewrite | Rules are XML/config-driven and can conflict with dynamic deep links |
 | Compose adaptive APIs | Layout selection is a pure function of window state | Recomposition on every window resize — keep layout decisions cheap |
@@ -1768,7 +1777,7 @@ suspend fun refreshWeatherWidgets(context: Context, tempCelsius: Int, condition:
 | Arbitrary click lambdas | A lambda cannot be parcelled and cannot execute in the host; clicks are `PendingIntent`s by necessity |
 | Reading in-memory singletons | Your process is routinely dead while the widget is visible; only durable state (DataStore, database) survives |
 | Updates faster than 30 minutes via `updatePeriodMillis` | The framework floor exists to protect battery; push updates from your own data changes instead |
-| Unbounded images | `RemoteViews` crosses Binder; large bitmaps hit the ~1 MB transaction limit and throw |
+| Unbounded images | All bitmaps in one `RemoteViews` together may use at most the memory of 1.5 full screens; the message itself is limited to about 1 MB |
 | Arbitrary scrollable content pre-API 31 | List content requires remote adapters; `RemoteCollectionItems` is API 31+ |
 
 ### 4 · Why it was designed this way
@@ -1829,7 +1838,7 @@ The names you will meet in stack traces: Glance's composables build a tree of `E
 |---|---|
 | `updatePeriodMillis` is a hint with a hard floor | Anything under 30 minutes is clamped; the system may also delay updates under Doze. A "1-minute widget" does not exist. |
 | Writing your database does not redraw the widget | Nothing observes your repository on the host's behalf. You must explicitly call `update()` (or `updateAll()`) after the write. |
-| `TransactionTooLargeException` from bitmaps | A full-resolution image in `RemoteViews` blows the Binder budget and crashes the update. Downscale before setting. |
+| Bitmaps that are too large | A full-resolution photo in `RemoteViews` makes the update fail, with `TransactionTooLargeException` or because the bitmaps exceed the [documented limit](https://developer.android.com/reference/kotlin/android/appwidget/AppWidgetManager) of screen width × height × 4 × 1.5 bytes. Scale it down to the widget's size first. |
 | Widget state must be idempotent | Updates may be delivered more than once or out of order; a widget that increments a counter on update will drift. |
 | Glance recomposition happens in your process, on demand | `provideGlance` is a `suspend` function called when the host wants content; long work there delays the update and can be killed. |
 | `AppWidgetProvider` is a `BroadcastReceiver` | It gets the standard broadcast time budget, and it has no `Context` that survives the callback. Do real work in `WorkManager`. |
@@ -1873,9 +1882,12 @@ The names you will meet in stack traces: Glance's composables build a tree of `E
 # Everything the system knows about your widget: provider info, host, last update, sizes.
 adb shell dumpsys appwidget
 
-# Force an update broadcast to your provider (proves the receiver path works).
+# Force an update broadcast. Only with root: Android refuses this action from the normal adb
+# shell with a SecurityException. So use an emulator image without Google Play, where
+# `adb root` works. 12 stands for the widget's id from dumpsys; without an id, nothing happens.
+adb root
 adb shell am broadcast -a android.appwidget.action.APPWIDGET_UPDATE \
-  -n com.example.app/.widget.WeatherWidgetReceiver
+  --eia appWidgetIds 12 -n com.example.app/.widget.WeatherWidgetReceiver
 
 # If updates come from WorkManager, check whether the job is even scheduled.
 adb shell dumpsys jobscheduler | grep -A 20 com.example.app
@@ -1883,6 +1895,8 @@ adb shell dumpsys jobscheduler | grep -A 20 com.example.app
 # Binder payload too large? The exception names the transaction size.
 adb logcat -s ActivityManager:E AndroidRuntime:E | grep -i transactiontoolarge
 ```
+
+On an ordinary phone, put a button in your debug build that calls `WeatherWidget().updateAll(context)`. That goes the same way as a real update.
 
 ### 11 · 📚 References
 - Android Developers — App widgets overview (`AppWidgetProviderInfo`, `AppWidgetProvider`, update flow): <https://developer.android.com/develop/ui/views/appwidgets>
@@ -1936,14 +1950,26 @@ fun WorkoutScreen(state: WorkoutUiState, onPause: () -> Unit) {
 Existing apps often use the older Material 2.5 library, `androidx.wear.compose.material`. There the same screen is made of `Scaffold`, `TimeText`, `Vignette`, `PositionIndicator`, `ScalingLazyColumn` and `Chip` (now `Button`). Do not mix the two libraries on one screen.
 
 ```kotlin
-// Sensors go through Health Services, never through SensorManager polling.
-// The platform batches deliveries so the CPU can stay in a low-power state between them —
-// a raw SensorManager listener keeps the whole device awake.
+// Workout sensors go through Health Services. It collects readings while the main processor
+// sleeps and delivers them in batches. With SensorManager you would have to keep the
+// processor awake yourself, for the whole run.
+//
+// Not shown, and needed: the runtime permissions (heart rate is
+// android.permission.health.READ_HEART_RATE from Wear OS 6, BODY_SENSORS before; plus
+// ACTIVITY_RECOGNITION, and location for GPS), and a foreground service so that the
+// workout survives when the screen goes off.
 class HeartRateSource(context: Context) {
 
     private val exerciseClient = HealthServices.getClient(context).exerciseClient
 
-    suspend fun startRun() {
+    suspend fun startRun(callback: ExerciseUpdateCallback) {
+        // The watch runs one exercise at a time. Starting ours would end another app's, so ask first.
+        val current = exerciseClient.getCurrentExerciseInfoAsync().await()
+        check(current.exerciseTrackedStatus != ExerciseTrackedStatus.OTHER_APP_IN_PROGRESS) {
+            "Another app is recording a workout"
+        }
+        exerciseClient.setUpdateCallback(callback)      // the readings arrive here
+
         val capabilities = exerciseClient.getCapabilitiesAsync().await()
         val supported = capabilities.getExerciseTypeCapabilities(ExerciseType.RUNNING)
             .supportedDataTypes
@@ -1976,7 +2002,7 @@ Wear's API design is a series of answers to "the screen is usually off and the r
 |---|---:|---|
 | **Compose for Wear OS** | ✅ | A separate library (`androidx.wear.compose:*`) with its own components. Use the Material 3 version, `compose-material3`, in new apps |
 | **Tiles** | ✅ | A `TileService` returning a declarative layout object — **not** composables. Swipeable surface next to the watch face |
-| **Wear widgets** | 🧪 | Google's announced next step after tiles: cards built with Glance and Remote Compose, sharing sizes with phone widgets. For Wear OS 7; the library `glance-wear` was alpha in December 2026 |
+| **Wear widgets** | 🧪 | Google's announced next step after tiles: cards built with Glance and Remote Compose, sharing sizes with phone widgets. For Wear OS 7; the library (`androidx.glance.wear`) was alpha in December 2026 |
 | **Complications** | ✅ | Small typed data slots (short text, ranged value, icon) that a *watch face* renders. You supply data, not UI |
 | **Health Services** | ✅ | `ExerciseClient`, `PassiveMonitoringClient`, typed `DataType`s; batches and mediates sensor access |
 | **Data Layer** | ✅/🟠 | `DataClient` (synced data items), `MessageClient` (fire-and-forget), `ChannelClient` (streams) between watch and phone |
@@ -1989,11 +2015,11 @@ The mental model that matters: **you rarely own the pixels.** Complications are 
 
 | Caveat | What actually happens |
 |---|---|
-| Raw `SensorManager` polling prevents low-power idle | The watch cannot enter its deep idle states, and the battery falls hours instead of a day. Health Services exists to batch this. |
+| Reading sensors yourself with `SensorManager` for a whole workout | You need a wake lock so that readings keep coming, the watch cannot sleep, and the battery is empty in hours. Health Services exists to batch this. |
 | Tiles are **not** composables | A tile is built with the Tiles layout API from a `TileService`. Mixing it up with Compose for Wear OS is the most common Wear misconception. |
 | Data Layer delivery is best-effort | Messages can be delayed by minutes or dropped when the link is down, and may arrive out of order. Design for eventual, unordered delivery. |
 | Ambient updates are rate-limited | Updating the screen too often in ambient keeps the display active and drains battery; the system enforces limits. |
-| Standalone vs companion is a manifest decision users feel | A companion-only app is uninstallable-in-practice for iPhone-paired watches. Declare it deliberately. |
+| Standalone vs companion is a manifest decision users feel | An app that needs its phone app is useless on a watch without an Android phone nearby, and Google Play does not offer it to unpaired watches. Declare it deliberately. |
 | Phone Compose components are not Wear-ready | Standard Material components do not handle round screens, rotary/crown input, or ambient. Use `androidx.wear.compose`. |
 | Round screens clip corners | A rectangular layout loses its corners. The Wear lists and `ScreenScaffold` exist to handle that shape. |
 
@@ -2077,8 +2103,11 @@ fun ContentRow(
     items: List<Media>,
     onPlay: (Media) -> Unit,
     isFirstRow: Boolean,
+    upTarget: FocusRequester = FocusRequester.Default,   // where "up" goes; Default = let Compose search
 ) {
     val firstItemFocus = remember { FocusRequester() }
+
+    Text(title, Modifier.padding(horizontal = 48.dp))
 
     // Returns focus to the last focused child instead of snapping back to index 0
     // when the user comes back from a details screen.
@@ -2094,6 +2123,7 @@ fun ContentRow(
                 onClick = { onPlay(media) },
                 modifier = Modifier
                     .then(if (index == 0) Modifier.focusRequester(firstItemFocus) else Modifier)
+                    .focusProperties { up = upTarget }
                     .onFocusChanged { focused = it.isFocused }
                     // Focus must be visible from three metres, not a 1dp outline.
                     .scale(if (focused) 1.12f else 1f)
@@ -2117,16 +2147,16 @@ fun ContentRow(
 ```kotlin
 // Explicit directional wiring for edges the default search gets wrong —
 // e.g. pressing UP from the top row should reach the nav rail, not nothing.
+// focusProperties acts on the focusable element itself, here each card. Set on the Column
+// around the rows it would have no effect, because the row in between is a focus target too.
 @Composable
-fun BrowseScreen(movies: List<Media>, navRailFocus: FocusRequester) {
-    Column(
-        Modifier.focusProperties {
-            // Without this, "up" from the first row silently does nothing and the app
-            // looks frozen — the single most common Android TV bug report.
-            up = navRailFocus
-        }
-    ) {
-        ContentRow(title = "Continue watching", items = movies, onPlay = {}, isFirstRow = true)
+fun BrowseScreen(movies: List<Media>, news: List<Media>, navRailFocus: FocusRequester) {
+    Column {
+        ContentRow(
+            title = "Continue watching", items = movies, onPlay = {}, isFirstRow = true,
+            upTarget = navRailFocus,
+        )
+        ContentRow(title = "News", items = news, onPlay = {}, isFirstRow = false)
     }
 }
 ```
@@ -2159,7 +2189,7 @@ The 10-foot constraints follow from physics: **overscan** exists because CRT-era
 | No initial focus = the app appears frozen | The user presses D-pad keys and nothing moves. There is no touch fallback to recover with. |
 | Focus is lost after returning from details | Without `focusRestorer()`, the row snaps back to item 0 and the user loses their place in a 200-item row. |
 | Overscan crops your edges on real TVs | Content flush to the edge is cut off on many panels. The emulator does not show this — a real TV does. |
-| Touch-only affordances are unreachable | Swipe-to-dismiss, long-press menus, and drag handles have no D-pad equivalent. Every action needs a focusable control. |
+| Touch-only affordances are unreachable | Swipe-to-dismiss and drag handles have no D-pad equivalent, and few users discover a long press on OK. Every action needs a focusable control. |
 | Hover/ripple feedback is invisible at 3 m | Focus must change scale, elevation, or border noticeably — subtle Material states do not read from the couch. |
 | Requiring touchscreen blocks TV distribution | `<uses-feature android:name="android.hardware.touchscreen" android:required="false"/>` is mandatory. |
 | Playback must integrate with `MediaSession` | Without it, the TV remote's play/pause and voice commands do not control your player. |
@@ -2170,7 +2200,7 @@ The 10-foot constraints follow from physics: **overscan** exists because CRT-era
 |---|---|
 | "TV is just a big tablet layout." | Different input model entirely. A tablet layout with no focus order is unusable on TV even if it looks perfect. |
 | "Compose focus works out of the box on TV." | Defaults get simple cases right and edges wrong. Initial focus, restoration, and directional overrides are explicit work. |
-| "Leanback is deprecated, so migrate immediately." | Leanback is legacy 🔵, not removed. Migrate when you are already changing the UI; a working Leanback app is not an emergency. |
+| "Leanback is deprecated, so migrate immediately." | Leanback is deprecated 🔵, but not removed: 1.2.0 still works. Migrate when you are already changing the UI; a working Leanback app is not an emergency. |
 | "Recommendation channels are automatic." | You publish content into them through the TV provider APIs, and you own freshness and removal. |
 | "Overscan is a solved problem on modern TVs." | Many panels still crop. The 5 % safe area remains the working convention. |
 
@@ -2245,6 +2275,7 @@ class NearbyChargersScreen(
     override fun onGetTemplate(): Template {
         // Ask the host how many rows it will accept right now. Hard-coding 6 works on one
         // head unit and silently truncates on another — and the limit tightens while driving.
+        // Needs Car API level 2: set androidx.car.app.minCarApiLevel in the manifest to match.
         val limit = carContext.getCarService(ConstraintManager::class.java)
             .getContentLimit(ConstraintManager.CONTENT_LIMIT_TYPE_LIST)
 
@@ -2262,6 +2293,8 @@ class NearbyChargersScreen(
             }
         }.build()
 
+        // Newer versions of the library mark these two as deprecated in favour of setHeader(),
+        // but that needs a host with Car API level 7. Use it where the host is new enough.
         return ListTemplate.Builder()
             .setTitle("Nearby chargers")
             .setHeaderAction(Action.BACK)
@@ -2451,6 +2484,10 @@ fun DropTarget(activity: Activity, scope: CoroutineScope, saveImage: suspend (Ur
                 val dragEvent = event.toAndroidDragEvent()
                 val clip = dragEvent.clipData ?: return false
                 val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+                    // The other app chose these addresses. Refuse file:// and anything that
+                    // points into this app's own providers, or it could make us copy private data.
+                    .filter { it.scheme == "content" }
+                    .filterNot { it.authority.orEmpty().startsWith(activity.packageName) }
                 if (uris.isEmpty()) return false
 
                 // The pictures belong to the other app. Ask for permission to read them, copy
@@ -2515,8 +2552,8 @@ The tools have names now. The **Jetpack XR SDK** includes *Jetpack Compose for X
 |---|---|
 | Key events need a focus target | `onPreviewKeyEvent` on a `Box` that is not focusable never fires. This is the most common "my shortcut does not work" cause. |
 | `onKeyEvent` fires after the focused child | A `TextField` swallows Ctrl+F first. Use `onPreviewKeyEvent` for app-level shortcuts. |
-| Dragged URIs need permission | Content from another app arrives as a URI whose read grant must be held; without it reads return null with no error. |
-| ChromeOS may run x86/x86_64 | Native libraries built only for ARM ABIs will fail to load. Check your `abiFilters`. |
+| Dragged URIs need permission | Content from another app arrives as a URI whose read grant must be requested and held; without it, reading throws `SecurityException`. |
+| ChromeOS may run x86/x86_64 | Native libraries built only for ARM have to be translated on such a machine, which is slower, and may not run at all. Ship `x86_64` too; check your `abiFilters`. |
 | Window resize is continuous, not discrete | Resizing a window recomposes constantly. Expensive work in a layout decision path shows up as drag lag. |
 | Multiple instances break singleton assumptions | Two windows of your app can run simultaneously; a process-wide "current document" is a bug. |
 | XR code from a blog post may not compile | The libraries were still changing between releases in 2026. Start from the current documentation. |
@@ -2557,12 +2594,11 @@ The tools have names now. The **Jetpack XR SDK** includes *Jetpack Compose for X
 # Desktop windowing / freeform on a phone or tablet, to test continuous resize.
 adb shell settings put global enable_freeform_support 1
 
-# Which ABIs does the build actually ship? (ChromeOS x86_64 needs an x86_64 slice.)
-apkanalyzer apk features app-release.apk | grep -i abi
+# Which ABIs does the build actually ship? (ChromeOS on x86_64 wants lib/x86_64.)
 unzip -l app-release.apk | grep "lib/"
 
-# Simulate a hardware keyboard and verify shortcut routing.
-adb shell input keyevent --longpress KEYCODE_CTRL_LEFT KEYCODE_F
+# Press Ctrl+F from the shell (Android 13 and newer) and verify shortcut routing.
+adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_F
 adb shell dumpsys input | grep -iE "keyboard|mouse|stylus"
 
 # Is the window actually resizable at your target SDK?
@@ -2692,7 +2728,7 @@ class MlKitSummarizer(context: Context) : OnDeviceSummarizer, AutoCloseable {
 (`await()` comes from `kotlinx-coroutines-guava`, because these calls return a `ListenableFuture`.)
 
 ```kotlin
-// Thermal gating, using the platform API rather than guessing from CPU load.
+// Thermal gating, using the platform API (Android 10, API 29) rather than guessing from CPU load.
 class ThermalGate(context: Context) {
     private val powerManager = context.getSystemService(PowerManager::class.java)
 
@@ -2729,6 +2765,7 @@ class BackendSummarizer(
             // App Check / Play Integrity attestation raises the cost of abuse — but it is
             // an anti-abuse signal, not an authorization boundary. Still require a user token.
             header("X-Firebase-AppCheck", token)
+            contentType(ContentType.Application.Json)      // or Ktor cannot turn the object into JSON
             setBody(SummarizeRequest(text))
         }.body<SummarizeResponse>().summary
     }
@@ -2845,7 +2882,8 @@ adb shell dumpsys batterystats --charged com.example.app
 
 # Inference timing: release build, real device, cold and warm, measured separately from
 # preprocessing. Perfetto with the app's own trace sections is the honest tool.
-adb shell perfetto -o /data/misc/perfetto-traces/trace -t 20s sched freq idle am wm gfx view
+adb shell perfetto -o /data/misc/perfetto-traces/trace -t 20s --app com.example.app \
+  sched freq idle am wm gfx view          # --app switches on your own trace sections
 ```
 
 In code, wrap each stage in `androidx.tracing.trace("preprocess")` / `trace("inference")` /
@@ -2957,7 +2995,7 @@ For looking a word up. The first two are often used as if they meant the same.
 | **`klib`** | Kotlin's intermediate library format for common and Kotlin/Native code, consumed by the final link step. | It is why a "Kotlin library" can still be unusable in `commonMain`: no klib for your target, no dependency. |
 | **XCFramework** | An Apple bundle containing per-architecture slices (device, simulator) of the same framework. | One artifact, several slices. Shipping only the device slice is why "it builds on my Mac but not in the simulator". |
 | **Window size class** | A coarse bucket (compact / medium / expanded) derived from the **current window's** width and height in dp. | It is a property of the window, not the device. The same tablet is compact in split-screen. |
-| **Posture** | A derived state (table-top, book) computed from `FoldingFeature.state` and `orientation`. | The platform gives you the feature; the posture is your interpretation. There is no `Posture` type in the SDK. |
+| **Posture** | A derived state (table-top, book) computed from `FoldingFeature.state` and `orientation`. | The platform gives you the feature; the posture is your interpretation. Android itself has no `Posture` type; the Material 3 Adaptive library has one, computed the same way. |
 | **`RemoteViews`** | A parcelable description of a whitelisted view tree plus permitted mutations, applied by a *host* process. | Explains every widget limitation at once: no custom drawing, no lambdas, no live state, size-limited payload. |
 | **Host process** | The process that renders content your app describes — launcher/SystemUI for widgets, the car host for Car App Library templates, the watch face for complications. | If you cannot name the host, you cannot reason about why an API is constrained. |
 | **On-device inference** | Model execution entirely on the device's own CPU/GPU/NPU, with no request leaving the device. | A silent cloud fallback makes the phrase false. If your UI claims it, the fallback must be visible or disabled. |
@@ -3041,7 +3079,7 @@ flowchart LR
   **A:** Three classic causes. (1) The posture was inferred from width, orientation, or device brand instead of `FoldingFeature` — that works on the device you tested and nothing else. (2) `FoldingFeature.bounds` is expressed in **window** coordinates, but the overlay positions itself from display coordinates; in split-screen or desktop windowing the window origin shifts and the overlay lands on the crease. (3) `isSeparating` was ignored, so a `FLAT` fold that does not split the window was treated as one that does. Fix by collecting `WindowInfoTracker.windowLayoutInfo(activity)`, deriving posture from `state` + `orientation` + `isSeparating`, and translating `bounds` through `positionInWindow()` before comparing against composable coordinates.
 
 - **Q14 · You add one KMP library and the iOS app grows by several megabytes. Why, and what do you do?**
-  **A:** Kotlin/Native statically links what you use plus its transitive klibs, and KMP libraries commonly drag in Okio, atomicfu, or serialization runtime. On Android those are shrunk by R8; on iOS there is no equivalent whole-program shrinker, so growth is closer to the raw dependency size. Investigate by building `linkReleaseFrameworkIosArm64` before and after and comparing the framework binary size, and inspect the klib dependency set with `./gradlew :shared:dependencies --configuration iosArm64CompileKlibraries`. Options: keep the dependency out of `commonMain` and use it only in `androidMain`, choose a lighter alternative, or accept the cost deliberately with a recorded size budget.
+  **A:** Kotlin/Native statically links what you use plus its transitive klibs, and KMP libraries commonly drag in Okio, atomicfu, or serialization runtime. On Android those are shrunk by R8. A release link for iOS also drops code that nothing reaches, but everything your framework exports to Swift counts as reached, so a wide public surface or an exported dependency keeps far more alive. Investigate by building `linkReleaseFrameworkIosArm64` before and after and comparing the framework binary size, and inspect the klib dependency set with `./gradlew :shared:dependencies --configuration iosArm64CompileKlibraries`. Options: export less, keep the dependency out of `commonMain` and use it only in `androidMain`, choose a lighter alternative, or accept the cost deliberately with a recorded size budget.
 
 ---
 
@@ -3066,7 +3104,7 @@ flowchart LR
 - 🟠 Register KSP for every target when using Room KMP, and keep the database builder as the only per-platform code.
 - 🟠 Treat Compose Multiplatform on iOS as a product decision with an accessibility and IME review, not just a technical capability.
 - 🟠 Test adaptive layouts in split-screen, freeform, rotated, and both fold postures before shipping a targetSdk 36 update — and add keyboard shortcuts (via `onPreviewKeyEvent`), hover states, and drag-and-drop for ChromeOS and tablet users.
-- 🟠 On Wear OS, build value into tiles and complications first — those are the surfaces users actually see — and read sensors through Health Services rather than `SensorManager`, whose direct polling prevents the whole device from idling.
+- 🟠 On Wear OS, build value into tiles and complications first — those are the surfaces users actually see — and read workout sensors through Health Services rather than `SensorManager`, which would force you to keep the watch awake.
 - 🟠 Query `ConstraintManager` for car content limits instead of hard-coding row counts.
 - 🟠 Trace preprocessing, inference, and post-processing separately; on camera pipelines the model is frequently the fast part.
 - 🟠 Gate sustained inference on `PowerManager.currentThermalStatus`, and test the throttled path with `cmd thermalservice override-status`.
